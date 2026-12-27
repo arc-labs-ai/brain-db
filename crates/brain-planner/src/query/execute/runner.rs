@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::query::{
-    EvidenceProjection, QueryScope, ReadSource, RowIdentity, RowLookup, RowStrategy,
+    Estimate, EvidenceProjection, QueryScope, ReadSource, RowIdentity, RowLookup, RowStrategy,
     SeekConstraint, Var, VersionedRow, Witness,
 };
 
@@ -285,6 +285,11 @@ pub struct OperatorTrace {
     name: &'static str,
     estimated_work: Option<u64>,
     estimated_frontier: Option<u64>,
+    estimated_rows: Option<u64>,
+    estimated_visits: Option<u64>,
+    estimated_seeks: Option<u64>,
+    estimated_fanout: Option<u64>,
+    stop: Option<QueryStop>,
     rows: usize,
     work: usize,
     emitted: usize,
@@ -301,6 +306,14 @@ impl OperatorTrace {
                 name: plan.contract().name(),
                 estimated_work: plan.estimated_work(),
                 estimated_frontier: plan.estimated_frontier_bytes(),
+                estimated_rows: match plan.estimate() {
+                    Estimate::Estimated(rows) | Estimate::Exact(rows) => Some(rows),
+                    Estimate::Unknown => None,
+                },
+                estimated_visits: plan.estimated_visits(),
+                estimated_seeks: plan.estimated_seeks(),
+                estimated_fanout: plan.estimated_fanout(),
+                stop: None,
                 rows: 0,
                 work: 0,
                 emitted: 0,
@@ -335,7 +348,10 @@ impl OperatorTrace {
                 "consumer_stopped"
             }
             Ok(RowStep::Exhausted) => "exhausted",
-            Ok(RowStep::Stopped(_)) | Err(PullError::Stopped(_)) => "incomplete",
+            Ok(RowStep::Stopped(stop)) | Err(PullError::Stopped(stop)) => {
+                self.stop = Some(*stop);
+                "incomplete"
+            }
             Err(PullError::Fault(_)) => "fault",
         };
     }
@@ -348,6 +364,11 @@ impl OperatorTrace {
             operator = self.name,
             estimated_work = self.estimated_work,
             estimated_frontier_bytes = self.estimated_frontier,
+            estimated_rows = self.estimated_rows,
+            estimated_visits = self.estimated_visits,
+            estimated_seeks = self.estimated_seeks,
+            estimated_fanout = self.estimated_fanout,
+            stop = self.stop.as_ref().map(tracing::field::display),
             rows_visited = self.rows,
             work = self.work,
             rows_emitted = self.emitted,
@@ -373,18 +394,25 @@ impl<'a> Probe<'a> {
     ) -> Result<Self, PullError> {
         let mut bindings = Scratch::default();
         let mut payload = budget.reserve(0)?;
-        for &(var, ref scalar) in path.prefix() {
+        let mut fixed = path.prefix().iter().peekable();
+        for field in path
+            .source()
+            .order()
+            .iter()
+            .take(path.prefix().len() + path.keys().len())
+        {
             budget.charge(1)?;
-            payload.grow(payload_bytes(scalar))?;
-            bindings.push((var, scalar.clone()), budget)?;
-        }
-        for &var in path.keys() {
-            budget.charge(1)?;
-            let scalar = value(var).ok_or(QueryFault::InvalidStrategy)?;
+            let var = field.var;
+            let scalar = if fixed.peek().is_some_and(|(key, _)| *key == var) {
+                ScalarRef::Borrowed(&fixed.next().expect("fixed field").1)
+            } else {
+                value(var).ok_or(QueryFault::InvalidStrategy)?
+            };
             let scalar = scalar.as_ref();
             payload.grow(payload_bytes(scalar))?;
             bindings.push((var, scalar.clone()), budget)?;
         }
+
         Ok(Self {
             path,
             bindings,

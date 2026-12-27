@@ -36,8 +36,9 @@ pub use physical::{
 };
 pub use scope::*;
 pub use stats::{
-    LexicalState, PinnedRowStats, RowStatistics, SpaceCounts, SpacePlanContext, SpaceStats,
-    SpaceStatsError, VectorResidency,
+    LexicalState, PinnedRowStats, RowAccessBounds, RowAccessCatalog, RowAccessKey,
+    RowPhysicalRange, RowStatistics, SpaceCounts, SpacePlanContext, SpaceStats, SpaceStatsError,
+    VectorResidency,
 };
 pub use vector_access::{
     lists_for_target, AdmittedRows, AnnRefusal, AnnRoom, AnnState, ByteCost, CacheTemperature,

@@ -132,7 +132,11 @@ fn explain_prints_the_vector_regime_and_its_parameters() {
             "path=ivf regime=deepened lists=2/4 target_r10=0.95 rerank_est=0 io_rounds=2 estimate_us=2 share_us=",
             String::new(),
         ),
-        (stats.for_filtered_read(), "regime=scan-filtered", String::new()),
+        (
+            stats.for_filtered_read(),
+            "regime=scan-filtered",
+            String::new(),
+        ),
     ] {
         let access = VectorAccess::plan(lists.get(), &stats, bound.limit());
         let leaf = PhysicalPlan::leaf(
@@ -487,10 +491,16 @@ fn explain_shows_the_planned_vector_path_with_its_estimate_share_and_index_refus
             Estimate::Exact(rows),
         )
         .unwrap();
-        let rendered =
-            ExactRecallPlan::Pipeline(leaf).explain(NonZeroUsize::MIN, None, &SpaceStats::unknown());
+        let rendered = ExactRecallPlan::Pipeline(leaf).explain(
+            NonZeroUsize::MIN,
+            None,
+            &SpaceStats::unknown(),
+        );
         let line = rendered.lines().nth(2).unwrap();
-        assert_eq!(line.split(" budget(").next().unwrap().trim_start(), expected);
+        assert_eq!(
+            line.split(" budget(").next().unwrap().trim_start(),
+            expected
+        );
     }
 }
 
@@ -538,4 +548,230 @@ fn physical_row_explain_shows_the_seek_without_disclosing_its_key() {
         rendered.contains("Seek access=prefix source=ordered_values work=unknown frontier_bytes=0")
     );
     assert!(!rendered.contains("private-key"));
+}
+
+#[test]
+fn qualified_catalog_prices_physical_work_without_changing_coverage() {
+    use std::ops::Bound;
+
+    use brain_core::{
+        EntityId, EvidenceRef, ExtractorId, Polarity, PredicateId, Statement, StatementId,
+        StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_metadata::query_access::{ClaimEnd, IndexKey};
+    use brain_metadata::space_stats::{PrefixPublication, PrefixReader};
+    use brain_metadata::tables::entity_mention::fixture_entity_keys;
+    use brain_metadata::tables::statement::{metadata_from_statement, StatementVersion};
+    use brain_metadata::{MetadataDb, RecordStamp, RowScope, VersionWriter};
+
+    use super::super::{
+        CandidateCoverage, Comparison, Expr, Field, IdentityType, NullOrder, Operand,
+        PinnedRowStats, QueryBudget, ReadSource, RelationOccurrence, RowAccessCatalog,
+        RowAccessKey, RowPhysicalRange, RowShape, Scalar, ScalarType, SortDirection, SortKey, Var,
+    };
+
+    let bound = bound("cue", &[1.0]);
+    let scope = bound.scope();
+    let stored = RowScope::new(brain_core::NamespaceId::from(1), scope.identity().space());
+    let endpoint = Var(1);
+    let sense = Var(2);
+    let shape = RowShape::new(vec![
+        Field::required(endpoint, ScalarType::Identity(IdentityType::Entity)),
+        Field::required(sense, ScalarType::Unsigned),
+    ])
+    .unwrap();
+    let source = |name, order: &[Var]| {
+        ReadSource::new(
+            name,
+            RelationOccurrence(0),
+            shape.clone(),
+            order
+                .iter()
+                .map(|&var| SortKey {
+                    var,
+                    direction: SortDirection::Ascending,
+                    nulls: NullOrder::Last,
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let scan = source("all_claim_versions", &[]);
+    let by_endpoint = source("raw_endpoint", &[endpoint]);
+    let qualified = source("endpoint_and_predicate", &[endpoint, sense]);
+    let hub = EntityId::from_bytes([9; 16]);
+    let endpoint_value = Scalar::Identity(IdentityType::Entity, hub.to_bytes());
+    let equal = |field, value| {
+        Expr::Compare(
+            Comparison::Equal,
+            Operand::Field(field),
+            Operand::Literal(value),
+        )
+    };
+    let predicate = |value| equal(sense, Scalar::Unsigned(value));
+    let filter = |source: ReadSource, expression| {
+        RowPlan::new(
+            scope,
+            RowOperator::Filter(expression),
+            vec![RowPlan::new(scope, RowOperator::Scan(source), vec![]).unwrap()],
+        )
+        .unwrap()
+    };
+    let qualified_query = |sense_value| {
+        filter(
+            scan.clone(),
+            Expr::And(Box::new([
+                equal(endpoint, endpoint_value.clone()),
+                predicate(sense_value),
+            ])),
+        )
+    };
+
+    for width in [0u8, 1, 3, 8, 21, 34] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(&dir.path().join("records.redb")).unwrap();
+        let write = db.write_txn().unwrap();
+        let record = RecordStamp::new(10, 1, 0);
+        let keys = fixture_entity_keys();
+        let mut versions = VersionWriter::open(&write, stored).unwrap();
+        for index in 0..width {
+            let claim = Statement::new_root(
+                StatementId::from_bytes([index; 16]),
+                StatementKind::Fact,
+                SubjectRef::Entity(hub),
+                PredicateId::from(if index == 0 { 1 } else { 2 }),
+                StatementObject::Entity(EntityId::from_bytes([index; 16])),
+                Polarity::Affirmed,
+                TrustTier::Observed,
+                WriterChannel::first_party(0),
+                0.9,
+                EvidenceRef::default(),
+                ExtractorId::from(0),
+                10,
+                1,
+            );
+            StatementVersion::publish(
+                &write,
+                &mut versions,
+                record,
+                metadata_from_statement(&claim, stored),
+                &keys,
+            )
+            .unwrap();
+        }
+        drop(versions);
+        write.commit().unwrap();
+        let txn = db.read_txn().unwrap();
+        let reader = PrefixReader::open(&txn, stored, None).unwrap();
+        let pin = reader.pin().publication();
+        let mut catalog = RowAccessCatalog::new(scope, stored, pin, Some(&reader)).unwrap();
+        catalog.enroll(scan.clone(), RowAccessKey::Claims).unwrap();
+        catalog
+            .enroll(
+                qualified.clone(),
+                RowAccessKey::RawEndpoint {
+                    end: ClaimEnd::Subject,
+                    entity: endpoint,
+                    predicate: Some(sense),
+                },
+            )
+            .unwrap();
+        catalog
+            .enroll(
+                by_endpoint.clone(),
+                RowAccessKey::RawEndpoint {
+                    end: ClaimEnd::Subject,
+                    entity: endpoint,
+                    predicate: None,
+                },
+            )
+            .unwrap();
+
+        let lower = |query: &RowPlan, stats: PinnedRowStats<'_>| {
+            let PhysicalPlan::Rows(plan) = PhysicalPlan::lower_rows(
+                query,
+                Some(stats),
+                QueryBudget::new(OperatorBudget::new(100, 1024, 16_384, 100)),
+                bound.deadline(),
+            )
+            .unwrap() else {
+                panic!("expected a row plan")
+            };
+            assert_eq!(plan.contract().coverage(), CandidateCoverage::Exact);
+            plan
+        };
+        let stats = PinnedRowStats::new(&catalog, pin);
+        let plan = lower(&qualified_query(1), stats);
+        let leaf = &plan.inputs()[0];
+        let RowStrategy::Access(access) = leaf.strategy() else {
+            panic!("expected access")
+        };
+        assert_eq!(access.source(), &qualified);
+        assert_eq!(
+            catalog.resolve(access.source(), access.seek(), None),
+            Some(RowPhysicalRange::Key(IndexKey::Endpoint {
+                end: ClaimEnd::Subject,
+                entity: hub,
+                predicate: Some(PredicateId::from(1))
+            },))
+        );
+        assert_eq!(leaf.estimated_visits(), Some(u64::from(width > 0)));
+        assert_eq!(leaf.estimated_seeks(), Some(1));
+
+        let empty = lower(&qualified_query(3), stats);
+        let leaf = &empty.inputs()[0];
+        assert_eq!(leaf.estimate(), Estimate::Estimated(0));
+        assert_eq!(leaf.estimated_seeks(), Some(1));
+        assert!(empty.explain_row_plan().contains("candidate_visits=0"));
+        assert!(!empty.explain_row_plan().contains(&hub.0.to_string()));
+
+        let mixed = filter(
+            scan.clone(),
+            Expr::And(Box::new([
+                equal(endpoint, endpoint_value.clone()),
+                Expr::Or(Box::new([predicate(1), predicate(2)])),
+            ])),
+        );
+        let covering = lower(&mixed, stats);
+        let RowStrategy::Access(access) = covering.inputs()[0].strategy() else {
+            panic!("expected access")
+        };
+        assert_eq!(access.source(), &by_endpoint);
+        assert!(matches!(covering.operator(), RowOperator::Filter(_)));
+        assert_eq!(
+            catalog.resolve(
+                &qualified,
+                Some(&SeekConstraint::Range {
+                    prefix: Box::new([(endpoint, endpoint_value.clone())]),
+                    field: sense,
+                    lower: Bound::Included(Scalar::Unsigned(1)),
+                    upper: Bound::Included(Scalar::Unsigned(2)),
+                }),
+                None
+            ),
+            None
+        );
+
+        let stale = PinnedRowStats::new(
+            &catalog,
+            PrefixPublication {
+                selected: pin.selected,
+                applied: Some(RecordStamp::new(20, 2, 0)),
+            },
+        );
+        let planned = lower(&qualified_query(1), stale);
+        assert_eq!(planned.inputs()[0].estimate(), Estimate::Unknown);
+        assert_eq!(planned.inputs()[0].estimated_seeks(), Some(1));
+
+        let mut canonical = RowAccessCatalog::new(scope, stored, pin, Some(&reader)).unwrap();
+        canonical
+            .enroll(scan.clone(), RowAccessKey::Claims)
+            .unwrap();
+        let covering = lower(&qualified_query(1), PinnedRowStats::new(&canonical, pin));
+        let RowStrategy::Access(access) = covering.inputs()[0].strategy() else {
+            panic!("expected access")
+        };
+        assert_eq!(access.source(), &scan);
+        assert!(access.seek().is_none());
+    }
 }

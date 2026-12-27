@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{EntityId, MemoryId, StatementObject};
+use brain_metadata::query_access::ReadWork;
 use brain_metadata::query_access::{ClaimEnd, IndexKey, ReadAdmission, ScopedRead};
-use brain_metadata::space_stats::{IndexCounts, IndexPrefix, PostingEnd, PrefixCount};
-use brain_metadata::RecordStamp;
+use brain_metadata::space_stats::{
+    IndexCounts, IndexPrefix, ObservedPrefixCount, PostingEnd, PrefixCount, PrefixPublication,
+};
 use brain_planner::executor::QueryDeadline;
+use brain_planner::query::RowAccessBounds;
 use brain_planner::query::{
     execute_rows, AdmittedRow, AggregateExpr, Completion, Depth, Direction, Expansion, Expr, Field,
     IdentityType, IncompleteReason, JoinKey, JoinKind, NullOrder, Operand, OperatorBudget,
@@ -277,8 +280,11 @@ impl RowStatistics for Catalog {
         self.scope
     }
 
-    fn publication(&self) -> Option<RecordStamp> {
-        self.counts.record()
+    fn publication(&self) -> PrefixPublication {
+        PrefixPublication {
+            selected: self.counts.record(),
+            applied: self.counts.record(),
+        }
     }
 
     fn indexes(&self, source: &ReadSource) -> &[ReadSource] {
@@ -289,11 +295,24 @@ impl RowStatistics for Catalog {
         }
     }
 
+    fn supports(&self, _: &ReadSource, _: RowAccessBounds<'_>) -> bool {
+        true
+    }
+
+    fn next_key(&self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<Var> {
+        match (source.name(), seek) {
+            (SUBJECT | OBJECT, None) => source.order().first().map(|key| key.var),
+            _ => None,
+        }
+    }
+
     fn prefix(
         &self,
         source: &ReadSource,
         constraint: Option<&SeekConstraint>,
-    ) -> Option<PrefixCount> {
+        grant: &mut dyn ReadWork,
+    ) -> Option<ObservedPrefixCount> {
+        grant.charge().ok()?;
         let endpoint = match constraint {
             Some(SeekConstraint::Prefix(prefix)) => {
                 prefix.first().map(|(_, scalar)| (key(scalar), None))
@@ -305,14 +324,16 @@ impl RowStatistics for Catalog {
             OBJECT => IndexPrefix::Endpoint(PostingEnd::Reverse, endpoint),
             CLAIMS => IndexPrefix::Predicate(None),
             "entity" => {
-                return Some(PrefixCount {
+                return Some(ObservedPrefixCount::Exact(PrefixCount {
                     postings: 1,
                     nonempty_children: 1,
-                })
+                }));
             }
             _ => unreachable!(),
         };
-        Some(self.counts.count(prefix).unwrap())
+        Some(ObservedPrefixCount::Exact(
+            self.counts.count(prefix).unwrap(),
+        ))
     }
 }
 
@@ -543,10 +564,15 @@ async fn native_cell(lab: &mut Lab, edge: Edge, predicate: &str, cutoff: Option<
 
 fn assert_reference(seek: &ScopedSeek<'_>, inventory: &Catalog, walk: Walk, expected: &[Path]) {
     let logical = walk.logical(seek.scope());
-    let stats = seek
-        .read()
-        .record()
-        .map(|record| PinnedRowStats::new(inventory, record));
+    let stats = seek.read().record().map(|record| {
+        PinnedRowStats::new(
+            inventory,
+            PrefixPublication {
+                selected: Some(record),
+                applied: inventory.publication().applied,
+            },
+        )
+    });
     let planned = lower(&logical, stats);
     assert_eq!(
         planned.explain_row_plan(),
@@ -778,8 +804,12 @@ fn measure(
     let last = last.unwrap();
     println!(
         "{label} samples={SAMPLES} p50_us={} p99_us={} peak_rss_kib={} rows={} work={} frontier_peak_bytes={}",
-        timings[49].as_micros(), timings[98].as_micros(), peak_rss_kib(),
-        last.charged_rows, last.charged_work, last.peak_frontier,
+        timings[49].as_micros(),
+        timings[98].as_micros(),
+        peak_rss_kib(),
+        last.charged_rows,
+        last.charged_work,
+        last.peak_frontier,
     );
     last
 }
@@ -858,7 +888,13 @@ async fn generated_large_plans_respect_work_and_visibility() {
         assert!(memories.len().unwrap() >= MEMORIES as u64);
         assert_overflow(seek, overflow, &overflow_sources);
         let logical = walk.logical(seek.scope());
-        let stats = PinnedRowStats::new(catalog, seek.read().record().unwrap());
+        let stats = PinnedRowStats::new(
+            catalog,
+            PrefixPublication {
+                selected: seek.read().record(),
+                applied: catalog.publication().applied,
+            },
+        );
         let plan = lower(&logical, Some(stats));
         let baseline = measure("scan", seek, &lower(&logical, None), &expected);
         let exact = measure("optimized", seek, &plan, &expected);
@@ -935,7 +971,13 @@ async fn generated_large_plans_respect_work_and_visibility() {
     let lab = lab.pause().await;
     pinned(&lab, namespace, None, None, |seek, catalog| {
         assert_overflow(seek, overflow, &overflow_sources);
-        let stats = PinnedRowStats::new(catalog, seek.read().record().unwrap());
+        let stats = PinnedRowStats::new(
+            catalog,
+            PrefixPublication {
+                selected: seek.read().record(),
+                applied: catalog.publication().applied,
+            },
+        );
         let plan = lower(&walk.logical(seek.scope()), Some(stats));
         assert_eq!(measure("reopened", seek, &plan, &expected).paths(), before);
     });

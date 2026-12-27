@@ -199,6 +199,9 @@ pub struct PhysicalRowPlan {
     strategy: RowStrategy,
     work: Option<u64>,
     frontier_bytes: Option<u64>,
+    estimated_seeks: Option<u64>,
+    estimated_visits: Option<u64>,
+    estimated_fanout: Option<u64>,
 }
 
 impl PhysicalRowPlan {
@@ -228,6 +231,9 @@ impl PhysicalRowPlan {
             strategy: RowStrategy::Direct,
             work: None,
             frontier_bytes: None,
+            estimated_seeks: None,
+            estimated_visits: None,
+            estimated_fanout: None,
         })
     }
 
@@ -237,9 +243,26 @@ impl PhysicalRowPlan {
         work: Option<u64>,
         frontier_bytes: Option<u64>,
     ) -> Self {
+        if let RowStrategy::Access(access) = &strategy {
+            if access.seek() != Some(&SeekConstraint::Empty) {
+                self.contract = self.contract.with_read_order(access.source());
+            }
+        }
         self.strategy = strategy;
         self.work = work;
         self.frontier_bytes = frontier_bytes;
+        self
+    }
+
+    fn with_access_estimates(
+        mut self,
+        estimated_seeks: Option<u64>,
+        estimated_visits: Option<u64>,
+        estimated_fanout: Option<u64>,
+    ) -> Self {
+        self.estimated_seeks = estimated_seeks;
+        self.estimated_visits = estimated_visits;
+        self.estimated_fanout = estimated_fanout;
         self
     }
 
@@ -253,6 +276,18 @@ impl PhysicalRowPlan {
 
     pub fn estimated_frontier_bytes(&self) -> Option<u64> {
         self.frontier_bytes
+    }
+
+    pub fn estimated_seeks(&self) -> Option<u64> {
+        self.estimated_seeks
+    }
+
+    pub fn estimated_visits(&self) -> Option<u64> {
+        self.estimated_visits
+    }
+
+    pub fn estimated_fanout(&self) -> Option<u64> {
+        self.estimated_fanout
     }
 
     pub fn operator(&self) -> &RowOperator {

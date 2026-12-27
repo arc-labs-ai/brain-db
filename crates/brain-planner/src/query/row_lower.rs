@@ -5,7 +5,10 @@ use std::mem::size_of;
 use std::ops::RangeInclusive;
 use std::time::Instant;
 
-use super::super::stats::Cardinality;
+use brain_metadata::query_access::{CursorStop, ReadWork, ScopedReadError};
+use brain_metadata::space_stats::ObservedPrefixCount;
+
+use super::super::stats::{Cardinality, RowAccessBounds};
 use super::super::{
     compatible_join_order, Direction, Estimate, Expansion, ExpansionAccess, InputSide, JoinAccess,
     JoinKey, JoinKind, OperatorBudget, PhysicalRow, PhysicalRowPlan, PinnedRowStats, QueryBudget,
@@ -19,6 +22,8 @@ pub enum RowLoweringError {
     Plan(#[from] RowPlanError),
     #[error("query deadline elapsed during row planning")]
     Deadline,
+    #[error("the row occurrence has no covering access in the required order")]
+    NoCoveringAccess,
 }
 
 pub fn lower(
@@ -42,6 +47,24 @@ pub fn lower(
     Ok(planned.plan)
 }
 
+struct SampleGrant<'a> {
+    remaining: &'a mut u64,
+    sample: u64,
+    deadline: Instant,
+}
+
+impl ReadWork for SampleGrant<'_> {
+    fn charge_many(&mut self, units: usize) -> Result<(), ScopedReadError> {
+        if Instant::now() >= self.deadline {
+            return Err(CursorStop::Deadline.into());
+        }
+        let units = units as u64;
+        self.sample = self.sample.checked_sub(units).ok_or(CursorStop::Work)?;
+        *self.remaining -= units;
+        Ok(())
+    }
+}
+
 struct Planner<'a> {
     stats: Option<PinnedRowStats<'a>>,
     ceiling: OperatorBudget,
@@ -52,6 +75,7 @@ struct Planner<'a> {
 #[derive(Clone, Copy, Default)]
 struct Cost {
     visits: Option<u64>,
+    seeks: Option<u64>,
     work: Option<u64>,
     bytes: Option<u64>,
     fanout: Option<u64>,
@@ -61,6 +85,7 @@ impl Cost {
     fn streaming(visits: Option<u64>, work: Option<u64>) -> Self {
         Self {
             visits,
+            seeks: Some(0),
             work,
             bytes: Some(0),
             fanout: Some(0),
@@ -70,6 +95,7 @@ impl Cost {
     fn plus(self, rhs: Self) -> Self {
         Self {
             visits: sum(self.visits, rhs.visits),
+            seeks: sum(self.seeks, rhs.seeks),
             work: sum(self.work, rhs.work),
             bytes: sum(self.bytes, rhs.bytes),
             fanout: sum(self.fanout, rhs.fanout),
@@ -79,6 +105,7 @@ impl Cost {
     fn repeat(self, count: Option<u64>) -> Self {
         Self {
             visits: product(self.visits, count),
+            seeks: product(self.seeks, count),
             work: product(self.work, count),
             bytes: self.bytes,
             fanout: product(self.fanout, count),
@@ -253,12 +280,17 @@ impl Planner<'_> {
         children: Vec<Planned>,
         choice: PlanChoice,
     ) -> Result<Planned, RowLoweringError> {
-        self.assemble(
-            logical.contract().scope(),
-            logical.operator().clone(),
-            children,
-            choice,
-        )
+        let scope = logical.contract().scope();
+        let planned = self.assemble(scope, logical.operator().clone(), children, choice)?;
+        let required = logical.contract().order();
+        if matches!(planned.plan.strategy(), RowStrategy::Access(_))
+            && !planned.plan.contract().order().starts_with(required)
+        {
+            let operator = RowOperator::Order(required.into());
+            let choice = unary_choice(&operator, &planned);
+            return self.assemble(scope, operator, vec![planned], choice);
+        }
+        Ok(planned)
     }
 
     fn assemble(
@@ -280,7 +312,8 @@ impl Planner<'_> {
             self.ceiling,
             estimate,
         )?
-        .with_choice(choice.strategy, choice.cost.work, choice.cost.bytes);
+        .with_choice(choice.strategy, choice.cost.work, choice.cost.bytes)
+        .with_access_estimates(choice.cost.seeks, choice.cost.visits, choice.cost.fanout);
         Ok(Planned {
             plan,
             rows: choice.rows,
@@ -294,9 +327,8 @@ impl Planner<'_> {
         original: Option<&SeekConstraint>,
         hints: &SeekConditions<'_>,
     ) -> Result<PlanChoice, RowLoweringError> {
-        let mut best = self.read(source, original.cloned());
-        if best.exact_empty {
-            return Ok(best);
+        if original == Some(&SeekConstraint::Empty) {
+            return Ok(self.read(source, Some(SeekConstraint::Empty)));
         }
         let combined = original.map(|original| {
             let mut conditions = hints.clone();
@@ -305,38 +337,94 @@ impl Planner<'_> {
         });
         let hints = combined.as_ref().unwrap_or(hints);
         let indexes = self.stats.map_or(&[][..], |stats| stats.indexes(source));
-        for index in std::iter::once(source).chain(indexes) {
+        let stats = self.stats;
+        let supports = |source: &ReadSource, seek: Option<&SeekConstraint>| {
+            stats.is_none_or(|stats| stats.supports(source, RowAccessBounds::Seek(seek)))
+        };
+        let original_legal = supports(source, original);
+        // Keep a covering read available even if the search grant allows no alternatives.
+        let baseline = if original_legal {
+            Some((source, original.cloned()))
+        } else {
+            indexes
+                .iter()
+                .find(|index| same_relation(source, index) && supports(index, None))
+                .map(|index| (index, None))
+        };
+        let mut best = None;
+        for index in std::iter::once(source).chain(indexes.iter().filter(|index| *index != source))
+        {
             if !self.alternative()? {
                 break;
             }
-            if !same_relation(source, index) || !index.order().starts_with(source.order()) {
+            if !same_relation(source, index) {
                 continue;
             }
             let Some(seek) = hints.seek(index) else {
                 continue;
             };
-            let option = self.read(index, Some(seek));
-            if option.exact_empty {
-                return Ok(option);
+            if seek == SeekConstraint::Empty {
+                return Ok(self.read(source, Some(seek)));
             }
-            if option.rows.expected().is_none()
-                && best.rows.expected().is_none()
-                && matches!(&best.strategy, RowStrategy::Access(access) if access.seek().is_none())
+            if stats.is_some_and(|stats| !stats.supports(index, RowAccessBounds::Seek(Some(&seek))))
             {
-                best = option;
-            } else {
-                best.consider(option, self.ceiling);
+                continue;
+            }
+            let option = self.read(index, Some(seek));
+            self.choose_access(source, &mut best, option);
+        }
+
+        if let Some((index, seek)) = baseline {
+            let is_already_costed = best.as_ref().is_some_and(|option| {
+                matches!(&option.strategy, RowStrategy::Access(access)
+                    if access.source() == index && access.seek() == seek.as_ref())
+            });
+            if !is_already_costed {
+                let option = self.read(index, seek);
+                self.choose_access(source, &mut best, option);
             }
         }
-        Ok(best)
+        best.ok_or(RowLoweringError::NoCoveringAccess)
     }
 
-    fn read(&self, source: &ReadSource, seek: Option<SeekConstraint>) -> PlanChoice {
+    fn choose_access(
+        &self,
+        source: &ReadSource,
+        best: &mut Option<PlanChoice>,
+        option: PlanChoice,
+    ) {
+        let score = |choice: &PlanChoice| {
+            let RowStrategy::Access(access) = &choice.strategy else {
+                unreachable!()
+            };
+            let rows = choice.rows;
+            let cost = if access.source().order().starts_with(source.order()) {
+                choice.cost
+            } else {
+                choice.cost.plus(Cost {
+                    bytes: row_shape_storage(source.shape(), 1, rows.upper()),
+                    ..Cost::streaming(
+                        Some(0),
+                        product(rows.expected(), rows.expected().map(comparisons_per_row)),
+                    )
+                })
+            };
+            cost.score(self.ceiling)
+        };
+        if best
+            .as_ref()
+            .is_none_or(|best| score(&option) < score(best))
+        {
+            *best = Some(option);
+        }
+    }
+
+    fn read(&mut self, source: &ReadSource, seek: Option<SeekConstraint>) -> PlanChoice {
         let exact_empty = seek == Some(SeekConstraint::Empty);
         let rows = if exact_empty {
             Cardinality::bounded(0, 0)
         } else {
-            self.count(source, seek.as_ref())
+            Cardinality::postings(self.count(source, seek.as_ref()))
         };
         let mut choice = PlanChoice::new(
             RowStrategy::Access(RowAccess::new(source.clone(), seek)),
@@ -347,22 +435,44 @@ impl Planner<'_> {
         choice
     }
 
-    fn count(&self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Cardinality {
-        Cardinality::postings(self.stats.and_then(|stats| stats.prefix(source, seek)))
+    fn count(
+        &mut self,
+        source: &ReadSource,
+        seek: Option<&SeekConstraint>,
+    ) -> Option<ObservedPrefixCount> {
+        // Leave half the unspent planning work for competing paths and later operators.
+        let mut grant = SampleGrant {
+            sample: self.remaining.div_ceil(2),
+            remaining: &mut self.remaining,
+            deadline: self.deadline,
+        };
+        self.stats?.prefix(source, seek, &mut grant)
     }
 
     fn lookup_candidates(
         &mut self,
         logical: &RowPlan,
+        physical: &PhysicalRowPlan,
         mut select: impl FnMut(Var) -> bool,
-        mut consider: impl FnMut(RowLookup),
+        mut consider: impl FnMut(&mut Self, RowLookup),
     ) -> Result<(), RowLoweringError> {
+        let mut leaf = physical;
+        while matches!(leaf.operator(), RowOperator::Filter(_)) {
+            leaf = &leaf.inputs()[0];
+        }
+        if !matches!(
+            leaf.operator(),
+            RowOperator::Scan(_) | RowOperator::Seek { .. }
+        ) {
+            return Ok(());
+        }
         let Some((source, hints)) = leaf_conditions(logical) else {
             return Ok(());
         };
         // The snapshot owns the inventory; it does not borrow the planner's search counter.
         let indexes = self.stats.map_or(&[][..], |stats| stats.indexes(source));
-        for index in std::iter::once(source).chain(indexes) {
+        for index in std::iter::once(source).chain(indexes.iter().filter(|index| *index != source))
+        {
             if !self.alternative()? {
                 break;
             }
@@ -374,18 +484,31 @@ impl Planner<'_> {
             for key in index.order() {
                 if select(key.var) {
                     keys.push(key.var);
-                } else if let Some(value) = hints.point(key.var).filter(|_| keys.is_empty()) {
+                } else if let Some(value) = hints.point(key.var) {
                     prefix.push((key.var, value.clone()));
                 } else {
                     break;
                 }
             }
-            if !keys.is_empty() {
-                consider(RowLookup::new(
-                    index.clone(),
-                    prefix.into_boxed_slice(),
-                    keys.into_boxed_slice(),
-                ));
+            if !keys.is_empty()
+                && self.stats.is_none_or(|stats| {
+                    stats.supports(
+                        index,
+                        RowAccessBounds::Lookup {
+                            fixed: &prefix,
+                            keys: &keys,
+                        },
+                    )
+                })
+            {
+                consider(
+                    self,
+                    RowLookup::new(
+                        index.clone(),
+                        prefix.into_boxed_slice(),
+                        keys.into_boxed_slice(),
+                    ),
+                );
             }
         }
         Ok(())
@@ -414,12 +537,15 @@ fn leaf_conditions(input: &RowPlan) -> Option<(&ReadSource, SeekConditions<'_>)>
 }
 
 fn read_cost(postings: Option<u64>, seeks: Option<u64>) -> Cost {
-    // Work units are one seek, posting, primary lookup, or source lookup.
+    // Charge the seek and EOF, plus candidate, primary and source work per posting.
     let work = sum(
-        seeks,
+        sum(seeks, seeks),
         postings.map(|rows| rows.saturating_add(rows).saturating_add(rows)),
     );
-    Cost::streaming(postings, work)
+    Cost {
+        seeks,
+        ..Cost::streaming(postings, work)
+    }
 }
 
 fn unary_choice(operator: &RowOperator, input: &Planned) -> PlanChoice {
@@ -455,10 +581,8 @@ fn unary_choice(operator: &RowOperator, input: &Planned) -> PlanChoice {
         RowStrategy::Direct,
         rows,
         input.cost.plus(Cost {
-            visits: Some(0),
-            work,
             bytes,
-            fanout: Some(0),
+            ..Cost::streaming(Some(0), work)
         }),
     )
 }
@@ -472,17 +596,22 @@ fn comparisons_per_row(rows: u64) -> u64 {
 }
 
 fn row_storage(contract: &RowContract, rows: Option<u64>) -> Option<u64> {
-    let fields = contract.shape().fields();
+    row_shape_storage(contract.shape(), contract.occurrences().len(), rows)
+}
+
+fn row_shape_storage(
+    shape: &crate::query::RowShape,
+    occurrences: usize,
+    rows: Option<u64>,
+) -> Option<u64> {
+    let fields = shape.fields();
     if fields
         .iter()
         .any(|field| matches!(field.scalar_type(), ScalarType::Text | ScalarType::Bytes))
     {
         return None;
     }
-    let identity = contract
-        .occurrences()
-        .len()
-        .checked_mul(size_of::<Witness>())?;
+    let identity = occurrences.checked_mul(size_of::<Witness>())?;
     let values = fields.len().checked_mul(size_of::<Scalar>())?;
     let row = size_of::<PhysicalRow>()
         .checked_add(identity)?
@@ -525,20 +654,22 @@ impl Planner<'_> {
         if keep_left_order && self.alternative()? {
             // A distinct right input has at most one row per matching run.
             // Its variable-sized payload is metered by the executor.
+            let work = sum(
+                sum(left.rows.expected(), right.rows.expected()),
+                pairs.expected(),
+            );
             if logical[1].is_some_and(|plan| unique_join_run(plan, keys)) {
-                return Ok(PlanChoice::new(
+                let merge = PlanChoice::new(
                     RowStrategy::Join(JoinAccess::Merge),
                     rows,
-                    input_cost.plus(Cost::streaming(Some(0), pairs.expected())),
-                ));
-            }
-            // Buffer the right equal-key run while emitting left rows in their declared order.
-            if let Some(bytes) = row_storage(right.plan.contract(), right.rows.upper()) {
+                    input_cost.plus(Cost::streaming(Some(0), work)),
+                );
+                if merge.cost.score(self.ceiling) <= best.cost.score(self.ceiling) {
+                    best = merge;
+                }
+            } else if let Some(bytes) = row_storage(right.plan.contract(), right.rows.upper()) {
+                // Buffer one right equal-key run while preserving left stream order.
                 if self.frontier_fits(input_cost, bytes) {
-                    let work = sum(
-                        sum(left.rows.expected(), right.rows.expected()),
-                        pairs.expected(),
-                    );
                     best.consider(
                         PlanChoice::new(
                             RowStrategy::Join(JoinAccess::Merge),
@@ -558,7 +689,6 @@ impl Planner<'_> {
         } else {
             &[InputSide::Left, InputSide::Right]
         };
-        let stats = self.stats;
         let ceiling = self.ceiling;
         for &outer in sides {
             let (driver, inner, probe) = match outer {
@@ -601,13 +731,14 @@ impl Planner<'_> {
             let Some(probe) = probe else { continue };
             self.lookup_candidates(
                 probe,
+                &inner.plan,
                 |field| keys.iter().any(|key| probe_key(key) == field),
-                |lookup| {
+                |planner, lookup| {
                     let value = |var| {
                         let key = keys.iter().find(|key| probe_key(key) == var)?;
                         physical_point(&driver.plan, outer_key(key))
                     };
-                    let matches = driver.rows.product(degree(stats, &lookup, value));
+                    let matches = driver.rows.product(planner.degree(&lookup, value));
                     let cost = driver
                         .cost
                         .plus(read_cost(matches.expected(), driver.rows.expected()))
@@ -649,35 +780,77 @@ fn unique_join_run(plan: &RowPlan, keys: &[JoinKey]) -> bool {
     }
 }
 
-fn degree<'a>(
-    stats: Option<PinnedRowStats<'_>>,
-    lookup: &RowLookup,
-    point: impl Fn(Var) -> Option<&'a Scalar>,
-) -> Cardinality {
-    let Some(stats) = stats else {
-        return Cardinality::default();
-    };
-    let mut prefix = lookup.prefix().to_vec();
-    for &key in lookup.keys() {
-        let Some(value) = point(key) else { break };
-        prefix.push((key, value.clone()));
+impl Planner<'_> {
+    fn degree<'a>(
+        &mut self,
+        lookup: &RowLookup,
+        point: impl Fn(Var) -> Option<&'a Scalar>,
+    ) -> Cardinality {
+        let Some(stats) = self.stats else {
+            return Cardinality::default();
+        };
+        let mut bindings = lookup.prefix().to_vec();
+        bindings.extend(
+            lookup
+                .keys()
+                .iter()
+                .filter_map(|&key| point(key).map(|value| (key, value.clone()))),
+        );
+        let leading = |source: &ReadSource| {
+            let values: Vec<_> = source
+                .order()
+                .iter()
+                .map_while(|field| bindings.iter().find(|(var, _)| *var == field.var))
+                .cloned()
+                .collect();
+            (!values.is_empty()).then(|| SeekConstraint::Prefix(values.into_boxed_slice()))
+        };
+        let seek = leading(lookup.source());
+        let observed = self.count(lookup.source(), seek.as_ref());
+        if seek_width(seek.as_ref()) == bindings.len()
+            && lookup.prefix().len() + lookup.keys().len() == bindings.len()
+            && observed.is_some()
+        {
+            return Cardinality::postings(observed);
+        }
+        let grouped = |source: &ReadSource, seek: Option<&SeekConstraint>| {
+            stats
+                .next_key(source, seek)
+                .is_some_and(|var| lookup.keys().contains(&var))
+        };
+        if observed.is_some() && grouped(lookup.source(), seek.as_ref()) {
+            return Cardinality::average(observed);
+        }
+
+        let alternative = stats
+            .indexes(lookup.source())
+            .iter()
+            .filter(|index| same_relation(lookup.source(), index))
+            .filter_map(|index| {
+                let prefix = leading(index);
+                stats
+                    .supports(index, RowAccessBounds::Seek(prefix.as_ref()))
+                    .then_some((index, prefix))
+            })
+            .max_by_key(|(index, seek)| (seek_width(seek.as_ref()), grouped(index, seek.as_ref())));
+        if let Some((index, seek)) = alternative {
+            let count = self.count(index, seek.as_ref());
+            return if grouped(index, seek.as_ref()) {
+                Cardinality::average(count)
+            } else {
+                // A covering count can size a probe without assuming any distribution.
+                Cardinality::postings(count)
+            };
+        }
+        Cardinality::postings(observed)
     }
-    let bound_keys = prefix.len() - lookup.prefix().len();
-    let seek = (!prefix.is_empty()).then(|| SeekConstraint::Prefix(prefix.into_boxed_slice()));
-    let count = stats.prefix(lookup.source(), seek.as_ref());
-    if bound_keys == lookup.keys().len() && count.is_some() {
-        return Cardinality::postings(count);
+}
+
+fn seek_width(seek: Option<&SeekConstraint>) -> usize {
+    match seek {
+        Some(SeekConstraint::Prefix(prefix)) => prefix.len(),
+        _ => 0,
     }
-    if let Some(count) = count {
-        return Cardinality::average(Some(count));
-    }
-    let static_prefix =
-        (!lookup.prefix().is_empty()).then(|| SeekConstraint::Prefix(lookup.prefix().into()));
-    Cardinality::average(
-        stats
-            .prefix(lookup.source(), static_prefix.as_ref())
-            .or_else(|| stats.prefix(lookup.source(), None)),
-    )
 }
 
 fn hash_storage(contract: &RowContract, rows: Option<u64>) -> Option<u64> {
@@ -718,7 +891,7 @@ impl Planner<'_> {
 
         let seed_point = physical_point(&seed.plan, expansion.seed);
         let forward = self.expansion_lookup(
-            relation_logical,
+            (relation_logical, &relation.plan),
             entry,
             seed_point,
             depth.clone(),
@@ -738,16 +911,17 @@ impl Planner<'_> {
             );
         }
 
-        let relation_conditions = leaf_conditions(relation_logical);
-        let terminal = hints
-            .point(expansion.endpoint)
-            .or_else(|| relation_conditions.as_ref()?.1.point(exit));
-        let Some(terminal) = terminal.filter(|_| min > 0) else {
+        let Some(terminal) = hints.point(expansion.endpoint).filter(|_| min > 0) else {
             return Ok(best);
         };
         let one = Cardinality::bounded(1, 1);
-        let Some((reverse, back)) =
-            self.expansion_lookup(relation_logical, exit, Some(terminal), depth, one)?
+        let Some((reverse, back)) = self.expansion_lookup(
+            (relation_logical, &relation.plan),
+            exit,
+            Some(terminal),
+            depth,
+            one,
+        )?
         else {
             return Ok(best);
         };
@@ -771,9 +945,9 @@ impl Planner<'_> {
         if let Some((forward, _)) = forward {
             if min >= 2 && self.alternative()? {
                 let pivot = max.div_ceil(2).min(min - 1);
-                let front = lookup_walk(self.stats, &forward, seed_point, pivot..=pivot, seed.rows);
+                let front = self.lookup_walk(&forward, seed_point, pivot..=pivot, seed.rows);
                 let back_depth = (min - pivot)..=(max - pivot);
-                let back = lookup_walk(self.stats, &reverse, Some(terminal), back_depth, one);
+                let back = self.lookup_walk(&reverse, Some(terminal), back_depth, one);
                 let pairs = front.paths.product(back.paths);
                 let cost = seed.cost.plus(front.cost()).plus(back.cost());
                 if let Some(bytes) = path_storage(back.paths, max - pivot) {
@@ -804,20 +978,20 @@ impl Planner<'_> {
 
     fn expansion_lookup(
         &mut self,
-        relation: &RowPlan,
+        relation: (&RowPlan, &PhysicalRowPlan),
         key: Var,
         point: Option<&Scalar>,
         depth: RangeInclusive<usize>,
         seeds: Cardinality,
     ) -> Result<Option<(RowLookup, Walk)>, RowLoweringError> {
         let mut best: Option<(RowLookup, Walk)> = None;
-        let stats = self.stats;
         let ceiling = self.ceiling;
         self.lookup_candidates(
-            relation,
+            relation.0,
+            relation.1,
             |field| field == key,
-            |lookup| {
-                let walk = lookup_walk(stats, &lookup, point, depth.clone(), seeds);
+            |planner, lookup| {
+                let walk = planner.lookup_walk(&lookup, point, depth.clone(), seeds);
                 if best
                     .as_ref()
                     .is_none_or(|(_, old)| walk.cost().score(ceiling) < old.cost().score(ceiling))
@@ -845,16 +1019,18 @@ fn physical_point(plan: &PhysicalRowPlan, key: Var) -> Option<&Scalar> {
     }
 }
 
-fn lookup_walk(
-    stats: Option<PinnedRowStats<'_>>,
-    lookup: &RowLookup,
-    point: Option<&Scalar>,
-    depth: RangeInclusive<usize>,
-    seeds: Cardinality,
-) -> Walk {
-    let first = degree(stats, lookup, |_| point);
-    let successor = degree(stats, lookup, |_| None);
-    Walk::new(seeds, first, successor, depth)
+impl Planner<'_> {
+    fn lookup_walk(
+        &mut self,
+        lookup: &RowLookup,
+        point: Option<&Scalar>,
+        depth: RangeInclusive<usize>,
+        seeds: Cardinality,
+    ) -> Walk {
+        let first = self.degree(lookup, |_| point);
+        let successor = self.degree(lookup, |_| None);
+        Walk::new(seeds, first, successor, depth)
+    }
 }
 
 #[derive(Clone, Copy)]

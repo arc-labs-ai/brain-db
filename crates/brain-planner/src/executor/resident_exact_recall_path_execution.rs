@@ -4,24 +4,26 @@ use std::time::Instant;
 
 use brain_core::time::Span;
 use brain_core::{StatementObject, StatementValue};
-use brain_metadata::query_access::ClaimEnd;
-use brain_metadata::space_stats::{IndexCounts, IndexPrefix, PostingEnd, PrefixCount};
+use brain_metadata::query_access::{ClaimEnd, ReadWork};
+use brain_metadata::space_stats::{
+    CountPopulation, ObservedPrefixCount, PhysicalPrefix, PrefixPublication, PrefixReader,
+};
 use brain_metadata::statement::resolve::{modality_byte, polarity_byte};
 use brain_metadata::tables::entity_class::CLASSES_BY_ENTITY_TABLE;
 use brain_metadata::tables::entity_mention::{
     mentions_of_memory_bounds, StoredValue, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE,
 };
-use brain_metadata::{MentionPayload, RecordStamp, StepEnd, StepFar, VersionRow};
+use brain_metadata::{MentionPayload, StepEnd, StepFar, VersionRow};
 
 use super::super::*;
 use super::{PathAnchor, PathEdge, WalkCompletion, WalkPath, WalkReport, WalkStop};
 use crate::query::{
     execute_rows, read_error, AdmittedRow, Completion, IdentityType, IncompleteReason, JoinKind,
     NullOrder, PhysicalRowPlan, PinnedRowStats, ProjectedRow, PullError, PulledRow, QueryFault,
-    QueryStop, ReadGrant, ReadRequest, ReadSource, RelationOccurrence, RowIdentity,
-    RowLoweringError, RowOperator, RowPlan, RowPull, RowSource, RowStatistics, RowStep, Scalar,
-    ScalarType, ScopedSeek, SeekConstraint, SortDirection, SortKey, TimeAxis, Var, VersionedRow,
-    Witness, WorkBudget,
+    QueryStop, ReadGrant, ReadRequest, ReadSource, RelationOccurrence, RowAccessBounds,
+    RowIdentity, RowLoweringError, RowOperator, RowPlan, RowPull, RowSource, RowStatistics,
+    RowStep, Scalar, ScalarType, ScopedSeek, SeekConstraint, SortDirection, SortKey, TimeAxis, Var,
+    VersionedRow, Witness, WorkBudget,
 };
 
 // protocol-token: the query engine's claim scan source name
@@ -63,7 +65,19 @@ pub fn execute_paths(
         admission,
     )
     .map_err(path_fault)?;
-    let counts = IndexCounts::open(recall.transaction(), recall.scope()).ok();
+    let counts = PrefixReader::open(
+        read.read().transaction(),
+        recall.scope(),
+        inputs.record_as_of,
+    )
+    .ok();
+    let publication = counts.as_ref().map_or(
+        PrefixPublication {
+            selected: read.read().record(),
+            applied: None,
+        },
+        |counts| counts.pin().publication(),
+    );
     let rows = limits.rows() as usize;
     let until = recall
         .deadline()
@@ -114,10 +128,7 @@ pub fn execute_paths(
                 SlotResolution::Ambiguous(_)
             ),
         };
-        let stats = PinnedRowStats::new(
-            &catalog,
-            read.read().record().unwrap_or(RecordStamp::new(0, 0, 0)),
-        );
+        let stats = PinnedRowStats::new(&catalog, publication);
         let plan =
             match PhysicalPlan::lower_rows(logical, Some(stats), QueryBudget::new(limits), until) {
                 Ok(PhysicalPlan::Rows(plan)) => plan,
@@ -207,7 +218,7 @@ struct PathShape {
 
 struct AccessCatalog<'a> {
     indexes: BTreeMap<RelationOccurrence, Vec<ReadSource>>,
-    counts: Option<&'a IndexCounts>,
+    counts: Option<&'a PrefixReader<'a>>,
     scope: QueryScope,
 }
 
@@ -261,8 +272,14 @@ impl RowStatistics for AccessCatalog<'_> {
         self.scope
     }
 
-    fn publication(&self) -> Option<RecordStamp> {
-        self.counts?.record()
+    fn publication(&self) -> PrefixPublication {
+        self.counts.map_or(
+            PrefixPublication {
+                selected: None,
+                applied: None,
+            },
+            |counts| counts.pin().publication(),
+        )
     }
 
     fn indexes(&self, source: &ReadSource) -> &[ReadSource] {
@@ -271,38 +288,75 @@ impl RowStatistics for AccessCatalog<'_> {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn prefix(&self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<PrefixCount> {
-        let key = || match seek? {
-            SeekConstraint::Prefix(prefix) => Some(&prefix.first()?.1),
+    fn supports(&self, source: &ReadSource, bounds: RowAccessBounds<'_>) -> bool {
+        if source.name() == PATH_CLAIM_SOURCE {
+            return matches!(bounds, RowAccessBounds::Seek(None));
+        }
+        match bounds {
+            RowAccessBounds::Seek(Some(SeekConstraint::Prefix(prefix))) => match source.name() {
+                CLASSES => matches!(prefix.len(), 1 | 2),
+                PATH_ENTITY_SOURCE | BY_SUBJECT | BY_OBJECT => prefix.len() == 1,
+                _ => false,
+            },
+            RowAccessBounds::Lookup { fixed, keys } => match source.name() {
+                CLASSES => fixed.len() + keys.len() == 2,
+                PATH_ENTITY_SOURCE | BY_SUBJECT | BY_OBJECT => fixed.len() + keys.len() == 1,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn next_key(&self, _: &ReadSource, _: Option<&SeekConstraint>) -> Option<Var> {
+        None
+    }
+
+    fn prefix(
+        &self,
+        source: &ReadSource,
+        seek: Option<&SeekConstraint>,
+        grant: &mut dyn ReadWork,
+    ) -> Option<ObservedPrefixCount> {
+        let value = || match seek? {
+            SeekConstraint::Prefix(prefix) => prefix.first().and_then(|(_, value)| entity(value)),
             _ => None,
         };
-        match source.name() {
-            PATH_ENTITY_SOURCE if key().is_some() => Some(PrefixCount {
-                postings: 1,
-                nonempty_children: 1,
-            }),
-            CLASSES if matches!(seek, Some(SeekConstraint::Prefix(prefix)) if prefix.len() == 2) => {
-                Some(PrefixCount {
-                    postings: 1,
-                    nonempty_children: 1,
-                })
-            }
-            PATH_CLAIM_SOURCE => self.counts?.count(IndexPrefix::Predicate(None)).ok(),
+        let (key, population) = match source.name() {
+            PATH_ENTITY_SOURCE => (IndexKey::Entity(value()?), CountPopulation::PointProbes),
+            CLASSES => match seek? {
+                SeekConstraint::Prefix(prefix) if prefix.len() == 2 => (
+                    IndexKey::Entity(prefix.iter().find_map(|(_, scalar)| entity(scalar))?),
+                    CountPopulation::PointProbes,
+                ),
+                SeekConstraint::Prefix(_) => {
+                    (IndexKey::Entities, CountPopulation::RetainedCandidates)
+                }
+                _ => return None,
+            },
+            PATH_CLAIM_SOURCE => (IndexKey::Claims, CountPopulation::RetainedCandidates),
             BY_SUBJECT | BY_OBJECT => {
                 let end = if source.name() == BY_SUBJECT {
-                    PostingEnd::Forward
+                    ClaimEnd::Subject
                 } else {
-                    PostingEnd::Reverse
+                    ClaimEnd::Object
                 };
-                self.counts?
-                    .count(IndexPrefix::Endpoint(
+                (
+                    IndexKey::Endpoint {
                         end,
-                        key().and_then(entity).map(|id| (id.to_bytes(), None)),
-                    ))
-                    .ok()
+                        entity: value()?,
+                        predicate: None,
+                    },
+                    CountPopulation::RetainedCandidates,
+                )
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        let counts = self.counts?;
+        counts.observe(key, grant).ok()?.count_for(
+            counts.pin(),
+            PhysicalPrefix::Storage(key),
+            population,
+        )
     }
 }
 

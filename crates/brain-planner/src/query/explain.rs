@@ -294,21 +294,41 @@ fn render_row_strategy(output: &mut String, plan: &PhysicalRowPlan) -> fmt::Resu
                 Direction::Reverse => ("reverse", "forward"),
             };
             match access {
-                ExpansionAccess::FromSeed { lookup: None } =>
-                    write!(output, " direction={from_seed} access=scan")?,
-                ExpansionAccess::FromSeed { lookup: Some(lookup) } =>
-                    write!(output, " direction={from_seed} source={}", lookup.source().name())?,
-                ExpansionAccess::FromTerminal { lookup, .. } =>
-                    write!(output, " direction={from_terminal} source={}", lookup.source().name())?,
-                ExpansionAccess::Split { seed, reverse, seed_depth, .. } =>
-                    write!(output, " direction=bidirectional seed_depth={seed_depth} seed_source={} terminal_source={}",
-                        seed.source().name(), reverse.source().name())?,
+                ExpansionAccess::FromSeed { lookup: None } => {
+                    write!(output, " direction={from_seed} access=scan")?
+                }
+                ExpansionAccess::FromSeed {
+                    lookup: Some(lookup),
+                } => write!(
+                    output,
+                    " direction={from_seed} source={}",
+                    lookup.source().name()
+                )?,
+                ExpansionAccess::FromTerminal { lookup, .. } => write!(
+                    output,
+                    " direction={from_terminal} source={}",
+                    lookup.source().name()
+                )?,
+                ExpansionAccess::Split {
+                    seed,
+                    reverse,
+                    seed_depth,
+                    ..
+                } => write!(
+                    output,
+                    " direction=bidirectional seed_depth={seed_depth} seed_source={} terminal_source={}",
+                    seed.source().name(),
+                    reverse.source().name()
+                )?,
             }
         }
     }
     for (label, estimate) in [
         ("work", plan.estimated_work()),
         ("frontier_bytes", plan.estimated_frontier_bytes()),
+        ("seeks", plan.estimated_seeks()),
+        ("candidate_visits", plan.estimated_visits()),
+        ("fanout", plan.estimated_fanout()),
     ] {
         match estimate {
             Some(value) => write!(output, " {label}={value}")?,

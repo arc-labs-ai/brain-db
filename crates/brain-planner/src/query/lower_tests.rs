@@ -1292,7 +1292,8 @@ fn statement_postings_are_planned_only_for_populated_spaces() {
 
 mod costed_rows {
     use super::*;
-    use brain_metadata::space_stats::PrefixCount;
+    use brain_metadata::query_access::ReadWork;
+    use brain_metadata::space_stats::{ObservedPrefixCount, PrefixCount, PrefixPublication};
     use brain_metadata::RecordStamp;
 
     const SEED: Var = Var(0);
@@ -1382,8 +1383,11 @@ mod costed_rows {
             self.scope
         }
 
-        fn publication(&self) -> Option<RecordStamp> {
-            Some(self.record)
+        fn publication(&self) -> PrefixPublication {
+            PrefixPublication {
+                selected: Some(self.record),
+                applied: Some(self.record),
+            }
         }
 
         fn indexes(&self, source: &ReadSource) -> &[ReadSource] {
@@ -1394,11 +1398,25 @@ mod costed_rows {
             }
         }
 
+        fn supports(&self, _: &ReadSource, _: RowAccessBounds<'_>) -> bool {
+            true
+        }
+
+        fn next_key(&self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<Var> {
+            let width = match seek {
+                Some(SeekConstraint::Prefix(prefix)) => prefix.len(),
+                _ => 0,
+            };
+            source.order().get(width).map(|key| key.var)
+        }
+
         fn prefix(
             &self,
             source: &ReadSource,
             seek: Option<&SeekConstraint>,
-        ) -> Option<PrefixCount> {
+            grant: &mut dyn ReadWork,
+        ) -> Option<ObservedPrefixCount> {
+            grant.charge().ok()?;
             let (postings, nonempty_children) = match (source.name(), seek) {
                 ("by-from", Some(SeekConstraint::Prefix(_))) => (self.forward, 0),
                 ("by-to", Some(SeekConstraint::Prefix(_))) => (self.reverse, 0),
@@ -1409,10 +1427,10 @@ mod costed_rows {
                 ("medium", None) => (20, 20),
                 _ => return None,
             };
-            Some(PrefixCount {
+            Some(ObservedPrefixCount::Exact(PrefixCount {
                 postings,
                 nonempty_children,
-            })
+            }))
         }
     }
 
@@ -1433,7 +1451,7 @@ mod costed_rows {
     fn lower(logical: &RowPlan, inventory: &Inventory, budget: OperatorBudget) -> PhysicalRowPlan {
         let PhysicalPlan::Rows(result) = PhysicalPlan::lower_rows(
             logical,
-            Some(PinnedRowStats::new(inventory, inventory.record)),
+            Some(PinnedRowStats::new(inventory, inventory.publication())),
             QueryBudget::new(budget),
             Instant::now() + Duration::from_secs(15),
         )
@@ -1444,7 +1462,7 @@ mod costed_rows {
     }
 
     #[test]
-    fn biased_degrees_choose_the_cheaper_legal_direction() {
+    fn reverse_and_split_require_a_bound_terminal_and_legal_order() {
         let scope = bound(3, None).scope();
         let plan = |depth: usize, terminal: bool| {
             let expansion = RowPlan::new(
@@ -1529,7 +1547,41 @@ mod costed_rows {
             RowStrategy::Expand(ExpansionAccess::Split { .. })
         ));
 
-        let lagging = PinnedRowStats::new(&stats, RecordStamp::new(2, 2, 0));
+        for depth in [1, 2, 3, 4, 6] {
+            for skew in [1, 9, 90] {
+                for (forward, reverse) in [(1, skew), (skew, 1)] {
+                    let stats = inventory(scope, forward, reverse, 10);
+                    let physical = lower(&plan(depth, false), &stats, budget);
+                    assert!(matches!(
+                        physical.strategy(),
+                        RowStrategy::Expand(ExpansionAccess::FromSeed { .. })
+                    ));
+                }
+            }
+        }
+
+        // The alternate index cannot substitute for a required order it does not provide.
+        let (relation, _) = stats.indexes.split_at(1);
+        let incompatible = Inventory {
+            indexes: [
+                relation[0].clone(),
+                source("by-to", 1, &[FROM, TO], &[FROM, TO]),
+            ],
+            ..stats
+        };
+        let fallback = lower(&plan(4, true), &incompatible, budget);
+        assert!(matches!(
+            fallback.inputs()[0].strategy(),
+            RowStrategy::Expand(ExpansionAccess::FromSeed { .. })
+        ));
+
+        let lagging = PinnedRowStats::new(
+            &stats,
+            PrefixPublication {
+                selected: Some(RecordStamp::new(2, 2, 0)),
+                applied: stats.publication().applied,
+            },
+        );
         let logical = plan(1, false);
         let PhysicalPlan::Rows(physical) = PhysicalPlan::lower_rows(
             &logical,

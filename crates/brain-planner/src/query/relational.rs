@@ -180,7 +180,7 @@ impl ReadSource {
         let prefix = match constraint {
             SeekConstraint::Empty => return Ok(()),
             SeekConstraint::Prefix(prefix) if prefix.is_empty() => {
-                return Err(RowPlanError::SeekKey)
+                return Err(RowPlanError::SeekKey);
             }
             SeekConstraint::Prefix(prefix) | SeekConstraint::Range { prefix, .. } => prefix,
         };
@@ -328,6 +328,11 @@ impl RowContract {
 
     pub fn stream(&self) -> &RowStream {
         &self.stream
+    }
+
+    pub fn with_read_order(mut self, source: &ReadSource) -> Self {
+        self.order = Arc::clone(&source.order);
+        self
     }
 
     pub fn order(&self) -> &[SortKey] {

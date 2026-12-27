@@ -3,8 +3,15 @@
 //! These are values only: the caller reads them from the space and passes them in, so
 //! planning performs no storage read.
 
-use brain_metadata::space_stats::{IndexEstimate, PrefixCount, PublishedCount};
-use brain_metadata::RecordStamp;
+use std::collections::BTreeMap;
+
+use brain_core::{EntityId, EntityTypeId, MemoryId, PredicateId, StatementId};
+use brain_metadata::query_access::{ClaimEnd, EntityBinding, IndexKey, ReadWork};
+use brain_metadata::space_stats::{
+    CountPopulation, IndexEstimate, ObservedPrefixCount, PhysicalPrefix, PrefixPublication,
+    PrefixReader, PublishedCount,
+};
+use brain_metadata::RowScope;
 use brain_storage::wal::Lsn;
 
 use crate::config::PlannerConfig;
@@ -12,18 +19,317 @@ use crate::recall_limits::LEXICAL_CANDIDATES;
 
 use super::budget::{Estimate, QueryBudget};
 use super::vector_access::VectorAccessStats;
-use super::{QueryScope, ReadSource, SeekConstraint};
+use super::{
+    IdentityType, QueryScope, ReadSource, RelationOccurrence, RowPlanError, Scalar, ScalarType,
+    SeekConstraint, Var,
+};
 
-/// Immutable access inventory and physical posting counts for a row snapshot.
-/// Each alternate source reads the same relation occurrence and has its own adapter name and keys.
+/// Constraints on a single enrolled candidate stream.
+#[derive(Clone, Copy)]
+pub enum RowAccessBounds<'a> {
+    Seek(Option<&'a SeekConstraint>),
+    Lookup {
+        fixed: &'a [(Var, Scalar)],
+        keys: &'a [Var],
+    },
+}
+
+/// The storage coordinates supplied by an adapter for one relation occurrence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowAccessKey {
+    Claims,
+    Claim(Var),
+    Predicate(Var),
+    /// The occurrence projects raw endpoints fixed by these values.
+    RawEndpoint {
+        end: ClaimEnd,
+        entity: Var,
+        predicate: Option<Var>,
+    },
+    Source(Var),
+    Entities,
+    Entity(Var),
+    EntityName {
+        kind: Var,
+        tag: Var,
+    },
+    EntityAlias {
+        kind: Var,
+        tag: Var,
+    },
+    SubjectName(Var),
+}
+
+impl RowAccessKey {
+    fn fields(self) -> [Option<(Var, ScalarType)>; 2] {
+        let identity = |var, kind| Some((var, ScalarType::Identity(kind)));
+        let unsigned = |var| Some((var, ScalarType::Unsigned));
+        let bytes = |var| Some((var, ScalarType::Bytes));
+        match self {
+            Self::Claims | Self::Entities => [None, None],
+            Self::Claim(var) => [identity(var, IdentityType::Claim), None],
+            Self::Predicate(var) => [unsigned(var), None],
+            Self::RawEndpoint {
+                entity, predicate, ..
+            } => [
+                identity(entity, IdentityType::Entity),
+                predicate.and_then(unsigned),
+            ],
+            Self::Source(var) => [identity(var, IdentityType::Memory), None],
+            Self::Entity(var) => [identity(var, IdentityType::Entity), None],
+            Self::EntityName { kind, tag } | Self::EntityAlias { kind, tag } => {
+                [unsigned(kind), bytes(tag)]
+            }
+            Self::SubjectName(tag) => [bytes(tag), None],
+        }
+    }
+
+    fn resolve(self, bindings: &[(Var, Scalar)]) -> Option<IndexKey> {
+        if self
+            .fields()
+            .into_iter()
+            .flatten()
+            .map(|(var, _)| var)
+            .ne(bindings.iter().map(|(var, _)| *var))
+        {
+            return None;
+        }
+        let get = |position: usize| bindings.get(position).map(|(_, value)| value);
+        let id = |position, kind| match get(position)? {
+            Scalar::Identity(actual, id) if *actual == kind => Some(*id),
+            _ => None,
+        };
+        let unsigned = |position| match get(position)? {
+            Scalar::Unsigned(value) => u32::try_from(*value).ok(),
+            _ => None,
+        };
+        let tag = |position| match get(position)? {
+            Scalar::Bytes(value) => value.as_ref().try_into().ok(),
+            _ => None,
+        };
+        Some(match self {
+            Self::Claims => IndexKey::Claims,
+            Self::Claim(_) => IndexKey::Claim(StatementId::from_bytes(id(0, IdentityType::Claim)?)),
+            Self::Predicate(_) => IndexKey::Predicate(PredicateId::from(unsigned(0)?)),
+            Self::RawEndpoint { end, predicate, .. } => IndexKey::Endpoint {
+                end,
+                entity: EntityId::from_bytes(id(0, IdentityType::Entity)?),
+                predicate: match predicate {
+                    Some(_) => Some(PredicateId::from(unsigned(1)?)),
+                    None => None,
+                },
+            },
+            Self::Source(_) => {
+                IndexKey::Source(MemoryId::from_be_bytes(id(0, IdentityType::Memory)?))
+            }
+            Self::Entities => IndexKey::Entities,
+            Self::Entity(_) => IndexKey::Entity(EntityId::from_bytes(id(0, IdentityType::Entity)?)),
+            Self::EntityName { .. } => IndexKey::Binding(EntityBinding::Name(
+                EntityTypeId::from(unsigned(0)?),
+                tag(1)?,
+            )),
+            Self::EntityAlias { .. } => IndexKey::Binding(EntityBinding::Alias(
+                EntityTypeId::from(unsigned(0)?),
+                tag(1)?,
+            )),
+            Self::SubjectName(_) => IndexKey::Binding(EntityBinding::SubjectName(tag(0)?)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowPhysicalRange {
+    Empty,
+    Key(IndexKey),
+}
+
+/// Adapter-declared paths and their covering domains, independent of statistics availability.
+///
+/// Each path covers its full logical occurrence within the declared key equality.
+pub struct RowAccessCatalog<'pin> {
+    scope: QueryScope,
+    publication: PrefixPublication,
+    reader: Option<&'pin PrefixReader<'pin>>,
+    paths: BTreeMap<RelationOccurrence, OccurrencePaths>,
+}
+
+#[derive(Default)]
+struct OccurrencePaths {
+    sources: Vec<ReadSource>,
+    keys: Vec<RowAccessKey>,
+}
+
+impl<'pin> RowAccessCatalog<'pin> {
+    pub fn new(
+        scope: QueryScope,
+        row_scope: RowScope,
+        publication: PrefixPublication,
+        reader: Option<&'pin PrefixReader<'pin>>,
+    ) -> Result<Self, RowPlanError> {
+        if row_scope.space() != scope.identity().space()
+            || reader.is_some_and(|reader| reader.pin().scope() != row_scope)
+        {
+            return Err(RowPlanError::ScopeMismatch);
+        }
+        Ok(Self {
+            scope,
+            publication,
+            reader,
+            paths: BTreeMap::new(),
+        })
+    }
+
+    /// Enroll a single covering range. Canonical endpoints require a covering scan
+    /// plus the logical residual whenever raw equality cannot cover their aliases.
+    pub fn enroll(&mut self, source: ReadSource, key: RowAccessKey) -> Result<(), RowPlanError> {
+        let expected = key.fields();
+        if source
+            .order()
+            .iter()
+            .map(|key| key.var)
+            .ne(expected.into_iter().flatten().map(|(var, _)| var))
+        {
+            return Err(RowPlanError::SeekKey);
+        }
+        for (var, kind) in expected.into_iter().flatten() {
+            if source.shape().field(var)?.scalar_type() != kind {
+                return Err(RowPlanError::SeekKey);
+            }
+        }
+        let paths = self.paths.entry(source.occurrence()).or_default();
+        if paths
+            .sources
+            .iter()
+            .any(|other| other.name() == source.name() || other.shape() != source.shape())
+        {
+            return Err(RowPlanError::SeekKey);
+        }
+        paths.sources.push(source);
+        paths.keys.push(key);
+        Ok(())
+    }
+
+    fn path(&self, source: &ReadSource) -> Option<RowAccessKey> {
+        let paths = self.paths.get(&source.occurrence())?;
+        let index = paths.sources.iter().position(|read| read == source)?;
+        Some(paths.keys[index])
+    }
+
+    /// Resolve the same physical range for static seeks and runtime probes.
+    pub fn resolve(
+        &self,
+        source: &ReadSource,
+        constraint: Option<&SeekConstraint>,
+        lookup: Option<&[(Var, Scalar)]>,
+    ) -> Option<RowPhysicalRange> {
+        let path = self.path(source)?;
+        let bindings = match (constraint, lookup) {
+            (None, Some(bindings)) => bindings,
+            (None, None) => &[],
+            (Some(SeekConstraint::Prefix(prefix)), None) => prefix,
+            (Some(SeekConstraint::Empty), None) => return Some(RowPhysicalRange::Empty),
+            _ => return None,
+        };
+        if path.fields().into_iter().flatten().ne(bindings
+            .iter()
+            .map(|(var, value)| (*var, value.scalar_type())))
+        {
+            return None;
+        }
+        Some(
+            path.resolve(bindings)
+                .map_or(RowPhysicalRange::Empty, RowPhysicalRange::Key),
+        )
+    }
+}
+
+/// The adapter's legal access and physical-work observations for one authorized pin.
 pub trait RowStatistics {
     fn scope(&self) -> QueryScope;
-    fn publication(&self) -> Option<RecordStamp>;
-
+    fn publication(&self) -> PrefixPublication;
     fn indexes(&self, source: &ReadSource) -> &[ReadSource];
+    fn supports(&self, source: &ReadSource, bounds: RowAccessBounds<'_>) -> bool;
+    /// The field counted by nonempty child runs, when it is expressed by this occurrence.
+    fn next_key(&self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<Var>;
+    fn prefix(
+        &self,
+        source: &ReadSource,
+        seek: Option<&SeekConstraint>,
+        grant: &mut dyn ReadWork,
+    ) -> Option<ObservedPrefixCount>;
+}
 
-    /// The root or seek's physical postings and the number of populated next-key prefixes.
-    fn prefix(&self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<PrefixCount>;
+impl RowStatistics for RowAccessCatalog<'_> {
+    fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    fn publication(&self) -> PrefixPublication {
+        self.publication
+    }
+
+    fn indexes(&self, source: &ReadSource) -> &[ReadSource] {
+        self.paths
+            .get(&source.occurrence())
+            .map_or(&[], |paths| &paths.sources)
+    }
+
+    fn supports(&self, source: &ReadSource, bounds: RowAccessBounds<'_>) -> bool {
+        match bounds {
+            RowAccessBounds::Seek(seek) => self.resolve(source, seek, None).is_some(),
+            RowAccessBounds::Lookup { fixed, keys } => {
+                let Some(path) = self.path(source) else {
+                    return false;
+                };
+                let fields = path.fields();
+                let fields: &[Option<(Var, ScalarType)>] = &fields[..source.order().len()];
+                let mut fixed = fixed.iter().peekable();
+                let mut keys = keys.iter().peekable();
+                for &(var, kind) in fields.iter().flatten() {
+                    if fixed.peek().is_some_and(|(field, _)| *field == var) {
+                        if fixed
+                            .next()
+                            .is_some_and(|(_, value)| value.scalar_type() != kind)
+                        {
+                            return false;
+                        }
+                    } else if keys.next() != Some(&var) {
+                        return false;
+                    }
+                }
+                fixed.next().is_none() && keys.next().is_none()
+            }
+        }
+    }
+
+    fn next_key(&self, _: &ReadSource, _: Option<&SeekConstraint>) -> Option<Var> {
+        // Enrolled storage sources declare the bound fields of the range.
+        None
+    }
+
+    fn prefix(
+        &self,
+        source: &ReadSource,
+        seek: Option<&SeekConstraint>,
+        grant: &mut dyn ReadWork,
+    ) -> Option<ObservedPrefixCount> {
+        let reader = self.reader?;
+        let pin = reader.pin();
+        if pin.publication() != self.publication {
+            return None;
+        }
+        let RowPhysicalRange::Key(key) = self.resolve(source, seek, None)? else {
+            return None;
+        };
+        let population = match key {
+            IndexKey::Claim(_) | IndexKey::Entity(_) => CountPopulation::PointProbes,
+            _ => CountPopulation::RetainedCandidates,
+        };
+        reader
+            .observe(key, grant)
+            .ok()?
+            .count_for(pin, PhysicalPrefix::Storage(key), population)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -33,10 +339,10 @@ pub struct PinnedRowStats<'a> {
 }
 
 impl<'a> PinnedRowStats<'a> {
-    pub fn new(inventory: &'a dyn RowStatistics, requested: RecordStamp) -> Self {
+    pub fn new(inventory: &'a dyn RowStatistics, requested: PrefixPublication) -> Self {
         Self {
             inventory,
-            current: inventory.publication() == Some(requested),
+            current: inventory.publication() == requested,
         }
     }
 
@@ -48,9 +354,22 @@ impl<'a> PinnedRowStats<'a> {
         self.inventory.indexes(source)
     }
 
-    pub fn prefix(self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<PrefixCount> {
+    pub fn supports(self, source: &ReadSource, bounds: RowAccessBounds<'_>) -> bool {
+        self.inventory.supports(source, bounds)
+    }
+
+    pub fn next_key(self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<Var> {
+        self.inventory.next_key(source, seek)
+    }
+
+    pub fn prefix(
+        self,
+        source: &ReadSource,
+        seek: Option<&SeekConstraint>,
+        grant: &mut dyn ReadWork,
+    ) -> Option<ObservedPrefixCount> {
         self.current
-            .then(|| self.inventory.prefix(source, seek))
+            .then(|| self.inventory.prefix(source, seek, grant))
             .flatten()
     }
 }
@@ -69,17 +388,31 @@ impl Cardinality {
         }
     }
 
-    pub fn postings(count: Option<PrefixCount>) -> Self {
-        count.map_or_else(Self::default, |count| {
-            Self::bounded(count.postings, count.postings)
-        })
+    pub fn postings(count: Option<ObservedPrefixCount>) -> Self {
+        match count {
+            Some(ObservedPrefixCount::Exact(count)) => {
+                Self::bounded(count.postings, count.postings)
+            }
+            Some(ObservedPrefixCount::Partial { lower, upper, .. }) => Self {
+                expected: (lower.postings > 0).then_some(lower.postings),
+                upper,
+            },
+            None => Self::default(),
+        }
     }
 
-    pub fn average(root: Option<PrefixCount>) -> Self {
-        root.map_or_else(Self::default, |root| {
-            let average = root.postings.div_ceil(root.nonempty_children.max(1));
-            Self::bounded(average, root.postings)
-        })
+    pub fn average(root: Option<ObservedPrefixCount>) -> Self {
+        match root {
+            Some(ObservedPrefixCount::Exact(root)) => {
+                let average = root.postings.div_ceil(root.nonempty_children.max(1));
+                Self::bounded(average, root.postings)
+            }
+            Some(ObservedPrefixCount::Partial { upper, .. }) => Self {
+                expected: None,
+                upper,
+            },
+            None => Self::default(),
+        }
     }
 
     pub const fn expected(self) -> Option<u64> {
