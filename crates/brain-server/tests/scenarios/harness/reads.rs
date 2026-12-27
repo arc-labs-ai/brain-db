@@ -504,9 +504,22 @@ impl Lab {
         self.recall_with(request).await
     }
 
+    pub fn cell_request(cell: ResolvedCell, cutoff: Option<u64>) -> RecallRequest {
+        let mut request = recall_request(SPACE, "");
+        request.want = Some(WantWire::Set);
+        request.resolved_cell = Some(cell);
+        request.as_of_record_time_unix_nanos = cutoff;
+        request
+    }
+
     pub async fn recall_with(&mut self, request: RecallRequest) -> Recalled {
         let cue = request.cue_text.clone();
-        let (_, body) = self.client.call(RequestBody::Recall(request)).await;
+        let (opcode, body) = self.client.call(RequestBody::Recall(request)).await;
+        assert_eq!(
+            opcode,
+            brain_protocol::Opcode::RecallResp.as_u16(),
+            "native RECALL opcode"
+        );
         match body {
             ResponseBody::Recall(frame) => Recalled { frame },
             other => panic!("RECALL {cue:?} failed: {other:?}"),
@@ -516,11 +529,7 @@ impl Lab {
 
 impl Lab {
     pub async fn recall_cell(&mut self, cell: ResolvedCell, cutoff: Option<u64>) -> Recalled {
-        let mut request = recall_request(SPACE, "");
-        request.want = Some(WantWire::Set);
-        request.resolved_cell = Some(cell);
-        request.as_of_record_time_unix_nanos = cutoff;
-        self.recall_with(request).await
+        self.recall_with(Self::cell_request(cell, cutoff)).await
     }
 
     pub async fn recall_event(&mut self, operator: EventOperatorWire) -> EventResultWire {

@@ -1640,3 +1640,92 @@ async fn generated_native_structured_and_cue_reads_follow_the_same_truth() {
         );
     }
 }
+
+#[tokio::test]
+async fn typed_proof_reads_keep_the_native_recall_contract() {
+    use brain_protocol::ops::memory::{AnswerShapeWire, RecallRelevanceWire};
+
+    let case = cases()
+        .into_iter()
+        .find(|case| case.edges(false).iter().any(|edge| edge.from == 0))
+        .expect("native fixture has an anchored edge");
+    let mut lab = Lab::boot(Setup::default()).await;
+    let fixture = Fixture::write(&mut lab, case, false).await;
+    let edge = fixture
+        .case
+        .edges(false)
+        .into_iter()
+        .find(|edge| edge.from == 0 && edge.predicate == PREDICATE)
+        .expect("native fixture has a declared predicate");
+    let cell = ResolvedCell {
+        subject: fixture.entities[&0],
+        predicate: fixture.claims[&edge.id].1.clone(),
+    };
+    let mut request = Lab::cell_request(cell.clone(), Some(fixture.cutoff));
+    request.trace = false;
+    request.include_text = false;
+    let frame = lab.recall_with(request).await.frame;
+    let oracle = fixture
+        .log
+        .answers(
+            pin(fixture.head),
+            0,
+            &[vec![Hop {
+                predicate: Some(PREDICATE),
+                reverse: false,
+                time: None,
+            }]],
+        )
+        .unwrap();
+    let expected: BTreeMap<_, _> = oracle
+        .rows()
+        .iter()
+        .flat_map(|row| &row.proof)
+        .map(|proof| {
+            (
+                fixture.claims[&proof.fact].0,
+                vec![fixture.sources[&proof.source]],
+            )
+        })
+        .collect();
+    let actual: BTreeMap<_, _> = frame
+        .claims
+        .iter()
+        .map(|claim| (claim.statement_id, claim.evidence.clone()))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(frame.cell, Some(cell.clone()));
+    assert_eq!(frame.shape, AnswerShapeWire::Set);
+    assert_eq!(frame.relevance, RecallRelevanceWire::Unjudged);
+    assert!(frame.is_final && frame.claims_next_cursor.is_empty());
+    assert!(frame.trace.is_none() && frame.premise.is_none() && frame.event_result.is_none());
+    assert!(frame.sets.is_empty() && frame.paths.is_empty());
+
+    lab.retract_claim(fixture.claims[&edge.id].0).await;
+    let retained = lab
+        .recall_cell(cell.clone(), Some(fixture.cutoff))
+        .await
+        .frame;
+    assert_eq!(retained.shape, frame.shape);
+    assert_eq!(retained.claims, frame.claims);
+    assert_eq!(retained.cell, frame.cell);
+    let current = lab.recall_cell(cell, None).await.frame;
+    assert!(current
+        .claims
+        .iter()
+        .all(|claim| claim.statement_id != fixture.claims[&edge.id].0));
+
+    let cue = lab
+        .recall(&format!(
+            "{} {}",
+            fixture.case.name(0),
+            fixture.case.predicate(PREDICATE)
+        ))
+        .await
+        .frame;
+    assert_eq!(cue.shape, AnswerShapeWire::Passages);
+    assert!(cue.is_final && cue.trace.is_some());
+    assert!(cue.cell.is_none() && cue.claims.is_empty() && cue.claims_next_cursor.is_empty());
+    assert!(cue.event_result.is_none());
+    lab.stop().await;
+}

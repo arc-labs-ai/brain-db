@@ -1,6 +1,8 @@
 //! The reference consumes the generated writes. The executor sees only the
 //! database and the admitted storage cursor.
 
+#[path = "query_engine/answer_proof_properties.rs"]
+mod answer_proof_properties;
 #[path = "query_engine/generated.rs"]
 mod generated;
 #[path = "query_engine/read_path_properties.rs"]

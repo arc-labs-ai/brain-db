@@ -326,6 +326,11 @@ impl Lab {
         }
     }
 
+    /// Declare the test vocabulary and return the type IDs admitted by this space.
+    pub async fn declare_fixture_vocabulary(&self) -> crate::support_derived::FixtureTypes {
+        crate::support_derived::declare_fixture_vocabulary(&self.server, SPACE, SUBJECT).await
+    }
+
     pub async fn space_client(&self, space: Space, permissions: u32) -> Client {
         let token = self.server.mint(space.namespace, space.id(), permissions);
         Client::connect_with_token(&self.server, &token).await
@@ -854,6 +859,10 @@ fn terminal(state: &LifecycleState) -> Option<WriteEnd> {
 
 /// Unix nanoseconds of noon UTC on the ISO day `day`.
 pub fn noon_nanos(day: &str) -> u64 {
+    u64::try_from(signed_noon_nanos(day)).expect("a day after 1970")
+}
+
+fn signed_noon_nanos(day: &str) -> i64 {
     let mut parts = day
         .split('-')
         .map(|part| part.parse::<i64>().expect("ISO day"));
@@ -869,7 +878,7 @@ pub fn noon_nanos(day: &str) -> u64 {
     let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    u64::try_from(days * 86_400 + 12 * 3_600).expect("a day after 1970") * 1_000_000_000
+    (days * 86_400 + 12 * 3_600) * 1_000_000_000
 }
 
 /// The source context `memory` declares, when it declares a day or a turn.
@@ -884,7 +893,7 @@ fn source_context(
         SourceContextParts {
             created_at: memory.said_on.map(|day| {
                 CreatedAt::new(
-                    TimePoint::Instant(i128::from(noon_nanos(day))),
+                    TimePoint::Instant(i128::from(signed_noon_nanos(day))),
                     TimePrecision::Minute,
                     None,
                 )
