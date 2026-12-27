@@ -11,16 +11,19 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::statement::StatementValue;
 use brain_core::time::Span;
 use brain_core::{
-    EntityId, EntityTypeId, MemoryId, NamespaceId, PredicateId, RelationTypeId, SessionId,
-    SubjectId,
+    EntityId, EntityTypeId, NamespaceId, PredicateId, RelationTypeId, SessionId, SubjectId,
 };
 use brain_protocol::schema::SchemaItem;
 use brain_storage::SpaceIdentity;
-use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
+use redb::{ReadTransaction, ReadableTable, TableDefinition};
 
-use crate::entity::ops::{fold_name, EntityOpError, MERGE_REDIRECT_MAX_HOPS};
-use crate::entity::subject_names::{subject_name_tag_normalized, SubjectNames};
+use crate::entity::ops::{fold_name, EntityOpError};
+use crate::entity::subject_names::subject_name_tag_normalized;
 use crate::graph_step::{ReadInstant, StepEnd, StepFar, StepRead};
+use crate::query_access::{
+    CursorItem, CursorStop, EntityBinding, IndexKey, ReadAdmission, ReadBudget, ReadWork,
+    ScopedRead, ScopedReadError,
+};
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds};
 use crate::schema::predicate::{
     open_predicate_prefix, predicate_stem, predicate_surface, surface_label,
@@ -30,25 +33,17 @@ use crate::space_schema::{
     SpaceSchemaCorruption, SpaceSchemaError,
 };
 use crate::system_schema::{system_declarations, SYSTEM_SCHEMA_NAMESPACE};
-use crate::tables::entity::{EntityMetadata, EntityVersion, ENTITIES_TABLE};
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
-use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::memory::MemoryMetadata;
 use crate::tables::namespace::NAMESPACES_TABLE;
 use crate::tables::predicate::{
     PredicateSurfaceKind, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
-use crate::{
-    AdmissionInput, MetadataDb, SpaceRecordsError, VersionDisposition, VersionRead, VersionRow,
-    VersionStoreError,
-};
+use crate::{AdmissionInput, MetadataDb, SpaceRecordsError, VersionStoreError};
 
-use super::{
-    citations_for_mention_bounds, mentions_of_entity_bounds, EntityKeys, EntityMentionRow,
-    MentionCitationKey, MentionCitationRow, MentionKeyError, MentionPayload, MentionStorageError,
-    ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
-};
+use super::{EntityKeys, MentionKeyError, MentionStorageError};
 
 impl<'a> AdmissionInput<'a> {
     pub fn citation(&self, citation: CitationRef) -> Result<VerifiedCitation<'a>, AdmissionReason> {
@@ -169,6 +164,29 @@ impl InventoryBudget {
             .checked_sub(1)
             .ok_or(InventoryLookupError::Exhausted)?;
         ids.insert(id);
+        Ok(())
+    }
+}
+
+impl ReadWork for InventoryBudget {
+    fn charge_many(&mut self, units: usize) -> Result<(), ScopedReadError> {
+        self.spend(units).map_err(|_| CursorStop::Work.into())
+    }
+}
+
+impl ReadBudget for InventoryBudget {
+    type Scratch = ();
+
+    fn candidate(&mut self) -> Result<(), ScopedReadError> {
+        // Physical visits are probes. Only distinct output keys use the candidate allowance.
+        Ok(())
+    }
+
+    fn reserve_scratch(&mut self, _bytes: usize) -> Result<(), ScopedReadError> {
+        Ok(())
+    }
+
+    fn retain_bytes(&mut self, _bytes: usize) -> Result<(), ScopedReadError> {
         Ok(())
     }
 }
@@ -356,6 +374,18 @@ pub enum InventoryLookupError {
     Predicate(#[from] crate::schema::predicate::PredicateOpError),
     #[error(transparent)]
     Version(#[from] VersionStoreError),
+    #[error(transparent)]
+    Read(ScopedReadError),
+}
+
+impl From<ScopedReadError> for InventoryLookupError {
+    fn from(error: ScopedReadError) -> Self {
+        match error {
+            ScopedReadError::Stopped(_) => Self::Exhausted,
+            ScopedReadError::Version(error) => Self::Version(error),
+            error => Self::Read(error),
+        }
+    }
 }
 
 impl ActiveVocabulary {
@@ -585,183 +615,67 @@ impl<'a> ScopedRecallInventory<'a> {
         budget: &mut InventoryBudget,
         cutoff: Option<u64>,
     ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+        let read = ScopedRead::open(
+            self.txn,
+            self.scope,
+            cutoff,
+            None,
+            ReadAdmission::new(self.keys, self.admits_mention, self.admits_source),
+        )?;
+        self.lookup_subjects_on(&read, span, budget)
+    }
+
+    /// Resolve the spelling using the already-admitted read.
+    pub fn lookup_subjects_on(
+        &self,
+        read: &ScopedRead<'_>,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
         lookup(span, budget, |span, budget, matches| {
             budget.probe()?;
             let folded = fold_name(span);
-            let Some(tag) = subject_name_tag_normalized(self.keys, &folded)? else {
-                return Ok(());
-            };
-            let entities = self.txn.open_table(ENTITIES_TABLE)?;
-            let spellings = self.txn.open_table(ENTITY_MENTIONS_TABLE)?;
-            let citations = self.txn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
-            let memories = self.txn.open_table(MEMORIES_TABLE)?;
-            let mut admit = |entity, resolved, budget: &mut InventoryBudget| {
-                let (lo, hi) = mentions_of_entity_bounds(self.scope, entity);
-                budget.probe()?;
-                let mut rows = spellings.range(lo..=hi)?;
-                while let Some(entry) = budget.next(&mut rows)? {
-                    let (key, spelling) = entry?;
-                    let spelling = spelling.value();
-                    if spelling.key() == key.value()
-                        && self.live_spelling(&citations, &memories, &spelling, &folded, budget)?
-                    {
-                        budget.admit(matches, resolved)?;
-                        break;
-                    }
-                }
-                Ok::<(), InventoryLookupError>(())
-            };
-            if let Some(cutoff) = cutoff {
-                budget.probe()?;
-                let versions = VersionRead::open(self.txn, self.scope, Some(cutoff))?;
-                let mut entries = versions.subject_name_candidates(tag)?;
-                while let Some(entry) = budget.next(&mut entries)? {
-                    let entity = entry?;
-                    budget.probe()?;
-                    if versions
-                        .visible(
-                            VersionRow::SubjectName {
-                                name_tag: tag,
-                                entity,
-                            },
-                            None,
-                        )?
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    if let Some(resolved) =
-                        self.resolve_recorded_entity(&versions, &entities, entity, budget)?
-                    {
-                        admit(entity, resolved, budget)?;
-                    }
-                }
-            } else {
-                let names = SubjectNames::open(self.txn)?;
-                let mut entries = names.entities(self.scope, tag)?;
-                while let Some(entry) = budget.next(&mut entries)? {
-                    let entity = entry?;
-                    budget.probe()?;
-                    let Some(row) = entities.get(entity.to_bytes())?.map(|row| row.value()) else {
-                        continue;
-                    };
-                    if row.entity_id() == entity
-                        && row.scope() == self.scope
-                        && !row.is_tombstoned()
-                        && !row.is_orphaned()
-                        && row.merged_into().is_none()
-                    {
-                        admit(entity, entity, budget)?;
-                    }
-                }
+            if let Some(tag) = subject_name_tag_normalized(self.keys, &folded)? {
+                self.admit_binding(read, EntityBinding::SubjectName(tag), budget, matches)?;
             }
             Ok(())
         })
     }
 
-    fn resolve_recorded_entity(
+    /// Return the distinct canonical IDs for a typed name or alias at this pin.
+    pub fn lookup_binding_on(
         &self,
-        versions: &VersionRead<'_>,
-        entities: &ReadOnlyTable<[u8; 16], EntityMetadata>,
-        mut entity: EntityId,
+        read: &ScopedRead<'_>,
+        binding: EntityBinding,
         budget: &mut InventoryBudget,
-    ) -> Result<Option<EntityId>, InventoryLookupError> {
-        for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
-            budget.probe()?;
-            if !entities.get(entity.to_bytes())?.is_some_and(|row| {
-                let row = row.value();
-                row.scope() == self.scope && row.entity_id() == entity && !row.is_orphaned()
-            }) {
-                return Ok(None);
-            }
-            budget.probe()?;
-            let Some(image) = versions.visible(VersionRow::Entity(entity), None)? else {
-                return Ok(None);
-            };
-            let row = EntityVersion::open(&image)?;
-            budget.probe()?;
-            let redirect = versions.visible(VersionRow::EntityRedirect(entity), None)?;
-            match (row.merged_into(), redirect) {
-                (None, None) => return Ok(Some(entity)),
-                (Some(next), Some(image))
-                    if image.header().disposition()
-                        == (VersionDisposition::Superseded {
-                            by: VersionRow::Entity(next),
-                        }) =>
-                {
-                    entity = next
-                }
-                _ => return Err(VersionStoreError::Corrupt("entity and redirect disagree").into()),
-            }
-        }
-        Err(VersionStoreError::Corrupt("entity redirect depth exceeded").into())
+    ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+        let mut matches = BTreeSet::new();
+        let result = self.admit_binding(read, binding, budget, &mut matches);
+        inventory_match(result, matches)
     }
 
-    fn live_spelling(
+    fn admit_binding(
         &self,
-        citations: &ReadOnlyTable<MentionCitationKey, MentionCitationRow>,
-        memories: &ReadOnlyTable<[u8; 16], MemoryMetadata>,
-        spelling: &EntityMentionRow,
-        folded: &str,
+        read: &ScopedRead<'_>,
+        binding: EntityBinding,
         budget: &mut InventoryBudget,
-    ) -> Result<bool, InventoryLookupError> {
-        let (lo, hi) = citations_for_mention_bounds(spelling.key());
-        budget.probe()?;
-        let mut rows = citations.range(lo..=hi)?;
-        while let Some(row) = budget.next(&mut rows)? {
-            let (key, citation) = row?;
-            let citation = citation.value();
-            if citation.key() != key.value()
-                || citation.is_archived()
-                || !(self.admits_mention)(spelling.subject(), citation.session())
-            {
-                continue;
-            }
-            let source = citation.memory_id();
-            // Directly authored spellings have no source memory.
-            if source != MemoryId::from_raw(0) {
-                if source.namespace() != self.scope.namespace() {
-                    continue;
+        matches: &mut BTreeSet<EntityId>,
+    ) -> Result<(), InventoryLookupError> {
+        if read.scope() != self.scope || !std::ptr::eq(read.transaction(), self.txn) {
+            return Err(ScopedReadError::WitnessMismatch.into());
+        }
+        let mut cursor = read.cursor(IndexKey::Binding(binding), budget)?;
+        loop {
+            match cursor.next(budget)? {
+                CursorItem::Entity(entity) => {
+                    budget.admit(matches, entity.canonical().key().id())?
                 }
-                budget.probe()?;
-                let Some(memory) = memories.get(source.to_be_bytes())?.map(|row| row.value())
-                else {
-                    continue;
-                };
-                if memory.memory_id() != source
-                    || memory.namespace() != self.scope.namespace()
-                    || memory.space_id() != self.scope.space()
-                    || memory.subject() != spelling.subject()
-                    || !memory.is_active()
-                    || !(self.admits_source)(&memory)
-                {
-                    continue;
-                }
-            }
-            budget.probe()?;
-            let opened =
-                self.keys
-                    .open_mention(spelling.subject(), &spelling.aad(), spelling.sealed());
-            let payload = match opened {
-                Ok(payload) => MentionPayload::decode(&payload)?,
-                Err(MentionKeyError::NoSubjectKey) => return Ok(false),
-                Err(error) => return Err(error.into()),
-            };
-            if fold_name(payload.spelling()) != folded {
-                return Ok(false);
-            }
-            budget.probe()?;
-            let aad = citation.aad(spelling)?;
-            match self
-                .keys
-                .open_mention(spelling.subject(), &aad, citation.sealed_attributes())
-            {
-                Ok(_) => return Ok(true),
-                Err(MentionKeyError::NoSubjectKey) => return Ok(false),
-                Err(error) => return Err(error.into()),
+                CursorItem::Exhausted => return Ok(()),
+                CursorItem::Refused(_) => {}
+                CursorItem::Stopped(_) => return Err(InventoryLookupError::Exhausted),
+                CursorItem::Claim(_) => unreachable!("entity bindings only yield entity rows"),
             }
         }
-        Ok(false)
     }
 
     /// The predicates a cue span names as a relation: a schema-declared or
@@ -852,9 +766,7 @@ impl<'a> ScopedRecallInventory<'a> {
                 self.admits_mention,
                 self.admits_source,
             ),
-        )?
-        .with_source_cache(budget.probes_left());
-        let entities = self.txn.open_table(ENTITIES_TABLE)?;
+        )?;
         let mut edges = Vec::new();
         for (end, link) in [
             (StepEnd::Subject, LinkEnd::Subject),
@@ -876,7 +788,7 @@ impl<'a> ScopedRecallInventory<'a> {
                 for edge in &edges {
                     match edge.far() {
                         StepFar::Entity(far) => {
-                            if let Some(class) = self.entity_class(*far, &entities, budget)? {
+                            if let Some(class) = Self::entity_class(step.scoped(), *far, budget)? {
                                 values.insert(StoredValue::Entity(class));
                             }
                         }
@@ -920,8 +832,7 @@ impl<'a> ScopedRecallInventory<'a> {
                 self.admits_mention,
                 self.admits_source,
             ),
-        )?
-        .with_source_cache(budget.probes_left());
+        )?;
         let mut edges = Vec::new();
         let take = u32::try_from(budget.probes_left()).unwrap_or(u32::MAX);
         let read = step.edges(holder, holds.id(), StepEnd::Subject, take, &mut edges)?;
@@ -940,28 +851,16 @@ impl<'a> ScopedRecallInventory<'a> {
         Ok(held)
     }
 
-    /// The class of a live entity of this exact space.
+    /// The class of the admitted canonical entity image at this pin.
     fn entity_class(
-        &self,
-        entity: EntityId,
-        entities: &ReadOnlyTable<[u8; 16], EntityMetadata>,
+        read: &ScopedRead<'_>,
+        id: EntityId,
         budget: &mut InventoryBudget,
     ) -> Result<Option<StoredEntityClass>, InventoryLookupError> {
-        budget.probe()?;
-        let Some(row) = entities.get(entity.to_bytes())?.map(|row| row.value()) else {
-            return Ok(None);
-        };
-        if row.entity_id() != entity
-            || row.scope() != self.scope
-            || row.is_tombstoned()
-            || row.is_orphaned()
-            || row.merged_into().is_some()
-        {
-            return Ok(None);
-        }
-        Ok(Some(StoredEntityClass {
-            entity_type: row.entity_type(),
-            kind: row.kind().map(|kind| kind.as_str().into()),
+        Ok(read.canonical_entity(id, budget)?.map(|entity| {
+            let row = entity.row();
+            let kind = row.kind();
+            StoredEntityClass::new(row.entity_type(), kind.as_ref().map(|kind| kind.as_str()))
         }))
     }
 
@@ -1509,7 +1408,15 @@ fn lookup<T: Ord>(
         return Ok(InventoryMatch::Unknown);
     }
     let mut ids = BTreeSet::new();
-    match search(span, budget, &mut ids) {
+    let result = search(span, budget, &mut ids);
+    inventory_match(result, ids)
+}
+
+fn inventory_match<T>(
+    result: Result<(), InventoryLookupError>,
+    ids: BTreeSet<T>,
+) -> Result<InventoryMatch<T>, InventoryLookupError> {
+    match result {
         Ok(()) => Ok(match ids.len() {
             0 => InventoryMatch::Unknown,
             1 => InventoryMatch::Unique(ids.into_iter().next().expect("one candidate")),

@@ -1,6 +1,8 @@
 //! Temporal coordinates evaluated against a pinned storage transaction.
 
-use brain_core::nodes::relation::ValidityInterval;
+use brain_core::nodes::relation::{ValidityFilter, ValidityInterval};
+
+use crate::RowScope;
 
 mod versions;
 pub use versions::{
@@ -56,6 +58,123 @@ impl RecordStamp {
             next.wal_position,
             next.ordinal,
         ))
+    }
+}
+
+/// Whether this view can admit the owning transaction's buffered rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayVisibility {
+    PublishedOnly,
+    IncludePending,
+}
+
+/// The recorded frontier is inclusive. Only a current view can include an overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordedSelection {
+    Current(OverlayVisibility),
+    Through(u64),
+    ThroughStamp(RecordStamp),
+}
+
+impl RecordedSelection {
+    pub const fn from_cutoff(cutoff: Option<u64>) -> Self {
+        match cutoff {
+            Some(cutoff) => Self::Through(cutoff),
+            None => Self::Current(OverlayVisibility::IncludePending),
+        }
+    }
+
+    const fn bound(self) -> Option<RecordStamp> {
+        match self {
+            Self::Current(_) => None,
+            Self::Through(cutoff) => Some(RecordStamp::wall_cutoff(cutoff)),
+            Self::ThroughStamp(stamp) => Some(stamp),
+        }
+    }
+
+    const fn overlay(self) -> OverlayVisibility {
+        match self {
+            Self::Current(overlay) => overlay,
+            Self::Through(_) | Self::ThroughStamp(_) => OverlayVisibility::PublishedOnly,
+        }
+    }
+}
+
+/// Business validity selected independently of record time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidSelection {
+    Any,
+    At(u64),
+}
+
+impl ValidSelection {
+    pub const fn from_instant(at: Option<u64>) -> Self {
+        match at {
+            Some(at) => Self::At(at),
+            None => Self::Any,
+        }
+    }
+
+    /// The caller samples its admission clock once and passes that instant to all lanes.
+    pub const fn at_or_admission(at: Option<u64>, admission_time: u64) -> Self {
+        Self::At(match at {
+            Some(at) => at,
+            None => admission_time,
+        })
+    }
+
+    pub const fn filter(self) -> ValidityFilter {
+        match self {
+            Self::Any => ValidityFilter::Any,
+            Self::At(at) => ValidityFilter::AsOf(at),
+        }
+    }
+}
+
+/// Coordinates checked against one storage transaction and its retention floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadCoordinates {
+    scope: RowScope,
+    recorded: RecordedSelection,
+    valid: ValidSelection,
+    applied: Option<RecordStamp>,
+    record: Option<RecordStamp>,
+    retained_floor: Option<u64>,
+    partial_recorded_instant: bool,
+}
+
+impl ReadCoordinates {
+    pub const fn scope(self) -> RowScope {
+        self.scope
+    }
+
+    pub const fn recorded(self) -> RecordedSelection {
+        self.recorded
+    }
+
+    pub const fn validity(self) -> ValidSelection {
+        self.valid
+    }
+
+    pub const fn applied(self) -> Option<RecordStamp> {
+        self.applied
+    }
+
+    pub const fn record(self) -> Option<RecordStamp> {
+        self.record
+    }
+
+    pub const fn retained_floor(self) -> Option<u64> {
+        self.retained_floor
+    }
+
+    pub const fn overlay(self) -> OverlayVisibility {
+        self.recorded.overlay()
+    }
+
+    /// An auxiliary record with only a wall timestamp cannot resolve this boundary.
+    pub const fn partial_recorded_instant(self) -> bool {
+        self.partial_recorded_instant
     }
 }
 

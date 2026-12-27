@@ -65,9 +65,9 @@ mod schema_extractor_kind;
 mod scope_merge;
 mod snapshot;
 pub use snapshot::{
-    RecordStamp, RowVisibility, Snapshot, VersionDisposition, VersionHeader, VersionId,
-    VersionImage, VersionRead, VersionReclaim, VersionRow, VersionStoreError, VersionWindow,
-    VersionWriter,
+    OverlayVisibility, ReadCoordinates, RecordStamp, RecordedSelection, RowVisibility, Snapshot,
+    ValidSelection, VersionDisposition, VersionHeader, VersionId, VersionImage, VersionRead,
+    VersionReclaim, VersionRow, VersionStoreError, VersionWindow, VersionWriter,
 };
 mod set_members;
 pub mod sets;

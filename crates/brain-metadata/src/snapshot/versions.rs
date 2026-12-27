@@ -10,7 +10,9 @@ use redb::{
     TableDefinition, TableError, WriteTransaction,
 };
 
-use super::{RecordStamp, Snapshot, VersionWindow};
+use super::{
+    ReadCoordinates, RecordStamp, RecordedSelection, Snapshot, ValidSelection, VersionWindow,
+};
 use crate::claim_version_postings;
 use crate::query_access::EntityBinding;
 use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN};
@@ -288,6 +290,11 @@ pub enum VersionStoreError {
     WrongScope,
     #[error("retained record cutoff {cutoff} is before floor {floor}")]
     BeforeFloor { cutoff: u64, floor: u64 },
+    #[error("record position {cutoff:?} is before retained publication {earliest:?}")]
+    BeforeRetainedPosition {
+        cutoff: RecordStamp,
+        earliest: RecordStamp,
+    },
     #[error("retention floor exceeds the latest scoped publication")]
     FloorBeyondPublication,
     #[error("retained version store is inconsistent: {0}")]
@@ -672,9 +679,7 @@ impl RowVisibility {
 /// Retained versions at one scoped, pinned recorded coordinate.
 pub struct VersionRead<'pin> {
     _pin: &'pin ReadTransaction,
-    scope: RowScope,
-    record: Option<RecordStamp>,
-    at_head: bool,
+    coordinates: ReadCoordinates,
     heads: ReadOnlyTable<HeadKey, StampKey>,
     headers: ReadOnlyTable<VersionKey, Header>,
     payloads: ReadOnlyTable<VersionKey, &'static [u8]>,
@@ -688,30 +693,94 @@ impl<'pin> VersionRead<'pin> {
         scope: RowScope,
         cutoff: Option<u64>,
     ) -> Result<Self, VersionStoreError> {
+        Self::open_at(
+            txn,
+            scope,
+            RecordedSelection::from_cutoff(cutoff),
+            ValidSelection::Any,
+        )
+    }
+
+    pub fn open_at(
+        txn: &'pin ReadTransaction,
+        scope: RowScope,
+        recorded: RecordedSelection,
+        valid: ValidSelection,
+    ) -> Result<Self, VersionStoreError> {
         let key = scope_key(scope);
-        let bound = match cutoff {
-            Some(cutoff) => {
-                let floors = txn.open_table(FLOORS)?;
-                check_floor(floors.get(key)?.map(|floor| floor.value()), cutoff)?;
-                stamp_key(RecordStamp::wall_cutoff(cutoff))
-            }
-            None => MAX_STAMP,
-        };
         let publications = txn.open_table(PUBLICATIONS)?;
+        let applied = latest_stamp(&publications, key, MAX_STAMP)?.map(stamp);
+        let retained_floor = txn.open_table(FLOORS)?.get(key)?.map(|floor| floor.value());
+        let record = match recorded.bound() {
+            Some(bound) => {
+                check_floor(retained_floor, bound.recorded_at())?;
+                if let Some(floor) = retained_floor.filter(|floor| *floor == bound.recorded_at()) {
+                    let earliest = latest_stamp(
+                        &publications,
+                        key,
+                        stamp_key(RecordStamp::wall_cutoff(floor)),
+                    )?
+                    .map(stamp);
+                    if let Some(earliest) = earliest.filter(|earliest| *earliest > bound) {
+                        return Err(VersionStoreError::BeforeRetainedPosition {
+                            cutoff: bound,
+                            earliest,
+                        });
+                    }
+                }
+                if applied.is_some_and(|applied| applied > bound) {
+                    latest_stamp(&publications, key, stamp_key(bound))?.map(stamp)
+                } else {
+                    applied
+                }
+            }
+            None => applied,
+        };
+        let partial_recorded_instant = match (recorded, record) {
+            (RecordedSelection::ThroughStamp(_), Some(record)) if Some(record) != applied => {
+                latest_stamp(
+                    &publications,
+                    key,
+                    stamp_key(RecordStamp::wall_cutoff(record.recorded_at())),
+                )? != Some(stamp_key(record))
+            }
+            _ => false,
+        };
         Ok(Self {
             _pin: txn,
-            scope,
-            record: latest_stamp(&publications, key, bound)?.map(stamp),
-            at_head: cutoff.is_none(),
+            coordinates: ReadCoordinates {
+                scope,
+                recorded,
+                valid,
+                applied,
+                record,
+                retained_floor,
+                partial_recorded_instant,
+            },
             heads: txn.open_table(HEADS)?,
             headers: txn.open_table(HEADERS)?,
             payloads: txn.open_table(PAYLOADS)?,
         })
     }
 
+    pub const fn coordinates(&self) -> ReadCoordinates {
+        self.coordinates
+    }
+
     #[must_use]
     pub const fn record(&self) -> Option<RecordStamp> {
-        self.record
+        self.coordinates.record()
+    }
+
+    pub fn selected_image(
+        &self,
+        row: VersionRow,
+    ) -> Result<Option<VersionImage<'_>>, VersionStoreError> {
+        self.resolve(
+            row,
+            RowVisibility::Visible,
+            self.coordinates.validity().filter(),
+        )
     }
 
     /// Read the retained row image for lifecycle inspection.
@@ -726,7 +795,7 @@ impl<'pin> VersionRead<'pin> {
         row: VersionRow,
         valid_at: Option<u64>,
     ) -> Result<Option<VersionImage<'_>>, VersionStoreError> {
-        match self.select(row, None, valid_at)? {
+        match self.select(row, None, ValidSelection::from_instant(valid_at).filter())? {
             VersionSelection::Visible(image) => Ok(Some(image)),
             VersionSelection::Different | VersionSelection::Invisible => Ok(None),
         }
@@ -759,7 +828,7 @@ impl<'pin> VersionRead<'pin> {
         &self,
         row: VersionRow,
         posted: Option<RecordStamp>,
-        valid_at: Option<u64>,
+        validity: ValidityFilter,
     ) -> Result<VersionSelection<'_>, VersionStoreError> {
         let Some(header) = self.header(row)? else {
             return Ok(VersionSelection::Different);
@@ -767,7 +836,6 @@ impl<'pin> VersionRead<'pin> {
         if posted.is_some_and(|posted| posted != header.id.recorded_from) {
             return Ok(VersionSelection::Different);
         }
-        let validity = valid_at.map_or(ValidityFilter::Any, ValidityFilter::AsOf);
         if !RowVisibility::Visible.admits_header(header, validity) {
             return Ok(VersionSelection::Invisible);
         }
@@ -779,7 +847,7 @@ impl<'pin> VersionRead<'pin> {
         binding: Option<EntityBinding>,
     ) -> Result<impl Iterator<Item = Result<VersionRow, StorageError>> + '_, VersionStoreError>
     {
-        let scope = scope_key(self.scope);
+        let scope = scope_key(self.coordinates.scope());
         let row = move |id| {
             let entity = EntityId::from_bytes(id);
             match binding {
@@ -806,34 +874,13 @@ impl<'pin> VersionRead<'pin> {
         }))
     }
 
-    /// Candidate identities for a type-independent spelling in this scope.
-    /// Each candidate still requires a binding and primary image check.
-    pub fn subject_name_candidates(
-        &self,
-        name_tag: NameTag,
-    ) -> Result<impl Iterator<Item = Result<EntityId, StorageError>> + '_, VersionStoreError> {
-        let scope = scope_key(self.scope);
-        let key = |id| {
-            VersionRow::SubjectName {
-                name_tag,
-                entity: EntityId::from_bytes(id),
-            }
-            .key()
-        };
-        let bounds = (scope, key([u8::MIN; 16]))..=(scope, key([u8::MAX; 16]));
-        Ok(self.heads.range(bounds)?.map(|entry| {
-            let (key, _) = entry?;
-            Ok(EntityId::from_bytes(key.value().1 .2))
-        }))
-    }
-
     fn header(&self, row: VersionRow) -> Result<Option<VersionHeader>, VersionStoreError> {
-        let Some(record) = self.record else {
+        let Some(record) = self.record() else {
             return Ok(None);
         };
-        let scope = scope_key(self.scope);
+        let scope = scope_key(self.coordinates.scope());
         let key = row.key();
-        let stored = if self.at_head {
+        let stored = if self.coordinates.record() == self.coordinates.applied() {
             let Some(head) = self.heads.get((scope, key))? else {
                 return Ok(None);
             };
@@ -853,7 +900,7 @@ impl<'pin> VersionRead<'pin> {
         stored
             .map(|(start, stored)| {
                 let id = VersionId {
-                    scope: self.scope,
+                    scope: self.coordinates.scope(),
                     row,
                     recorded_from: stamp(start),
                 };
@@ -1094,6 +1141,137 @@ mod space_versions {
             alias(3, entity),
             alias(2, EntityId::from_bytes([20; 16])),
         ]
+    }
+
+    #[test]
+    fn a_pinned_read_replays_the_same_record_and_valid_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.redb");
+        let db = MetadataDb::open(&path).unwrap();
+        let scope = RowScope::from_bytes(8, [16; 16]);
+        let sibling = RowScope::from_bytes(8, [17; 16]);
+        let rows = fixture_rows(scope);
+        let original = RecordStamp::new(10, 1, 0);
+        let corrected = RecordStamp::new(10, 2, 0);
+        let withdrawn = RecordStamp::new(10, 2, 1);
+        let open = ValidityInterval::open_from(Some(3));
+        let closed = ValidityInterval::new(Some(3), Some(7)).unwrap();
+        let txn = db.write_txn().unwrap();
+        {
+            let mut writer = VersionWriter::open(&txn, scope).unwrap();
+            for row in rows {
+                writer
+                    .put(original, row, open, VersionDisposition::Value, b"open")
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        let held_txn = db.read_txn().unwrap();
+        let valid = ValidSelection::at_or_admission(None, 7);
+        let held =
+            VersionRead::open_at(&held_txn, scope, RecordedSelection::Through(10), valid).unwrap();
+        let txn = db.write_txn().unwrap();
+        {
+            let mut writer = VersionWriter::open(&txn, scope).unwrap();
+            for row in rows {
+                writer
+                    .put(corrected, row, closed, VersionDisposition::Value, b"closed")
+                    .unwrap();
+            }
+            writer
+                .put(
+                    withdrawn,
+                    rows[0],
+                    closed,
+                    VersionDisposition::Tombstone { reason: 0 },
+                    b"withdrawn",
+                )
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(held.coordinates().applied(), Some(original));
+        assert_eq!(
+            held.selected_image(rows[0]).unwrap().unwrap().payload(),
+            b"open"
+        );
+        drop(held);
+        drop(held_txn);
+        drop(db);
+
+        let db = MetadataDb::open(&path).unwrap();
+        let read = db.read_txn().unwrap();
+        for row in rows {
+            for (recorded, image, record) in [
+                (RecordedSelection::Through(9), None, None),
+                (
+                    RecordedSelection::ThroughStamp(original),
+                    Some(b"open".as_slice()),
+                    Some(original),
+                ),
+                (
+                    RecordedSelection::ThroughStamp(corrected),
+                    Some(b"closed".as_slice()),
+                    Some(corrected),
+                ),
+                (
+                    RecordedSelection::Through(10),
+                    (row != rows[0]).then_some(b"closed".as_slice()),
+                    Some(withdrawn),
+                ),
+            ] {
+                for at in [
+                    ValidSelection::Any,
+                    ValidSelection::At(2),
+                    ValidSelection::At(3),
+                    ValidSelection::At(6),
+                    valid,
+                ] {
+                    let view = VersionRead::open_at(&read, scope, recorded, at).unwrap();
+                    assert_eq!(view.coordinates().scope(), scope);
+                    assert_eq!(view.coordinates().applied(), Some(withdrawn));
+                    assert_eq!(view.coordinates().record(), record);
+                    assert_eq!(
+                        view.coordinates().partial_recorded_instant(),
+                        matches!(recorded, RecordedSelection::ThroughStamp(_))
+                    );
+                    let expected = image.filter(|&payload| match at {
+                        ValidSelection::Any => true,
+                        ValidSelection::At(time) => time >= 3 && (payload == b"open" || time < 7),
+                    });
+                    assert_eq!(
+                        view.selected_image(row)
+                            .unwrap()
+                            .as_ref()
+                            .map(VersionImage::payload),
+                        expected
+                    );
+                }
+            }
+        }
+        let other =
+            VersionRead::open_at(&read, sibling, RecordedSelection::Through(10), valid).unwrap();
+        assert_eq!(other.coordinates().applied(), None);
+        assert!(other.selected_image(rows[0]).unwrap().is_none());
+        drop(other);
+        drop(read);
+
+        let txn = db.write_txn().unwrap();
+        VersionReclaim::through(&txn, scope, 10, usize::MAX).unwrap();
+        txn.commit().unwrap();
+        let read = db.read_txn().unwrap();
+        assert!(matches!(
+            VersionRead::open_at(&read, scope, RecordedSelection::ThroughStamp(original), valid),
+            Err(VersionStoreError::BeforeRetainedPosition { cutoff, earliest })
+                if cutoff == original && earliest == withdrawn
+        ));
+        assert_eq!(
+            VersionRead::open(&read, scope, Some(10))
+                .unwrap()
+                .coordinates()
+                .retained_floor(),
+            Some(10)
+        );
     }
 
     #[test]

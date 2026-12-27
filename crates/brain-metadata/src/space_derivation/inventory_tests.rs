@@ -883,12 +883,15 @@ fn property_prefixes_supply_senses_only_when_exact_wording_names_none() {
 }
 
 #[test]
-fn alias_resolution_uses_the_visible_entity_version() {
+fn canonical_identity_and_source_admission_follow_the_selected_pin() {
+    use std::collections::BTreeSet;
+
     use brain_core::{Entity, EntityId, EntityType, MemoryId, SessionId};
     use brain_storage::wal::Lsn;
 
     use crate::entity::merge::{merge_entity, unmerge_entity, MergeActor};
     use crate::entity::ops::{entity_put_named, entity_rename, normalize_name, MentionWrite};
+    use crate::query_access::{CursorBudget, EntityBinding, ReadAdmission, ScopedRead};
     use crate::tables::entity_mention::FIXTURE_SUBJECT;
     use crate::{VersionRead, VersionRow};
 
@@ -898,22 +901,22 @@ fn alias_resolution_uses_the_visible_entity_version() {
     let keys = fixture_entity_keys();
     let source = EntityId::new();
     let survivor = EntityId::new();
+    let homonym = EntityId::new();
     let actor = MergeActor::Space(SPACE);
     let seed = db.statement_write_txn().unwrap();
-    crate::test_support::fixture_entity_type(&seed, scope.namespace_id, "Person");
+    let person = crate::test_support::fixture_entity_type(&seed, scope.namespace_id, "Person");
+    let location = crate::test_support::fixture_entity_type(&seed, scope.namespace_id, "Place");
     seed.with_graph_versions(scope, crate::entity::ops::EntityOpError::from, |txn| {
-        for (id, name) in [(source, "Inlet"), (survivor, "Outlet")] {
+        for (id, kind, name) in [
+            (source, person, "Inlet"),
+            (survivor, person, "Outlet"),
+            (homonym, location, "Outlet"),
+        ] {
             entity_put_named(
                 txn,
                 &keys,
                 scope,
-                &Entity::new_active(
-                    id,
-                    EntityType::PERSON_ID,
-                    name.into(),
-                    normalize_name(name),
-                    T0,
-                ),
+                &Entity::new_active(id, kind, name.into(), normalize_name(name), T0),
                 Some(FIXTURE_SUBJECT),
                 SessionId::NONE,
                 MemoryId::from_raw(0),
@@ -994,6 +997,15 @@ fn alias_resolution_uses_the_visible_entity_version() {
             .unwrap()
     };
     assert_eq!(lookup(&allowed, "Valve", T0), InventoryMatch::Unknown);
+    for cutoff in [T0, T0 + 1, T0 + 2, T0 + 3] {
+        let InventoryMatch::Ambiguous(ids) = lookup(&allowed, "OUTLET", cutoff) else {
+            panic!("a spelling shared across types stays ambiguous");
+        };
+        assert_eq!(
+            ids.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([survivor, homonym])
+        );
+    }
     assert_eq!(
         lookup(&allowed, "Inlet", T0),
         InventoryMatch::Unique(source)
@@ -1029,6 +1041,54 @@ fn alias_resolution_uses_the_visible_entity_version() {
     assert!(before.visible(alias, None).unwrap().is_none());
     assert!(after.visible(name, None).unwrap().is_none());
     assert!(after.visible(alias, None).unwrap().is_some());
+
+    for (cutoff, canonical_id) in [
+        (T0, source),
+        (T0 + 1, source),
+        (T0 + 2, survivor),
+        (T0 + 3, source),
+    ] {
+        let read_pin = ScopedRead::open(
+            &read,
+            scope,
+            Some(cutoff),
+            None,
+            ReadAdmission::new(&keys, &|_, _| true, &|_| true),
+        )
+        .unwrap();
+        let mut budget = CursorBudget::new(32, PROBES, None);
+        let raw = read_pin
+            .canonical_entity(source, &mut budget)
+            .unwrap()
+            .unwrap();
+        let canonical = raw.canonical();
+        assert_eq!(canonical.key().id(), canonical_id);
+        assert_eq!(canonical.key().scope(), scope);
+        assert_eq!(canonical.pin(), read_pin.identity());
+        assert_eq!(canonical.version().row(), VersionRow::Entity(canonical_id));
+        assert_eq!(canonical.row().entity_type(), person);
+        let binding = if cutoff == T0 {
+            EntityBinding::Name(person, name_tag)
+        } else {
+            EntityBinding::Alias(person, name_tag)
+        };
+        assert_eq!(
+            allowed
+                .lookup_binding_on(
+                    &read_pin,
+                    binding,
+                    &mut InventoryBudget::new(256, PROBES, 128)
+                )
+                .unwrap(),
+            InventoryMatch::Unique(canonical_id),
+        );
+        assert_eq!(
+            allowed
+                .lookup_binding_on(&read_pin, binding, &mut InventoryBudget::new(256, 0, 128))
+                .unwrap(),
+            InventoryMatch::Exhausted,
+        );
+    }
 
     let foreign = ScopedRecallInventory::new(
         &read,

@@ -14,7 +14,6 @@ use brain_core::{word_ranges, EntityId, PredicateId};
 
 use crate::entity::ops::fold_name;
 use crate::graph_step::{ReadInstant, StatedClaim, StepRead};
-use crate::tables::entity::ENTITIES_TABLE;
 
 use super::{
     InventoryBudget, InventoryLookupError, LinkEnd, RelationLink, ScopedRecallInventory,
@@ -104,9 +103,7 @@ impl ScopedRecallInventory<'_> {
                 self.admits_mention,
                 self.admits_source,
             ),
-        )?
-        .with_source_cache(budget.probes_left());
-        let entities = self.txn.open_table(ENTITIES_TABLE)?;
+        )?;
         let mut claims = Vec::new();
         for sense in senses {
             budget.probe()?;
@@ -141,7 +138,7 @@ impl ScopedRecallInventory<'_> {
                     }
                 };
                 if let Some(far) = far {
-                    if let Some(class) = self.entity_class(far, &entities, budget)? {
+                    if let Some(class) = Self::entity_class(step.scoped(), far, budget)? {
                         evidence.values.insert(StoredValue::Entity(class));
                     }
                 }

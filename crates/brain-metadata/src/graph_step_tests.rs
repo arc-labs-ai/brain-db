@@ -345,117 +345,213 @@ fn a_step_carries_only_admitted_evidence_memories() {
 }
 
 #[test]
-fn a_memory_cited_by_many_claims_is_admitted_once_per_step_read() {
-    let ward = Ward::new();
-    let sources = [ward.admitted, ward.withheld];
-    let citations = [&sources[..1], &sources[1..], &sources[..]];
-    ward.store_sightings(citations.map(|evidence| {
-        let mut sighting = claim(SubjectRef::Entity(ward.neria), ward.see, ward.apixaban);
-        cite(&mut sighting, evidence);
-        sighting
-    }));
-
-    let admissions = Cell::new(0);
-    let admits = |memory: &MemoryMetadata| {
-        admissions.set(admissions.get() + 1);
-        memory.memory_id() != ward.withheld
+fn history_floor_and_current_custody_are_distinct_from_empty() {
+    use crate::query_access::{CitationVisit, ScopedReadError};
+    use crate::{
+        OverlayVisibility, RecordedSelection, ValidSelection, VersionReclaim, VersionRow,
+        VersionStoreError,
     };
-    let rtxn = ward.db.read_txn().unwrap();
+
+    let ward = Ward::new();
+    let mut sighting = claim(SubjectRef::Entity(ward.neria), ward.see, ward.apixaban);
+    cite(&mut sighting, &[ward.admitted]);
+    let id = sighting.id;
+    ward.store_sightings([sighting]);
+
+    let pin_txn = ward.db.read_txn().unwrap();
     let keys = fixture_entity_keys();
-    let admission = ReadAdmission::new(&keys, &|_, _| true, &admits);
-    let read = StepRead::new(&rtxn, ward.scope, AT, admission)
-        .unwrap()
-        .with_source_cache(sources.len());
-    let mut edges = Vec::new();
-    let take = citations.len() as u32;
-    let forward = read
-        .edges(ward.neria, ward.see, StepEnd::Subject, take, &mut edges)
-        .unwrap();
-    let reverse = read
-        .edges(ward.apixaban, ward.see, StepEnd::Object, take, &mut edges)
-        .unwrap();
-    assert_eq!((forward.rows, reverse.rows), (take, take));
-    assert_eq!(
-        (forward.lookups, reverse.lookups),
-        (forward.rows + 2 * sources.len() as u32, reverse.rows)
+    let allowed = Cell::new(true);
+    let contributor = |_, _| allowed.get();
+    let source = |_: &MemoryMetadata| allowed.get();
+    let admission = ReadAdmission::new(&keys, &contributor, &source);
+    let before = ScopedRead::open(&pin_txn, ward.scope, Some(T0 - 1), None, admission).unwrap();
+    let held = ScopedRead::open(&pin_txn, ward.scope, Some(T0 + 1), None, admission).unwrap();
+    let current = ScopedRead::open(&pin_txn, ward.scope, None, None, admission).unwrap();
+    let published = ScopedRead::open_at(
+        &pin_txn,
+        ward.scope,
+        RecordedSelection::Current(OverlayVisibility::PublishedOnly),
+        ValidSelection::Any,
+        admission,
+    )
+    .unwrap();
+    assert_ne!(held.identity(), current.identity());
+    assert_eq!(held.identity(), &held.identity().clone());
+    let mut grant = CursorBudget::new(16, 1024, None);
+    assert!(before.source(ward.admitted, &mut grant).unwrap().is_none());
+    let pending_id = MemoryId::pack(ward.scope.namespace_id, 3, 1);
+    let row = MemoryMetadata::new_active(
+        pending_id,
+        ward.scope.namespace(),
+        ward.scope.space(),
+        brain_core::SessionId::NONE,
+        0,
+        1,
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
     );
-    assert_eq!(admissions.get(), sources.len());
+    assert!(current.pending_source(&row, &mut grant).unwrap());
+    assert!(!published.pending_source(&row, &mut grant).unwrap());
+    assert!(!held.pending_source(&row, &mut grant).unwrap());
+    assert!(current.source(pending_id, &mut grant).unwrap().is_none());
+    let key = IndexKey::Claim(id);
+    let CursorItem::Claim(claim) = held.claim(key, id, None, &mut grant).unwrap() else {
+        panic!("claim admitted before revocation");
+    };
+    let expected = held
+        .admitted_source_version(ward.admitted, &mut grant)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held.reopen_source(expected, &mut grant)
+            .unwrap()
+            .unwrap()
+            .memory_id(),
+        ward.admitted
+    );
+    assert!(matches!(
+        held.reopen_source(claim.id(), &mut grant),
+        Err(ScopedReadError::WitnessMismatch)
+    ));
+    assert!(matches!(
+        current.visit_citations(&claim, &mut grant, |_, _| Ok(())),
+        Err(ScopedReadError::WitnessMismatch)
+    ));
+    allowed.set(false);
+    assert!(held.reopen_source(expected, &mut grant).unwrap().is_none());
+    assert!(held
+        .visible_version(VersionRow::Memory(ward.admitted), &mut grant)
+        .unwrap()
+        .is_none());
+    assert!(!current.pending_source(&row, &mut grant).unwrap());
+    assert_eq!(
+        held.visit_citations(&claim, &mut grant, |_, _| panic!("revoked citation"))
+            .unwrap(),
+        CitationVisit::Denied
+    );
+
+    let txn = ward.db.write_txn().unwrap();
+    VersionReclaim::through(&txn, ward.scope, T0, usize::MAX).unwrap();
+    txn.commit().unwrap();
+    let fresh_txn = ward.db.read_txn().unwrap();
+    assert!(matches!(
+        ScopedRead::open(&fresh_txn, ward.scope, Some(T0 - 1), None, admission),
+        Err(ScopedReadError::Version(
+            VersionStoreError::BeforeFloor { .. }
+        ))
+    ));
+    assert!(before.source(ward.admitted, &mut grant).unwrap().is_none());
+
+    let mut revoked_keys = fixture_entity_keys();
+    revoked_keys.destroy_space();
+    let no_key = ScopedRead::open(
+        &fresh_txn,
+        ward.scope,
+        Some(T0 + 1),
+        None,
+        ReadAdmission::new(&revoked_keys, &|_, _| true, &|_| true),
+    )
+    .unwrap();
+    assert!(no_key
+        .reopen_source(expected, &mut grant)
+        .unwrap()
+        .is_none());
 }
 
 proptest! {
     #[test]
-    fn a_step_read_with_admission_memo_matches_a_fresh_read_per_claim(
-        // Generate up to one claim per inline evidence slot. Each claim can fill its slots.
-        sightings in prop::collection::vec(
-            (
-                prop::collection::vec(any::<bool>(), 0..=INLINE_EVIDENCE_CAP),
-                prop_oneof![
-                    Just((Polarity::Affirmed, ClaimModality::Actual)),
-                    Just((Polarity::Denied, ClaimModality::Actual)),
-                    Just((Polarity::Affirmed, ClaimModality::Intended)),
-                ],
-            ),
-            0..=INLINE_EVIDENCE_CAP,
-        ),
+    fn citation_order_does_not_choose_entity_identity(
+        citations in prop::collection::vec(0..2usize, 0..=INLINE_EVIDENCE_CAP),
+        remove_source in any::<bool>(),
         admission in any::<[bool; 2]>(),
+        validity in prop_oneof![Just(Polarity::Affirmed), Just(Polarity::Denied)],
     ) {
+        use crate::query_access::{CitationVisit, ScopedReadError};
+        use crate::VersionRow;
+        use std::collections::BTreeSet;
+
         let ward = Ward::new();
+        let missing = ward.withheld;
         let sources = [ward.admitted, ward.withheld];
-        let take = sightings.len() as u32;
-        ward.store_sightings(sightings.into_iter().map(|(citations, (polarity, modality))| {
-            let mut sighting = claim(SubjectRef::Entity(ward.neria), ward.see, ward.apixaban);
-            let evidence: Vec<_> = citations
-                .into_iter()
-                .map(|source| sources[usize::from(source)])
-                .collect();
-            cite(&mut sighting, &evidence);
-            sighting.polarity = polarity;
-            sighting.modality = modality;
-            sighting
-        }));
-
-        let admits = |memory: &MemoryMetadata| {
-            sources.into_iter().zip(admission).any(|(source, allowed)| {
-                allowed && source == memory.memory_id()
-            })
-        };
-        let rtxn = ward.db.read_txn().unwrap();
-        let keys = fixture_entity_keys();
-        let admission = ReadAdmission::new(&keys, &|_, _| true, &admits);
-        let read = StepRead::new(&rtxn, ward.scope, AT, admission)
-            .unwrap()
-            .with_source_cache(sources.len());
-        let mut edges = Vec::new();
-        let cached = read
-            .edges(ward.apixaban, ward.see, StepEnd::Object, take, &mut edges)
-            .unwrap();
-        prop_assert_eq!(cached.rows, take);
-        prop_assert!(!cached.more);
-
-        let mut cursor_budget = CursorBudget::new(take as usize, usize::MAX, None);
-        let fresh = StepRead::new(&rtxn, ward.scope, AT, admission).unwrap();
-        let mut cursor = fresh.read.cursor(
-            IndexKey::Endpoint { end: ClaimEnd::Object, entity: ward.apixaban, predicate: Some(ward.see) },
-            &mut cursor_budget,
-        ).unwrap();
-        let mut fresh_edges = Vec::new();
-        let mut fresh_refusals = RefusalCounts::default();
-        loop {
-            match cursor.next(&mut cursor_budget).unwrap() {
-                CursorItem::Claim(claim) => {
-                    if let Some(reason) = StepRead::edge(&claim, StepEnd::Object, &mut fresh_edges) {
-                        fresh_refusals.count(reason);
-                    }
-                }
-                CursorItem::Refused(super::CandidateRefusal::NotAdmitted) => {
-                    fresh_refusals.count(super::Refusal::NotAdmitted);
-                }
-                CursorItem::Exhausted => break,
-                _ => unreachable!("every generated primary row matches its posting"),
+        let mut observations = Vec::new();
+        let mut expected = BTreeSet::new();
+        let mut has_missing = false;
+        for &slot in &citations {
+            if remove_source && sources[slot] == missing {
+                has_missing = true;
+            } else if admission[slot] {
+                expected.insert(sources[slot]);
             }
         }
-        prop_assert_eq!(edges, fresh_edges);
-        prop_assert_eq!(cached.refused, fresh_refusals);
+        let mut ids = Vec::new();
+        for evidence in [
+            citations.iter().map(|&slot| sources[slot]).collect::<Vec<_>>(),
+            citations.iter().rev().map(|&slot| sources[slot]).collect(),
+        ] {
+            let mut observation = claim(SubjectRef::Entity(ward.neria), ward.see, ward.apixaban);
+            cite(&mut observation, &evidence);
+            observation.polarity = validity;
+            ids.push(observation.id);
+            observations.push(observation);
+        }
+        ward.store_sightings(observations);
+        if remove_source {
+            let txn = ward.db.write_txn().unwrap();
+            txn.open_table(MEMORIES_TABLE).unwrap().remove(missing.to_be_bytes()).unwrap();
+            txn.commit().unwrap();
+        }
+        let txn = ward.db.read_txn().unwrap();
+        let keys = fixture_entity_keys();
+        let admits = |row: &MemoryMetadata| {
+            sources[..2].iter().zip(admission).any(|(&source, allowed)| {
+                allowed && source == row.memory_id()
+            })
+        };
+        let historical = ScopedRead::open(&txn, ward.scope, Some(T0 + 1), None,
+            ReadAdmission::new(&keys, &|_, _| true, &admits).with_evidence_limit(0)).unwrap();
+        let mut budget = CursorBudget::new(16, 2048, None);
+        let canonical = historical.canonical_entity(ward.neria, &mut budget).unwrap().unwrap();
+        let key = canonical.canonical().key();
+        for id in ids {
+            match historical.claim(IndexKey::Claim(id), id, None, &mut budget).unwrap() {
+                CursorItem::Claim(claim) => {
+                    let raw = claim.subject().as_entity().unwrap();
+                    prop_assert_eq!(historical.canonical_entity(raw, &mut budget).unwrap().unwrap().canonical().key(), key);
+                    prop_assert!(claim.evidence().sample().is_empty());
+                    let mut visited = BTreeSet::new();
+                    let outcome = historical.visit_citations(&claim, &mut budget, |citation, budget| {
+                        assert_eq!(citation.claim(), claim.id());
+                        let VersionRow::Memory(source) = citation.source().row() else {
+                            panic!("expected a memory source");
+                        };
+                        assert_eq!(historical.reopen_source(citation.source(), budget)?.unwrap().memory_id(), source);
+                        visited.insert(source);
+                        Ok(())
+                    });
+                    if has_missing {
+                        prop_assert!(matches!(outcome, Err(ScopedReadError::MissingSource(id)) if id == missing));
+                    } else {
+                        prop_assert_eq!(outcome.unwrap(), CitationVisit::Exhausted { admitted: expected.len() });
+                        prop_assert_eq!(&visited, &expected);
+                    }
+                    let mut zero = CursorBudget::new(1, 0, None);
+                    let stopped = historical.visit_citations(&claim, &mut zero, |_, _| Ok(()));
+                    prop_assert!(matches!(stopped, Err(ScopedReadError::Stopped(_))));
+                }
+                CursorItem::Refused(super::CandidateRefusal::UnavailableSources) => {
+                    prop_assert!(has_missing && expected.is_empty());
+                }
+                CursorItem::Refused(super::CandidateRefusal::NotAdmitted) => {
+                    prop_assert!(!has_missing && !citations.is_empty() && expected.is_empty());
+                }
+                _ => unreachable!("point read over a published claim"),
+            }
+        }
     }
 }
 

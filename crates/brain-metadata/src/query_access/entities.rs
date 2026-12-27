@@ -3,7 +3,8 @@ use redb::{ReadableTable, StorageError};
 
 use super::cursor::{Candidate, CandidateRefusal};
 use super::{
-    archive_table, CursorItem, EntityBinding, IndexKey, ReadBudget, ScopedRead, ScopedReadError,
+    archive_table, CursorItem, EntityBinding, IndexKey, ReadBudget, ReadPinId, ScopedRead,
+    ScopedReadError, SourceRefusal,
 };
 use crate::entity::{
     ops::{fold_name, normalize_name, MERGE_REDIRECT_MAX_HOPS},
@@ -11,18 +12,67 @@ use crate::entity::{
 };
 use crate::tables::entity::{EntityMetadata, EntityVersion};
 use crate::tables::entity_mention::{
-    citations_for_mention_bounds, mentions_of_entity_bounds, EntityMentionRow, MentionKeyError,
-    MentionPayload, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+    citations_for_mention_bounds, mentions_of_entity_bounds, EntityMentionRow, MentionCitationRow,
+    MentionKeyError, MentionPayload, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use crate::{VersionDisposition, VersionId, VersionRow, VersionStoreError};
+use crate::{RowScope, VersionDisposition, VersionId, VersionRow, VersionStoreError};
+
+/// Entity equality within a read pin compares these scoped keys.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CanonicalEntityKey {
+    scope: RowScope,
+    id: EntityId,
+}
+
+impl CanonicalEntityKey {
+    pub const fn scope(self) -> RowScope {
+        self.scope
+    }
+
+    pub const fn id(self) -> EntityId {
+        self.id
+    }
+}
+
+/// A borrowed canonical row and its admitted version.
+#[derive(Clone, Copy)]
+pub struct CanonicalEntity<'a> {
+    entity: &'a VisibleEntity,
+}
+
+impl<'a> CanonicalEntity<'a> {
+    pub fn key(self) -> CanonicalEntityKey {
+        CanonicalEntityKey {
+            scope: self.version().scope(),
+            id: self.row().entity_id(),
+        }
+    }
+
+    pub const fn version(self) -> VersionId {
+        self.entity.id()
+    }
+
+    pub const fn row(self) -> &'a EntityMetadata {
+        self.entity.row()
+    }
+
+    pub const fn pin(self) -> &'a ReadPinId {
+        &self.entity.pin
+    }
+}
 
 pub struct VisibleEntity {
     id: VersionId,
     row: EntityMetadata,
+    pin: ReadPinId,
     binding: Option<VersionId>,
 }
 
 impl VisibleEntity {
+    pub const fn canonical(&self) -> CanonicalEntity<'_> {
+        CanonicalEntity { entity: self }
+    }
+
     #[must_use]
     pub const fn id(&self) -> VersionId {
         self.id
@@ -64,18 +114,33 @@ impl ScopedRead<'_> {
         budget: &mut impl ReadBudget,
     ) -> Result<CursorItem, ScopedReadError> {
         let (entity, binding) = match (key, candidate) {
-            (IndexKey::Entity(_) | IndexKey::Entities, VersionRow::Entity(id)) => (id, None),
+            (IndexKey::Entity(expected), VersionRow::Entity(id)) if expected == id => (id, None),
+            (IndexKey::Entities, VersionRow::Entity(id)) => (id, None),
             (
-                IndexKey::Binding(binding),
-                VersionRow::EntityName { entity, .. }
-                | VersionRow::Alias { entity, .. }
-                | VersionRow::SubjectName { entity, .. },
-            ) => (entity, Some(binding)),
+                IndexKey::Binding(binding @ EntityBinding::Name(kind, tag)),
+                VersionRow::EntityName {
+                    entity_type,
+                    name_tag,
+                    entity,
+                },
+            ) if kind == entity_type && tag == name_tag => (entity, Some(binding)),
+            (
+                IndexKey::Binding(binding @ EntityBinding::Alias(kind, tag)),
+                VersionRow::Alias {
+                    entity_type,
+                    name_tag,
+                    entity,
+                },
+            ) if kind == entity_type && tag == name_tag => (entity, Some(binding)),
+            (
+                IndexKey::Binding(binding @ EntityBinding::SubjectName(tag)),
+                VersionRow::SubjectName { name_tag, entity },
+            ) if tag == name_tag => (entity, Some(binding)),
             _ => return Ok(CursorItem::Refused(CandidateRefusal::DifferentVersion)),
         };
         let binding_id = if binding.is_some() {
             budget.lookup()?;
-            let Some(image) = self.memory.versions.visible(candidate, self.valid_at)? else {
+            let Some(image) = self.memory.versions.selected_image(candidate)? else {
                 return Ok(CursorItem::Refused(CandidateRefusal::Invisible));
             };
             Some(image.header().id())
@@ -102,14 +167,28 @@ impl ScopedRead<'_> {
         if !self.entity_source(&row, binding, budget)? {
             return Ok(CursorItem::Refused(CandidateRefusal::NotAdmitted));
         }
-        let Some((id, row)) = self.canonical_entity(id, row, budget)? else {
+        let Some((id, row)) = self.follow_entity_redirects(id, row, budget)? else {
             return Ok(CursorItem::Refused(CandidateRefusal::Invisible));
         };
         Ok(CursorItem::Entity(VisibleEntity {
             id,
             row,
+            pin: self.identity().clone(),
             binding: binding_id,
         }))
+    }
+
+    /// Resolve an entity operand to the scoped key used by joins.
+    pub fn canonical_entity(
+        &self,
+        id: EntityId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<VisibleEntity>, ScopedReadError> {
+        match self.entity(IndexKey::Entity(id), VersionRow::Entity(id), budget)? {
+            CursorItem::Entity(entity) => Ok(Some(entity)),
+            CursorItem::Refused(_) => Ok(None),
+            _ => unreachable!("a point entity check returns an entity or a refusal"),
+        }
     }
 
     fn entity_image(
@@ -124,7 +203,10 @@ impl ScopedRead<'_> {
         let bytes = current.value();
         let current_grant = budget.reserve_scratch(bytes.len().saturating_mul(2))?;
         let current = decode_archive::<EntityMetadata>(bytes)?;
-        if current.entity_id() != id || current.scope() != self.scope || current.is_orphaned() {
+        if current.entity_id() != id {
+            return Err(VersionStoreError::Corrupt("entity head identity").into());
+        }
+        if current.scope() != self.scope() || current.is_orphaned() {
             return Ok(None);
         }
         drop(current);
@@ -133,7 +215,7 @@ impl ScopedRead<'_> {
         let Some(image) = self
             .memory
             .versions
-            .visible(VersionRow::Entity(id), self.valid_at)?
+            .selected_image(VersionRow::Entity(id))?
         else {
             return Ok(None);
         };
@@ -141,33 +223,33 @@ impl ScopedRead<'_> {
         Ok(Some((image.header().id(), EntityVersion::open(&image)?)))
     }
 
-    fn canonical_entity(
+    fn follow_entity_redirects(
         &self,
         mut id: VersionId,
         mut row: EntityMetadata,
         budget: &mut impl ReadBudget,
     ) -> Result<Option<(VersionId, EntityMetadata)>, ScopedReadError> {
         for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
-            let Some(target) = row.merged_into() else {
-                return Ok(Some((id, row)));
-            };
             budget.lookup()?;
             let redirect = self
                 .memory
                 .versions
-                .visible(VersionRow::EntityRedirect(row.entity_id()), self.valid_at)?;
-            if !redirect.is_some_and(|image| {
-                image.header().disposition()
-                    == (VersionDisposition::Superseded {
-                        by: VersionRow::Entity(target),
-                    })
-            }) {
-                return Err(VersionStoreError::Corrupt("entity and redirect disagree").into());
+                .selected_image(VersionRow::EntityRedirect(row.entity_id()))?;
+            match (row.merged_into(), redirect) {
+                (None, None) => return Ok(Some((id, row))),
+                (Some(target), Some(image))
+                    if image.header().disposition()
+                        == (VersionDisposition::Superseded {
+                            by: VersionRow::Entity(target),
+                        }) =>
+                {
+                    let Some(next) = self.entity_image(target, budget)? else {
+                        return Ok(None);
+                    };
+                    (id, row) = next;
+                }
+                _ => return Err(VersionStoreError::Corrupt("entity and redirect disagree").into()),
             }
-            let Some(next) = self.entity_image(target, budget)? else {
-                return Ok(None);
-            };
-            (id, row) = next;
         }
         Err(VersionStoreError::Corrupt("entity redirect depth exceeded").into())
     }
@@ -179,15 +261,25 @@ impl ScopedRead<'_> {
         budget: &mut impl ReadBudget,
     ) -> Result<bool, ScopedReadError> {
         let mentions = self.txn.open_table(archive_table(&ENTITY_MENTIONS_TABLE))?;
-        let citations = self.txn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
-        let (lo, hi) = mentions_of_entity_bounds(self.scope, entity.entity_id());
+        let citations = self
+            .txn
+            .open_table(archive_table(&ENTITY_MENTION_CITATIONS_TABLE))?;
+        let (lo, hi) = mentions_of_entity_bounds(self.scope(), entity.entity_id());
         budget.charge()?;
         let mut spellings = mentions.range(lo..=hi)?;
+        let mut missing = None;
+        let mut unordered = false;
         loop {
             budget.charge()?;
             let Some((key, spelling)) = spellings.next().transpose()? else {
+                if let Some(source) = missing {
+                    return Err(ScopedReadError::MissingSource(source));
+                }
+                if unordered {
+                    return Err(ScopedReadError::UnorderedMention);
+                }
                 return Ok(binding.is_none()
-                    && self.scope.is_knowledge_space()
+                    && self.scope().is_knowledge_space()
                     && !entity.has_name_tag()
                     && self.admission.holds_key(None)
                     && (self.admission.contributor)(None, SessionId::NONE));
@@ -198,7 +290,10 @@ impl ScopedRead<'_> {
             let _spelling_grant = budget.reserve_scratch(bytes.len().saturating_mul(4))?;
             let spelling = decode_archive::<EntityMentionRow>(bytes)?;
             let subject = spelling.subject();
-            if spelling.key() != key.value() || !self.admission.holds_key(subject) {
+            if spelling.key() != key.value() {
+                return Err(VersionStoreError::Corrupt("mention image identity").into());
+            }
+            if !self.admission.holds_key(subject) {
                 continue;
             }
             let opened =
@@ -236,23 +331,56 @@ impl ScopedRead<'_> {
                 let Some((key, citation)) = entries.next().transpose()? else {
                     break;
                 };
-                let citation = citation.value();
-                if citation.key() != key.value()
-                    || citation.is_archived()
-                    || self
-                        .recorded_at
-                        .is_some_and(|cutoff| citation.recorded_at_unix_nanos() > cutoff)
+                let bytes = citation.value();
+                // The aligned archive, decoded ciphertext and opened attributes overlap.
+                let _citation_grant = budget.reserve_scratch(bytes.len().saturating_mul(3))?;
+                let citation = decode_archive::<MentionCitationRow>(bytes)?;
+                if citation.key() != key.value() {
+                    return Err(VersionStoreError::Corrupt("mention citation identity").into());
+                }
+                let Some(record) = self.record() else {
+                    continue;
+                };
+                let recorded_at = citation.recorded_at_unix_nanos();
+                if citation.is_archived()
+                    || recorded_at > record.recorded_at()
                     || !(self.admission.contributor)(subject, citation.session())
                 {
                     continue;
                 }
                 let source = citation.memory_id();
-                if source == MemoryId::from_raw(0)
-                    || self
-                        .source(source, budget)?
-                        .is_some_and(|memory| memory.subject() == subject)
+                if source != MemoryId::NULL {
+                    match self.select_source(source, budget)? {
+                        Ok(source) if source.row.subject() == subject => {}
+                        Ok(_) => {
+                            return Err(
+                                VersionStoreError::Corrupt("mention source contributor").into()
+                            )
+                        }
+                        Err(SourceRefusal::Unavailable) => {
+                            missing = Some(source);
+                            continue;
+                        }
+                        Err(SourceRefusal::Denied | SourceRefusal::Excluded) => continue,
+                    }
+                }
+
+                budget.lookup()?;
+                let aad = citation.aad(&spelling)?;
+                match self
+                    .admission
+                    .keys
+                    .open_mention(subject, &aad, citation.sealed_attributes())
                 {
-                    return Ok(true);
+                    Ok(_)
+                        if recorded_at == record.recorded_at()
+                            && self.coordinates().partial_recorded_instant() =>
+                    {
+                        unordered = true;
+                    }
+                    Ok(_) => return Ok(true),
+                    Err(MentionKeyError::NoSubjectKey | MentionKeyError::NoSpaceKey) => continue,
+                    Err(error) => return Err(error.into()),
                 }
             }
         }

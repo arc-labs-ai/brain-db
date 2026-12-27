@@ -252,10 +252,8 @@ impl<'t> StepRead<'t> {
         })
     }
 
-    #[must_use]
-    pub fn with_source_cache(mut self, capacity: usize) -> Self {
-        self.read = self.read.with_source_cache(capacity);
-        self
+    pub const fn scoped(&self) -> &ScopedRead<'t> {
+        &self.read
     }
 
     #[must_use]

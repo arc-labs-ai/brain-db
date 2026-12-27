@@ -1,13 +1,14 @@
 //! Typed access over one scoped metadata transaction.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use brain_core::nodes::relation::ValidityFilter;
 use brain_core::{
     EntityId, EntityTypeId, MemoryId, PredicateId, RelationId, SessionId, Statement, StatementId,
     SubjectId,
 };
+use brain_storage::SpaceIdentity;
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
 use crate::claim_version_postings::ClaimPostings;
@@ -19,19 +20,20 @@ use crate::tables::relation::{RelationMetadata, RelationVersion};
 use crate::tables::statement::{StatementVersion, StatementVersionError};
 use crate::tables::{ArchiveBytes, StoredRowDecodeError};
 use crate::{
-    RecordStamp, RowScope, RowVisibility, VersionId, VersionRead, VersionRow, VersionStoreError,
+    OverlayVisibility, ReadCoordinates, RecordStamp, RecordedSelection, RowScope, RowVisibility,
+    ValidSelection, VersionId, VersionRead, VersionRow, VersionStoreError,
 };
 
 mod claims;
 mod cursor;
 mod entities;
 
-pub use claims::{ClaimEvidence, VisibleClaim};
+pub use claims::{CitationCoordinates, CitationVisit, ClaimEvidence, VisibleClaim};
 pub use cursor::{
     Candidate, CandidateRefusal, CursorBudget, CursorItem, CursorStop, ReadBudget, ReadWork,
     RowCursor,
 };
-pub use entities::VisibleEntity;
+pub use entities::{CanonicalEntity, CanonicalEntityKey, VisibleEntity};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClaimEnd {
@@ -77,7 +79,20 @@ pub enum ScopedReadError {
     #[error(transparent)]
     MentionKey(#[from] crate::tables::entity_mention::MentionKeyError),
     #[error(transparent)]
+    Mention(#[from] crate::tables::entity_mention::MentionStorageError),
+    #[error(transparent)]
     Stopped(#[from] CursorStop),
+    #[error("read scope does not own the pinned generation")]
+    WrongGeneration,
+    #[cfg(target_os = "linux")]
+    #[error("read generation could not be checked")]
+    Generation(#[source] Box<crate::SpaceRecordsError>),
+    #[error("a required citation source has no visible image")]
+    MissingSource(MemoryId),
+    #[error("mention custody cannot be resolved within a partially selected recorded instant")]
+    UnorderedMention,
+    #[error("the witness does not designate the image selected by this pin")]
+    WitnessMismatch,
 }
 
 impl VersionRead<'_> {
@@ -195,17 +210,27 @@ impl<'a> ReadAdmission<'a> {
     }
 }
 
+/// Identity of one admitted read. Clones designate the same pin.
+#[derive(Clone, Debug)]
+pub struct ReadPinId(Arc<()>);
+
+impl PartialEq for ReadPinId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ReadPinId {}
+
 /// A synchronous read pin. The owner opens and consumes it on the blocking lane.
 pub struct ScopedRead<'pin> {
     txn: &'pin ReadTransaction,
-    scope: RowScope,
-    recorded_at: Option<u64>,
-    valid_at: Option<u64>,
+    generation: Option<SpaceIdentity>,
+    identity: ReadPinId,
     memory: MemoryRead<'pin>,
     admission: ReadAdmission<'pin>,
     claim_postings: ClaimPostings,
     entities: ReadOnlyTable<[u8; 16], ArchiveBytes<EntityMetadata>>,
-    source_cache: Option<SourceCache>,
 }
 
 impl<'pin> ScopedRead<'pin> {
@@ -216,22 +241,44 @@ impl<'pin> ScopedRead<'pin> {
         valid_at: Option<u64>,
         admission: ReadAdmission<'pin>,
     ) -> Result<Self, ScopedReadError> {
-        Ok(Self {
+        Self::open_at(
             txn,
             scope,
-            recorded_at,
-            valid_at,
-            memory: MemoryRead::open(txn, scope, recorded_at)?,
+            RecordedSelection::from_cutoff(recorded_at),
+            ValidSelection::from_instant(valid_at),
+            admission,
+        )
+    }
+
+    pub fn open_at(
+        txn: &'pin ReadTransaction,
+        scope: RowScope,
+        recorded: RecordedSelection,
+        valid: ValidSelection,
+        admission: ReadAdmission<'pin>,
+    ) -> Result<Self, ScopedReadError> {
+        #[cfg(target_os = "linux")]
+        let generation = crate::PublishedSpaceRecords::read_snapshot_owner(txn)
+            .map_err(|error| ScopedReadError::Generation(Box::new(error)))?;
+        #[cfg(not(target_os = "linux"))]
+        let generation: Option<SpaceIdentity> = None;
+        if generation.is_some_and(|owner| owner.space() != scope.space()) {
+            return Err(ScopedReadError::WrongGeneration);
+        }
+        Ok(Self {
+            txn,
+            generation,
+            identity: ReadPinId(Arc::new(())),
+            memory: MemoryRead::open_at(txn, scope, recorded, valid)?,
             admission,
             claim_postings: ClaimPostings::open(txn)?,
             entities: txn.open_table(archive_table(&ENTITIES_TABLE))?,
-            source_cache: None,
         })
     }
 
     #[must_use]
     pub const fn scope(&self) -> RowScope {
-        self.scope
+        self.coordinates().scope()
     }
 
     #[must_use]
@@ -241,60 +288,36 @@ impl<'pin> ScopedRead<'pin> {
 
     #[must_use]
     pub const fn record(&self) -> Option<RecordStamp> {
-        self.memory.versions.record()
+        self.coordinates().record()
     }
 
-    /// Resolve a posting's witness coordinates after admission on this pin.
+    pub const fn coordinates(&self) -> ReadCoordinates {
+        self.memory.versions.coordinates()
+    }
+
+    pub const fn identity(&self) -> &ReadPinId {
+        &self.identity
+    }
+
+    pub const fn generation(&self) -> Option<SpaceIdentity> {
+        self.generation
+    }
+
+    /// Recheck a posting's witness coordinates on this pin.
     pub fn visible_version(
         &self,
         row: VersionRow,
-        budget: &mut impl ReadWork,
+        budget: &mut impl ReadBudget,
     ) -> Result<Option<VersionId>, ScopedReadError> {
-        budget.charge()?;
+        if let VersionRow::Memory(id) = row {
+            return self.admitted_source_version(id, budget);
+        }
+        budget.lookup()?;
         Ok(self
             .memory
             .versions
-            .admitted_header(
-                row,
-                crate::RowVisibility::Visible,
-                brain_core::nodes::relation::ValidityFilter::Any,
-            )?
+            .admitted_header(row, RowVisibility::Visible, ValidityFilter::Any)?
             .map(|header| header.id()))
-    }
-
-    /// Bound cached admission decisions to the calling read's grant.
-    #[must_use]
-    pub fn with_source_cache(mut self, capacity: usize) -> Self {
-        self.source_cache = Some(SourceCache {
-            capacity,
-            entries: RefCell::default(),
-        });
-        self
-    }
-
-    fn source_admission(
-        &self,
-        id: MemoryId,
-        budget: &mut impl ReadBudget,
-    ) -> Result<SourceAdmission, ScopedReadError> {
-        if let Some(admission) = self
-            .source_cache
-            .as_ref()
-            .and_then(|cache| cache.entries.borrow().get(&id).copied())
-        {
-            return Ok(admission);
-        }
-        let admission = match self.select_source(id, budget)? {
-            Ok(_) => SourceAdmission::Admitted,
-            Err(refusal) => refusal,
-        };
-        if let Some(cache) = &self.source_cache {
-            let mut entries = cache.entries.borrow_mut();
-            if entries.len() < cache.capacity {
-                entries.insert(id, admission);
-            }
-        }
-        Ok(admission)
     }
 
     #[must_use]
@@ -308,9 +331,7 @@ impl<'pin> ScopedRead<'pin> {
         budget: &mut CursorBudget,
     ) -> Result<Option<RelationMetadata>, ScopedReadError> {
         budget.lookup()?;
-        let validity = self
-            .valid_at
-            .map_or(ValidityFilter::Any, ValidityFilter::AsOf);
+        let validity = self.coordinates().validity().filter();
         let Some(row) = self
             .memory
             .versions
@@ -364,18 +385,16 @@ impl<'pin> ScopedRead<'pin> {
         Ok((newest.into_values().rev().collect(), total))
     }
 
-    /// Resolve the stored version of a source already admitted at this pin.
+    /// Resolve the currently admitted source at the selected record coordinate.
     pub fn admitted_source_version(
         &self,
         id: MemoryId,
         budget: &mut impl ReadBudget,
     ) -> Result<Option<VersionId>, ScopedReadError> {
-        budget.lookup()?;
         Ok(self
-            .memory
-            .versions
-            .visible(VersionRow::Memory(id), None)?
-            .map(|image| image.header().id()))
+            .select_source(id, budget)?
+            .ok()
+            .map(|source| source.version))
     }
 
     /// Sources share the claim's record pin. Custody and exclusions apply at every cutoff.
@@ -384,35 +403,87 @@ impl<'pin> ScopedRead<'pin> {
         id: MemoryId,
         budget: &mut impl ReadBudget,
     ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
-        Ok(self.select_source(id, budget)?.ok())
+        Ok(self
+            .select_source(id, budget)?
+            .ok()
+            .map(|source| source.row))
+    }
+
+    /// Reopen an exact source image under current admission. A policy denial removes the witness.
+    pub fn reopen_source(
+        &self,
+        expected: VersionId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
+        let VersionRow::Memory(id) = expected.row() else {
+            return Err(ScopedReadError::WitnessMismatch);
+        };
+        if expected.scope() != self.scope() {
+            return Err(ScopedReadError::WitnessMismatch);
+        }
+        match self.select_source(id, budget)? {
+            Ok(source) if source.version == expected => Ok(Some(source.row)),
+            Ok(_) => Err(ScopedReadError::WitnessMismatch),
+            Err(SourceRefusal::Unavailable) => Err(ScopedReadError::MissingSource(id)),
+            Err(SourceRefusal::Denied | SourceRefusal::Excluded) => Ok(None),
+        }
+    }
+
+    /// Admit an overlay source only on its owning current read, under the same live policy.
+    pub fn pending_source(
+        &self,
+        row: &MemoryMetadata,
+        budget: &mut impl ReadBudget,
+    ) -> Result<bool, ScopedReadError> {
+        budget.lookup()?;
+        Ok(self.memory.pending(row)? && self.source_policy(row).is_ok())
+    }
+
+    fn source_policy(&self, row: &MemoryMetadata) -> Result<(), SourceRefusal> {
+        let subject = row.subject();
+        if !self.admission.holds_key(subject)
+            || !(self.admission.contributor)(subject, row.session())
+            || !(self.admission.source)(row)
+        {
+            return Err(SourceRefusal::Denied);
+        }
+        if self
+            .admission
+            .excluded
+            .is_some_and(|ids| ids.contains(&row.memory_id()))
+        {
+            return Err(SourceRefusal::Excluded);
+        }
+        Ok(())
     }
 
     fn select_source(
         &self,
         id: MemoryId,
         budget: &mut impl ReadBudget,
-    ) -> Result<Result<MemoryMetadata, SourceAdmission>, ScopedReadError> {
-        let Some(row) = self.memory.source_with_budget(id, false, budget)? else {
-            return Ok(Err(SourceAdmission::Unavailable));
-        };
-        let subject = row.subject();
-        if !self.admission.holds_key(subject)
-            || !(self.admission.contributor)(subject, row.session())
-            || !(self.admission.source)(&row)
-        {
-            return Ok(Err(SourceAdmission::Denied));
-        }
+    ) -> Result<Result<SelectedSource, SourceRefusal>, ScopedReadError> {
+        budget.charge()?;
         if self.admission.excluded.is_some_and(|ids| ids.contains(&id)) {
-            return Ok(Err(SourceAdmission::Excluded));
+            return Ok(Err(SourceRefusal::Excluded));
         }
-        Ok(Ok(row))
+        let Some((current, _current_grant)) = self.memory.current(id, budget)? else {
+            return Ok(Err(SourceRefusal::Unavailable));
+        };
+        if !self.memory.owns(id, &current)
+            || current.is_hard_forgotten()
+            || !self.admission.holds_key(current.subject())
+        {
+            return Ok(Err(SourceRefusal::Denied));
+        }
+        match self.memory.selected(id, &current, false, budget)? {
+            Ok(source) => Ok(self.source_policy(&source.row).map(|()| source)),
+            Err(refusal) => Ok(Err(refusal)),
+        }
     }
 }
 
 /// Retained memory selection for a pinned generation, shared by primary and accelerator reads.
 pub struct MemoryRead<'pin> {
-    scope: RowScope,
-    recorded_at: Option<u64>,
     versions: VersionRead<'pin>,
     rows: ReadOnlyTable<[u8; 16], ArchiveBytes<MemoryMetadata>>,
 }
@@ -423,10 +494,22 @@ impl<'pin> MemoryRead<'pin> {
         scope: RowScope,
         recorded_at: Option<u64>,
     ) -> Result<Self, ScopedReadError> {
-        Ok(Self {
+        Self::open_at(
+            txn,
             scope,
-            recorded_at,
-            versions: VersionRead::open(txn, scope, recorded_at)?,
+            RecordedSelection::from_cutoff(recorded_at),
+            ValidSelection::Any,
+        )
+    }
+
+    fn open_at(
+        txn: &'pin ReadTransaction,
+        scope: RowScope,
+        recorded: RecordedSelection,
+        valid: ValidSelection,
+    ) -> Result<Self, ScopedReadError> {
+        Ok(Self {
+            versions: VersionRead::open_at(txn, scope, recorded, valid)?,
             rows: txn.open_table(RAW_MEMORIES_TABLE)?,
         })
     }
@@ -449,7 +532,18 @@ impl<'pin> MemoryRead<'pin> {
         include_restorable: bool,
         budget: &mut impl ReadBudget,
     ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
-        if id.namespace() != self.scope.namespace() {
+        let Some((current, _current_grant)) = self.current(id, budget)? else {
+            return Ok(None);
+        };
+        self.recheck_with_budget(id, &current, include_restorable, budget)
+    }
+
+    fn current<B: ReadBudget>(
+        &self,
+        id: MemoryId,
+        budget: &mut B,
+    ) -> Result<Option<(MemoryMetadata, B::Scratch)>, ScopedReadError> {
+        if id.namespace() != self.versions.coordinates().scope().namespace() {
             return Ok(None);
         }
         budget.lookup()?;
@@ -459,9 +553,12 @@ impl<'pin> MemoryRead<'pin> {
         };
         let bytes = row.value();
         // The aligned archive and decoded row can coexist.
-        let _current_grant = budget.reserve_scratch(bytes.len().saturating_mul(2))?;
+        let grant = budget.reserve_scratch(bytes.len().saturating_mul(2))?;
         let current = decode_memory_row(key, bytes)?;
-        self.recheck_with_budget(id, &current, include_restorable, budget)
+        if current.memory_id() != id {
+            return Err(VersionStoreError::Corrupt("source head identity").into());
+        }
+        Ok(Some((current, grant)))
     }
 
     pub fn recheck(
@@ -488,51 +585,72 @@ impl<'pin> MemoryRead<'pin> {
         if !self.owns(id, current) || current.is_hard_forgotten() {
             return Ok(None);
         }
+        Ok(self
+            .selected(id, current, include_restorable, budget)?
+            .ok()
+            .map(|source| source.row))
+    }
+
+    fn selected(
+        &self,
+        id: MemoryId,
+        current: &MemoryMetadata,
+        include_restorable: bool,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Result<SelectedSource, SourceRefusal>, ScopedReadError> {
         budget.lookup()?;
         let row = VersionRow::Memory(id);
-        let image = if include_restorable {
-            self.versions.image(row)?
-        } else {
-            self.versions.visible(row, None)?
+        let Some(image) = self.versions.image(row)? else {
+            return Ok(Err(SourceRefusal::Unavailable));
         };
-        let Some(image) = image else {
-            return Ok(None);
-        };
+        if !include_restorable
+            && !RowVisibility::Visible.admits_header(image.header(), ValidityFilter::Any)
+        {
+            return Ok(Err(SourceRefusal::Denied));
+        }
         let _version_grant = budget.reserve_scratch(image.payload().len().saturating_mul(2))?;
         let memory = MemoryVersion::decode(&image)?;
-        Ok(
-            (memory.subject() == current.subject() && !memory.is_hard_forgotten())
-                .then_some(memory),
-        )
+        if memory.subject() != current.subject() {
+            return Err(VersionStoreError::Corrupt("source image contributor changed").into());
+        }
+        Ok(if memory.is_hard_forgotten() {
+            Err(SourceRefusal::Denied)
+        } else {
+            Ok(SelectedSource {
+                version: image.header().id(),
+                row: memory,
+            })
+        })
     }
 
     /// Buffered rows belong only to the transaction's current view and cannot shadow a stored ID.
     pub fn pending(&self, row: &MemoryMetadata) -> Result<bool, ScopedReadError> {
         let id = row.memory_id();
-        Ok(self.recorded_at.is_none()
-            && self.owns(id, row)
-            && row.is_active()
-            && self.rows.get(id.to_be_bytes())?.is_none())
+        Ok(
+            self.versions.coordinates().overlay() == OverlayVisibility::IncludePending
+                && self.owns(id, row)
+                && row.is_active()
+                && self.rows.get(id.to_be_bytes())?.is_none(),
+        )
     }
 
     fn owns(&self, id: MemoryId, row: &MemoryMetadata) -> bool {
-        id.namespace() == self.scope.namespace()
+        let scope = self.versions.coordinates().scope();
+        id.namespace() == scope.namespace()
             && row.memory_id() == id
-            && self.scope.owns(row.namespace_id, row.space_id_bytes)
+            && scope.owns(row.namespace_id, row.space_id_bytes)
     }
 }
 
-#[derive(Clone, Copy)]
-enum SourceAdmission {
-    Admitted,
+struct SelectedSource {
+    version: VersionId,
+    row: MemoryMetadata,
+}
+
+enum SourceRefusal {
     Unavailable,
     Excluded,
     Denied,
-}
-
-struct SourceCache {
-    capacity: usize,
-    entries: RefCell<HashMap<MemoryId, SourceAdmission>>,
 }
 
 fn archive_table<'a, K: redb::Key + 'static, V: redb::Value + 'static>(
