@@ -4,7 +4,8 @@ use std::path::Path;
 
 use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
 use brain_core::time::{TimePoint, TimePrecision};
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory::{MemoryVersion, MEMORIES_TABLE};
+use brain_metadata::{RecordStamp, RowScope, VersionRead, VersionWriter};
 use brain_protocol::{EncodeRequest, MemoryResult, RecallRequest, RequestBody, ResponseBody};
 use redb::ReadableTable;
 
@@ -134,6 +135,22 @@ pub fn exchange(hit: &MemoryResult, expected: &[u128]) {
 pub fn clear_exchange_links(data: &Path) {
     let (_, records) = active_records(data, SPACE, None);
     let db = brain_metadata::MetadataDb::open(records).expect("open stopped generation");
+    let (scope, baseline) = {
+        let read = db.read_txn().expect("read fixture publication");
+        let rows = read.open_table(MEMORIES_TABLE).expect("open memories");
+        let (_, first) = rows.first().unwrap().expect("encoded fixture memories");
+        let first = first.value();
+        let scope = RowScope::new(first.namespace(), first.space_id());
+        let record = VersionRead::open(&read, scope, None)
+            .unwrap()
+            .record()
+            .expect("fixture publication");
+        let (lsn, ordinal) = record.wal_order();
+        (
+            scope,
+            RecordStamp::new(record.recorded_at(), lsn, ordinal + 1),
+        )
+    };
     let txn = db.write_txn().expect("begin fixture write");
     {
         let mut table = txn.open_table(MEMORIES_TABLE).expect("open memories");
@@ -148,8 +165,11 @@ pub fn clear_exchange_links(data: &Path) {
                 Some((id.value(), row))
             })
             .collect();
+        let mut versions = VersionWriter::open(&txn, scope).expect("open fixture versions");
         for (id, row) in linked {
-            table.insert(id, row).expect("clear fixture exchange link");
+            table.insert(id, &row).expect("clear fixture exchange link");
+            MemoryVersion::publish(&mut versions, baseline, &row)
+                .expect("publish fixture baseline row");
         }
     }
     txn.commit().expect("commit fixture baseline");

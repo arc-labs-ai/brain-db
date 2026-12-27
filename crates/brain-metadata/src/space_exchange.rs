@@ -6,7 +6,7 @@ use redb::ReadableTable;
 use redb::{TableDefinition, WriteTransaction};
 
 #[cfg(target_os = "linux")]
-use crate::tables::memory::MEMORIES_TABLE;
+use crate::tables::memory::{MemoryVersion, MEMORIES_TABLE};
 #[cfg(target_os = "linux")]
 use crate::tables::session::append_session_turn;
 use crate::tables::{memory::MemoryMetadata, scope::RowScope};
@@ -197,7 +197,8 @@ fn replace(
         }
     }
     anchor.set_exchange(next);
-    txn.open_table(MEMORIES_TABLE)?.insert(id, &anchor)?;
+    let mut rows = txn.open_table(MEMORIES_TABLE)?;
+    MemoryVersion::write_head(txn, &mut rows, &anchor)?;
     Ok(())
 }
 
