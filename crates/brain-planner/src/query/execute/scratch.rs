@@ -97,41 +97,6 @@ impl<T> Scratch<T> {
     }
 }
 
-pub fn sort_by<T, E>(
-    items: &mut [T],
-    mut compare: impl FnMut(&T, &T) -> Result<Ordering, E>,
-) -> Result<(), E> {
-    fn sift<T, E>(
-        items: &mut [T],
-        mut parent: usize,
-        compare: &mut impl FnMut(&T, &T) -> Result<Ordering, E>,
-    ) -> Result<(), E> {
-        while parent < items.len() / 2 {
-            let mut child = parent * 2 + 1;
-            if child + 1 < items.len()
-                && compare(&items[child], &items[child + 1])? == Ordering::Less
-            {
-                child += 1;
-            }
-            if compare(&items[parent], &items[child])? != Ordering::Less {
-                break;
-            }
-            items.swap(parent, child);
-            parent = child;
-        }
-        Ok(())
-    }
-
-    for parent in (0..items.len() / 2).rev() {
-        sift(items, parent, &mut compare)?;
-    }
-    for end in (1..items.len()).rev() {
-        items.swap(0, end);
-        sift(&mut items[..end], 0, &mut compare)?;
-    }
-    Ok(())
-}
-
 impl<T> Deref for Scratch<T> {
     type Target = [T];
 
