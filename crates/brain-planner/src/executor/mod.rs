@@ -50,8 +50,8 @@ pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, rea
 pub use reasoning_read::{ReasoningContext, ReasoningRead, ResidentReasoning};
 pub use recall_trace::{RecallTraceSink, RecallTraceStage, TraceBudget, TraceLimits, TraceRow};
 pub use resident_event_query::{
-    execute_event_query, EventIncompleteReason, EventOperatorError, EventOperatorOutcome,
-    EventPageValue,
+    execute_event_query, BoundEventProof, EventIncompleteReason, EventOperatorError,
+    EventOperatorOutcome, EventPageValue,
 };
 pub use resident_exact_recall_sets::{
     execute_exact_set, recall_sets, ExactSetRows, RecallSets, RecallSetsError, RecalledSet,
@@ -72,11 +72,12 @@ pub use resident_space_records::{
     EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, FacetBuildJob,
     FacetBuildTicket, FacetPredicate, FinishedTermSummary, HitRowSource, KindSet, MatchFacet,
     PathEdge, PinnedRecordsSnapshot, PlannedSpaceRecall, PlanningCounts, PremiseUncertainty,
-    PremiseWitness, PreparedVectorLane,
-    ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallPlanning, RecallReadPolicy,
-    RecallSnapshot, RecalledWalk, RecordsFrontier, RecordsPhaseSnapshot, RequiredCoverage,
-    RequiredPremiseVerdict, RequiredPremises, RequiredResidentReadError, ResidentMemoryLifecycle,
-    ResidentMemorySnapshot, ResidentReadFamily,
+    PremiseWitness, PreparedVectorLane, ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics,
+    RecallPlanning, RecallReadPolicy, RecallSnapshot, RecalledWalk, RecordsFrontier,
+    RecordsPhaseSnapshot, RequiredCoverage, RequiredPremiseVerdict, RequiredPremises,
+    RequiredResidentReadError, ResidentMemoryLifecycle, ResidentMemorySnapshot,
+    ResidentProofDisposition, ResidentProofPage, ResidentProofPremise, ResidentProofRead,
+    ResidentProofRequest, ResidentProofResult, ResidentRankedContext, ResidentReadFamily,
     ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
     ResidentSpaceUse, ResidentSpaceWrite, SpacePlanning, StampedEncode, TermSummaryBuildJob,
     TermSummaryInstall, TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath,

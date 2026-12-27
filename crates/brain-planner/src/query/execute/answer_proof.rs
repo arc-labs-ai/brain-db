@@ -420,6 +420,56 @@ impl AnswerDerivation {
         })
     }
 
+    fn delivery_bytes(&self, bytes: &mut usize, budget: &mut WorkBudget) -> Result<(), QueryStop> {
+        let mut pending = Scratch::default();
+        pending.push(self, budget)?;
+        while let Some(derivation) = pending.pop() {
+            budget.charge(1)?;
+            let binding = std::mem::size_of_val(&*derivation.binding);
+            *bytes = bytes
+                .checked_add(3 * size_of::<usize>() + binding)
+                .ok_or(QueryStop::Work)?;
+            for (_, value) in &*derivation.binding {
+                budget.charge(1)?;
+                *bytes = bytes
+                    .checked_add(payload_bytes(value))
+                    .ok_or(QueryStop::Work)?;
+            }
+            for occurrence in &*derivation.occurrences {
+                budget.charge(
+                    occurrence
+                        .roles
+                        .len()
+                        .saturating_add(occurrence.witnesses.len())
+                        .saturating_add(1),
+                )?;
+                let header = size_of::<RelationOccurrence>() + 2 * size_of::<usize>();
+                *bytes = bytes
+                    .checked_add(
+                        header
+                            + std::mem::size_of_val(&*occurrence.roles)
+                            + std::mem::size_of_val(&*occurrence.witnesses),
+                    )
+                    .ok_or(QueryStop::Work)?;
+                for (_, value) in &*occurrence.roles {
+                    *bytes = bytes
+                        .checked_add(payload_bytes(value))
+                        .ok_or(QueryStop::Work)?;
+                }
+            }
+            for reduction in &*derivation.reductions {
+                budget.charge(1 + reduction.contributions.len())?;
+                *bytes = bytes
+                    .checked_add(size_of::<usize>())
+                    .ok_or(QueryStop::Work)?;
+                for contribution in &*reduction.contributions {
+                    pending.push(contribution, budget)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn occurrences(&self) -> &[AnswerOccurrence] {
         &self.occurrences
     }
@@ -506,6 +556,19 @@ impl AnswerProof {
     /// A stable index of versioned witness incidences for selection and delivery.
     pub fn coordinates(&self) -> &[Witness] {
         &self.coordinates
+    }
+
+    /// Size of the in-process frame: fixed typed slots plus their variable-width
+    /// payload, group counts, and references into the page's source table.
+    pub fn delivery_bytes(&self, budget: &mut WorkBudget) -> Result<usize, QueryStop> {
+        let header = size_of::<InterpretationId>() + size_of::<BranchId>() + size_of::<usize>();
+        let mut bytes = header
+            .checked_add(std::mem::size_of_val(&*self.record))
+            .and_then(|size| size.checked_add(self.compare_work))
+            .and_then(|size| size.checked_add(std::mem::size_of_val(&*self.coordinates)))
+            .ok_or(QueryStop::Work)?;
+        self.derivation.delivery_bytes(&mut bytes, budget)?;
+        Ok(bytes)
     }
 
     fn compare_record(&self, other: &Self, budget: &mut WorkBudget) -> Result<Ordering, QueryStop> {
@@ -885,32 +948,10 @@ fn covered(
     available: &[Witness],
     budget: &mut WorkBudget,
 ) -> Result<bool, QueryStop> {
-    budget.charge(1)?;
-    match requirement {
-        DerivationRequirement::Occurrence(id) => {
-            budget.charge(available.len())?;
-            Ok(available.iter().any(|witness| witness.occurrence() == *id))
-        }
-        DerivationRequirement::All(inputs) => {
-            for input in inputs {
-                if !covered(input, available, budget)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        DerivationRequirement::Any(inputs) => {
-            for input in inputs {
-                if covered(input, available, budget)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        DerivationRequirement::Join { left, right, .. } => {
-            Ok(covered(left, available, budget)? && covered(right, available, budget)?)
-        }
-    }
+    requirement.satisfied(|id| {
+        budget.charge(1 + available.len())?;
+        Ok(available.iter().any(|witness| witness.occurrence() == id))
+    })
 }
 
 /// The bound request decides whether exact absence or an incompatible witnessed pair warrants abstention.
@@ -1074,6 +1115,14 @@ impl<'a> AnswerProjector<'a> {
     }
 
     pub fn finish(self, outcome: ReadOutcome, budget: &mut WorkBudget) -> AnswerResolution<'a> {
+        self.finish_shared(Rc::new(outcome), budget)
+    }
+
+    pub fn finish_shared(
+        self,
+        outcome: Rc<ReadOutcome>,
+        budget: &mut WorkBudget,
+    ) -> AnswerResolution<'a> {
         let cardinality = self.intent.answer_requirements().cardinality();
         let mut result = AnswerResolution {
             outcome,
@@ -1219,7 +1268,7 @@ impl<'a> AnswerRecords<'a> {
 }
 
 pub struct AnswerResolution<'a> {
-    outcome: ReadOutcome,
+    outcome: Rc<ReadOutcome>,
     intent: &'a RequiredIntent,
     interpretation: InterpretationId,
     witnessed_conflict: bool,
@@ -1301,6 +1350,11 @@ impl AnswerResolution<'_> {
         &self.proofs
     }
 
+    /// The offsets of the first selected proof for each ordered, typed member.
+    pub fn member_offsets(&self) -> &[usize] {
+        &self.members
+    }
+
     pub fn coverage(&self) -> &ReadOutcome {
         &self.outcome
     }
@@ -1332,8 +1386,16 @@ impl AnswerResolution<'_> {
         delivery: AnswerDelivery,
         budget: &WorkBudget,
     ) -> AnswerDisposition<'_> {
+        self.disposition_checked(delivery, budget.check())
+    }
+
+    pub fn disposition_checked(
+        &self,
+        delivery: AnswerDelivery,
+        live: Result<(), QueryStop>,
+    ) -> AnswerDisposition<'_> {
         use AnswerDisposition::{Ambiguous, Complete, Insufficient};
-        if let Err(stop) = budget.check() {
+        if let Err(stop) = live {
             return Insufficient(AnswerInsufficiency::Resolution(ResolutionFault::Stopped(
                 stop,
             )));

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[path = "bind_intent.rs"]
@@ -112,7 +113,7 @@ pub enum CueProjection {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum BindingOutcome {
-    Bound(RequiredIntent),
+    Bound(Arc<RequiredIntent>),
     RankedDiscovery,
     Ambiguous(BindingCandidates),
     Stopped(BindingStop),
@@ -147,7 +148,7 @@ impl BoundRecall {
 
     pub fn declared(intent: RequiredIntent, record_as_of: Option<u64>) -> Self {
         Self {
-            outcome: BindingOutcome::Bound(intent),
+            outcome: BindingOutcome::Bound(Arc::new(intent)),
             record_as_of,
             ..Self::ranked()
         }
@@ -422,7 +423,7 @@ impl Binder {
                     };
                     BindingOutcome::Stopped(BindingStop::Plan(reason))
                 } else {
-                    BindingOutcome::Bound(self.grounded_cell(cell)?)
+                    BindingOutcome::Bound(Arc::new(self.grounded_cell(cell)?))
                 }
             }
             SlotIntent::Discovery => BindingOutcome::RankedDiscovery,

@@ -377,6 +377,19 @@ impl ScopedProjection<'_, '_> {
         self.0.bytes(value)
     }
 
+    pub fn supports_claim_literal(kind: crate::query::ScalarType) -> bool {
+        use crate::query::ScalarType;
+        matches!(
+            kind,
+            ScalarType::Text
+                | ScalarType::Bytes
+                | ScalarType::Integer
+                | ScalarType::Float
+                | ScalarType::Bool
+                | ScalarType::Unsigned
+        )
+    }
+
     /// A declared literal column reads the matching scalar type from the exact claim image.
     pub fn claim_literal(&mut self, object: &brain_core::StatementObject) -> Result<(), PullError> {
         use crate::query::{FiniteFloat, ScalarType};

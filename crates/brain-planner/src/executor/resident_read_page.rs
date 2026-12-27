@@ -52,6 +52,10 @@ impl PageBinding {
             .map_or(expires_at, |admitted| expires_at.min(admitted))
     }
 
+    pub fn deadline(self, request: &QueryDeadline) -> QueryDeadline {
+        request.with_cutoff(self.cutoff(request.expires_at()))
+    }
+
     pub const fn domain(self) -> ReadDomain {
         self.domain
     }

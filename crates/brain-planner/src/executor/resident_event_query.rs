@@ -14,10 +14,13 @@ use brain_protocol::ops::memory::{EVENT_MAX_INTERSECT_OPERANDS, EVENT_MAX_WITNES
 
 use super::resident_exact_recall_sets::collect_exact_rows;
 use super::{
-    QueryInterrupted, RequiredCoverage, RequiredResidentReadError, ResidentReadFamily,
+    PageAccessError, PageBinding, QueryInterrupted, RequiredCoverage, RequiredResidentReadError,
+    ResidentProofRequest, ResidentProofResult, ResidentRankedContext, ResidentReadFamily,
     ResidentRecallRead,
 };
-use crate::plan::recall::{event_fields, EventDistinctProjection, EventOperator, EVENT_COUNT};
+use crate::plan::recall::{
+    event_fields, BoundRecall, EventDistinctProjection, EventOperator, EVENT_COUNT,
+};
 use crate::query::{
     present_row_plan, read_error, validate_scoped_witness, FrontierReservation, IdentityType,
     IncompleteCause, OperatorBudget, ProjectedRow, PullError, QueryBudget, QueryFault, QueryScope,
@@ -391,6 +394,89 @@ impl RowStatistics for EventCatalog {
     }
 }
 
+/// An event access declaration and the normalized proof plan derived from it.
+pub struct BoundEventProof {
+    operator: EventOperator,
+    bound: BoundRecall,
+}
+
+impl BoundEventProof {
+    pub fn new(
+        scope: QueryScope,
+        operator: EventOperator,
+        record_as_of: Option<u64>,
+    ) -> Result<Self, RowPlanError> {
+        let bound = BoundRecall::declared(operator.bind_required(scope)?, record_as_of);
+        Ok(Self { operator, bound })
+    }
+}
+
+impl<'pin> ResidentRecallRead<'pin> {
+    /// Use the event access adapter with the shared resident proof and page driver.
+    pub fn execute_event_proof_recall<'read, 'plan, R>(
+        &'read self,
+        event: &'plan BoundEventProof,
+        request: ResidentProofRequest,
+        current_access: impl FnMut(&Self) -> Result<PageBinding, PageAccessError>,
+        ranked: Option<ResidentRankedContext<'read, 'pin, R>>,
+        mut visible: impl FnMut(&EventPosting, Option<EventTimeSource>) -> bool,
+    ) -> ResidentProofResult<'read, 'pin, 'plan, R> {
+        let pin = self.scoped();
+        self.execute_proof_recall_with_root(
+            &event.bound,
+            request,
+            current_access,
+            ranked,
+            |intent, declaration, coverage, budget, consume| {
+                let scope = declaration.domain().scope();
+                let catalog = EventCatalog {
+                    scope,
+                    publication: PrefixPublication {
+                        selected: pin.record(),
+                        applied: pin.coordinates().applied(),
+                    },
+                };
+                let error = RefCell::new(None::<std::convert::Infallible>);
+                self.execute_declared_required_read(
+                    intent,
+                    declaration,
+                    &catalog,
+                    coverage,
+                    budget,
+                    |_| {
+                        required_event_pin(self)?;
+                        Ok(EventSource {
+                            scope,
+                            read: self,
+                            operator: &event.operator,
+                            after: None,
+                            admission: EventAdmission::Required,
+                            visible: RefCell::new(move |posting: &EventPosting, time| {
+                                Ok(visible(posting, time))
+                            }),
+                            error: &error,
+                        })
+                    },
+                    consume,
+                )
+            },
+        )
+    }
+}
+
+fn required_event_pin(read: &ResidentRecallRead<'_>) -> Result<(), ReadFailure> {
+    read.required_pin(ResidentReadFamily::Events)
+        .map(|_| ())
+        .map_err(|error| match error {
+            RequiredResidentReadError::HistoryUnavailable(_) => ReadFailure::HistoryUnavailable,
+            RequiredResidentReadError::PendingDerivations => {
+                ReadFailure::Incomplete(IncompleteCause::PendingOverlay)
+            }
+            RequiredResidentReadError::Read(error) => ReadFailure::from(read_error(error)),
+            _ => ReadFailure::Incomplete(IncompleteCause::UncoveredDomain),
+        })
+}
+
 impl ResidentRecallRead<'_> {
     /// Execute the typed event root against the admitted publication. The ordered
     /// list projection can be retained by a generic page lease.
@@ -419,19 +505,7 @@ impl ResidentRecallRead<'_> {
                 coverage,
                 budget,
                 |_| {
-                    self.required_pin(ResidentReadFamily::Events)
-                        .map_err(|error| match error {
-                            RequiredResidentReadError::HistoryUnavailable(_) => {
-                                ReadFailure::HistoryUnavailable
-                            }
-                            RequiredResidentReadError::PendingDerivations => {
-                                ReadFailure::Incomplete(IncompleteCause::PendingOverlay)
-                            }
-                            RequiredResidentReadError::Read(error) => {
-                                ReadFailure::from(read_error(error))
-                            }
-                            _ => ReadFailure::Incomplete(IncompleteCause::UncoveredDomain),
-                        })?;
+                    required_event_pin(self)?;
                     Ok(EventSource {
                         scope,
                         read: self,

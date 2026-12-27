@@ -53,15 +53,15 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AggregateOperator, AnswerTypeCandidate, BoundRecall, CueProjection, RankedRecallPlan,
-    RankedRecallWork, RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow,
-    SlotResolution, SlotStop, StatementKindBudgets, TraversalDirection,
+    AggregateOperator, AnswerTypeCandidate, CueProjection, RankedRecallPlan, RankedRecallWork,
+    RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow, SlotResolution,
+    SlotStop, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     fuse_admitted, AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan,
     OperatorBudget, OperatorMetrics, PhysicalPlan, PlannedRecall, PullError, QueryBudget,
     QueryBudgetError, QueryScope, QueryStop, RankedFusion, RowPredicateSummary, UnaryOperator,
-    VectorAccess, VectorAccessStats, VectorPath, VectorRegime, WorkBudget, EXACT_RECALL_BUDGET,
+    VectorAccess, VectorAccessStats, VectorPath, VectorRegime, EXACT_RECALL_BUDGET,
     VECTOR_CANDIDATES,
 };
 use crate::recall_limits::{
@@ -115,6 +115,12 @@ mod required;
 #[path = "resident_exact_recall_reservation.rs"]
 mod reservation;
 pub use required::RequiredCoverage;
+#[path = "resident_exact_recall_proof.rs"]
+mod proof;
+pub use proof::{
+    ResidentProofDisposition, ResidentProofPage, ResidentProofPremise, ResidentProofRead,
+    ResidentProofRequest, ResidentProofResult, ResidentRankedContext,
+};
 #[path = "resident_exact_recall_restatement.rs"]
 mod restatement;
 #[path = "resident_exact_recall_reverse.rs"]
@@ -139,10 +145,10 @@ use lexical::{
     MemoryLexicalSearch, MemoryLexicalWork, LEXICAL_DEPTH,
 };
 use occurrences::OccurrenceRead;
+use premise::{EvidenceRead, PremiseCue, ReadFault, StoredLexicon, PREMISE_HITS};
 pub use premise::{
     PremiseCheck, PremiseUncertainty, PremiseWitness, RequiredPremiseVerdict, RequiredPremises,
 };
-use premise::{EvidenceRead, PremiseCue, ReadFault, StoredLexicon, PREMISE_HITS};
 
 /// The most claims of one unanswered candidate its premise judgement reads.
 const CLAIM_READS: usize = 64;
@@ -2886,36 +2892,6 @@ fn bind_slots(
     Ok((work, Some(SlotBinding { elapsed, stop })))
 }
 
-/// Required rows use the bound interpretation before discovery takes its grant.
-fn execute_required_cue(
-    read: &ResidentRecallRead<'_>,
-    scope: QueryScope,
-    required: &BoundRecall,
-) -> RecallResult<()> {
-    let ceiling = EXACT_RECALL_BUDGET.ceiling();
-    let cutoff = read
-        .deadline()
-        .expires_at()
-        .checked_sub(occurrences::DEADLINE_RESERVE)
-        .unwrap_or_else(Instant::now);
-    let Ok(mut budget) = WorkBudget::new(
-        ceiling.rows() as usize,
-        ceiling.candidates() as usize,
-        ceiling.bytes() as usize,
-        read.deadline().with_cutoff(cutoff),
-    ) else {
-        return Err(QueryBudgetError::CeilingExceeded.into());
-    };
-    read.execute_bound_recall(
-        scope,
-        required,
-        RequiredCoverage::Covered,
-        &mut budget,
-        |_, _, _| Ok(crate::query::RowConsumption::Continue),
-    );
-    Ok(())
-}
-
 fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
     match plan {
         PhysicalPlan::Access(node) => match node.strategy() {
@@ -3119,9 +3095,6 @@ impl ResidentSpaceRead {
                         &deadline,
                         &inputs,
                     )?;
-                    if let Some(read) = admitted.as_ref() {
-                        execute_required_cue(read, scope, work.rows())?;
-                    }
                     (Some(work), binding)
                 }
                 None => (None, None),

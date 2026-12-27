@@ -423,4 +423,24 @@ fn premise_support_requires_the_same_subject_relation_and_role() {
         premises.verdict(BranchId(0), &stopped, &mut budget),
         Some(RequiredPremiseVerdict::Uncertain(Why::Incomplete(_)))
     ));
+
+    let bound = crate::plan::recall::BoundRecall::declared(intent, None);
+    let binding =
+        crate::executor::PageBinding::new(ReadDomain::scoped(scope, &pin), [1; 32], None, 1);
+    let request = crate::executor::ResidentProofRequest::new(
+        binding,
+        crate::query::OperatorBudget::new(1000, 100_000, 16 << 20, 1000),
+        crate::executor::coverage_assembly::PageCost::new(32, 32, 1 << 20),
+        RequiredCoverage::Covered,
+        crate::query::InterpretationId::new(1),
+        crate::query::AnswerNegativeRule::InsufficientOnEmpty,
+    );
+    let result = read.execute_proof_recall::<()>(&bound, request, |_| Ok(binding), None);
+    assert!(matches!(
+        result.disposition(),
+        crate::executor::ResidentProofDisposition::Premise(
+            BranchId(0),
+            crate::executor::ResidentProofPremise::Uncertain(_)
+        )
+    ));
 }

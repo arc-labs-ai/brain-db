@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::executor::QueryDeadline;
-use crate::plan::recall::{RequiredIntent, SourceRequirement, WitnessMultiplicity};
+use crate::plan::recall::{
+    DerivationRequirement, RequiredIntent, SourceRequirement, WitnessMultiplicity,
+};
 use crate::query::{
     sort_by, BranchId, FrontierReservation, IdentityType, OperatorBudget, PullError, QueryFault,
     QueryStop, ReadDomain, ReadFailure, ReadOutcome, ReadStatus, RelationOccurrence, Scratch,
@@ -24,6 +26,12 @@ use retained_order::RetainedOrder;
 /// variable-width data and bounds the work of hashing or comparing that data.
 pub trait CoverageOrderKey: Ord {
     fn key_bytes(&self) -> usize;
+}
+
+impl CoverageOrderKey for usize {
+    fn key_bytes(&self) -> usize {
+        size_of::<Self>()
+    }
 }
 
 impl CoverageOrderKey for () {
@@ -215,6 +223,7 @@ impl<K: CoverageOrderKey, O: CoverageOrderKey, T> ProofBundle<K, O, T> {
         &self,
         domain: ReadDomain,
         shape: &mut Shape,
+        derivation: &DerivationRequirement,
         budget: &mut WorkBudget,
     ) -> Result<(), PullError> {
         budget.charge(sum(shape.occurrences.len(), self.sources.len())?)?;
@@ -257,7 +266,20 @@ impl<K: CoverageOrderKey, O: CoverageOrderKey, T> ProofBundle<K, O, T> {
             }
             *seen = true;
         }
-        if shape.occurrences.iter().any(|&(_, _, seen)| !seen) || used.contains(&false) {
+        let covered = if self.incidences.is_empty() && shape.empty_reduction {
+            true
+        } else {
+            derivation.satisfied(|id| {
+                budget.charge(search_units(shape.occurrences.len()))?;
+                Ok::<_, QueryStop>(
+                    shape
+                        .occurrences
+                        .binary_search_by_key(&id, |&(id, _, _)| id)
+                        .is_ok_and(|index| shape.occurrences[index].2),
+                )
+            })?
+        };
+        if !covered || used.contains(&false) {
             return Err(QueryFault::SourceContract.into());
         }
         Ok(())
@@ -292,6 +314,7 @@ fn search_units(entries: usize) -> usize {
 }
 
 struct Shape {
+    empty_reduction: bool,
     occurrences: Scratch<(RelationOccurrence, SourceRequirement, bool)>,
     quota: Option<usize>,
     _descriptor: FrontierReservation,
@@ -319,16 +342,17 @@ impl<K: CoverageOrderKey, O: CoverageOrderKey, T> Choice<K, O, T> {
 }
 
 /// Collects projected rows directly from the required read sink under its shared grant.
-pub struct AssembleCoverage<K, O, T> {
+pub struct AssembleCoverage<'a, K, O, T> {
+    intent: &'a RequiredIntent,
     domain: ReadDomain,
     shapes: Scratch<Shape>,
     lookup: Table<usize>,
     choices: Scratch<Choice<K, O, T>>,
 }
 
-impl<K: CoverageOrderKey + Hash, O: CoverageOrderKey, T> AssembleCoverage<K, O, T> {
+impl<'a, K: CoverageOrderKey + Hash, O: CoverageOrderKey, T> AssembleCoverage<'a, K, O, T> {
     fn new(
-        intent: &RequiredIntent,
+        intent: &'a RequiredIntent,
         domain: ReadDomain,
         budget: &mut WorkBudget,
     ) -> Result<Self, PullError> {
@@ -359,6 +383,8 @@ impl<K: CoverageOrderKey + Hash, O: CoverageOrderKey, T> AssembleCoverage<K, O, 
             };
             shapes.push(
                 Shape {
+                    empty_reduction: !branch.reduction().aggregates().is_empty()
+                        && branch.reduction().group().is_empty(),
                     occurrences,
                     quota,
                     _descriptor: budget.reserve(descriptor_bytes)?,
@@ -367,6 +393,7 @@ impl<K: CoverageOrderKey + Hash, O: CoverageOrderKey, T> AssembleCoverage<K, O, 
             )?;
         }
         Ok(Self {
+            intent,
             domain,
             shapes,
             lookup: Table::default(),
@@ -383,7 +410,13 @@ impl<K: CoverageOrderKey + Hash, O: CoverageOrderKey, T> AssembleCoverage<K, O, 
             .shapes
             .get_mut(proof.key().branch.0 as usize)
             .ok_or(QueryFault::BranchContract)?;
-        proof.validate(self.domain, shape, budget)?;
+        let derivation = self
+            .intent
+            .answer_requirements()
+            .branch(proof.key().branch)
+            .ok_or(QueryFault::BranchContract)?
+            .derivation();
+        proof.validate(self.domain, shape, derivation, budget)?;
         let key_work = units(proof.key().member.key_bytes());
         budget.charge(key_work)?;
         let hash = self.lookup.hash([proof.key()]);
@@ -472,7 +505,7 @@ struct MemberObligation<K> {
 }
 
 struct CoverageLedger<K> {
-    execution: ReadOutcome,
+    execution: Rc<ReadOutcome>,
     branch: Scratch<Obligation>,
     members: Scratch<MemberObligation<K>>,
     total: CoverageCounts,
@@ -490,10 +523,10 @@ struct Retained<K, O, T> {
     ledger: Rc<CoverageLedger<K>>,
 }
 
-impl<K: CoverageOrderKey + Hash, O: CoverageOrderKey, T> AssembleCoverage<K, O, T> {
+impl<'a, K: CoverageOrderKey + Hash, O: CoverageOrderKey, T> AssembleCoverage<'a, K, O, T> {
     fn finish(
         self,
-        execution: ReadOutcome,
+        execution: Rc<ReadOutcome>,
         budget: &mut WorkBudget,
     ) -> Result<Retained<K, O, T>, CoverageError> {
         if execution.domain() != self.domain {
@@ -692,7 +725,7 @@ pub enum CoverageError {
     Fault(Rc<QueryFault>),
     Stopped(QueryStop),
     RequiredRead {
-        outcome: ReadOutcome,
+        outcome: Rc<ReadOutcome>,
         omitted: OmissionCount,
     },
 }
@@ -713,6 +746,12 @@ impl From<QueryStop> for CoverageError {
             QueryStop::Cancelled => Self::Cancelled,
             _ => Self::Stopped(stop),
         }
+    }
+}
+
+impl From<QueryFault> for CoverageError {
+    fn from(error: QueryFault) -> Self {
+        Self::Fault(Rc::new(error))
     }
 }
 
@@ -981,13 +1020,41 @@ pub fn execute_coverage<P, K, O, T, R, D>(
     pin: P,
     lease: CoverageLease,
     request: CoverageRequest<'_>,
-    mut access: impl CoverageAccess<P>,
+    access: impl CoverageAccess<P>,
     execute: impl FnOnce(
         &P,
         &RequiredIntent,
         &mut AssembleCoverage<K, O, T>,
         &mut WorkBudget,
     ) -> ReadOutcome,
+    ranked: Option<D>,
+) -> CoverageOutcome<P, K, O, T, R, D>
+where
+    K: CoverageOrderKey + Hash,
+    O: CoverageOrderKey,
+    D: FnOnce(&P, PageCost, &mut WorkBudget) -> Result<RankedPool<R>, QueryStop>,
+{
+    execute_resolved_coverage(
+        pin,
+        lease,
+        request,
+        access,
+        |pin, intent, collector, budget| Ok(Rc::new(execute(pin, intent, collector, budget))),
+        ranked,
+    )
+}
+
+pub fn execute_resolved_coverage<P, K, O, T, R, D>(
+    pin: P,
+    lease: CoverageLease,
+    request: CoverageRequest<'_>,
+    mut access: impl CoverageAccess<P>,
+    execute: impl FnOnce(
+        &P,
+        &RequiredIntent,
+        &mut AssembleCoverage<K, O, T>,
+        &mut WorkBudget,
+    ) -> Result<Rc<ReadOutcome>, CoverageError>,
     ranked: Option<D>,
 ) -> CoverageOutcome<P, K, O, T, R, D>
 where
@@ -1012,7 +1079,7 @@ where
         )?;
         let memory = budget.reserve(size_of::<CoverageContinuation<P, K, O, T, R, D>>())?;
         let mut collector = AssembleCoverage::new(request.intent, domain, &mut budget)?;
-        let execution = execute(&pin, request.intent, &mut collector, &mut budget);
+        let execution = execute(&pin, request.intent, &mut collector, &mut budget)?;
         let retained = collector.finish(execution, &mut budget)?;
         CoverageContinuation {
             pin,
@@ -1150,9 +1217,24 @@ where
         })?;
         if complete {
             let residual = cap.remaining(used).expect("committed page fits its cap");
+            let discovers = self.ranked.is_some();
             let (ranked, ranked_cost) = self.fill_context(residual, &images, request, access);
             context = ranked;
-            used = used.add(ranked_cost)?;
+            if discovers {
+                match self.recheck(0..all, access) {
+                    Err(CoverageError::Stopped(QueryStop::Frontier))
+                        if context._memory.is_some() =>
+                    {
+                        context =
+                            Context::empty(RankedDelivery::Unavailable(OmissionCount::Unknown));
+                        self.recheck(0..all, access)?;
+                    }
+                    result => {
+                        result?;
+                        used = used.add(ranked_cost)?;
+                    }
+                }
+            }
             check_access(self.binding, request.deadline, self.expires_at, || {
                 access.binding(&self.pin)
             })?;
@@ -1245,7 +1327,9 @@ where
                 population: pool.population,
                 omitted: OmissionCount::Exact(total - context.ranked.len()),
             };
-            context._memory = Some(memory);
+            let retained = available - optional.remaining_frontier();
+            drop(memory);
+            context._memory = Some(self.budget.reserve(retained)?);
             Ok((context, used))
         };
         run().unwrap_or_else(|_| {

@@ -18,12 +18,12 @@ use crate::plan::recall::{
 };
 use crate::query::{
     execute_required_rows, lower_required_rows, read_error, refuse_required_rows, AdmittedRow,
-    BranchId, IdentityType, IncompleteCause, NullOrder, PinnedRowStats, PullError, PulledRow,
-    QueryFault, QueryScope, QueryStop, ReadDeclaration, ReadDomain, ReadFailure, ReadGrant,
-    ReadOutcome, ReadSource, RequiredBranch, RequiredRowSource, RowAccessCatalog, RowAccessKey,
-    RowConsumption, RowOperator, RowPlan, RowStatistics, Scalar, ScalarType, ScopedCandidate,
-    ScopedProjection, ScopedRowSource, SeekConstraint, SortDirection, SortKey, TimeAxis,
-    WorkBudget,
+    BranchId, Field, IdentityType, IncompleteCause, NullOrder, PinnedRowStats, PullError,
+    PulledRow, QueryFault, QueryScope, QueryStop, ReadDeclaration, ReadDomain, ReadFailure,
+    ReadGrant, ReadOutcome, ReadSource, RequiredBranch, RequiredRowSource, RowAccessCatalog,
+    RowAccessKey, RowConsumption, RowOperator, RowPlan, RowStatistics, Scalar, ScalarType,
+    ScopedCandidate, ScopedProjection, ScopedRowSource, SeekConstraint, SortDirection, SortKey,
+    TimeAxis, TimeRange, WorkBudget,
 };
 
 use super::ResidentRecallRead;
@@ -60,36 +60,29 @@ impl ResidentRecallRead<'_> {
         budget: &mut WorkBudget,
         consume: impl FnMut(BranchId, PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
     ) -> ReadOutcome {
-        let read = self.scoped();
         let refusal = match bound.outcome() {
-            BindingOutcome::Bound(intent)
-                if intent.alternatives()[0].contract().scope() != scope =>
-            {
-                QueryFault::ScopeMismatch.into()
-            }
-            BindingOutcome::Bound(intent) if bound.record_as_of() != self.record_cutoff() => {
-                return refuse(intent, read, budget, ReadFailure::HistoryUnavailable)
-            }
             BindingOutcome::Bound(intent) => {
-                return self.execute_required_claims(intent, coverage, budget, consume)
+                if intent.alternatives()[0].contract().scope() != scope {
+                    return refuse(
+                        intent,
+                        self.scoped(),
+                        budget,
+                        QueryFault::ScopeMismatch.into(),
+                    );
+                }
+                if bound.record_as_of() != self.record_cutoff() {
+                    return refuse(
+                        intent,
+                        self.scoped(),
+                        budget,
+                        ReadFailure::HistoryUnavailable,
+                    );
+                }
+                return self.execute_required_claims(intent, coverage, budget, consume);
             }
-            BindingOutcome::RankedDiscovery => ReadFailure::Unbound,
-            BindingOutcome::Ambiguous(_) => ReadFailure::Ambiguous,
-            BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary) => {
-                ReadFailure::HistoryUnavailable
-            }
-            BindingOutcome::Unavailable(BindingUnavailable::Inventory) => {
-                QueryFault::SourceRead.into()
-            }
-            BindingOutcome::Stopped(
-                BindingStop::Plan(SlotStop::Deadline)
-                | BindingStop::Slot {
-                    reason: SlotStop::Deadline,
-                    ..
-                },
-            ) => QueryStop::Deadline.into(),
-            BindingOutcome::Stopped(_) => QueryStop::Work.into(),
+            other => binding_refusal(other).expect("only a bound intent can execute"),
         };
+        let read = self.scoped();
         let declaration = ReadDeclaration::new(ReadDomain::scoped(scope, read), Box::new([]));
         let outcome = refuse_required_rows(declaration, budget, refusal);
         trace_required_read(&outcome, budget);
@@ -106,8 +99,29 @@ impl ResidentRecallRead<'_> {
         admit: impl FnOnce(&mut WorkBudget) -> Result<S, ReadFailure>,
         consume: impl FnMut(BranchId, PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
     ) -> ReadOutcome {
+        self.execute_declared_required_read(
+            intent,
+            declare(intent, self.scoped()),
+            catalog,
+            coverage,
+            budget,
+            admit,
+            consume,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_declared_required_read<S: RequiredRowSource>(
+        &self,
+        intent: &RequiredIntent,
+        declaration: ReadDeclaration,
+        catalog: &dyn RowStatistics,
+        coverage: RequiredCoverage,
+        budget: &mut WorkBudget,
+        admit: impl FnOnce(&mut WorkBudget) -> Result<S, ReadFailure>,
+        consume: impl FnMut(BranchId, PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
+    ) -> ReadOutcome {
         let read = self.scoped();
-        let declaration = declare(intent, read);
         let scope = intent.alternatives()[0].contract().scope();
         let coordinates = read.coordinates();
         let publication = PrefixPublication {
@@ -153,9 +167,35 @@ impl ResidentRecallRead<'_> {
         budget: &mut WorkBudget,
         consume: impl FnMut(BranchId, PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
     ) -> ReadOutcome {
+        self.execute_declared_required_claims(
+            intent,
+            declare(intent, self.scoped()),
+            coverage,
+            budget,
+            consume,
+        )
+    }
+
+    /// Run the proof projector's enrolled declaration through the same exact root.
+    pub fn execute_declared_required_claims(
+        &self,
+        intent: &RequiredIntent,
+        declaration: ReadDeclaration,
+        coverage: RequiredCoverage,
+        budget: &mut WorkBudget,
+        consume: impl FnMut(BranchId, PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
+    ) -> ReadOutcome {
         let read = self.scoped();
         let scope = intent.alternatives()[0].contract().scope();
         let coordinates = read.coordinates();
+        let refuse = |declaration, budget: &mut WorkBudget, failure| {
+            let outcome = refuse_required_rows(declaration, budget, failure);
+            trace_required_read(&outcome, budget);
+            outcome
+        };
+        if declaration.domain() != ReadDomain::scoped(scope, read) {
+            return refuse(declaration, budget, QueryFault::ScopeMismatch.into());
+        }
         let mut prepare = || -> Result<_, ReadFailure> {
             if coordinates.overlay() == OverlayVisibility::IncludePending
                 && self.has_required_overlay()
@@ -177,24 +217,25 @@ impl ResidentRecallRead<'_> {
         };
         let (mut catalog_memory, publication, counts) = match prepare() {
             Ok(result) => result,
-            Err(failure) => return refuse(intent, read, budget, failure),
+            Err(failure) => return refuse(declaration, budget, failure),
         };
         let mut catalog =
             match RowAccessCatalog::new(scope, read.scope(), publication, counts.as_ref()) {
                 Ok(catalog) => catalog,
                 Err(error) => {
-                    return refuse(intent, read, budget, QueryFault::Lowering(error).into())
+                    return refuse(declaration, budget, QueryFault::Lowering(error).into())
                 }
             };
         let current = matches!(coordinates.recorded(), RecordedSelection::Current(_));
         for branch in intent.alternatives() {
             if let Err(failure) = enroll(branch, current, &mut catalog, &mut catalog_memory, budget)
             {
-                return refuse(intent, read, budget, failure);
+                return refuse(declaration, budget, failure);
             }
         }
-        self.execute_required_read(
+        self.execute_declared_required_read(
             intent,
+            declaration,
             &catalog,
             coverage,
             budget,
@@ -210,6 +251,26 @@ impl ResidentRecallRead<'_> {
             consume,
         )
     }
+}
+
+pub fn binding_refusal(outcome: &BindingOutcome) -> Option<ReadFailure> {
+    Some(match outcome {
+        BindingOutcome::Bound(_) => return None,
+        BindingOutcome::RankedDiscovery => ReadFailure::Unbound,
+        BindingOutcome::Ambiguous(_) => ReadFailure::Ambiguous,
+        BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary) => {
+            ReadFailure::HistoryUnavailable
+        }
+        BindingOutcome::Unavailable(BindingUnavailable::Inventory) => QueryFault::SourceRead.into(),
+        BindingOutcome::Stopped(
+            BindingStop::Plan(SlotStop::Deadline)
+            | BindingStop::Slot {
+                reason: SlotStop::Deadline,
+                ..
+            },
+        ) => QueryStop::Deadline.into(),
+        BindingOutcome::Stopped(_) => QueryStop::Work.into(),
+    })
 }
 
 fn declare(intent: &RequiredIntent, read: &ScopedRead<'_>) -> ReadDeclaration {
@@ -280,11 +341,16 @@ pub fn enroll_source(
     budget: &mut WorkBudget,
 ) -> Result<(), ReadFailure> {
     let fields = source.shape().fields();
-    if !matches!(
-        (source.name(), fields.len()),
-        ("claims", 7) | ("claim cell", 3) | ("entities", 1) | ("entity_classes", 2)
-    ) {
-        return Ok(());
+    match (source.name(), fields.len()) {
+        ("claims", 7..) => {
+            budget.charge(fields.len())?;
+            if !checked_claim_fields(source, fields) {
+                return Err(QueryFault::SourceContract.into());
+            }
+        }
+        ("claims", _) => return Err(QueryFault::SourceContract.into()),
+        ("claim cell", 3) | ("entities", 1) | ("entity_classes", 2) => {}
+        _ => return Ok(()),
     }
     budget.charge(1)?;
     memory.grow(size_of::<ReadSource>() + std::mem::size_of_val(source.order()))?;
@@ -307,7 +373,7 @@ pub fn enroll_source(
         nulls: NullOrder::Last,
     };
     match (source.name(), fields.len()) {
-        ("claims", 7) => {
+        ("claims", 7..) => {
             add("claims", Vec::new(), RowAccessKey::Claims)?;
             match bindings {
                 ClaimBindings::Canonical => {
@@ -365,6 +431,27 @@ pub fn enroll_source(
     }
 }
 
+fn checked_claim_fields(source: &ReadSource, fields: &[Field]) -> bool {
+    let [claim, subject, object, predicate, label, literal, event, rest @ ..] = fields else {
+        return false;
+    };
+    let entity = ScalarType::Identity(IdentityType::Entity);
+    claim.scalar_type() == ScalarType::Identity(IdentityType::Claim)
+        && subject.scalar_type() == entity
+        && object.scalar_type() == entity
+        && predicate.scalar_type() == ScalarType::Unsigned
+        && label.scalar_type() == ScalarType::Text
+        && ScopedProjection::supports_claim_literal(literal.scalar_type())
+        && event.scalar_type() == ScalarType::Time(TimeAxis::Event)
+        && rest.iter().all(|field| {
+            field.occurrence() == Some(source.occurrence())
+                && matches!(
+                    field.scalar_type(),
+                    ScalarType::Time(TimeAxis::Record) | ScalarType::Interval(TimeAxis::Valid)
+                )
+        })
+}
+
 fn project(
     read: &ScopedRead<'_>,
     candidate: ScopedCandidate<'_>,
@@ -372,10 +459,10 @@ fn project(
     budget: &mut WorkBudget,
 ) -> Result<bool, PullError> {
     match (candidate.source().shape().fields(), candidate.row()) {
-        ([_, _, _, _, _, _, _], AdmittedRow::Claim(claim)) => {
-            project_claim(read, claim, false, output, budget)
+        ([_, _, _, _, _, _, _, time @ ..], AdmittedRow::Claim(claim)) => {
+            project_claim(read, claim, Some(time), output, budget)
         }
-        ([_, _, _], AdmittedRow::Claim(claim)) => project_claim(read, claim, true, output, budget),
+        ([_, _, _], AdmittedRow::Claim(claim)) => project_claim(read, claim, None, output, budget),
         ([_], AdmittedRow::Entity(entity)) => {
             output.push(&entity_value(entity.canonical().key().id()))?;
             Ok(true)
@@ -424,7 +511,7 @@ fn project(
 fn project_claim(
     read: &ScopedRead<'_>,
     claim: &VisibleClaim,
-    cell: bool,
+    time: Option<&[Field]>,
     output: &mut ScopedProjection<'_, '_>,
     budget: &mut WorkBudget,
 ) -> Result<bool, PullError> {
@@ -436,7 +523,7 @@ fn project_claim(
     };
     output.push(&Scalar::Identity(IdentityType::Claim, statement.to_bytes()))?;
     output.push(&entity_value(subject))?;
-    if !cell {
+    if time.is_some() {
         let object = canonical(read, claim.object().as_entity(), budget)?;
         // An entity endpoint without admission cannot act as a literal or unknown endpoint.
         if claim.object().as_entity().is_some() && object.is_none() {
@@ -455,16 +542,7 @@ fn project_claim(
     )
     .map_err(QueryFault::Predicate)?
     .ok_or(QueryFault::UncoveredDomain)?;
-    if cell {
-        let _label = budget.reserve(
-            label
-                .namespace
-                .len()
-                .saturating_add(label.name.len())
-                .saturating_add(1),
-        )?;
-        output.text(&label.canonical())?;
-    } else {
+    if let Some(time) = time {
         output.text(&label.name)?;
         output.claim_literal(claim.object())?;
         output.push(
@@ -475,6 +553,34 @@ fn project_claim(
                     Scalar::Time(TimeAxis::Event, time)
                 }),
         )?;
+        for field in time {
+            budget.charge(1)?;
+            let value = match field.scalar_type() {
+                ScalarType::Time(TimeAxis::Record) => {
+                    Scalar::Time(TimeAxis::Record, claim.id().recorded_from().recorded_at())
+                }
+                ScalarType::Interval(TimeAxis::Valid) => {
+                    let validity = claim.row().validity_interval();
+                    let range = if validity.is_empty() {
+                        TimeRange::empty(TimeAxis::Valid)
+                    } else {
+                        TimeRange::new(TimeAxis::Valid, validity.from(), validity.to())?
+                    };
+                    Scalar::Interval(range)
+                }
+                _ => return Err(QueryFault::SourceContract.into()),
+            };
+            output.push(&value)?;
+        }
+    } else {
+        let _label = budget.reserve(
+            label
+                .namespace
+                .len()
+                .saturating_add(label.name.len())
+                .saturating_add(1),
+        )?;
+        output.text(&label.canonical())?;
     }
     Ok(true)
 }

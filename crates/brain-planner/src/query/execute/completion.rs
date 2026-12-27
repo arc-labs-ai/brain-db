@@ -150,6 +150,10 @@ impl ReadDeclaration {
         }
     }
 
+    pub fn domain(&self) -> ReadDomain {
+        self.domain
+    }
+
     pub fn approximate(mut self, coverage: ApproximateCoverage) -> Self {
         self.approximate = Some(coverage);
         self

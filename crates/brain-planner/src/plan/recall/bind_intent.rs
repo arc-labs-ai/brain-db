@@ -250,6 +250,39 @@ pub enum DerivationRequirement {
 }
 
 impl DerivationRequirement {
+    pub fn satisfied<E>(
+        &self,
+        mut has: impl FnMut(RelationOccurrence) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        self.evaluate(&mut has)
+    }
+
+    fn evaluate<E>(
+        &self,
+        has: &mut impl FnMut(RelationOccurrence) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        match self {
+            Self::Occurrence(id) => has(*id),
+            Self::All(inputs) => {
+                for input in inputs {
+                    if !input.evaluate(has)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::Any(inputs) => {
+                for input in inputs {
+                    if input.evaluate(has)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Self::Join { left, right, .. } => Ok(left.evaluate(has)? && right.evaluate(has)?),
+        }
+    }
+
     fn requires(&self, occurrence: RelationOccurrence) -> bool {
         match self {
             Self::Occurrence(id) => *id == occurrence,

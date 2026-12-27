@@ -6,9 +6,11 @@ mod exact_recall;
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,
-    ExactRecallOutput, HitRowSource, PathEdge, PlannedSpaceRecall, PreparedVectorLane,
-    PremiseUncertainty, PremiseWitness, RecallEvidence, RecallLaneMetrics, RecallPlanning,
-    RecalledWalk, RequiredCoverage, RequiredPremiseVerdict, RequiredPremises, VectorLaneOutcome,
+    ExactRecallOutput, HitRowSource, PathEdge, PlannedSpaceRecall, PremiseUncertainty,
+    PremiseWitness, PreparedVectorLane, RecallEvidence, RecallLaneMetrics, RecallPlanning,
+    RecalledWalk, RequiredCoverage, RequiredPremiseVerdict, RequiredPremises,
+    ResidentProofDisposition, ResidentProofPage, ResidentProofPremise, ResidentProofRead,
+    ResidentProofRequest, ResidentProofResult, ResidentRankedContext, VectorLaneOutcome,
     WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 

@@ -1058,3 +1058,427 @@ fn stored_proofs_keep_their_versions_through_projection() {
         }
     }
 }
+
+#[test]
+fn resident_required_recall_returns_proofs_before_discovery() {
+    use std::cell::Cell;
+
+    use crate::executor::coverage_assembly::{Envelope, PageCost, RankedPool, RankedPopulation};
+    use crate::executor::{
+        PageBinding, ResidentProofDisposition, ResidentProofRequest, ResidentProofResult,
+    };
+    use crate::plan::recall::{
+        AnswerCardinality, AnswerDeclaration, AnswerValueSource, SourceRequirement,
+        WitnessMultiplicity,
+    };
+    use crate::query::{
+        AnswerAtom, AnswerDisposition, AnswerNegativeRule, CompleteAnswer, InterpretationId,
+        OperatorBudget,
+    };
+
+    for (matches, unrelated, page_slots, coverage, stop_rank) in [
+        (0, 2, 1, RequiredCoverage::Covered, false),
+        (1, 8, 2, RequiredCoverage::Covered, true),
+        (2, 12, 1, RequiredCoverage::Covered, false),
+        (4, 2, 2, RequiredCoverage::Covered, false),
+        (6, 3, 5, RequiredCoverage::Unsettled, false),
+        (4, 1, 0, RequiredCoverage::Covered, false),
+    ] {
+        let fixture = Fixture::new(matches, unrelated);
+        let txn = fixture.db.read_txn().unwrap();
+        let keys = fixture_entity_keys();
+        let deadline = deadline();
+        let read = ResidentRecallRead::open(
+            &txn,
+            fixture.row_scope,
+            RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2),
+        )
+        .unwrap();
+        let plan = fixture.cell(fixture.subject, "brain:measure");
+        let occurrence = plan.contract().occurrences()[0];
+        let mut declaration = AnswerDeclaration::rows([], WitnessMultiplicity::Canonical);
+        declaration.values.push(AnswerValueSource::ClaimObject {
+            occurrence,
+            claim: plan.contract().shape().fields()[0].var(),
+        });
+        declaration
+            .sources
+            .push((occurrence, SourceRequirement::CitingSource));
+        let intent = RequiredIntent::checked(
+            RequiredProjection::Claims,
+            AnswerCardinality::Set,
+            vec![(plan, declaration)],
+        )
+        .unwrap();
+        let bound = BoundRecall::declared(intent, None);
+        let domain = ReadDomain::scoped(fixture.scope, read.scoped());
+        let binding = PageBinding::new(domain, [1; 32], None, 1);
+        let caps = PageCost::new(page_slots, fixture.evidence.len(), 1 << 20);
+        let ranking_calls = Cell::new(0);
+        let result = read.execute_proof_recall(
+            &bound,
+            ResidentProofRequest::new(
+                binding,
+                OperatorBudget::new(128, 131_072, 1 << 22, 128),
+                caps,
+                coverage,
+                InterpretationId::new(1),
+                AnswerNegativeRule::InsufficientOnEmpty,
+            ),
+            |_| Ok(binding),
+            Some(Box::new(|_, residual, budget| {
+                ranking_calls.set(ranking_calls.get() + 1);
+                if stop_rank {
+                    return Err(QueryStop::Deadline);
+                }
+                let mut pool = RankedPool::new(RankedPopulation::Exhaustive, residual.slots());
+                pool.push(Envelope::new(1, 0, budget, || 42usize)?, None, budget)?;
+                Ok(pool)
+            })),
+        );
+        let ResidentProofResult::Bound(mut result) = result else {
+            panic!("fixture has an exact bound interpretation");
+        };
+        if coverage != RequiredCoverage::Covered {
+            assert_eq!(ranking_calls.get(), 0);
+            assert!(matches!(
+                result.execution().unwrap().status(),
+                ReadStatus::Incomplete(IncompleteCause::Unsettled)
+            ));
+            continue;
+        }
+        if page_slots == 0 {
+            assert_eq!(ranking_calls.get(), 0);
+            assert!(matches!(
+                result.disposition(),
+                ResidentProofDisposition::Answer(AnswerDisposition::Insufficient(_))
+            ));
+            assert!(!result.pending());
+            continue;
+        }
+        let mut all_positions = Vec::new();
+        loop {
+            let page = result.page().expect("required proof page");
+            assert_eq!(page.execution().domain(), domain);
+            all_positions.extend(page.required().map(|bundle| *bundle.payload()));
+            if !result.pending() {
+                break;
+            }
+            assert_eq!(ranking_calls.get(), 0);
+            assert_eq!(page.ranked().len(), 0);
+            result = result.resume(binding, caps, |_| Ok(binding));
+        }
+        assert_eq!(ranking_calls.get(), 1);
+        let ResidentProofDisposition::Answer(AnswerDisposition::Complete(
+            CompleteAnswer::Set(records),
+            proof,
+        )) = result.disposition()
+        else {
+            panic!("all required evidence was delivered");
+        };
+        assert_eq!(all_positions, (0..proof.proofs().len()).collect::<Vec<_>>());
+        assert_eq!(records.iter().len(), matches.min(4));
+        if matches != 0 {
+            assert!(records.iter().any(|record| matches!(
+                record,
+                [AnswerAtom::Object(StatementObject::Value(
+                    StatementValue::Integer(0)
+                ))]
+            )));
+        }
+        for proof in proof.proofs() {
+            assert!(!proof.coordinates().is_empty());
+            assert!(proof
+                .coordinates()
+                .iter()
+                .all(|witness| witness.source().is_some()));
+        }
+    }
+}
+
+#[test]
+fn required_claim_fields_feed_typed_predicates_and_proofs() {
+    use crate::executor::coverage_assembly::PageCost;
+    use crate::executor::{PageBinding, ResidentProofDisposition, ResidentProofRequest};
+    use crate::plan::recall::{AnswerCardinality, AnswerDeclaration, WitnessMultiplicity};
+    use crate::query::{
+        AnswerAtom, AnswerDisposition, AnswerNegativeRule, Comparison, CompleteAnswer, Expr,
+        InterpretationId, Operand, OperatorBudget, TimeForm,
+    };
+    let fixture = Fixture::new(5, 3);
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let deadline = deadline();
+    let read = ResidentRecallRead::open(
+        &txn,
+        fixture.row_scope,
+        RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2),
+    )
+    .unwrap();
+    let occurrence = RelationOccurrence(1);
+    let [id, subject, object, predicate, label, literal, event, record, valid] =
+        std::array::from_fn::<_, 9, _>(|slot| Var(slot as u32 + 1));
+    let entity = ScalarType::Identity(IdentityType::Entity);
+    let source = ReadSource::new(
+        "claims",
+        occurrence,
+        RowShape::new(vec![
+            Field::required(id, ScalarType::Identity(IdentityType::Claim)),
+            Field::required(subject, entity),
+            Field::optional(object, entity),
+            Field::required(predicate, ScalarType::Unsigned),
+            Field::required(label, ScalarType::Text),
+            Field::optional(literal, ScalarType::Integer),
+            Field::time(event, occurrence, TimeAxis::Event, TimeForm::Point),
+            Field::time(record, occurrence, TimeAxis::Record, TimeForm::Point),
+            Field::time(valid, occurrence, TimeAxis::Valid, TimeForm::Interval),
+        ])
+        .unwrap(),
+        vec![],
+    )
+    .unwrap();
+    let scan = RowPlan::new(fixture.scope, RowOperator::Scan(source), vec![]).unwrap();
+    let filtered = RowPlan::new(
+        fixture.scope,
+        RowOperator::Filter(Expr::Compare(
+            Comparison::Equal,
+            Operand::Field(literal),
+            Operand::Literal(Scalar::Integer(4)),
+        )),
+        vec![scan],
+    )
+    .unwrap();
+    let plan = RowPlan::new(
+        fixture.scope,
+        RowOperator::Project(Projection {
+            values: Box::new([literal, record, valid]),
+            premise: Box::new([]),
+            evidence: EvidenceProjection::All,
+        }),
+        vec![filtered],
+    )
+    .unwrap();
+    let intent = RequiredIntent::checked(
+        RequiredProjection::Claims,
+        AnswerCardinality::Single,
+        vec![(
+            plan,
+            AnswerDeclaration::rows([literal, record, valid], WitnessMultiplicity::Canonical),
+        )],
+    )
+    .unwrap();
+    let bound = BoundRecall::declared(intent, None);
+    let binding = PageBinding::new(
+        ReadDomain::scoped(fixture.scope, read.scoped()),
+        [2; 32],
+        None,
+        1,
+    );
+    let result = read.execute_proof_recall::<()>(
+        &bound,
+        ResidentProofRequest::new(
+            binding,
+            OperatorBudget::new(128, 131_072, 1 << 22, 128),
+            PageCost::new(1, fixture.evidence.len(), 1 << 20),
+            RequiredCoverage::Covered,
+            InterpretationId::new(2),
+            AnswerNegativeRule::InsufficientOnEmpty,
+        ),
+        |_| Ok(binding),
+        None,
+    );
+    let ResidentProofDisposition::Answer(AnswerDisposition::Complete(
+        CompleteAnswer::Single(value),
+        _,
+    )) = result.disposition()
+    else {
+        panic!("typed storage fields are available to required row operators");
+    };
+    assert!(matches!(
+        value,
+        [AnswerAtom::Scalar(Scalar::Integer(4)), AnswerAtom::Scalar(Scalar::Time(TimeAxis::Record, 1)),
+         AnswerAtom::Scalar(Scalar::Interval(range))] if range.axis() == TimeAxis::Valid
+    ));
+}
+
+#[test]
+fn resident_proof_handoff_rechecks_custody_after_discovery() {
+    use std::cell::Cell;
+
+    use crate::executor::coverage_assembly::{CoverageError, PageCost};
+    use crate::executor::{PageBinding, ResidentProofDisposition, ResidentProofRequest};
+    use crate::query::{AnswerNegativeRule, InterpretationId, OperatorBudget};
+
+    let fixture = Fixture::new(2, 0);
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let deadline = deadline();
+    let revoked = Cell::new(false);
+    let admits = |_: &MemoryMetadata| !revoked.get();
+    let read = ResidentRecallRead::open(
+        &txn,
+        fixture.row_scope,
+        RecallReadPolicy::new(&keys, &|_, _| true, &admits, &deadline, 2),
+    )
+    .unwrap();
+    let bound = BoundRecall::declared(
+        RequiredIntent::one(
+            RequiredProjection::Claims,
+            fixture.cell(fixture.subject, "brain:measure"),
+        )
+        .unwrap(),
+        None,
+    );
+    let binding = PageBinding::new(
+        ReadDomain::scoped(fixture.scope, read.scoped()),
+        [1; 32],
+        None,
+        1,
+    );
+    let result = read.execute_proof_recall::<()>(
+        &bound,
+        ResidentProofRequest::new(
+            binding,
+            OperatorBudget::new(128, 131_072, 1 << 22, 128),
+            PageCost::new(4, 4, 1 << 20),
+            RequiredCoverage::Covered,
+            InterpretationId::new(1),
+            AnswerNegativeRule::InsufficientOnEmpty,
+        ),
+        |_| Ok(binding),
+        Some(Box::new(|_, _, _| {
+            revoked.set(true);
+            Err(QueryStop::Deadline)
+        })),
+    );
+    assert!(revoked.get());
+    assert!(matches!(
+        result.disposition(),
+        ResidentProofDisposition::Delivery(CoverageError::Fault(_))
+    ));
+}
+
+#[test]
+fn resident_event_count_delivers_zero_for_an_exhausted_empty_domain() {
+    use crate::executor::coverage_assembly::PageCost;
+    use crate::executor::{
+        BoundEventProof, PageBinding, ResidentProofDisposition, ResidentProofRequest,
+    };
+    use crate::plan::recall::{
+        EventDistinctProjection, EventOperand, EventOperation, EventOperator,
+    };
+    use crate::query::{
+        AnswerAtom, AnswerDisposition, AnswerNegativeRule, CompleteAnswer, InterpretationId,
+        OperatorBudget,
+    };
+
+    let fixture = Fixture::new(0, 0);
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let deadline = deadline();
+    let read = ResidentRecallRead::open(
+        &txn,
+        fixture.row_scope,
+        RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2),
+    )
+    .unwrap();
+    let binding = PageBinding::new(
+        ReadDomain::scoped(fixture.scope, read.scoped()),
+        [1; 32],
+        None,
+        1,
+    );
+    let operator = EventOperator::new(
+        EventOperation::CountDistinct(EventOperand::new(vec![], vec![]).unwrap()),
+        EventDistinctProjection::EventId,
+    )
+    .unwrap();
+    let bound = BoundEventProof::new(fixture.scope, operator, None).unwrap();
+    let result = read.execute_event_proof_recall::<()>(
+        &bound,
+        ResidentProofRequest::new(
+            binding,
+            OperatorBudget::new(128, 131_072, 1 << 22, 128),
+            PageCost::new(1, 0, 1 << 20),
+            RequiredCoverage::Covered,
+            InterpretationId::new(1),
+            AnswerNegativeRule::InsufficientOnEmpty,
+        ),
+        |_| Ok(binding),
+        None,
+        |_, _| true,
+    );
+    let ResidentProofDisposition::Answer(AnswerDisposition::Complete(
+        CompleteAnswer::Aggregate(answers),
+        proof,
+    )) = result.disposition()
+    else {
+        panic!("empty exact event count must be deliverable");
+    };
+    assert_eq!(
+        answers.iter().collect::<Vec<_>>(),
+        [&[AnswerAtom::Scalar(Scalar::Unsigned(0))]]
+    );
+    assert!(proof.proofs()[0].coordinates().is_empty());
+    assert_eq!(proof.certificate().covered_branches().len(), 1);
+}
+
+#[test]
+fn resident_proof_continuation_withholds_payloads_after_revocation() {
+    use crate::executor::coverage_assembly::{CoverageError, PageCost};
+    use crate::executor::{
+        PageAccessError, PageBinding, PageIncomplete, ResidentProofDisposition,
+        ResidentProofRequest, ResidentProofResult,
+    };
+    use crate::query::{AnswerNegativeRule, InterpretationId, OperatorBudget};
+
+    let fixture = Fixture::new(2, 0);
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let deadline = deadline();
+    let read = ResidentRecallRead::open(
+        &txn,
+        fixture.row_scope,
+        RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2),
+    )
+    .unwrap();
+    let intent = RequiredIntent::one(
+        RequiredProjection::Claims,
+        fixture.cell(fixture.subject, "brain:measure"),
+    )
+    .unwrap();
+    let bound = BoundRecall::declared(intent, None);
+    let binding = PageBinding::new(
+        ReadDomain::scoped(fixture.scope, read.scoped()),
+        [1; 32],
+        None,
+        1,
+    );
+    let cap = PageCost::new(1, 4, 1 << 20);
+    let result = read.execute_proof_recall::<()>(
+        &bound,
+        ResidentProofRequest::new(
+            binding,
+            OperatorBudget::new(128, 131_072, 1 << 22, 128),
+            cap,
+            RequiredCoverage::Covered,
+            InterpretationId::new(1),
+            AnswerNegativeRule::InsufficientOnEmpty,
+        ),
+        |_| Ok(binding),
+        None,
+    );
+    let ResidentProofResult::Bound(result) = result else {
+        panic!("fixture has an exact bound interpretation");
+    };
+    assert!(result.pending());
+    assert_eq!(result.page_proofs().count(), 1);
+    let result = result.resume(binding, cap, |_| Err(PageAccessError::Revoked));
+    assert!(matches!(
+        result.disposition(),
+        ResidentProofDisposition::Delivery(CoverageError::Access(PageIncomplete::AccessRevoked))
+    ));
+    assert!(result.execution().is_none());
+    assert_eq!(result.page_proofs().count(), 0);
+    assert_eq!(result.premises().count(), 0);
+}
