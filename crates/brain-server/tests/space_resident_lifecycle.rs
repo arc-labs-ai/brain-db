@@ -20,15 +20,16 @@ use brain_crypto::{
 use brain_index::RankedItemId;
 use brain_metadata::{
     select_active_space,
-    tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE},
+    tables::memory::{flags as memory_flags, MemoryMetadata, MemoryVersion, MEMORIES_TABLE},
     tables::slot_version::{retire_slot, SlotVersionError, SLOT_VERSIONS_TABLE},
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
     ActiveSpaceProvision, ActiveSpaceSelectionError, GenerationKeyError, GenerationKeyScope,
     GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, InMemoryEntityKeys,
-    MemoryPayloadError, MetadataDb, PublishedSpaceRecords, RecordsEvidence, ReservePlacement,
-    SelectedActiveSpace, SpacePlacement, SpacePlacements, SpaceProvisionOutcome,
-    SpacePublicationContinuation, SpaceRecordsError, SpaceRegistrationError, StagedGeneration,
-    StagedSpaceRegistration, SubjectDataKeys, SubjectId,
+    MemoryPayloadError, MetadataDb, PublishedSpaceRecords, RecordStamp, RecordsEvidence,
+    ReservePlacement, RowScope, SelectedActiveSpace, SpacePlacement, SpacePlacements,
+    SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError, SpaceRegistrationError,
+    StagedGeneration, StagedSpaceRegistration, SubjectDataKeys, SubjectId, VersionRead,
+    VersionWriter,
 };
 use brain_ops::clock::TxnClock;
 use brain_ops::forget::handle_forget;
@@ -450,17 +451,43 @@ fn resident_memory_row(published: &Published, id: MemoryId, marker: u8) -> Memor
     )
 }
 
+fn next_fixture_record(db: &MetadataDb, scope: RowScope, at: u64) -> RecordStamp {
+    let txn = db.read_txn().unwrap();
+    let read = VersionRead::open(&txn, scope, None).unwrap();
+    read.record().map_or(RecordStamp::new(at, 1, 0), |current| {
+        let (lsn, ordinal) = current.wal_order();
+        RecordStamp::new(at.max(current.recorded_at()), lsn, ordinal + 1)
+    })
+}
+
 fn populate_resident_memories(
     fixture: &Fixture,
     published: &Published,
     rows: &[(MemoryId, MemoryMetadata)],
 ) {
     let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let scope = RowScope::new(
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+    );
+    let at = rows
+        .iter()
+        .map(|(_, row)| row.ingested_at)
+        .max()
+        .unwrap_or_default();
+    let record = next_fixture_record(&db, scope, at);
     let txn = db.write_txn().unwrap();
     {
         let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
+        let mut versions = VersionWriter::open(&txn, scope).unwrap();
         for (id, row) in rows {
             table.insert(id.to_be_bytes(), row).unwrap();
+            if *id == row.memory_id()
+                && id.namespace() == scope.namespace()
+                && scope.owns(row.namespace_id, row.space_id_bytes)
+            {
+                MemoryVersion::publish(&mut versions, record, row).unwrap();
+            }
         }
     }
     txn.commit().unwrap();
@@ -1014,6 +1041,7 @@ fn put_generation_content(
     let mut row = resident_memory_row(published, id, 20);
     row.text_size = text.map_or(0, |value| u32::try_from(value.len()).unwrap());
     row.subject_bytes = subject.map(|value| value.to_bytes());
+    let record = next_fixture_record(&db, scope, row.ingested_at);
     let txn = db.write_txn().unwrap();
     txn.open_table(MEMORIES_TABLE)
         .unwrap()
@@ -1035,6 +1063,7 @@ fn put_generation_content(
         )
         .unwrap();
     }
+    MemoryVersion::publish(&mut VersionWriter::open(&txn, scope).unwrap(), record, &row).unwrap();
     txn.commit().unwrap();
     drop(db);
     drop(pin);
@@ -2255,6 +2284,8 @@ fn seed_recall_document_rows<'a>(
     );
     {
         let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+        let mut versions = VersionWriter::open(&txn, scope).unwrap();
+        let mut record = None;
         for (slot, text) in documents {
             let id = recall_id(slot);
             let mut row = resident_memory_row(published, id, 20);
@@ -2262,6 +2293,9 @@ fn seed_recall_document_rows<'a>(
             let subject = subject_for(slot);
             row.subject_bytes = subject.map(|value| value.to_bytes());
             memories.insert(id.to_be_bytes(), &row).unwrap();
+            let stamp =
+                *record.get_or_insert_with(|| next_fixture_record(&db, scope, row.ingested_at));
+            MemoryVersion::publish(&mut versions, stamp, &row).unwrap();
             if !text.is_empty() {
                 let keys = postings_fixture_keys(subject).unwrap();
                 let keying = MemoryKeying::of_row(scope, &row).unwrap();
