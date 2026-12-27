@@ -207,6 +207,10 @@ impl PrefixPin<'_> {
         self.scope
     }
 
+    pub fn uses_transaction(self, transaction: &ReadTransaction) -> bool {
+        std::ptr::eq(self.transaction, transaction)
+    }
+
     pub const fn publication(self) -> PrefixPublication {
         self.publication
     }
@@ -304,6 +308,25 @@ impl<'pin> PrefixReader<'pin> {
                 publication: PrefixPublication { selected, applied },
             },
             versions,
+            postings: ClaimPostings::open(txn)?,
+        })
+    }
+
+    pub fn for_scoped(
+        read: &'pin crate::query_access::ScopedRead<'_>,
+    ) -> Result<Self, VersionStoreError> {
+        let txn = read.transaction();
+        let view = read.coordinates();
+        Ok(Self {
+            pin: PrefixPin {
+                transaction: txn,
+                scope: view.scope(),
+                publication: PrefixPublication {
+                    selected: view.record(),
+                    applied: view.applied(),
+                },
+            },
+            versions: VersionRead::open_at(txn, view.scope(), view.recorded(), view.validity())?,
             postings: ClaimPostings::open(txn)?,
         })
     }

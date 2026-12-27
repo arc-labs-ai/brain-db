@@ -665,7 +665,7 @@ pub use lower::{
 
 #[path = "row_lower.rs"]
 mod row_lower;
-pub use row_lower::RowLoweringError;
+pub use row_lower::{lower_required_rows, GrantedRowPlan, RowLoweringError};
 
 #[cfg(test)]
 #[path = "execute/relational_tests.rs"]

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use brain_core::{EntityId, EntityTypeId, MemoryId, PredicateId, StatementId};
-use brain_metadata::query_access::{ClaimEnd, EntityBinding, IndexKey, ReadWork};
+use brain_metadata::query_access::{ClaimEnd, EntityBinding, IndexKey, ReadWork, ScopedRead};
 use brain_metadata::space_stats::{
     CountPopulation, IndexEstimate, ObservedPrefixCount, PhysicalPrefix, PrefixPublication,
     PrefixReader, PublishedCount,
@@ -94,7 +94,17 @@ impl RowAccessKey {
         {
             return None;
         }
-        let get = |position: usize| bindings.get(position).map(|(_, value)| value);
+        self.bound_key(|var| {
+            bindings
+                .iter()
+                .find(|(bound, _)| *bound == var)
+                .map(|(_, value)| value)
+        })
+    }
+
+    fn bound_key<'a>(self, value: impl Fn(Var) -> Option<&'a Scalar>) -> Option<IndexKey> {
+        let fields = self.fields();
+        let get = |position: usize| value(fields.get(position)?.as_ref()?.0);
         let id = |position, kind| match get(position)? {
             Scalar::Identity(actual, id) if *actual == kind => Some(*id),
             _ => None,
@@ -148,6 +158,7 @@ pub enum RowPhysicalRange {
 /// Each path covers its full logical occurrence within the declared key equality.
 pub struct RowAccessCatalog<'pin> {
     scope: QueryScope,
+    row_scope: RowScope,
     publication: PrefixPublication,
     reader: Option<&'pin PrefixReader<'pin>>,
     paths: BTreeMap<RelationOccurrence, OccurrencePaths>,
@@ -155,6 +166,7 @@ pub struct RowAccessCatalog<'pin> {
 
 #[derive(Default)]
 struct OccurrencePaths {
+    logical_sources: Vec<ReadSource>,
     sources: Vec<ReadSource>,
     keys: Vec<RowAccessKey>,
 }
@@ -173,10 +185,33 @@ impl<'pin> RowAccessCatalog<'pin> {
         }
         Ok(Self {
             scope,
+            row_scope,
             publication,
             reader,
             paths: BTreeMap::new(),
         })
+    }
+
+    pub fn covers_pin(&self, scope: QueryScope, read: &ScopedRead<'_>) -> bool {
+        let coordinates = read.coordinates();
+        self.scope == scope
+            && self.row_scope == coordinates.scope()
+            && read
+                .generation()
+                .is_none_or(|generation| generation == scope.identity())
+            && self.publication.selected == coordinates.record()
+            && self.publication.applied == coordinates.applied()
+            && self
+                .reader
+                .is_none_or(|reader| reader.pin().uses_transaction(read.transaction()))
+    }
+
+    /// Associate access alternatives with the logical source that owns them.
+    pub fn enroll_logical_source(&mut self, source: &ReadSource) {
+        let paths = self.paths.entry(source.occurrence()).or_default();
+        if !paths.logical_sources.contains(source) {
+            paths.logical_sources.push(source.clone());
+        }
     }
 
     /// Enroll a single covering range. Canonical endpoints require a covering scan
@@ -197,12 +232,12 @@ impl<'pin> RowAccessCatalog<'pin> {
             }
         }
         let paths = self.paths.entry(source.occurrence()).or_default();
-        if paths
-            .sources
-            .iter()
-            .any(|other| other.name() == source.name() || other.shape() != source.shape())
-        {
-            return Err(RowPlanError::SeekKey);
+        if let Some(existing) = paths.sources.iter().position(|entry| entry == &source) {
+            return if paths.keys[existing] == key {
+                Ok(())
+            } else {
+                Err(RowPlanError::SeekKey)
+            };
         }
         paths.sources.push(source);
         paths.keys.push(key);
@@ -213,6 +248,15 @@ impl<'pin> RowAccessCatalog<'pin> {
         let paths = self.paths.get(&source.occurrence())?;
         let index = paths.sources.iter().position(|read| read == source)?;
         Some(paths.keys[index])
+    }
+
+    pub fn rechecks<'a>(
+        &self,
+        source: &ReadSource,
+        key: IndexKey,
+        value: impl Fn(Var) -> Option<&'a Scalar>,
+    ) -> bool {
+        self.path(source).and_then(|path| path.bound_key(value)) == Some(key)
     }
 
     /// Resolve the same physical range for static seeks and runtime probes.
@@ -271,6 +315,9 @@ impl RowStatistics for RowAccessCatalog<'_> {
     fn indexes(&self, source: &ReadSource) -> &[ReadSource] {
         self.paths
             .get(&source.occurrence())
+            .filter(|paths| {
+                paths.logical_sources.is_empty() || paths.logical_sources.contains(source)
+            })
             .map_or(&[], |paths| &paths.sources)
     }
 

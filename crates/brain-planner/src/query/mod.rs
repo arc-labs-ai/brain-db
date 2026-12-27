@@ -18,15 +18,17 @@ pub use budget::{
 pub use execute::{
     attach_reach, entity_occurrences, execute_rows, fuse_admitted, read_error, AdmittedRow,
     Completion, EventAdjacency, ProjectedRow, PullError, PulledRow, QueryFault, Reach,
-    ReachAdmission, ReadGrant, ReadRequest, RowCursor, RowPull, RowSource, RowStep, ScopedSeek,
+    ReachAdmission, ReadGrant, ReadRequest, RowCursor, RowPull, RowSource, RowStep,
+    ScopedCandidate, ScopedProjection, ScopedRowSource, ScopedSeek, SeekEnd, SeekObservation,
 };
 pub use execute::{
-    execute_required_rows, ApproximateCoverage, Approximation, BranchFrontier, BranchId,
-    ExhaustionCertificate, IncompleteCause, ProofDisplay, ReadDeclaration, ReadDomain, ReadFailure,
-    ReadOutcome, ReadPinIdentity, ReadStatus, RequiredBranch, RequiredRowSource, RowConsumption,
+    execute_required_rows, refuse_required_rows, ApproximateCoverage, Approximation,
+    BranchFrontier, BranchId, ExhaustionCertificate, IncompleteCause, ProofDisplay,
+    ReadDeclaration, ReadDomain, ReadFailure, ReadOutcome, ReadPinIdentity, ReadStatus,
+    RequiredBranch, RequiredRowSource, RowConsumption,
 };
 pub use logical::*;
-pub use physical::UnsupportedShape;
+pub use physical::{lower_required_rows, GrantedRowPlan, UnsupportedShape};
 pub use physical::{
     AccessStrategy, ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan,
     ExpansionAccess, InputSide, JoinAccess, OccurrenceAccess, PhysicalAccess, PhysicalFuse,

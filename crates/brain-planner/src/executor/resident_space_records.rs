@@ -7,8 +7,8 @@ pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput,
     HitRowSource, PathEdge, PlannedSpaceRecall, PreparedVectorLane, RecallEvidence,
-    RecallLaneMetrics, RecallPlanning, RecalledWalk, VectorLaneOutcome, WalkCompletion, WalkDepth,
-    WalkPath, WalkReport, WalkStop, WeighingAccount,
+    RecallLaneMetrics, RecallPlanning, RecalledWalk, RequiredCoverage, VectorLaneOutcome,
+    WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 
 #[path = "resident_space_postings.rs"]
@@ -1145,6 +1145,12 @@ impl<'a> ResidentRecallRead<'a> {
     /// The keys the recall's reader opens entity mentions with.
     pub fn entity_keys(&self) -> &'a dyn EntityKeys {
         self.policy.keys
+    }
+
+    pub fn has_required_overlay(&self) -> bool {
+        self.policy
+            .overlay
+            .is_some_and(RecallTxnOverlay::has_required_mutations)
     }
 
     pub fn graph_enabled(&self) -> bool {

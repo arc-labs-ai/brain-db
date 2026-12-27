@@ -341,3 +341,67 @@ fn bound_witnesses<T>(witnesses: &mut Option<TraceSection<T>>, limits: TraceLimi
     section.truncated |= section.observed > section.rows.len() as u64;
     section.truncated
 }
+
+/// Internal access diagnostics carry the occurrence and work counts only.
+pub fn trace_required_seek(trace: crate::query::SeekObservation) {
+    use crate::query::{Estimate, SeekEnd};
+
+    let (estimate, expected) = match trace.estimate {
+        Estimate::Exact(rows) => ("exact", Some(rows)),
+        Estimate::Estimated(rows) => ("estimated", Some(rows)),
+        Estimate::Unknown => ("unknown", None),
+    };
+    let stop = |stop| match stop {
+        crate::query::QueryStop::Rows => "rows",
+        crate::query::QueryStop::Work => "work",
+        crate::query::QueryStop::Frontier => "frontier",
+        crate::query::QueryStop::Deadline => "deadline",
+        crate::query::QueryStop::Cancelled => "cancelled",
+    };
+    let end = match trace.end {
+        SeekEnd::Exhausted => "exhausted",
+        SeekEnd::Stopped(reason) => stop(reason),
+        SeekEnd::Faulted => "faulted",
+        SeekEnd::Open => "open",
+    };
+    tracing::trace!(
+        occurrence = trace.occurrence.0,
+        estimate,
+        expected,
+        seeks = trace.seeks,
+        visits = trace.visits,
+        rejected = trace.rejected,
+        admitted = trace.admitted,
+        witnesses = trace.witnesses,
+        peak_frontier_bytes = trace.peak_frontier_bytes,
+        end,
+        "required row seek",
+    );
+}
+
+pub fn trace_required_read(outcome: &crate::query::ReadOutcome, budget: &crate::query::WorkBudget) {
+    use crate::query::{BranchFrontier, ReadStatus};
+    let status = match outcome.status() {
+        ReadStatus::ExhaustedExact(_) => "exhausted_exact",
+        ReadStatus::Approximate(_) => "approximate",
+        ReadStatus::Incomplete(_) => "incomplete",
+        ReadStatus::Unbound => "unbound",
+        ReadStatus::Ambiguous => "ambiguous",
+        ReadStatus::HistoryUnavailable => "history_unavailable",
+        ReadStatus::Cancelled => "cancelled",
+        ReadStatus::Faulted(_) => "faulted",
+    };
+    let (frontier, outstanding) = match outcome.outstanding() {
+        Some((BranchFrontier::Unopened, branches)) => ("unopened", branches.len()),
+        Some((BranchFrontier::Pulling, branches)) => ("pulling", branches.len()),
+        None => ("exhausted", 0),
+    };
+    tracing::debug!(
+        status,
+        frontier,
+        outstanding,
+        exhausted = outcome.exhausted_branches().len(),
+        peak_frontier_bytes = budget.peak_frontier_bytes(),
+        "required row read",
+    );
+}

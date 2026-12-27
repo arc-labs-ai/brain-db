@@ -26,15 +26,19 @@ mod seek;
 
 pub use adjacency::{entity_occurrences, EventAdjacency};
 pub use completion::{
-    execute_required_rows, ApproximateCoverage, Approximation, BranchFrontier, BranchId,
-    ExhaustionCertificate, IncompleteCause, ProofDisplay, ReadDeclaration, ReadDomain, ReadFailure,
-    ReadOutcome, ReadPinIdentity, ReadStatus, RequiredBranch, RowConsumption,
+    execute_required_rows, refuse_required_rows, ApproximateCoverage, Approximation,
+    BranchFrontier, BranchId, ExhaustionCertificate, IncompleteCause, ProofDisplay,
+    ReadDeclaration, ReadDomain, ReadFailure, ReadOutcome, ReadPinIdentity, ReadStatus,
+    RequiredBranch, RowConsumption,
 };
 pub use provenance::EvidenceMemory;
 pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
 pub use runner::{execute_rows, OperatorTrace, ReadRequest, RequiredRowSource, RowSource};
 
-pub use seek::{read_error, AdmittedRow, ReadGrant, ScopedSeek};
+pub use seek::{
+    read_error, AdmittedRow, ReadGrant, ScopedCandidate, ScopedProjection, ScopedRowSource,
+    ScopedSeek, SeekEnd, SeekObservation,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryFault {
@@ -54,6 +58,12 @@ pub enum QueryFault {
     EventStorage(Box<brain_metadata::SpaceDerivationError>),
     #[error(transparent)]
     SetStorage(Box<brain_metadata::sets::SetsReadError>),
+    #[error(transparent)]
+    Predicate(#[from] brain_metadata::PredicateOpError),
+    #[error(transparent)]
+    Lowering(#[from] super::RowPlanError),
+    #[error("required relation occurrence has no covering read")]
+    UncoveredDomain,
     #[error("required storage input could not be read")]
     SourceRead,
     #[error("aggregate count exceeds the unsigned result type")]
@@ -159,6 +169,15 @@ impl<'a> ProjectedRow<'a> {
 
     pub fn contract(&self) -> &RowContract {
         self.contract
+    }
+
+    fn value(&self, var: Var) -> Option<&Scalar> {
+        self.contract
+            .shape()
+            .fields()
+            .iter()
+            .position(|field| field.var() == var)
+            .and_then(|position| self.values.get(position))
     }
 
     pub fn push(&mut self, value: &Scalar) -> Result<(), PullError> {

@@ -23,10 +23,16 @@ pub struct ReadRequest<'plan, 'probe> {
     source: &'plan ReadSource,
     contract: &'plan RowContract,
     constraint: Option<&'plan SeekConstraint>,
+    logical_constraint: Option<&'plan SeekConstraint>,
     lookup: Option<&'probe [(Var, Scalar)]>,
+    estimate: Estimate,
 }
 
 impl<'plan, 'probe> ReadRequest<'plan, 'probe> {
+    pub fn estimate(&self) -> Estimate {
+        self.estimate
+    }
+
     pub fn source(&self) -> &'plan ReadSource {
         self.source
     }
@@ -38,6 +44,10 @@ impl<'plan, 'probe> ReadRequest<'plan, 'probe> {
     /// The access path's static bounds. An indexed lookup supplies its own prefix.
     pub fn constraint(&self) -> Option<&'plan SeekConstraint> {
         self.constraint
+    }
+
+    pub fn logical_constraint(&self) -> Option<&'plan SeekConstraint> {
+        self.logical_constraint
     }
 
     pub fn lookup(&self) -> Option<&'probe [(Var, Scalar)]> {
@@ -690,7 +700,9 @@ impl<'a> Engine<'a> {
                 source,
                 contract,
                 constraint: access,
+                logical_constraint: constraint,
                 lookup: probe.as_ref().map(|probe| &*probe.bindings),
+                estimate: plan.estimate(),
             },
             budget,
         )?;

@@ -109,8 +109,11 @@ mod paths;
 mod premise;
 #[path = "resident_exact_recall_relevance.rs"]
 mod relevance;
+#[path = "resident_exact_recall_required.rs"]
+mod required;
 #[path = "resident_exact_recall_reservation.rs"]
 mod reservation;
+pub use required::RequiredCoverage;
 #[path = "resident_exact_recall_restatement.rs"]
 mod restatement;
 #[path = "resident_exact_recall_reverse.rs"]
@@ -990,6 +993,10 @@ impl RecallTxnOverlay {
         self.encodes
             .get(&id)
             .map(|pending| (&pending.row, pending.text.as_str()))
+    }
+
+    pub fn has_required_mutations(&self) -> bool {
+        self.entries != 0
     }
 
     pub fn forgotten_memories(&self) -> &HashSet<MemoryId> {

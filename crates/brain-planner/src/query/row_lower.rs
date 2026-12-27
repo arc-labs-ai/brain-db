@@ -1,5 +1,6 @@
 //! Physical choices for the scoped row algebra.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::ops::RangeInclusive;
@@ -10,10 +11,11 @@ use brain_metadata::space_stats::ObservedPrefixCount;
 
 use super::super::stats::{Cardinality, RowAccessBounds};
 use super::super::{
-    compatible_join_order, Direction, Estimate, Expansion, ExpansionAccess, InputSide, JoinAccess,
-    JoinKey, JoinKind, OperatorBudget, PhysicalRow, PhysicalRowPlan, PinnedRowStats, QueryBudget,
-    QueryScope, ReadSource, RowAccess, RowContract, RowLookup, RowOperator, RowPlan, RowPlanError,
-    RowStrategy, Scalar, ScalarType, SeekConditions, SeekConstraint, Var, Witness,
+    compatible_join_order, Direction, Estimate, Expansion, ExpansionAccess, FrontierReservation,
+    IncompleteCause, InputSide, JoinAccess, JoinKey, JoinKind, OperatorBudget, PhysicalRow,
+    PhysicalRowPlan, PinnedRowStats, QueryBudget, QueryFault, QueryScope, ReadFailure, ReadSource,
+    RowAccess, RowContract, RowLookup, RowOperator, RowPlan, RowPlanError, RowStrategy, Scalar,
+    ScalarType, SeekConditions, SeekConstraint, Var, Witness, WorkBudget,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -45,6 +47,69 @@ pub fn lower(
     let planned = planner.lower(logical, &SeekConditions::default())?;
     planner.check_deadline()?;
     Ok(planned.plan)
+}
+
+/// A lowered branch and the frontier held while it executes.
+pub struct GrantedRowPlan {
+    plan: PhysicalRowPlan,
+    _frontier: FrontierReservation,
+}
+
+impl Borrow<PhysicalRowPlan> for GrantedRowPlan {
+    fn borrow(&self) -> &PhysicalRowPlan {
+        &self.plan
+    }
+}
+
+pub fn lower_required_rows(
+    logical: &RowPlan,
+    stats: PinnedRowStats<'_>,
+    budget: &mut WorkBudget,
+) -> Result<GrantedRowPlan, ReadFailure> {
+    if stats.scope() != logical.contract().scope() {
+        return Err(QueryFault::ScopeMismatch.into());
+    }
+    let mut frontier = budget.reserve(0)?;
+    reserve_nodes(logical, &mut frontier, budget)?;
+    // Leave work for the required pull even when optional cost probes saturate.
+    let planning = (budget.remaining_work() / 2) as u64;
+    let mut planner = Planner {
+        stats: Some(stats),
+        ceiling: OperatorBudget::new(
+            budget.remaining_rows() as u64,
+            planning,
+            budget.remaining_frontier() as u64,
+            budget.remaining_rows() as u64,
+        ),
+        remaining: planning,
+        deadline: budget.expires_at(),
+    };
+    let result = planner.lower(logical, &SeekConditions::default());
+    budget.charge((planning - planner.remaining) as usize)?;
+    let plan = result.map_err(|error| match error {
+        RowLoweringError::Deadline => crate::query::QueryStop::Deadline.into(),
+        RowLoweringError::NoCoveringAccess => {
+            ReadFailure::Incomplete(IncompleteCause::UncoveredDomain)
+        }
+        RowLoweringError::Plan(error) => QueryFault::Lowering(error).into(),
+    })?;
+    Ok(GrantedRowPlan {
+        plan: plan.plan,
+        _frontier: frontier,
+    })
+}
+
+fn reserve_nodes(
+    plan: &RowPlan,
+    memory: &mut FrontierReservation,
+    budget: &mut WorkBudget,
+) -> Result<(), ReadFailure> {
+    budget.charge(1 + plan.contract().shape().fields().len())?;
+    memory.grow(size_of::<PhysicalRowPlan>() + size_of::<Planned>())?;
+    for input in plan.inputs() {
+        reserve_nodes(input, memory, budget)?;
+    }
+    Ok(())
 }
 
 struct SampleGrant<'a> {

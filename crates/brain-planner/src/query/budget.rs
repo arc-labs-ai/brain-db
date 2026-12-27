@@ -259,6 +259,10 @@ impl WorkBudget {
         Ok(())
     }
 
+    pub fn expires_at(&self) -> std::time::Instant {
+        self.deadline.expires_at()
+    }
+
     pub fn remaining_work(&self) -> usize {
         self.work
     }

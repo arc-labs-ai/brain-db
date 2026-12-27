@@ -3,7 +3,8 @@ use std::mem::{size_of, size_of_val};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 
-use brain_metadata::RecordStamp;
+use brain_metadata::query_access::{ScopedRead, ScopedReadError};
+use brain_metadata::{RecordStamp, ValidSelection, VersionStoreError};
 
 use crate::query::{PhysicalRowPlan, QueryScope, RelationOccurrence};
 
@@ -44,6 +45,19 @@ impl ReadDomain {
             record,
             valid_at,
         }
+    }
+
+    pub fn scoped(scope: QueryScope, read: &ScopedRead<'_>) -> Self {
+        let valid_at = match read.coordinates().validity() {
+            ValidSelection::Any => None,
+            ValidSelection::At(at) => Some(at),
+        };
+        Self::new(
+            scope,
+            ReadPinIdentity::new(read.identity().opaque_value()),
+            read.record(),
+            valid_at,
+        )
     }
 
     pub const fn scope(self) -> QueryScope {
@@ -193,7 +207,20 @@ impl From<QueryStop> for ReadFailure {
 
 impl From<QueryFault> for ReadFailure {
     fn from(fault: QueryFault) -> Self {
-        Self::Faulted(Rc::new(fault))
+        Self::from_fault(Rc::new(fault))
+    }
+}
+
+impl ReadFailure {
+    fn from_fault(fault: Rc<QueryFault>) -> Self {
+        match fault.as_ref() {
+            QueryFault::UncoveredDomain => Self::Incomplete(IncompleteCause::UncoveredDomain),
+            QueryFault::Read(ScopedReadError::Version(
+                VersionStoreError::BeforeFloor { .. }
+                | VersionStoreError::BeforeRetainedPosition { .. },
+            )) => Self::HistoryUnavailable,
+            _ => Self::Faulted(fault),
+        }
     }
 }
 
@@ -333,7 +360,7 @@ impl CompletionCollector {
             let mut cursor = execute_required_branch(plan, &source, &declaration.domain, budget)?;
             self.current = BranchFrontier::Pulling;
             loop {
-                match cursor.next().map_err(ReadFailure::Faulted)? {
+                match cursor.next().map_err(ReadFailure::from_fault)? {
                     RowStep::Row(row) => {
                         self.rows = self.rows.checked_add(1).ok_or(QueryFault::CountOverflow)?;
                         let consumption = consume(branch.id, row, cursor.budget)?;
@@ -432,6 +459,23 @@ pub fn execute_required_rows<S: RequiredRowSource, P: Borrow<PhysicalRowPlan>>(
             let result = collector.run(&declaration, budget, admit, lower, consume);
             collector.finish(declaration, Some(reservation), result, budget)
         }
+        Err(failure) => collector.finish(declaration, None, Err(failure), budget),
+    }
+}
+
+/// Record a refusal before the first required cursor opens.
+pub fn refuse_required_rows(
+    declaration: ReadDeclaration,
+    budget: &mut WorkBudget,
+    failure: ReadFailure,
+) -> ReadOutcome {
+    let collector = CompletionCollector {
+        exhausted: 0,
+        current: BranchFrontier::Unopened,
+        rows: 0,
+    };
+    match declaration.enroll(budget) {
+        Ok(reservation) => collector.finish(declaration, Some(reservation), Err(failure), budget),
         Err(failure) => collector.finish(declaration, None, Err(failure), budget),
     }
 }

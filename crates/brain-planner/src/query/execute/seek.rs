@@ -1,21 +1,23 @@
 use std::cmp::Ordering;
 use std::ops::Bound;
 
+use brain_core::{time::Span, EntityId, MemoryId, StatementId};
 use brain_metadata::query_access::{
-    CandidateRefusal, CursorItem, IndexKey, ReadAdmission, ReadBudget, ReadWork, ScopedRead,
-    ScopedReadError, VisibleClaim, VisibleEntity,
+    CandidateRefusal, CitationVisit, CursorItem, IndexKey, ReadAdmission, ReadBudget, ReadWork,
+    ScopedRead, ScopedReadError, VisibleClaim, VisibleEntity,
 };
 use brain_metadata::{VersionId, VersionRow};
 
 use crate::executor::RecordsPhaseSnapshot;
 use crate::query::{
-    FrontierReservation, IdentityType, PhysicalRow, PhysicalRowPlan, QueryScope, QueryStop,
-    RowContract, RowIdentity, RowOperator, Scalar, SeekConstraint, VersionedRow, WorkBudget,
+    Estimate, FrontierReservation, IdentityType, PhysicalRow, PhysicalRowPlan, QueryScope,
+    QueryStop, ReadSource, RelationOccurrence, RowAccessCatalog, RowContract, RowIdentity,
+    RowOperator, RowPhysicalRange, Scalar, SeekConstraint, Var, VersionedRow, Witness, WorkBudget,
 };
 
 use super::{
-    Filters, ProjectedRow, PullError, QueryFault, ReadRequest, RowCursor, RowPull, RowSource,
-    RowStep,
+    Filters, ProjectedRow, PullError, QueryFault, ReadDomain, ReadRequest, RequiredRowSource,
+    RowCursor, RowPull, RowSource, RowStep,
 };
 
 /// A scoped metadata adapter over the admitted generation's existing read transaction.
@@ -268,9 +270,430 @@ where
     }
 }
 
+/// Result of a single physical probe, including a miss and an abandoned stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeekEnd {
+    Exhausted,
+    Stopped(QueryStop),
+    Faulted,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SeekObservation {
+    pub occurrence: RelationOccurrence,
+    pub estimate: Estimate,
+    pub seeks: usize,
+    pub visits: usize,
+    pub rejected: usize,
+    pub admitted: usize,
+    pub witnesses: usize,
+    pub peak_frontier_bytes: usize,
+    pub end: SeekEnd,
+}
+
+struct ObserveSeek<'a> {
+    observation: SeekObservation,
+    emit: &'a dyn Fn(SeekObservation),
+}
+
+impl ObserveSeek<'_> {
+    fn stepped(&mut self, result: &Result<RowStep, PullError>, budget: &WorkBudget) {
+        self.observation.peak_frontier_bytes = budget.peak_frontier_bytes();
+        self.observation.end = match result {
+            Ok(RowStep::Stopped(stop)) => SeekEnd::Stopped(*stop),
+            Ok(RowStep::Exhausted) => SeekEnd::Exhausted,
+            Ok(RowStep::Row(_)) => SeekEnd::Open,
+            Err(error) => seek_error(error),
+        };
+    }
+}
+
+impl Drop for ObserveSeek<'_> {
+    fn drop(&mut self) {
+        (self.emit)(self.observation);
+    }
+}
+
+/// The storage row and occurrence bounds seen by the required projection.
+pub struct ScopedCandidate<'a> {
+    source: &'a ReadSource,
+    key: IndexKey,
+    constraint: Option<&'a SeekConstraint>,
+    row: AdmittedRow<'a>,
+}
+
+impl<'a> ScopedCandidate<'a> {
+    pub fn source(&self) -> &'a ReadSource {
+        self.source
+    }
+
+    pub fn key(&self) -> IndexKey {
+        self.key
+    }
+
+    pub fn constraint(&self) -> Option<&'a SeekConstraint> {
+        self.constraint
+    }
+
+    pub fn row(&self) -> AdmittedRow<'a> {
+        self.row
+    }
+}
+
+/// Required projections bind columns. The source owns every proof coordinate.
+pub struct ScopedProjection<'a, 'contract>(&'a mut ProjectedRow<'contract>);
+
+impl ScopedProjection<'_, '_> {
+    pub fn push(&mut self, value: &Scalar) -> Result<(), PullError> {
+        self.0.push(value)
+    }
+
+    pub fn text(&mut self, value: &str) -> Result<(), PullError> {
+        self.0.text(value)
+    }
+
+    pub fn bytes(&mut self, value: &[u8]) -> Result<(), PullError> {
+        self.0.bytes(value)
+    }
+}
+
+/// A checked bridge from the catalog's physical keys to one admitted metadata pin.
+pub struct ScopedRowSource<'a, 'pin, P> {
+    read: &'a ScopedRead<'pin>,
+    catalog: &'a RowAccessCatalog<'a>,
+    domain: ReadDomain,
+    project: P,
+    observe: &'a dyn Fn(SeekObservation),
+}
+
+impl<'a, 'pin, P> ScopedRowSource<'a, 'pin, P>
+where
+    P: Fn(
+        ScopedCandidate<'_>,
+        &mut ScopedProjection<'_, '_>,
+        &mut WorkBudget,
+    ) -> Result<bool, PullError>,
+{
+    pub fn checked(
+        scope: QueryScope,
+        read: &'a ScopedRead<'pin>,
+        catalog: &'a RowAccessCatalog<'a>,
+        project: P,
+        observe: &'a dyn Fn(SeekObservation),
+    ) -> Result<Self, QueryFault> {
+        if !catalog.covers_pin(scope, read) {
+            return Err(QueryFault::ScopeMismatch);
+        }
+        Ok(Self {
+            read,
+            catalog,
+            domain: ReadDomain::scoped(scope, read),
+            project,
+            observe,
+        })
+    }
+}
+
+impl<P> RowSource for ScopedRowSource<'_, '_, P>
+where
+    P: Fn(
+        ScopedCandidate<'_>,
+        &mut ScopedProjection<'_, '_>,
+        &mut WorkBudget,
+    ) -> Result<bool, PullError>,
+{
+    fn scope(&self) -> QueryScope {
+        self.domain.scope()
+    }
+
+    fn open<'a>(
+        &'a self,
+        request: ReadRequest<'a, '_>,
+        budget: &mut WorkBudget,
+    ) -> Result<Box<dyn RowPull + 'a>, PullError> {
+        let contract = request.contract();
+        let source = request.source();
+        let constraint = request.logical_constraint();
+        if contract.scope() != self.scope() || contract.occurrences() != [source.occurrence()] {
+            return Err(QueryFault::ScopeMismatch.into());
+        }
+        let mut trace = ObserveSeek {
+            observation: SeekObservation {
+                occurrence: source.occurrence(),
+                estimate: request.estimate(),
+                seeks: 0,
+                visits: 0,
+                rejected: 0,
+                admitted: 0,
+                witnesses: 0,
+                peak_frontier_bytes: budget.peak_frontier_bytes(),
+                end: SeekEnd::Open,
+            },
+            emit: self.observe,
+        };
+        let range = self
+            .catalog
+            .resolve(source, request.constraint(), request.lookup());
+        let Some(range) = range else {
+            trace.observation.end = SeekEnd::Faulted;
+            return Err(QueryFault::UncoveredDomain.into());
+        };
+        // An impossible typed prefix still consumes a probe, including its miss.
+        let cursor = match range {
+            RowPhysicalRange::Empty => budget.charge(1).map(|()| None).map_err(PullError::from),
+            RowPhysicalRange::Key(key) => self
+                .read
+                .cursor(key, &mut ReadGrant::new(budget)?)
+                .map(Some)
+                .map_err(read_error),
+        };
+        let mut cursor = match cursor {
+            Ok(cursor) => {
+                trace.observation.seeks = 1;
+                cursor
+            }
+            Err(error) => {
+                trace.observation.end = seek_error(&error);
+                return Err(error);
+            }
+        };
+        Ok(Box::new(move |budget: &mut WorkBudget| {
+            let result = match (range, cursor.as_mut()) {
+                (RowPhysicalRange::Key(key), Some(cursor)) => self.pull_required(
+                    (source, contract, constraint, key),
+                    |grant| cursor.next(grant),
+                    &mut trace.observation,
+                    budget,
+                ),
+                _ => Ok(RowStep::Exhausted),
+            };
+            trace.stepped(&result, budget);
+            result
+        }))
+    }
+}
+
+impl<P> ScopedRowSource<'_, '_, P>
+where
+    P: Fn(
+        ScopedCandidate<'_>,
+        &mut ScopedProjection<'_, '_>,
+        &mut WorkBudget,
+    ) -> Result<bool, PullError>,
+{
+    fn pull_required(
+        &self,
+        (source, contract, constraint, key): (
+            &ReadSource,
+            &RowContract,
+            Option<&SeekConstraint>,
+            IndexKey,
+        ),
+        mut next: impl FnMut(&mut ReadGrant<'_>) -> Result<CursorItem, ScopedReadError>,
+        counts: &mut SeekObservation,
+        budget: &mut WorkBudget,
+    ) -> Result<RowStep, PullError> {
+        loop {
+            let before = budget.remaining_rows();
+            let mut grant = ReadGrant::new(budget)?;
+            let item = next(&mut grant);
+            counts.visits += before - grant.work.remaining_rows();
+            let item = item.map_err(read_error)?;
+            let admitted = match &item {
+                CursorItem::Claim(row) => AdmittedRow::Claim(row),
+                CursorItem::Entity(row) => AdmittedRow::Entity(row),
+                CursorItem::Refused(CandidateRefusal::UnavailableSources) => {
+                    counts.rejected += 1;
+                    return Err(QueryFault::SourceRead.into());
+                }
+                CursorItem::Refused(_) => {
+                    counts.rejected += 1;
+                    continue;
+                }
+                CursorItem::Exhausted => return Ok(RowStep::Exhausted),
+                CursorItem::Stopped(stop) => return Ok(RowStep::Stopped(*stop)),
+            };
+            grant.work.charge(contract.shape().fields().len())?;
+            let mut project = ProjectedRow::new(contract, grant.work)?;
+            let candidate = ScopedCandidate {
+                source,
+                key,
+                constraint,
+                row: admitted,
+            };
+            if !(self.project)(candidate, &mut ScopedProjection(&mut project), grant.work)?
+                || !self.catalog.rechecks(source, key, |var| project.value(var))
+            {
+                counts.rejected += 1;
+                continue;
+            }
+            if let Some(constraint) = constraint {
+                if !matches_bounds(constraint, |var| project.value(var), grant.work)? {
+                    counts.rejected += 1;
+                    continue;
+                }
+            }
+            let identity = admitted.identity(self.scope())?;
+            let RowIdentity::Stored(version) = identity else {
+                return Err(QueryFault::InvalidVersion.into());
+            };
+            let occurrence = source.occurrence();
+            match admitted {
+                AdmittedRow::Claim(claim) => {
+                    match claim_proof(
+                        self.read,
+                        claim,
+                        occurrence,
+                        version,
+                        &mut project,
+                        &mut grant,
+                    )? {
+                        Some(witnesses) => counts.witnesses += witnesses,
+                        None => {
+                            counts.rejected += 1;
+                            continue;
+                        }
+                    }
+                }
+                AdmittedRow::Entity(_) => {
+                    project.witness(Witness::stored(occurrence, version), grant.work)?;
+                    counts.witnesses += 1;
+                }
+            }
+            let row = project.finish(identity)?;
+            counts.admitted += 1;
+            return Ok(RowStep::Row(row));
+        }
+    }
+}
+
+impl<P> RequiredRowSource for ScopedRowSource<'_, '_, P>
+where
+    P: Fn(
+        ScopedCandidate<'_>,
+        &mut ScopedProjection<'_, '_>,
+        &mut WorkBudget,
+    ) -> Result<bool, PullError>,
+{
+    fn read_domain(&self) -> ReadDomain {
+        self.domain
+    }
+
+    fn validate_witness(&self, witness: Witness, budget: &mut WorkBudget) -> Result<(), PullError> {
+        let mut grant = ReadGrant::new(budget)?;
+        let mut validate = |version: VersionedRow| -> Result<(), PullError> {
+            if version.scope != self.scope() {
+                return Err(QueryFault::ScopeMismatch.into());
+            }
+            let row = match version.kind {
+                IdentityType::Claim => VersionRow::Statement(StatementId::from_bytes(version.id)),
+                IdentityType::Entity => VersionRow::Entity(EntityId::from_bytes(version.id)),
+                IdentityType::Memory => VersionRow::Memory(MemoryId::from_be_bytes(version.id)),
+                _ => return Err(QueryFault::UncoveredDomain.into()),
+            };
+            if self
+                .read
+                .visible_version(row, &mut grant)
+                .map_err(read_error)?
+                .is_none_or(|selected| selected.recorded_from() != version.recorded_from)
+            {
+                return Err(QueryFault::InvalidVersion.into());
+            }
+            Ok(())
+        };
+        validate(witness.row())?;
+        if let Some(source) = witness.source() {
+            validate(source)?;
+        }
+        Ok(())
+    }
+}
+
+fn seek_error(error: &PullError) -> SeekEnd {
+    match error {
+        PullError::Stopped(stop) => SeekEnd::Stopped(*stop),
+        PullError::Fault(_) => SeekEnd::Faulted,
+    }
+}
+
+/// Proof retains every admitted source version and its stored byte coordinates.
+fn claim_proof(
+    read: &ScopedRead<'_>,
+    claim: &VisibleClaim,
+    occurrence: RelationOccurrence,
+    version: VersionedRow,
+    projected: &mut ProjectedRow<'_>,
+    grant: &mut ReadGrant<'_>,
+) -> Result<Option<usize>, PullError> {
+    let mut spans = super::scratch::Scratch::default();
+    for citation in claim.row().listed_citations() {
+        grant.work.charge(1)?;
+        let span =
+            Span::new(citation.start(), citation.end()).map_err(|_| QueryFault::InvalidVersion)?;
+        spans.push((citation.memory_id(), span), grant.work)?;
+    }
+    let len = spans.len();
+    if len > 1 {
+        grant
+            .work
+            .charge(len.saturating_mul((len - 1).ilog2() as usize + 1))?;
+        spans.sort_unstable_by_key(|(id, span)| (id.to_be_bytes(), span.start(), span.end()));
+    }
+    let mut witnesses = 0;
+    let mut write_error = Ok(());
+    let visit = read.visit_citations(claim, grant, |coordinates, grant| {
+        let VersionRow::Memory(id) = coordinates.source().row() else {
+            return Err(ScopedReadError::WitnessMismatch);
+        };
+        let source = VersionedRow {
+            scope: version.scope,
+            kind: IdentityType::Memory,
+            id: id.to_be_bytes(),
+            recorded_from: coordinates.source().recorded_from(),
+        };
+        if len != 0 {
+            grant.work.charge(len.ilog2() as usize + 1)?;
+        }
+        let first = spans.partition_point(|(memory, _)| memory.to_be_bytes() < source.id);
+        let spans = spans[first..]
+            .iter()
+            .take_while(|(memory, _)| *memory == id);
+        let mut spans = spans.map(|(_, span)| Some(*span)).peekable();
+        let absent_span = spans.peek().is_none().then_some(None).into_iter();
+        for span in absent_span.chain(spans) {
+            let witness = Witness::cited(occurrence, version, source, span)
+                .map_err(|_| ScopedReadError::WitnessMismatch)?;
+            if let Err(error) = projected.witness(witness, grant.work) {
+                write_error = Err(error);
+                return Err(ScopedReadError::WitnessMismatch);
+            }
+            witnesses += 1;
+        }
+        Ok(())
+    });
+    write_error?;
+    match visit.map_err(read_error)? {
+        CitationVisit::Exhausted { admitted: 0 } => {
+            projected.witness(Witness::stored(occurrence, version), grant.work)?;
+            Ok(Some(1))
+        }
+        CitationVisit::Exhausted { .. } => Ok(Some(witnesses)),
+        CitationVisit::Denied => Ok(None),
+    }
+}
+
 pub fn matches_constraint(
     constraint: &SeekConstraint,
     row: &PhysicalRow,
+    budget: &mut WorkBudget,
+) -> Result<bool, PullError> {
+    matches_bounds(constraint, |var| row.value(var), budget)
+}
+
+fn matches_bounds<'a>(
+    constraint: &SeekConstraint,
+    value_at: impl Fn(Var) -> Option<&'a Scalar>,
     budget: &mut WorkBudget,
 ) -> Result<bool, PullError> {
     let prefix = match constraint {
@@ -279,7 +702,7 @@ pub fn matches_constraint(
     };
     for (var, value) in prefix {
         budget.charge(1)?;
-        if row.value(*var) != Some(value) {
+        if value_at(*var) != Some(value) {
             return Ok(false);
         }
     }
@@ -292,7 +715,7 @@ pub fn matches_constraint(
     else {
         return Ok(true);
     };
-    let Some(value) = row.value(*field).filter(|value| !value.is_null()) else {
+    let Some(value) = value_at(*field).filter(|value| !value.is_null()) else {
         return Ok(false);
     };
     Ok(within(value, lower, Ordering::Greater, budget)?

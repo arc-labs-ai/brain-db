@@ -64,11 +64,11 @@ pub use resident_space_records::{
     FacetPredicate, FinishedTermSummary, HitRowSource, KindSet, MatchFacet, PathEdge,
     PinnedRecordsSnapshot, PlannedSpaceRecall, PlanningCounts, PreparedVectorLane,
     ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallPlanning, RecallReadPolicy,
-    RecallSnapshot, RecalledWalk, RecordsFrontier, RecordsPhaseSnapshot, ResidentMemoryLifecycle,
-    ResidentMemorySnapshot, ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords,
-    ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite, SpacePlanning, StampedEncode,
-    TermSummaryBuildJob, TermSummaryInstall, TermSummaryState, VectorLaneOutcome, WalkCompletion,
-    WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
+    RecallSnapshot, RecalledWalk, RecordsFrontier, RecordsPhaseSnapshot, RequiredCoverage,
+    ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentRecallRead, ResidentSpaceRead,
+    ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
+    SpacePlanning, StampedEncode, TermSummaryBuildJob, TermSummaryInstall, TermSummaryState,
+    VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, with_vector_snapshot_on,

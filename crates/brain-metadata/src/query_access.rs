@@ -1,7 +1,6 @@
 //! Typed access over one scoped metadata transaction.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 
 use brain_core::nodes::relation::ValidityFilter;
 use brain_core::{
@@ -211,16 +210,14 @@ impl<'a> ReadAdmission<'a> {
 }
 
 /// Identity of one admitted read. Clones designate the same pin.
-#[derive(Clone, Debug)]
-pub struct ReadPinId(Arc<()>);
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadPinId(uuid::Uuid);
 
-impl PartialEq for ReadPinId {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+impl ReadPinId {
+    pub const fn opaque_value(&self) -> u128 {
+        self.0.as_u128()
     }
 }
-
-impl Eq for ReadPinId {}
 
 /// A synchronous read pin. The owner opens and consumes it on the blocking lane.
 pub struct ScopedRead<'pin> {
@@ -268,7 +265,7 @@ impl<'pin> ScopedRead<'pin> {
         Ok(Self {
             txn,
             generation,
-            identity: ReadPinId(Arc::new(())),
+            identity: ReadPinId(uuid::Uuid::new_v4()),
             memory: MemoryRead::open_at(txn, scope, recorded, valid)?,
             admission,
             claim_postings: ClaimPostings::open(txn)?,
