@@ -2337,7 +2337,7 @@ fn words_resembling_json_literals_are_still_types() {
 }
 
 #[test]
-fn compose_provider_outcomes_take_precedence_over_invalid_output() {
+fn compose_outcomes_separate_a_provider_refusing_service_from_a_declined_reply() {
     use super::compose_provider_failure;
     use brain_core::nodes::assertion_derivation::ComposeFailure;
 
@@ -2379,7 +2379,7 @@ fn compose_provider_outcomes_take_precedence_over_invalid_output() {
             category: None,
             billed: Box::new(billed.clone()),
         }),
-        ComposeFailure::Provider
+        ComposeFailure::Declined
     );
     assert_eq!(
         compose_provider_failure(LlmError::SchemaTooLarge {
@@ -2393,7 +2393,7 @@ fn compose_provider_outcomes_take_precedence_over_invalid_output() {
             reason: "empty completion".into(),
             billed: billed.clone(),
         }),
-        ComposeFailure::InvalidOutput
+        ComposeFailure::Declined
     );
     assert_eq!(
         compose_provider_failure(LlmError::ValidationFailed {
@@ -2401,7 +2401,7 @@ fn compose_provider_outcomes_take_precedence_over_invalid_output() {
             reason: "schema violation",
             billed: Box::new(billed),
         }),
-        ComposeFailure::InvalidOutput
+        ComposeFailure::Declined
     );
 }
 

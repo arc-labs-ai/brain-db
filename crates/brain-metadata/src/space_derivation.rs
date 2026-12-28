@@ -1161,9 +1161,10 @@ enum FailureDisposition {
 }
 
 impl FailedDerivation {
-    /// The settlement cause the failed stage reports: provider refusals are
-    /// permanent, unusable output is invalid data, and a stage that ran out of
-    /// time or deferred past its last attempt exhausted its retries.
+    /// The settlement cause the failed stage reports: a provider that refused
+    /// to serve the call is a permanent provider failure, unusable output is
+    /// invalid data, and a stage that ran out of time or deferred past its
+    /// last attempt exhausted its retries.
     fn failure_cause(&self) -> FailureCause {
         use brain_core::nodes::assertion_derivation::{
             AdmitFailure, ComposeFailure, DetectFailure,
@@ -1172,9 +1173,9 @@ impl FailedDerivation {
         if let StageState::Failed(failure) = self.receipt.compose() {
             return match failure {
                 ComposeFailure::Provider => FailureCause::PermanentProviderFailure,
-                ComposeFailure::InvalidOutput | ComposeFailure::LimitExceeded => {
-                    FailureCause::InvalidData
-                }
+                ComposeFailure::InvalidOutput
+                | ComposeFailure::LimitExceeded
+                | ComposeFailure::Declined => FailureCause::InvalidData,
                 ComposeFailure::Deferred
                 | ComposeFailure::Deadline
                 | ComposeFailure::Unavailable => FailureCause::RetryExhausted,
@@ -4584,6 +4585,45 @@ mod tests {
     const NAMESPACE: NamespaceId = NamespaceId(7);
     const SUBJECT: SubjectId = SubjectId::from_bytes([0x22; 16]);
     const AT: u64 = 1_700_000_000_000_000_000;
+
+    #[test]
+    fn only_a_composition_the_provider_would_not_serve_fails_its_memory_as_a_provider_failure() {
+        use brain_core::nodes::assertion_derivation::{ComposeFailure, DerivationGeneration};
+
+        let failed = |compose| FailedDerivation {
+            key: DerivationKey::new(memory(1), DerivationGeneration::new(1).unwrap()).unwrap(),
+            source_revision: 1,
+            schema_generation_id: SchemaGenerationId::from_bytes([1; 32]),
+            receipt: DerivationReceipt::new(
+                StageState::NotRun,
+                StageState::Failed(compose),
+                StageState::NotRun,
+            )
+            .unwrap(),
+            disposition: FailureDisposition::Terminal,
+        };
+        assert_eq!(
+            failed(ComposeFailure::Provider).failure_cause(),
+            FailureCause::PermanentProviderFailure
+        );
+        for unusable in [
+            ComposeFailure::InvalidOutput,
+            ComposeFailure::LimitExceeded,
+            ComposeFailure::Declined,
+        ] {
+            assert_eq!(failed(unusable).failure_cause(), FailureCause::InvalidData);
+        }
+        for unfinished in [
+            ComposeFailure::Deferred,
+            ComposeFailure::Deadline,
+            ComposeFailure::Unavailable,
+        ] {
+            assert_eq!(
+                failed(unfinished).failure_cause(),
+                FailureCause::RetryExhausted
+            );
+        }
+    }
 
     #[test]
     fn locate_accepts_partial_words_on_grapheme_boundaries() {

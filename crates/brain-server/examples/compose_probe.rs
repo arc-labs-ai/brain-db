@@ -332,6 +332,7 @@ mod probe {
             ComposeFailure::Unavailable => "unavailable",
             ComposeFailure::InvalidOutput => "invalid_output",
             ComposeFailure::LimitExceeded => "limit_exceeded",
+            ComposeFailure::Declined => "declined",
         }
     }
 
@@ -1000,12 +1001,12 @@ mod probe {
                         "used": receipt.used().iter().map(|id| id.0).collect::<Vec<_>>(),
                         "unused": receipt.unused().iter().map(|id| id.0).collect::<Vec<_>>(),
                         "outcomes": receipt.outcomes().iter().map(|entry| {
-                            let (outcome, time_path) = match entry.outcome {
+                            let (outcome, time_path) = match &entry.outcome {
                                 ComposeDisposition::Rejected(ComposeReason::MalformedTimeAt(path)) => (
                                     ComposeDisposition::Rejected(ComposeReason::MalformedTime),
-                                    Some(path),
+                                    Some(*path),
                                 ),
-                                outcome => (outcome, None),
+                                outcome => (outcome.clone(), None),
                             };
                             ComposeReceiptRowView { ordinal: entry.ordinal, outcome, time_path }
                         }).collect::<Vec<_>>(),

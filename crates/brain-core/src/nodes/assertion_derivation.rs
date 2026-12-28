@@ -650,6 +650,11 @@ pub enum ComposeFailure {
     Unavailable,
     InvalidOutput,
     LimitExceeded,
+    /// The provider served the call, but the model's reply holds no
+    /// composition: it declined the text, or answered with nothing or with
+    /// something that is not a composition. The window is answered with no
+    /// facts and recorded as declined; its memory settles.
+    Declined,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1106,6 +1106,7 @@ enum ComposeFailureCodec {
     Unavailable,
     InvalidOutput,
     LimitExceeded,
+    Declined,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -271,7 +271,13 @@ impl ComposePort for LlmComposer<'_> {
             if response.truncated {
                 return Err(ComposeFailure::LimitExceeded);
             }
-            let output = composition::decode(input, &response.content)?;
+            let output = composition::decode(input, &response.content).map_err(|reason| {
+                if reason == ComposeFailure::InvalidOutput {
+                    ComposeFailure::Declined
+                } else {
+                    reason
+                }
+            })?;
             remaining(deadline)?;
             Ok(output)
         })
@@ -295,6 +301,10 @@ fn audit_excerpt(text: &str) -> &str {
     &text[..end]
 }
 
+/// A provider that will not serve the call fails the composition
+/// permanently. A served call whose reply the model declined, left empty or
+/// filled with something that is not a composition is declined: the window
+/// is answered with no facts.
 fn compose_provider_failure(error: LlmError) -> ComposeFailure {
     match error {
         LlmError::BudgetExhausted { .. } => ComposeFailure::LimitExceeded,
@@ -302,12 +312,12 @@ fn compose_provider_failure(error: LlmError) -> ComposeFailure {
         LlmError::Timeout => ComposeFailure::Deadline,
         LlmError::RateLimit { .. } | LlmError::Overloaded { .. } => ComposeFailure::Deferred,
         LlmError::QuotaExhausted
-        | LlmError::Refused { .. }
         | LlmError::PausedTurn { .. }
         | LlmError::SchemaTooLarge { .. } => ComposeFailure::Provider,
-        LlmError::EmptyContent { .. }
+        LlmError::Refused { .. }
+        | LlmError::EmptyContent { .. }
         | LlmError::OutputDecodeFailed { .. }
-        | LlmError::ValidationFailed { .. } => ComposeFailure::InvalidOutput,
+        | LlmError::ValidationFailed { .. } => ComposeFailure::Declined,
         error => match error.failure_class() {
             FailureClass::Transient => ComposeFailure::Unavailable,
             FailureClass::Permanent => ComposeFailure::Provider,
@@ -2262,6 +2272,9 @@ fn extraction_failure_class(e: &LlmError) -> ExtractionFailureClass {
 }
 
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod settlement_tests;
 
 #[cfg(test)]
 mod tests;

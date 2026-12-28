@@ -1105,8 +1105,8 @@ impl Fact {
                 Surface::Value(_) | Surface::Flag(_) => None,
             };
             let name = name
-                .map(|name| name.trim().into())
-                .filter(|name: &Box<str>| !name.is_empty());
+                .map(|name| Box::<str>::from(name.trim()))
+                .filter(|name| !name.is_empty());
             let placed = match reference {
                 None => None,
                 Some(reference) => {

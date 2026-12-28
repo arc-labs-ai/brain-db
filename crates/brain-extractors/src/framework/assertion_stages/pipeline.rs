@@ -44,6 +44,9 @@ impl ComposeWindowsError {
         (self.reason, self.windows)
     }
 
+    /// The composition failed: no window was answered. Its reason is the
+    /// first window's that names a fault, else a deferral, else a limit; a
+    /// declined follow-up never names it.
     fn all_failed(failures: Vec<ComposeWindowFailure>) -> Self {
         let reason = failures
             .iter()
@@ -51,7 +54,9 @@ impl ComposeWindowsError {
             .find(|reason| {
                 !matches!(
                     reason,
-                    ComposeFailure::LimitExceeded | ComposeFailure::Deferred
+                    ComposeFailure::LimitExceeded
+                        | ComposeFailure::Deferred
+                        | ComposeFailure::Declined
                 )
             })
             .or_else(|| {
@@ -529,17 +534,24 @@ async fn compose_once<F: Future<Output = ()>>(
         }
     };
     let mut outcome = Outcome::Skipped;
+    // A declined window is answered with no facts: it is recorded, and its
+    // memory settles on the windows answered.
     let mut record = |index: usize, span: Span, reply: Result<_, ComposeFailure>| {
         outcome = outcome.max(compose_outcome(&reply));
         match reply.and_then(|output: StageOutput<ComposedAssertions>| {
             merged.add(index as u32, output.into_value())
         }) {
             Ok(()) => completed += 1,
-            Err(reason) => merged.failures.push(ComposeWindowFailure {
-                window: index as u32,
-                span,
-                reason,
-            }),
+            Err(reason) => {
+                if reason == ComposeFailure::Declined {
+                    completed += 1;
+                }
+                merged.failures.push(ComposeWindowFailure {
+                    window: index as u32,
+                    span,
+                    reason,
+                });
+            }
         }
     };
     if in_flight == 1 {
