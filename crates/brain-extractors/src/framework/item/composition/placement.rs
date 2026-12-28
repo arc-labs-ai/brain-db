@@ -10,6 +10,13 @@
 //! - one new particular individual the composer names;
 //! - no individual at all: a generic or kind-level mention, kept as words.
 //!
+//! A role's identity is read from what the composition already states: a
+//! proper name, a name literal given a kind, or a cited offered entity each
+//! denote one individual, so such a role needs no declaration. A declaration
+//! is demanded only where the stated label leaves the identity open (a
+//! pro-form, a description, a plural), and a declaration contradicting what
+//! is stated refuses the role.
+//!
 //! A role the composer leaves unplaced is never stored as its words and never
 //! dropped on its own: the memory is asked about it once more, and a fact
 //! still holding an unplaced role is refused.
@@ -86,8 +93,11 @@ pub enum Unplaced {
     /// Words naming an agent of the utterance that the source context does
     /// not declare, or that the composer labels as two different agents.
     NoAgent,
-    /// A role naming or describing a referent with no declared identity.
+    /// A role nothing stated identifies, with no declared identity.
     NoIdentity,
+    /// A declared identity contradicting what the role states: a name or a
+    /// cited offered entity declared generic or plural.
+    Contradicted,
     /// A known or particular referent with neither an offered entity nor a
     /// name: a pro-form's name must be spelled in the memory, its preceding
     /// turns or its source.
@@ -105,6 +115,10 @@ pub struct RoleClaim<'a> {
     pub quoted: bool,
     /// The composer's name for the referent, trimmed and nonblank.
     pub name: Option<&'a str>,
+    /// The role's own words, quoted or given as its value.
+    pub words: &'a str,
+    /// Whether the composer gives the named referent a kind.
+    pub kinded: bool,
     /// The key of the offered entity the composer cites.
     pub known: Option<&'a str>,
     /// The composer's members of a plural referent: offered entity keys, or
@@ -132,6 +146,8 @@ pub struct PlacementContext<'a, 'c> {
 /// - Ticket "it leaks", known `e2` (payments-api) → `Known(payments-api)`.
 /// - Court record "the defendant", particular, name `defendant` →
 ///   `Named(Particular)`.
+/// - Lab note "Neria Lopez", named, no declared identity →
+///   `Named(Particular)`.
 /// - Retail chat "customers love it", generic → `Generic`.
 /// - Clinical note "she was discharged", pro_form, known, no key and no
 ///   spelled name → `Err(NoReferent)`.
@@ -142,7 +158,19 @@ pub fn place<'a>(
     if claim.reference.is_deictic() {
         return place_agent(claim, context);
     }
-    match claim.identity.ok_or(Unplaced::NoIdentity)? {
+    let cited = claim
+        .known
+        .filter(|_| claim.quoted)
+        .and_then(|key| context.known.cited(key));
+    let identity = match (claim.identity, stated(claim, cited.is_some())) {
+        (None, Some(stated)) => stated,
+        (None, None) => return Err(Unplaced::NoIdentity),
+        (Some(WireIdentity::Generic | WireIdentity::Members), Some(_)) => {
+            return Err(Unplaced::Contradicted)
+        }
+        (Some(declared), _) => declared,
+    };
+    match identity {
         WireIdentity::Generic => Ok(Placement::Generic),
         WireIdentity::Members => {
             let members = members(claim.members, context)?;
@@ -152,11 +180,7 @@ pub fn place<'a>(
             Ok(Placement::Members(members))
         }
         identity @ (WireIdentity::Known | WireIdentity::Particular) => {
-            if let Some(entity) = claim
-                .known
-                .filter(|_| claim.quoted && identity == WireIdentity::Known)
-                .and_then(|key| context.known.cited(key))
-            {
+            if let Some(entity) = cited.filter(|_| identity == WireIdentity::Known) {
                 return Ok(Placement::Known(entity));
             }
             let name = claim.name.ok_or(Unplaced::NoReferent)?;
@@ -166,6 +190,21 @@ pub fn place<'a>(
             Ok(Placement::Named(identity.identity()))
         }
     }
+}
+
+/// The identity a non-deictic role already states, if it fixes one: a cited
+/// offered entity is that known individual; a proper name, or a name given a
+/// kind and spelled as the role's own words, is one particular individual.
+/// A pro-form, a description and a plural state none: whatever name the
+/// composer gives them, only its declaration says which individual is meant.
+fn stated(claim: &RoleClaim<'_>, cited: bool) -> Option<WireIdentity> {
+    if cited {
+        return Some(WireIdentity::Known);
+    }
+    let name = claim.name?;
+    let name_literal =
+        claim.reference != Reference::ProForm && claim.kinded && name == claim.words.trim();
+    (claim.reference == Reference::Named || name_literal).then_some(WireIdentity::Particular)
 }
 
 /// A deictic role: the agent its label names. A group the speaker speaks

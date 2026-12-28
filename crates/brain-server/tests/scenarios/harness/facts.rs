@@ -53,15 +53,18 @@ impl Role {
     }
 
     /// Words quoted verbatim that the composer resolves to the referent
-    /// `name` (a first name, a pronoun, an alias).
+    /// `name` (a first name, a pronoun, an alias). A proper name states its
+    /// own identity; other words are declared to mean the known referent the
+    /// memory names.
     pub fn resolved(quote: &str, name: &str, kind: Kind) -> Self {
-        let reference = if quote == name || name.contains(quote) {
-            "named"
-        } else {
-            "described"
-        };
+        if quote == name || name.contains(quote) {
+            return Self {
+                value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "named"}),
+            };
+        }
         Self {
-            value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": reference}),
+            value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "described",
+                          "identity": "known"}),
         }
     }
 
@@ -69,14 +72,16 @@ impl Role {
     /// elsewhere, in the memory or an earlier turn of its session.
     pub fn pro_form(quote: &str, name: &str, kind: Kind) -> Self {
         Self {
-            value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "pro_form"}),
+            value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "pro_form",
+                          "identity": "known"}),
         }
     }
 
-    /// Words quoted verbatim that name no referent: a literal value.
+    /// Words quoted verbatim that name no referent: a literal value, declared
+    /// to mean no individual.
     pub fn literal(quote: &str) -> Self {
         Self {
-            value: json!({"quote": quote, "ref": "described"}),
+            value: json!({"quote": quote, "ref": "described", "identity": "generic"}),
         }
     }
 

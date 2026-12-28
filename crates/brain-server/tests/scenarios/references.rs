@@ -119,18 +119,10 @@ async fn a_turn_of_another_session_is_never_offered_and_its_name_never_binds() {
         2,
         "the unresolved pronoun is asked for once more"
     );
-    let object = object_of(&mut lab, written.memory).await;
-    assert_eq!(
-        object, None,
-        "a name nothing offered spells is never the pronoun's referent; the unresolved role is dropped"
-    );
     let assertions = lab.assertions(written.memory).await;
     assert!(
-        assertions
-            .iter()
-            .flat_map(|assertion| assertion["roles"].as_array().into_iter().flatten())
-            .all(|role| role["value"] != json!({"literal": "her"})),
-        "the pronoun's words are never stored as a value: {assertions:?}"
+        assertions.is_empty(),
+        "a name nothing offered spells is never the pronoun's referent, and the fact holding the unplaced pronoun is refused: {assertions:?}"
     );
     assert!(lab.entities_named("Brimla").await.is_empty());
     assert!(lab.entities_named("her").await.is_empty());

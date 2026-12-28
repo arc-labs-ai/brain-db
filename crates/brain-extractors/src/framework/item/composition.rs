@@ -1119,6 +1119,8 @@ impl Fact {
                         identity,
                         quoted: matches!(surface, Surface::Quote(_)),
                         name: name.as_deref(),
+                        words: spelled,
+                        kinded: named_kind.is_some(),
                         known: known.as_deref(),
                         members: members.as_deref().unwrap_or_default(),
                         conflicting: matches!(&surface, Surface::Quote(quote) if evidence.conflicts.contains(quote)),

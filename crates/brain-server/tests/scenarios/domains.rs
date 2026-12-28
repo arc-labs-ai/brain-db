@@ -8,8 +8,8 @@
 //! English one.
 //!
 //! - Every span a composed role cites is stored in its slot, as a referent,
-//!   its own words or a value, except a pro-form no name resolves: that role
-//!   is dropped, and when it is the subject its fact is refused.
+//!   its own words or a value, except a pro-form no name resolves: the fact
+//!   holding it is refused, whatever its slot.
 //! - Respelling a domain's concept and pronoun words consistently, in the
 //!   text and the composer's answer, changes no stored decision.
 //! - A pro-form binds only the referent the composer names, never names an
@@ -26,9 +26,7 @@ use std::sync::LazyLock;
 use brain_core::nodes::SourceKind;
 use brain_metadata::schema::predicate::OpenPredicateName;
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseUnknownWire};
-use brain_protocol::{
-    EvidenceRefWire, StatementKindWire, StatementObjectWire, StatementValueWire, StatementView,
-};
+use brain_protocol::{StatementObjectWire, StatementView};
 use serde_json::{json, Value};
 
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Role, Setup, Written, OTHER, SPACE};
@@ -208,13 +206,13 @@ impl Corpus {
     }
 
     /// Whether the composed `fact` of a memory whose text is `text` is
-    /// refused: a subject of it is a pro-form no name resolves.
+    /// refused: a role of it is a pro-form no name resolves.
     fn refused(&self, text: &str, fact: &Value) -> bool {
         fact["roles"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|role| role["role"] == "subject" && self.unresolved_pro_form(text, role))
+            .any(|role| self.unresolved_pro_form(text, role))
     }
 
     /// Whether some kept fact of the `index`th memory quoting `fact` holds a
@@ -527,7 +525,7 @@ async fn every_span_a_kept_role_cites_is_stored_and_a_pro_form_no_name_resolves_
                         stored
                             .iter()
                             .all(|assertion| assertion["text"].as_str() != Some(fact)),
-                        "{name}: {fact:?}, whose subject no name resolves, is refused: {stored:#?}"
+                        "{name}: {fact:?}, holding a pro-form no name resolves, is refused: {stored:#?}"
                     );
                 }
             }
@@ -540,7 +538,7 @@ async fn every_span_a_kept_role_cites_is_stored_and_a_pro_form_no_name_resolves_
     );
     assert!(
         refused > 0,
-        "the corpora hold facts whose subject no name resolves"
+        "the corpora hold facts with a pro-form no name resolves"
     );
 }
 
@@ -713,7 +711,7 @@ async fn a_reference_nothing_resolved_is_found_by_its_own_words() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn second_person_words_with_no_declared_audience_stay_unresolved_and_name_no_one() {
+async fn second_person_words_with_no_declared_audience_refuse_the_fact_and_name_no_one() {
     let mut lab = Lab::boot(Setup::default()).await;
     let text = "You should confirm the dose with the pharmacy.";
     let written = lab
@@ -735,41 +733,18 @@ async fn second_person_words_with_no_declared_audience_stay_unresolved_and_name_
         .await
         .settled();
     let stored = lab.assertions(written.memory).await;
-    let subject = stored_for(
-        &stored,
-        "You should confirm the dose with the pharmacy",
-        "subject",
-        (0, 3),
-    );
-    assert!(!subject.is_empty(), "the words are kept: {stored:#?}");
-    for filler in subject {
-        assert_eq!(filler["value"]["literal"], "You", "{filler}");
-        assert_eq!(basis(filler), Some("unresolved"), "{filler}");
-    }
-    assert!(lab.entities_named("You").await.is_empty());
-    let listed = lab.statements().await;
-    let [statement] = listed.as_slice() else {
-        panic!("one statement about the words \"You\": {listed:?}");
-    };
-    assert_eq!(statement.flags & 4, 4, "the subject is literal");
     assert!(
-        lab.entities()
-            .await
-            .iter()
-            .all(|entity| entity.entity_id != statement.subject),
-        "no one is on record"
+        stored_for(
+            &stored,
+            "You should confirm the dose with the pharmacy",
+            "subject",
+            (0, 3),
+        )
+        .is_empty(),
+        "a fact whose subject names no one is refused: {stored:#?}"
     );
-    let predicate = OpenPredicateName::new("confirm", "make certain");
-    assert_eq!(statement.predicate, format!("brain:{}", predicate.as_str()));
-    assert_eq!(statement.kind, StatementKindWire::Event);
-    assert_eq!(
-        statement.object,
-        StatementObjectWire::Value(StatementValueWire::Text("the dose".into()))
-    );
-    assert_eq!(
-        statement.evidence,
-        EvidenceRefWire::Inline(vec![written.memory.to_be_bytes()])
-    );
+    assert!(lab.entities_named("You").await.is_empty());
+    assert!(lab.statements().await.is_empty(), "nothing is on record");
     lab.stop().await;
 }
 
@@ -798,7 +773,10 @@ async fn one_surface_labelled_as_two_utterance_agents_binds_neither() {
         .settled();
     for assertion in lab.assertions(written.memory).await {
         for filler in fillers(&assertion).filter(|filler| filler["slot"] == "subject") {
-            assert_eq!(basis(filler), Some("unresolved"), "{filler}");
+            assert!(
+                filler["value"].get("entity").is_none(),
+                "no one is bound: {filler}"
+            );
         }
     }
     for person in ["Malik", "Theodora"] {
@@ -856,15 +834,39 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
             .all(|assertion| assertion["text"] != "She started metformin"),
         "a fact whose pro-form subject nothing names is refused: {stored:#?}"
     );
-    // A subject no declared audience resolves is stored as its words.
+    // A subject no declared audience resolves refuses its fact too.
+    let addressed = lab
+        .write(
+            &Memory::new("You started metformin last week.")
+                .authored_by("Dr. Okafor", SourceKind::Note)
+                .said_on("2026-05-02"),
+            &Composition::new()
+                .fact(
+                    Fact::new("You started metformin", "start", "begin taking")
+                        .subject(Role::raw(json!({"quote": "You", "ref": "addressee"})))
+                        .object(Role::named("metformin", Kind::Thing)),
+                )
+                .name("metformin", Kind::Thing),
+        )
+        .await
+        .settled();
+    let stored = lab.assertions(addressed.memory).await;
+    assert!(
+        stored
+            .iter()
+            .all(|assertion| assertion["text"] != "You started metformin"),
+        "a fact whose subject no declared audience resolves is refused: {stored:#?}"
+    );
+    // A subject declared to mean no individual is stored as its words: the
+    // fact matches the cue but resolves no subject.
     lab.write(
-        &Memory::new("You started metformin last week.")
+        &Memory::new("Someone started metformin last week.")
             .authored_by("Dr. Okafor", SourceKind::Note)
             .said_on("2026-05-02"),
         &Composition::new()
             .fact(
-                Fact::new("You started metformin", "start", "begin taking")
-                    .subject(Role::raw(json!({"quote": "You", "ref": "addressee"})))
+                Fact::new("Someone started metformin", "start", "begin taking")
+                    .subject(Role::literal("Someone"))
                     .object(Role::named("metformin", Kind::Thing)),
             )
             .name("metformin", Kind::Thing),

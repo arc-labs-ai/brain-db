@@ -56,6 +56,8 @@ fn claim<'a>(
         identity,
         quoted: true,
         name,
+        words: "",
+        kinded: false,
         known: key,
         members,
         conflicting: false,
@@ -346,4 +348,241 @@ fn an_offered_entity_is_cited_only_by_quoted_words_of_a_known_role() {
         place_in(&particular, Some(&note), &offered, "the second draft", &[]),
         Ok(Placement::Named(RoleIdentity::Particular))
     );
+}
+
+#[test]
+fn a_role_its_label_already_identifies_is_placed_without_a_declaration_in_each_domain() {
+    // Clinical, ops, legal and retail memories naming one referent each.
+    for (text, creator, name, kind) in [
+        (
+            "Neria Lopez started metformin",
+            "Dr. Osei",
+            "Neria Lopez",
+            "person",
+        ),
+        (
+            "payments-api failed over",
+            "oncall",
+            "payments-api",
+            "thing",
+        ),
+        (
+            "Northwind Holdings appealed",
+            "clerk",
+            "Northwind Holdings",
+            "organization",
+        ),
+        ("Winter Blend sold out", "store", "Winter Blend", "thing"),
+    ] {
+        let offered = known(&[(name, kind)]);
+        let context = source(text, creator, &[]);
+        let source = Some(&context);
+        // A proper name, with or without its kind.
+        for kinded in [false, true] {
+            let mut named = claim(Reference::Named, None, Some(name), None, &[]);
+            named.words = name;
+            named.kinded = kinded;
+            let placed = place_in(&named, source, &offered, text, &[]).unwrap();
+            assert_eq!(placed, Placement::Named(RoleIdentity::Particular), "{text}");
+        }
+        // A name literal given a kind, whatever its label says otherwise.
+        let mut literal = claim(Reference::Described, None, Some(name), None, &[]);
+        literal.words = name;
+        literal.kinded = true;
+        assert_eq!(
+            place_in(&literal, source, &offered, text, &[]),
+            Ok(Placement::Named(RoleIdentity::Particular)),
+            "{text}"
+        );
+        // A cited offered entity, whatever its words.
+        let cited = claim(Reference::ProForm, None, None, Some("e1"), &[]);
+        assert_eq!(
+            place_in(&cited, source, &offered, text, &[]),
+            Ok(Placement::Known(offered.cited("e1").unwrap())),
+            "{text}"
+        );
+        // A declaration the stated name allows is kept.
+        let known_name = claim(
+            Reference::Named,
+            Some(WireIdentity::Known),
+            Some(name),
+            None,
+            &[],
+        );
+        assert_eq!(
+            place_in(&known_name, source, &offered, text, &[]),
+            Ok(Placement::Named(RoleIdentity::Known)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_role_its_label_leaves_open_is_refused_without_a_declaration_in_each_domain() {
+    // A pro-form and descriptions in clinical, ops, legal and retail
+    // memories; every name is spelled, so only the missing identity refuses.
+    for (text, creator, pro_form, name, words, description) in [
+        (
+            "Mrs. Lind left; she was discharged",
+            "Dr. Osei",
+            "she",
+            "Mrs. Lind",
+            "the surgeon",
+            "attending surgeon",
+        ),
+        (
+            "payments-api lagged; it failed over",
+            "oncall",
+            "it",
+            "payments-api",
+            "the replica",
+            "replica database",
+        ),
+        (
+            "Northwind Holdings lost; they appealed",
+            "clerk",
+            "they",
+            "Northwind Holdings",
+            "the defendant",
+            "defendant",
+        ),
+        (
+            "Winter Blend is back; it sold out",
+            "store",
+            "it",
+            "Winter Blend",
+            "the shelf",
+            "display shelf",
+        ),
+    ] {
+        let offered = known(&[]);
+        let context = source(text, creator, &[]);
+        let source = Some(&context);
+        let mut standing_in = claim(Reference::ProForm, None, Some(name), None, &[]);
+        standing_in.words = pro_form;
+        standing_in.kinded = true;
+        assert_eq!(
+            place_in(&standing_in, source, &offered, text, &[name]),
+            Err(Unplaced::NoIdentity),
+            "{text}"
+        );
+        // A pro-form spelled as its own name names no one.
+        let mut self_named = claim(Reference::ProForm, None, Some(pro_form), None, &[]);
+        self_named.words = pro_form;
+        self_named.kinded = true;
+        assert_eq!(
+            place_in(&self_named, source, &offered, text, &[pro_form]),
+            Err(Unplaced::NoIdentity),
+            "{text}"
+        );
+        // A description given a name other than its words, or no name.
+        let mut described = claim(Reference::Described, None, Some(description), None, &[]);
+        described.words = words;
+        described.kinded = true;
+        assert_eq!(
+            place_in(&described, source, &offered, text, &[]),
+            Err(Unplaced::NoIdentity),
+            "{text}"
+        );
+        let mut nameless = claim(Reference::Described, None, None, None, &[]);
+        nameless.words = words;
+        assert_eq!(
+            place_in(&nameless, source, &offered, text, &[]),
+            Err(Unplaced::NoIdentity),
+            "{text}"
+        );
+        // A name literal with no kind leaves its identity open.
+        let mut kindless = claim(Reference::Described, None, Some(name), None, &[]);
+        kindless.words = name;
+        assert_eq!(
+            place_in(&kindless, source, &offered, text, &[]),
+            Err(Unplaced::NoIdentity),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_declaration_contradicting_what_the_label_states_is_refused_in_each_domain() {
+    let them: [Box<str>; 1] = ["addressee".into()];
+    for (text, creator, name, kind) in [
+        (
+            "Neria Lopez started metformin",
+            "Dr. Osei",
+            "Neria Lopez",
+            "person",
+        ),
+        (
+            "payments-api failed over",
+            "oncall",
+            "payments-api",
+            "thing",
+        ),
+        (
+            "Northwind Holdings appealed",
+            "clerk",
+            "Northwind Holdings",
+            "organization",
+        ),
+        ("Winter Blend sold out", "store", "Winter Blend", "thing"),
+    ] {
+        let offered = known(&[(name, kind)]);
+        let context = source(text, creator, &["Jivara"]);
+        let source = Some(&context);
+        for declared in [WireIdentity::Generic, WireIdentity::Members] {
+            let named = claim(Reference::Named, Some(declared), Some(name), None, &them);
+            assert_eq!(
+                place_in(&named, source, &offered, text, &[]),
+                Err(Unplaced::Contradicted),
+                "{text}: a name declared {declared:?}"
+            );
+            let mut literal = claim(
+                Reference::Described,
+                Some(declared),
+                Some(name),
+                None,
+                &them,
+            );
+            literal.words = name;
+            literal.kinded = true;
+            assert_eq!(
+                place_in(&literal, source, &offered, text, &[]),
+                Err(Unplaced::Contradicted),
+                "{text}: a name literal declared {declared:?}"
+            );
+            let cited = claim(Reference::ProForm, Some(declared), None, Some("e1"), &them);
+            assert_eq!(
+                place_in(&cited, source, &offered, text, &[]),
+                Err(Unplaced::Contradicted),
+                "{text}: a cited entity declared {declared:?}"
+            );
+        }
+        // The same declarations on words the label leaves open are placed.
+        let generic = claim(
+            Reference::Described,
+            Some(WireIdentity::Generic),
+            Some(name),
+            None,
+            &[],
+        );
+        assert_eq!(
+            place_in(&generic, source, &offered, text, &[]),
+            Ok(Placement::Generic),
+            "{text}"
+        );
+        let group = claim(
+            Reference::ProForm,
+            Some(WireIdentity::Members),
+            None,
+            None,
+            &them,
+        );
+        assert!(
+            matches!(
+                place_in(&group, source, &offered, text, &[]),
+                Ok(Placement::Members(_))
+            ),
+            "{text}"
+        );
+    }
 }

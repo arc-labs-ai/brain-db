@@ -82,6 +82,7 @@
          "role": "object",
          "quote": "54",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -163,6 +164,7 @@
          "quote": "her",
          "name": "Neria Lopez",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -171,6 +173,7 @@
          "role": "object",
          "quote": "diabetes",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -213,6 +216,7 @@
          "quote": "The patient",
          "name": "Neria Lopez",
          "ref": "described",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -252,6 +256,7 @@
          "quote": "she",
          "name": "Neria Lopez",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -260,6 +265,7 @@
          "role": "object",
          "quote": "metformin",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -319,6 +325,7 @@
          "role": "subject",
          "quote": "Genetic testing",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -326,6 +333,7 @@
          "role": "object",
          "quote": "a pathogenic BRCA1 variant",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -364,6 +372,7 @@
          "quote": "She",
          "name": "Neria Lopez",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -442,6 +451,7 @@
          "role": "origin",
          "quote": "the saliva sample",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -518,6 +528,7 @@
          "role": "object",
          "quote": "the BRCA1 result",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -578,6 +589,7 @@
          "quote": "The patient",
          "name": "Neria Lopez",
          "ref": "described",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -625,6 +637,7 @@
          "role": "object",
          "quote": "her stomach",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -663,6 +676,7 @@
          "quote": "it",
          "name": "metformin",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -671,6 +685,7 @@
          "role": "destination",
          "quote": "the extended-release form",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -709,6 +724,7 @@
          "quote": "it",
          "name": "metformin",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -717,6 +733,7 @@
          "role": "object",
          "quote": "the extended-release form",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -775,6 +792,7 @@
          "role": "subject",
          "quote": "sister",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -783,6 +801,7 @@
          "quote": "Her",
          "name": "Neria Lopez",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -821,6 +840,7 @@
          "role": "subject",
          "quote": "sister",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -829,6 +849,7 @@
          "quote": "the variant",
          "name": "pathogenic BRCA1 variant",
          "ref": "described",
+         "identity": "particular",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -868,6 +889,7 @@
          "quote": "Her",
          "name": "Neria Lopez",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -877,6 +899,7 @@
          "quote": "the variant",
          "name": "pathogenic BRCA1 variant",
          "ref": "described",
+         "identity": "particular",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -916,6 +939,7 @@
          "quote": "They",
          "name": "Neria Lopez",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -924,6 +948,7 @@
          "role": "object",
          "quote": "annual MRI screening",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -961,6 +986,7 @@
          "role": "subject",
          "quote": "They",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null
         },
@@ -968,6 +994,7 @@
          "role": "object",
          "quote": "annual MRI screening",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1031,6 +1058,7 @@
          "role": "destination",
          "quote": "6.9",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1068,6 +1096,7 @@
          "role": "object",
          "quote": "6.9",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1148,6 +1177,7 @@
          "role": "object",
          "quote": "the dose",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1202,6 +1232,7 @@
          "role": "subject",
          "quote": "dna repair genes other than brca1",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -1209,6 +1240,7 @@
          "role": "object",
          "quote": "normal",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1271,6 +1303,7 @@
          "role": "subject",
          "quote": "She",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null
         }
@@ -1308,6 +1341,7 @@
          "role": "object",
          "quote": "daughter",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1345,6 +1379,7 @@
          "role": "subject",
          "quote": "daughter",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -1352,6 +1387,7 @@
          "role": "object",
          "quote": "her",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null
         }
@@ -1512,6 +1548,7 @@
          "role": "subject",
          "quote": "timing out again on checkout",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1617,6 +1654,7 @@
          "quote": "it",
          "name": "ledger-db migration",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -1655,6 +1693,7 @@
          "role": "object",
          "quote": "retries",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -1810,6 +1849,7 @@
          "quote": "it",
          "name": "payments-api",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -1909,6 +1949,7 @@
          "role": "object",
          "quote": "the deadline",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -1951,6 +1992,7 @@
          "role": "object",
          "quote": "a circuit breaker",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -2021,6 +2063,7 @@
          "role": "object",
          "quote": "an alert",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -2154,6 +2197,7 @@
          "role": "object",
          "quote": "the alert",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -2191,6 +2235,7 @@
          "role": "subject",
          "quote": "the alert",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -2250,6 +2295,7 @@
          "role": "object",
          "quote": "healthy",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -2581,6 +2627,7 @@
          "quote": "The Tenant",
          "name": "Priya Shah",
          "ref": "described",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -2624,6 +2671,7 @@
          "quote": "The Tenant",
          "name": "Priya Shah",
          "ref": "described",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -2693,6 +2741,7 @@
          "quote": "the Premises",
          "name": "12 Harbor Road",
          "ref": "described",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "place"
@@ -2791,6 +2840,7 @@
          "role": "object",
          "quote": "the Landlord",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -2832,6 +2882,7 @@
          "role": "subject",
          "quote": "the Tenant",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -2839,6 +2890,7 @@
          "role": "object",
          "quote": "Section 4.2's notice terms",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -2876,6 +2928,7 @@
          "role": "subject",
          "quote": "the Tenant",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -2883,6 +2936,7 @@
          "role": "object",
          "quote": "any other covenant",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -2946,6 +3000,7 @@
          "quote": "The Agreement",
          "name": "Lease Agreement",
          "ref": "described",
+         "identity": "particular",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -2954,6 +3009,7 @@
          "role": "object",
          "quote": "the laws of the State of New York",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -2996,6 +3052,7 @@
          "quote": "The Agreement",
          "name": "Lease Agreement",
          "ref": "described",
+         "identity": "particular",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -3004,6 +3061,7 @@
          "role": "object",
          "quote": "arbitration",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3046,6 +3104,7 @@
          "quote": "The Agreement",
          "name": "Lease Agreement",
          "ref": "described",
+         "identity": "particular",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -3119,6 +3178,7 @@
          "role": "subject",
          "quote": "the Tenant",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -3126,6 +3186,7 @@
          "role": "object",
          "quote": "notice",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3164,6 +3225,7 @@
          "quote": "she",
          "name": "Priya Shah",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -3252,6 +3314,7 @@
          "role": "subject",
          "quote": "My router",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -3259,6 +3322,7 @@
          "role": "object",
          "quote": "wifi",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3296,6 +3360,7 @@
          "role": "subject",
          "quote": "My router",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -3303,6 +3368,7 @@
          "role": "object",
          "quote": "#A-1932",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3344,6 +3410,7 @@
          "role": "subject",
          "quote": "My router",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -3428,6 +3495,7 @@
          "quote": "it",
          "name": "RX-500",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -3523,6 +3591,7 @@
          "role": "object",
          "quote": "the reset",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3561,6 +3630,7 @@
          "quote": "it",
          "name": "RX-500",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -3608,6 +3678,7 @@
          "role": "destination",
          "quote": "orange",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3654,6 +3725,7 @@
          "role": "object",
          "quote": "orange",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3712,6 +3784,7 @@
          "role": "subject",
          "quote": "Orange",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -3719,6 +3792,7 @@
          "role": "object",
          "quote": "a firmware fault",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3767,6 +3841,7 @@
          "role": "object",
          "quote": "a replacement RX-500",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -3831,6 +3906,7 @@
          "quote": "it",
          "name": "replacement RX-500",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -3884,6 +3960,7 @@
          "quote": "it",
          "name": "replacement RX-500",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -3987,6 +4064,7 @@
          "role": "object",
          "quote": "the replacement",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -4196,6 +4274,7 @@
          "role": "object",
          "quote": "el ADN de las plantas",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -4251,6 +4330,7 @@
          "quote": "él",
          "name": "Javier",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "person"
@@ -4259,6 +4339,7 @@
          "role": "object",
          "quote": "el ADN del arroz",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -4319,6 +4400,7 @@
          "quote": "un perro",
          "name": "Rufo",
          "ref": "described",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -4514,6 +4596,7 @@
          "quote": "lo",
          "name": "Rufo",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -4692,6 +4775,7 @@
          "role": "object",
          "quote": "my first half marathon",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -4742,6 +4826,7 @@
          "quote": "it",
          "name": "half marathon",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -4840,6 +4925,7 @@
          "role": "subject",
          "quote": "cousin",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -4882,6 +4968,7 @@
          "role": "subject",
          "quote": "cousin",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
@@ -4919,6 +5006,7 @@
          "role": "subject",
          "quote": "he",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null
         },
@@ -4927,6 +5015,7 @@
          "quote": "it",
          "name": "Lakeshore Classic",
          "ref": "pro_form",
+         "identity": "known",
          "holder": null,
          "class": null,
          "kind": "thing"
@@ -4965,6 +5054,7 @@
          "role": "object",
          "quote": "great",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         },
@@ -5039,6 +5129,7 @@
          "role": "object",
          "quote": "pollen",
          "ref": "described",
+         "identity": "generic",
          "holder": null,
          "class": null
         }
