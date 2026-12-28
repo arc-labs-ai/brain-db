@@ -3,10 +3,15 @@
 //! Every cue recall decides how much memory belongs to its question before
 //! the caller's page size is applied:
 //!
-//! 1. **Shape.** The answer is `single`, `multi` or `none`. A bound intent's
-//!    answer cardinality decides it when the plan binds one: a single or
-//!    existence answer is `single`, a set or aggregate is `multi`. Otherwise
-//!    the evidence decides it, from the admitted set:
+//! 1. **Shape.** The answer is `single`, `multi` or `none`. A bound intent
+//!    of a set or aggregate answer is `multi`. A bound intent of a single or
+//!    existence answer is `single` only when a bound fact answers it: its
+//!    proof already placed the answer's evidence, or a member claim's
+//!    relation is one the cue binds (the cue binds the entity and the
+//!    relation, and the claim holds the entity in a role under that
+//!    relation). Without a bound fact the cardinality constrains only the
+//!    answer value, never the evidence, and the evidence decides the shape
+//!    exactly as for a cue binding no intent, from the admitted set:
 //!    - each retrieval lane is judged on its own raw scores (cosine, term
 //!      score, walk score), which measure how well a candidate matches,
 //!      where a fused score only records rank. Walking down a lane's scores,
@@ -34,9 +39,9 @@
 //!    `single`. Anything else is `multi`: groups too few to measure a spread
 //!    separate none of them.
 //! 2. **Bound.** The page holds only what the shape admits. `single` holds
-//!    the answering group's evidence: the claim's memories, or the one
-//!    memory; when the bound intent's proof already placed the answer's
-//!    evidence, the ranked page adds nothing. `multi` holds every admitted
+//!    the answering group's evidence: the bound fact's memories, the claim's
+//!    memories, or the one memory; when the bound intent's proof already
+//!    placed the answer's evidence, the ranked page adds nothing. `multi` holds every admitted
 //!    member's memories, members by topic first, then every admitted lane
 //!    candidate in weighted order. Each memory the page holds brings, right
 //!    behind it, the memories of its cell's history that weighing placed
@@ -270,6 +275,8 @@ struct Group {
     memories: Vec<MemoryId>,
     score: Option<f32>,
     statement: Option<StatementId>,
+    /// A member claim under a relation the cue binds: a bound fact.
+    bound: bool,
 }
 
 /// Shapes and bounds `ranks`, the recall's weighted candidates in weighted
@@ -319,7 +326,8 @@ pub fn shape(
                     .iter()
                     .any(|citation| judged.contains(&citation.memory))
         })
-        .map(|(claim, _)| Group {
+        .map(|(claim, admission)| Group {
+            bound: admission == MembershipAdmission::SlotBound,
             memories: claim
                 .citations
                 .iter()
@@ -343,19 +351,30 @@ pub fn shape(
                     .find(|(id, _)| *id == memory)
                     .map(|&(_, score)| score),
                 statement: None,
+                bound: false,
             })
             .collect()
     } else {
         member_groups
     };
 
-    let (shape, basis) = match bound {
-        BoundAnswer::Intent { cardinality, .. } => {
-            (RecallShape::of_cardinality(cardinality), ShapeBasis::Intent)
+    let bound_fact = groups.iter().position(|group| group.bound);
+    let (shape, basis, answering) = match bound {
+        BoundAnswer::Intent { cardinality, .. }
+            if RecallShape::of_cardinality(cardinality) == RecallShape::Multi =>
+        {
+            (RecallShape::Multi, ShapeBasis::Intent, None)
         }
-        BoundAnswer::Unbound => (evidence_shape(&groups), ShapeBasis::Evidence),
+        BoundAnswer::Intent { answered: true, .. } => {
+            (RecallShape::Single, ShapeBasis::Intent, None)
+        }
+        BoundAnswer::Intent { .. } if bound_fact.is_some() => {
+            (RecallShape::Single, ShapeBasis::Intent, bound_fact)
+        }
+        BoundAnswer::Intent { .. } | BoundAnswer::Unbound => {
+            (evidence_shape(&groups), ShapeBasis::Evidence, Some(0))
+        }
     };
-    let answered = matches!(bound, BoundAnswer::Intent { answered: true, .. });
 
     let mut admitted: Vec<MemoryId> = groups
         .iter()
@@ -366,10 +385,9 @@ pub fn shape(
     }
     let (memories, listed): (Vec<MemoryId>, HashSet<StatementId>) = match shape {
         RecallShape::None => (Vec::new(), HashSet::new()),
-        RecallShape::Single if answered => (Vec::new(), HashSet::new()),
         RecallShape::Single => (
-            groups
-                .first()
+            answering
+                .and_then(|at| groups.get(at))
                 .map(|group| group.memories.clone())
                 .unwrap_or_default(),
             HashSet::new(),

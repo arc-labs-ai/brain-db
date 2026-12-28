@@ -2596,6 +2596,33 @@ fn standing_out(answers: &[MemoryId]) -> Vec<crate::retrieval::fusion::FusedItem
         .collect()
 }
 
+/// `answers` and eight more memories every lane admits alike, the first
+/// answer set far above the rest by weighing: a single answer whose admitted
+/// set holds every one of them.
+fn one_standing_out(answers: &[MemoryId]) -> Vec<crate::retrieval::fusion::FusedItem> {
+    use crate::retrieval::fusion::{FusedItem, RetrieverContribution};
+    let others: Vec<MemoryId> = (0..8).map(|_| next_memory()).collect();
+    answers
+        .iter()
+        .chain(&others)
+        .enumerate()
+        .map(|(at, &memory)| FusedItem {
+            id: brain_index::RankedItemId::Memory(memory),
+            fused_score: if at == 0 {
+                0.090
+            } else {
+                0.040 - at as f64 * 0.001
+            },
+            contributing: vec![RetrieverContribution {
+                retriever: crate::retrieval::router::Retriever::Semantic,
+                rank: 1,
+                raw_score: 0.080,
+            }],
+            rerank_score: None,
+        })
+        .collect()
+}
+
 /// The memories of `shaped`'s page the caller receives at `top_k`.
 fn capped(shaped: &super::super::shape::ShapedPage, top_k: usize) -> Vec<MemoryId> {
     shaped
@@ -2687,9 +2714,9 @@ fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_mem
         let elements = role(&[holder], &[thing], Some(relation));
         let memories = [next_memory(), next_memory()];
         let evidence = [(memories[0], top), (memories[1], generic)];
-        let shaped = shape(standing_out(&memories), None, &[], single);
+        let shaped = shape(one_standing_out(&memories), None, &[], single);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
-        assert_eq!(shaped.admitted(), memories);
+        assert_eq!(shaped.admitted()[..2], memories);
 
         let over_admitted = judged(&premise, &elements, &read_in(shaped.admitted(), &evidence));
         assert_eq!(

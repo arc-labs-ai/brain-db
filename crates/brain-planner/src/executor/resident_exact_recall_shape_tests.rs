@@ -89,8 +89,12 @@ fn off_topic(holder: EntityId, predicate: u32, from: u8) -> Vec<HeldClaim> {
 }
 
 fn judged(holder: EntityId, claims: Vec<HeldClaim>) -> Membership {
+    judged_under(&MembershipCue::default(), holder, claims)
+}
+
+fn judged_under(cue: &MembershipCue, holder: EntityId, claims: Vec<HeldClaim>) -> Membership {
     Membership::judge(
-        &MembershipCue::default(),
+        cue,
         vec![HeldPopulation {
             entity: holder,
             claims,
@@ -372,17 +376,27 @@ fn top_k_never_increases_the_page() {
     }
 }
 
+const SINGLE: BoundAnswer = BoundAnswer::Intent {
+    cardinality: AnswerCardinality::Single,
+    answered: false,
+};
+
 #[test]
-fn a_bound_intents_cardinality_decides_the_shape() {
+fn a_set_intent_is_multi_and_a_single_intent_is_single_only_on_a_bound_fact() {
     for (holder, topical, other) in [(SERVICE, SUFFERED, DEPLOYED), (FIRM, FILED, HIRED)] {
         let mut claims = vec![claim(holder, 0, topical, 0.74)];
         claims.extend(off_topic(holder, other, 1));
-        let membership = judged(holder, claims);
-        let ranks = || with_members(ordinary_lane(&[]), &membership);
+        let unbound = judged(holder, claims.clone());
+        let bound = judged_under(
+            &MembershipCue::new(vec![PredicateId::from(topical)], None),
+            holder,
+            claims,
+        );
+        let ranks = |membership: &Membership| with_members(ordinary_lane(&[]), membership);
 
         let set = shape(
-            ranks(),
-            Some(&membership),
+            ranks(&unbound),
+            Some(&unbound),
             &[],
             BoundAnswer::Intent {
                 cardinality: AnswerCardinality::Set,
@@ -393,9 +407,10 @@ fn a_bound_intents_cardinality_decides_the_shape() {
         assert_eq!(set.account().basis(), ShapeBasis::Intent);
         assert_eq!(page(&set), [memory(holder, 0)]);
 
+        // The cue binds the relation the claim holds the entity under.
         let exists = shape(
-            ranks(),
-            Some(&membership),
+            ranks(&bound),
+            Some(&bound),
             &[],
             BoundAnswer::Intent {
                 cardinality: AnswerCardinality::Exists,
@@ -403,12 +418,18 @@ fn a_bound_intents_cardinality_decides_the_shape() {
             },
         );
         assert_eq!(exists.account().shape(), RecallShape::Single);
+        assert_eq!(exists.account().basis(), ShapeBasis::Intent);
         assert_eq!(page(&exists), [memory(holder, 0)]);
+
+        // No relation bound: the evidence decides, never the cardinality.
+        let unproved = shape(ranks(&unbound), Some(&unbound), &[], SINGLE);
+        assert_eq!(unproved.account().basis(), ShapeBasis::Evidence);
+        assert_eq!(page(&unproved), [memory(holder, 0)]);
 
         // The proof already placed the single answer's evidence.
         let proved = shape(
-            ranks(),
-            Some(&membership),
+            ranks(&unbound),
+            Some(&unbound),
             &[],
             BoundAnswer::Intent {
                 cardinality: AnswerCardinality::Single,
@@ -416,7 +437,75 @@ fn a_bound_intents_cardinality_decides_the_shape() {
             },
         );
         assert_eq!(proved.account().shape(), RecallShape::Single);
+        assert_eq!(proved.account().basis(), ShapeBasis::Intent);
         assert!(page(&proved).is_empty());
+    }
+}
+
+#[test]
+fn a_cue_binding_an_entity_and_relation_with_one_matching_claim_returns_only_that_claims_evidence()
+{
+    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (STORE, RECALLED, STOCKED)] {
+        let answer = cited_also_by(claim(holder, 0, topical, 0.20), memory(holder, 90));
+        let mut claims = vec![answer];
+        claims.extend(off_topic(holder, other, 1));
+        let membership = judged_under(
+            &MembershipCue::new(vec![PredicateId::from(topical)], None),
+            holder,
+            claims,
+        );
+
+        // The lanes set the off-topic claims' memories apart; the answer's
+        // memories are below every candidate.
+        let mut ranks = vec![
+            lane_item(memory(holder, 1), 0.090),
+            lane_item(memory(holder, 2), 0.089),
+        ];
+        let lane: Vec<MemoryId> = (3..13).map(|slot| memory(holder, slot)).collect();
+        ranks.extend(ordinary_lane(&lane));
+        let shaped = shape(
+            with_members(ranks, &membership),
+            Some(&membership),
+            &[],
+            SINGLE,
+        );
+
+        assert_eq!(shaped.account().shape(), RecallShape::Single);
+        assert_eq!(shaped.account().basis(), ShapeBasis::Intent);
+        let evidence = vec![memory(holder, 0), memory(holder, 90)];
+        assert_eq!(page(&shaped), evidence);
+        assert_eq!(capped(&shaped, 1), [memory(holder, 0)]);
+        for top_k in [10, 1000] {
+            assert_eq!(capped(&shaped, top_k), evidence, "top_k {top_k}");
+        }
+    }
+}
+
+#[test]
+fn a_single_answer_cue_binding_no_relation_returns_the_competing_evidence_with_the_answer() {
+    for holder in [SERVICE, FIRM] {
+        let competing = [memory(holder, 1), memory(holder, 2)];
+        let answer = memory(holder, 3);
+        // The answer is set apart by the lane but ranked below both
+        // competitors, by raw score and by weighted score.
+        let mut ranks = vec![
+            lane_item(competing[0], 0.090),
+            lane_item(competing[1], 0.088),
+            lane_item(answer, 0.080),
+        ];
+        ranks.extend(ordinary_lane(&[]).into_iter().map(|mut item| {
+            item.fused_score -= 0.02;
+            item
+        }));
+        let shaped = shape(ranks, None, &[], SINGLE);
+
+        assert_eq!(shaped.account().basis(), ShapeBasis::Evidence);
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        assert_eq!(page(&shaped), [competing[0], competing[1], answer]);
+        assert_eq!(capped(&shaped, 1), [competing[0]], "top_k only caps");
+        for top_k in [10, 1000] {
+            assert_eq!(capped(&shaped, top_k), page(&shaped), "top_k {top_k}");
+        }
     }
 }
 

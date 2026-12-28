@@ -268,6 +268,8 @@ fn median_of(values: &mut [f32]) -> Option<f32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MembershipAdmission {
     AboveFloor,
+    /// The claim's relation is one the cue binds: a bound fact, whatever
+    /// the size of its entity.
     SlotBound,
     SmallEntity,
     /// The claim's modality is one the cue names.
@@ -636,11 +638,11 @@ fn judge_claim(
         }
         return Err(MembershipExclusion::OtherModality);
     }
-    if small {
-        return Ok(MembershipAdmission::SmallEntity);
-    }
     if cue.binds(claim.predicate) {
         return Ok(MembershipAdmission::SlotBound);
+    }
+    if small {
+        return Ok(MembershipAdmission::SmallEntity);
     }
     match (claim.topic, floor) {
         (Some(topic), Some(floor)) if floor.admits(topic) => Ok(MembershipAdmission::AboveFloor),
