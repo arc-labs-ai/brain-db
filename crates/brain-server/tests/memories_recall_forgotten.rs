@@ -55,10 +55,6 @@ impl Dispatcher for ArchiveVectors {
         ""
     }
 
-    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
-        Some(Self::vector(text))
-    }
-
     fn fingerprint(&self) -> [u8; 16] {
         [0x34; 16]
     }

@@ -106,12 +106,6 @@ pub trait Dispatcher: Send + Sync {
         Box::pin(async move { self.embed(&prefixed).await })
     }
 
-    /// Look up an existing query embedding in memory without dispatching an
-    /// embedding request. Returns `None` when the dispatcher has no eligible row.
-    fn cached_query(&self, _text: &str) -> Option<[f32; VECTOR_DIM]> {
-        None
-    }
-
     /// Embed a caller-provided batch of *queries* in one pass.
     ///
     /// Every text is a query and reaches the model carrying this provider's

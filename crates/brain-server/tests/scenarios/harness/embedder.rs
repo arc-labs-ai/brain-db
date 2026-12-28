@@ -167,10 +167,6 @@ impl Dispatcher for MeaningEmbedder {
         ""
     }
 
-    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
-        (!self.failing.load(Ordering::SeqCst)).then(|| self.vector_of(text))
-    }
-
     fn fingerprint(&self) -> [u8; 16] {
         [0x5C; 16]
     }

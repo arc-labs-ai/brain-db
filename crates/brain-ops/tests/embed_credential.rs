@@ -1164,7 +1164,10 @@ fn recall_body(cue: &str) -> brain_protocol::RecallRequest {
 }
 
 #[test]
-fn local_recall_provider_skips_the_tenant_and_operator_on_a_cache_miss() {
+fn a_read_embeds_its_cue_on_the_tenants_embedder_when_one_resolves() {
+    // The read path's cue is an embedding like any other. Billing it to the
+    // operator while the tenant's own writes bill to the tenant is the gap
+    // this closes.
     brain_ops::test_support::run_in_glommio(|| async {
         let (fixture, operator_embeds) = published_operator();
         let space = fixture.space(EXACT_SPACE);
@@ -1181,20 +1184,27 @@ fn local_recall_provider_skips_the_tenant_and_operator_on_a_cache_miss() {
                 namespace: NAMESPACE_NAME.to_string(),
             })));
 
-        for want in [None, Some(brain_protocol::WantWire::Checked)] {
-            let mut request = recall_body("anything");
-            request.want = want;
-            ResidentRecall::prepare(request, &caller, &ctx)
-                .await
-                .expect("a recall must be served");
-        }
-        assert_eq!(tenant_embeds.load(Ordering::Relaxed), 0);
-        assert_eq!(operator_embeds.load(Ordering::Relaxed), 0);
+        ResidentRecall::prepare(recall_body("anything"), &caller, &ctx)
+            .await
+            .expect("a recall must be served");
+
+        assert!(
+            tenant_embeds.load(Ordering::Relaxed) > 0,
+            "the cue must embed on the tenant's own embedder"
+        );
+        assert_eq!(
+            operator_embeds.load(Ordering::Relaxed),
+            0,
+            "the operator's embedder must not serve a tenant that brought a key"
+        );
     });
 }
 
 #[test]
-fn local_recall_provider_skips_the_operator_when_a_tenant_has_no_key() {
+fn a_read_falls_back_to_the_operator_even_where_a_write_would_be_refused() {
+    // `RefuseWrite` is a decision about writes. A read refused for the same
+    // reason would deny a tenant the memories it already stored, which turns
+    // a billing gap into data loss, so the operator serves the cue.
     brain_ops::test_support::run_in_glommio(|| async {
         let (fixture, operator_embeds) = published_operator();
         let space = fixture.space(EXACT_SPACE);
@@ -1204,14 +1214,14 @@ fn local_recall_provider_skips_the_operator_when_a_tenant_has_no_key() {
             .clone()
             .with_no_embed_credential_policy(NoEmbedCredentialPolicy::RefuseWrite);
 
-        for want in [None, Some(brain_protocol::WantWire::CheckedCount)] {
-            let mut request = recall_body("anything");
-            request.want = want;
-            ResidentRecall::prepare(request, &caller, &ctx)
-                .await
-                .expect("a credential-free tenant must still be able to read");
-        }
-        assert_eq!(operator_embeds.load(Ordering::Relaxed), 0);
+        ResidentRecall::prepare(recall_body("anything"), &caller, &ctx)
+            .await
+            .expect("a credential-free tenant must still be able to read");
+
+        assert!(
+            operator_embeds.load(Ordering::Relaxed) > 0,
+            "the operator's embedder must serve a read no tenant key can"
+        );
     });
 }
 
@@ -1327,7 +1337,9 @@ async fn cue(ctx: &OpsContext, namespace: &str, text: &str) {
 }
 
 #[test]
-fn local_recall_provider_reuses_a_tenant_query_seeded_before_the_read() {
+fn a_tenant_cue_is_served_from_the_cache_on_the_second_call() {
+    // BYO-key cues are billed to the tenant's own account; a repeated cue
+    // must not be billed twice.
     brain_ops::test_support::run_in_glommio(|| async {
         let (fixture, operator_embeds) = published_operator();
         let space = fixture.space(EXACT_SPACE);
@@ -1350,33 +1362,28 @@ fn local_recall_provider_reuses_a_tenant_query_seeded_before_the_read() {
                 namespace: NAMESPACE_NAME.to_string(),
             })));
 
-        embedder_for(
-            &ctx,
-            &caller.namespace,
-            caller.space_id.into(),
-            EmbedUse::Read,
-        )
-        .await
-        .unwrap()
-        .embed_query("who owns billing")
-        .await
-        .expect("fixture seeds the caller's query vector");
-        let byo = ctx.cue_cache.stats().of(brain_embed::CueBilling::Byo);
-        assert_eq!((byo.misses, byo.hits, byo.entries), (1, 0, 1));
-        assert_eq!(tenant_embeds.load(Ordering::Relaxed), 1);
-
-        for want in [None, Some(brain_protocol::WantWire::CheckedList)] {
-            for text in ["who owns billing", "ship date"] {
-                let mut request = recall_body(text);
-                request.want = want;
-                ResidentRecall::prepare(request, &caller, &ctx)
-                    .await
-                    .expect("a recall must be prepared");
-            }
+        for _ in 0..2 {
+            ResidentRecall::prepare(recall_body("who owns billing"), &caller, &ctx)
+                .await
+                .expect("a recall must be prepared");
         }
+        assert_eq!(
+            tenant_embeds.load(Ordering::Relaxed),
+            1,
+            "the tenant's provider is reached once"
+        );
         let byo = ctx.cue_cache.stats().of(brain_embed::CueBilling::Byo);
-        assert_eq!((byo.misses, byo.hits, byo.entries), (3, 2, 1));
-        assert_eq!(tenant_embeds.load(Ordering::Relaxed), 1);
+        assert_eq!((byo.misses, byo.hits, byo.entries), (1, 1, 1));
+
+        // Through RECALL as well: a repeated cue reaches the provider no more.
+        ResidentRecall::prepare(recall_body("ship date"), &caller, &ctx)
+            .await
+            .expect("a recall must be prepared");
+        let after_first = tenant_embeds.load(Ordering::Relaxed);
+        ResidentRecall::prepare(recall_body("ship date"), &caller, &ctx)
+            .await
+            .expect("a recall must be prepared");
+        assert_eq!(tenant_embeds.load(Ordering::Relaxed), after_first);
         assert_eq!(operator_embeds.load(Ordering::Relaxed), 0);
     });
 }
@@ -1755,7 +1762,7 @@ fn credential_store_ingress_busy_refusal_uses_the_standard_retry_hint() {
 }
 
 #[test]
-fn local_recall_provider_keeps_sibling_progress_during_credential_open() {
+fn credential_store_recall_parked_open_keeps_sibling_progress() {
     use brain_core::{Ceiling, MemoryBudget};
     use futures_lite::future::poll_once;
     use futures_lite::FutureExt;
@@ -1887,7 +1894,7 @@ fn local_recall_provider_keeps_sibling_progress_during_credential_open() {
                     release.send(()).unwrap();
                     recall.await.unwrap();
                 }
-                assert_eq!(tenant_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(tenant_calls.load(Ordering::Relaxed), 1);
                 assert_eq!(operator_calls.load(Ordering::Relaxed), 0);
             }
         })
@@ -2052,7 +2059,7 @@ async fn assert_recall_admission_refusal(usage: EmbedUse) {
 }
 
 #[test]
-fn local_recall_provider_reports_credential_store_overload() {
+fn credential_store_recall_full_table_is_overloaded() {
     brain_ops::test_support::run_in_glommio(|| assert_recall_admission_refusal(EmbedUse::Read));
 }
 

@@ -90,21 +90,9 @@ impl Dispatcher for SeededDispatcher {
     fn query_prefix(&self) -> &str {
         ""
     }
-    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
-        Some(Self::vector_of(text))
-    }
     fn fingerprint(&self) -> [u8; 16] {
         [0x5c; 16]
     }
-}
-
-#[tokio::test]
-async fn local_recall_scan_fixture_preserves_the_exact_cue_vector() {
-    let dispatcher = SeededDispatcher;
-    let cue = dispatcher.embed_query(CUE).await.unwrap();
-    assert_eq!(dispatcher.cached_query(CUE), Some(cue));
-    assert_eq!(dispatcher.embed(TARGET).await.unwrap(), cue);
-    assert_ne!(dispatcher.embed("filler row").await.unwrap(), cue);
 }
 
 fn recall(cue: &str) -> RequestBody {

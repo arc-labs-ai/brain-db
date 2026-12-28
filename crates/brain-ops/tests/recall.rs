@@ -122,9 +122,6 @@ impl Dispatcher for MockDispatcher {
     fn query_prefix(&self) -> &str {
         ""
     }
-    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
-        Some(Self::vector(text))
-    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -133,7 +130,6 @@ impl Dispatcher for MockDispatcher {
 #[derive(Default)]
 struct CountingDispatcher {
     calls: AtomicUsize,
-    cache_lookups: AtomicUsize,
 }
 
 impl Dispatcher for CountingDispatcher {
@@ -149,11 +145,6 @@ impl Dispatcher for CountingDispatcher {
 
     fn query_prefix(&self) -> &str {
         MockDispatcher.query_prefix()
-    }
-
-    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
-        self.cache_lookups.fetch_add(1, Ordering::Relaxed);
-        MockDispatcher.cached_query(text)
     }
 
     fn fingerprint(&self) -> [u8; 16] {
@@ -351,7 +342,7 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
 }
 
 #[test]
-fn recall_cue_byte_cap_is_enforced_before_retrieval() {
+fn recall_cue_byte_cap_is_enforced_before_embedding() {
     run_in_glommio(|| async {
         let embedder = Arc::new(CountingDispatcher::default());
         let fix = Fixture::new(embedder.clone());
@@ -366,14 +357,16 @@ fn recall_cue_byte_cap_is_enforced_before_retrieval() {
                 result.as_ref().err()
             );
             assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
-            assert_eq!(embedder.cache_lookups.load(Ordering::Relaxed), 0);
         }
 
         fix.recall(recall_req(&at_cap, 5))
             .await
             .expect("cue at the byte cap must be accepted");
-        assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
-        assert_eq!(embedder.cache_lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            embedder.calls.load(Ordering::Relaxed),
+            1,
+            "an accepted text cue is embedded once for the semantic lane"
+        );
     });
 }
 
@@ -391,7 +384,6 @@ fn blank_recall_cue_without_anchor_or_filter_is_refused() {
                 result.as_ref().err()
             );
             assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
-            assert_eq!(embedder.cache_lookups.load(Ordering::Relaxed), 0);
         }
     });
 }
@@ -939,7 +931,7 @@ fn recall_trace_populated_when_requested() {
         assert!(!trace.embed.query_reused_cue);
         assert!(
             trace.embed.query_latency_ms > 0.0,
-            "the local cue lookup is timed; got {}",
+            "the query embed is timed; got {}",
             trace.embed.query_latency_ms,
         );
 

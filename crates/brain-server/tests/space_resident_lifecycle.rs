@@ -2379,9 +2379,9 @@ fn assert_records_refusal(
 
 struct RecallObservationEmbedder;
 
-/// A cue with no local vector, so recall answers from the lexical lane alone.
-/// Its one word is held by every memory of the fixture, as is the plain
-/// "orchard" cue's.
+/// A cue whose embedding times out, so recall answers from the lexical lane
+/// alone. Its one word is held by every memory of the fixture, as is the plain
+/// "orchard" cue's: a word no memory holds would make it a cue nothing answers.
 const FALLBACK_CUE: &str = "Orchard";
 
 impl brain_embed::Dispatcher for RecallObservationEmbedder {
@@ -2402,10 +2402,6 @@ impl brain_embed::Dispatcher for RecallObservationEmbedder {
 
     fn query_prefix(&self) -> &str {
         ""
-    }
-
-    fn cached_query(&self, text: &str) -> Option<RecallVector> {
-        (text != FALLBACK_CUE).then(recall_unit_vector)
     }
 
     fn occupies_calling_thread(&self) -> bool {
@@ -2430,9 +2426,7 @@ mod byo_recall {
     use brain_ops::embed_credential::{
         EmbedKeyProbe, EmbedProbeResult, EmbedProvider, EmbedProviderRegistry, ProbeFuture,
     };
-    use brain_ops::handlers::embed_credential::{
-        embedder_for, handle_embed_credential_put, EmbedUse,
-    };
+    use brain_ops::handlers::embed_credential::handle_embed_credential_put;
     use brain_ops::handlers::recall::ResidentRecall;
     use brain_ops::{OpsContext, RequestCaller};
     use brain_protocol::ops::embed_credential::EmbedCredentialProbeOutcome;
@@ -2444,7 +2438,6 @@ mod byo_recall {
     const PROVIDER: &str = "fixture-embeddings";
     const FIRST_KEY: &str = "fixture-first-key";
     const ROTATED_KEY: &str = "fixture-rotated-key";
-    const CUE: &str = "orchard";
 
     #[derive(Debug)]
     struct Provider(String);
@@ -2657,23 +2650,9 @@ mod byo_recall {
             assert_eq!(response.replaced, replaced);
         }
 
-        async fn warm_cue(&self) {
-            embedder_for(
-                &self.ctx,
-                NAMESPACE,
-                self.identity.space().into(),
-                EmbedUse::Read,
-            )
-            .await
-            .expect("resolve the fixture credential")
-            .embed_query(CUE)
-            .await
-            .expect("seed the scoped query cache before recall");
-        }
-
-        async fn recall_similarity(&self) -> f32 {
+        async fn recall(&self) {
             let request = RecallRequest {
-                cue_text: CUE.into(),
+                cue_text: "orchard".into(),
                 subject_name: String::new(),
                 max_results: 2,
                 confidence_threshold: 0.0,
@@ -2712,7 +2691,7 @@ mod byo_recall {
                 .unwrap();
             assert_eq!(response.memories.len(), 1);
             assert_eq!(response.memories[0].memory_id, recall_id(1).raw());
-            response.memories[0].similarity_score
+            assert!(response.memories[0].similarity_score > 0.99);
         }
 
         fn assert_calls(&self, first: usize, rotated: usize) {
@@ -2731,12 +2710,10 @@ mod byo_recall {
         run_in_glommio(|| async {
             let fixture = ByoRecall::new();
             fixture.register(FIRST_KEY, false).await;
-            assert_eq!(fixture.recall_similarity().await, 0.0);
             fixture.assert_calls(0, 0);
-            fixture.warm_cue().await;
-            assert!(fixture.recall_similarity().await > 0.99);
+            fixture.recall().await;
             fixture.assert_calls(1, 0);
-            assert!(fixture.recall_similarity().await > 0.99);
+            fixture.recall().await;
             fixture.assert_calls(1, 0);
         });
     }
@@ -2746,16 +2723,13 @@ mod byo_recall {
         run_in_glommio(|| async {
             let fixture = ByoRecall::new();
             fixture.register(FIRST_KEY, false).await;
-            fixture.warm_cue().await;
-            assert!(fixture.recall_similarity().await > 0.99);
+            fixture.recall().await;
             fixture.assert_calls(1, 0);
             fixture.register(ROTATED_KEY, true).await;
-            assert_eq!(fixture.recall_similarity().await, 0.0);
             fixture.assert_calls(1, 0);
-            fixture.warm_cue().await;
-            assert!(fixture.recall_similarity().await > 0.99);
+            fixture.recall().await;
             fixture.assert_calls(1, 1);
-            assert!(fixture.recall_similarity().await > 0.99);
+            fixture.recall().await;
             fixture.assert_calls(1, 1);
         });
     }

@@ -874,23 +874,6 @@ impl ScopedCues {
         }
     }
 
-    fn key(
-        &self,
-        role: EmbedRole,
-        text: &str,
-        credential: Option<[u8; 16]>,
-        fingerprint: [u8; 16],
-    ) -> CueKey {
-        self.store.keyer.key(
-            &self.epoch.namespace,
-            self.space,
-            credential,
-            fingerprint,
-            role,
-            text,
-        )
-    }
-
     /// Send `text` to the provider on the side `role` names.
     fn dispatch<'a>(&'a self, role: EmbedRole, text: &'a str) -> EmbedFuture<'a> {
         match role {
@@ -908,7 +891,14 @@ impl ScopedCues {
             async move {
                 let credential = self.inner.credential_identity();
                 let billing = CueBilling::of(credential);
-                let key = self.key(role, text, credential, self.inner.fingerprint());
+                let key = self.store.keyer.key(
+                    &self.epoch.namespace,
+                    self.space,
+                    credential,
+                    self.inner.fingerprint(),
+                    role,
+                    text,
+                );
                 if let Some(vector) = self.store.lookup(&key, billing, &self.epoch) {
                     return Ok(vector);
                 }
@@ -947,7 +937,16 @@ impl Dispatcher for ScopedCues {
                 let fingerprint = self.inner.fingerprint();
                 let keys: Vec<CueKey> = texts
                     .iter()
-                    .map(|text| self.key(role, text, credential, fingerprint))
+                    .map(|text| {
+                        self.store.keyer.key(
+                            &self.epoch.namespace,
+                            self.space,
+                            credential,
+                            fingerprint,
+                            role,
+                            text,
+                        )
+                    })
                     .collect();
                 let mut vectors: Vec<Option<[f32; VECTOR_DIM]>> = keys
                     .iter()
@@ -997,18 +996,6 @@ impl Dispatcher for ScopedCues {
     /// answers a later query for it.
     fn embed_query<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
         self.cached(self.query_role(), text)
-    }
-
-    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
-        let credential = self.inner.credential_identity();
-        let key = self.key(
-            self.query_role(),
-            text,
-            credential,
-            self.inner.fingerprint(),
-        );
-        self.store
-            .lookup(&key, CueBilling::of(credential), &self.epoch)
     }
 
     /// The provider's bound: the cache runs no model of its own.
@@ -1193,68 +1180,6 @@ mod tests {
                 entries: 1
             }
         );
-    }
-
-    #[test]
-    fn local_recall_cache_reads_only_the_query_row() {
-        let cache = cache(4);
-        let provider = CountingMock::operator(fp(1));
-        let dispatcher = scoped(&cache, NS, &provider);
-        assert_eq!(provider.cached_query("cue"), None);
-        assert_eq!(dispatcher.cached_query("cue"), None);
-        assert_eq!(provider.calls(), 0);
-        assert_eq!(cache.stats().entries(), 0);
-
-        block_on(dispatcher.embed("cue")).unwrap();
-        assert_eq!(dispatcher.cached_query("cue"), None);
-        assert_eq!(provider.calls(), 1);
-        let query = block_on(dispatcher.embed_query("cue")).unwrap();
-        assert_eq!(dispatcher.cached_query("cue"), Some(query));
-        assert_eq!(provider.calls(), 2);
-        assert_eq!(
-            cache.stats().of(CueBilling::Operator),
-            CueCounts {
-                hits: 1,
-                misses: 4,
-                evictions: 0,
-                entries: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn local_recall_cache_respects_scope_and_revoked_epochs() {
-        let cache = cache(8);
-        let provider = CountingMock::tenant(fp(1), fp(10));
-        let original = scoped(&cache, NS, &provider);
-        let query = block_on(original.embed_query("cue")).unwrap();
-        let rotated = CountingMock::tenant(fp(1), fp(11));
-        let new_model = CountingMock::tenant(fp(2), fp(10));
-        let other_space = cache.scoped(
-            NS,
-            OTHER_SPACE,
-            &(Arc::clone(&provider) as Arc<dyn Dispatcher>),
-        );
-        for dispatcher in [
-            scoped(&cache, OTHER_NS, &provider),
-            other_space,
-            scoped(&cache, NS, &rotated),
-            scoped(&cache, NS, &new_model),
-        ] {
-            assert_eq!(dispatcher.cached_query("cue"), None);
-        }
-        assert_eq!(provider.calls(), 1);
-        assert_eq!(rotated.calls(), 0);
-        assert_eq!(new_model.calls(), 0);
-        assert_eq!(cache.stats().entries(), 1);
-
-        assert_eq!(cache.purge_namespace(NS), 1);
-        let current = scoped(&cache, NS, &provider);
-        assert_eq!(current.cached_query("cue"), None);
-        assert_eq!(block_on(current.embed_query("cue")).unwrap(), query);
-        assert_eq!(current.cached_query("cue"), Some(query));
-        assert_eq!(original.cached_query("cue"), None);
-        assert_eq!(provider.calls(), 2);
     }
 
     /// The defect this cache replaces: one text cued from two namespaces is
@@ -1580,7 +1505,7 @@ mod tests {
 
     /// A provider whose two sides are one vector shares a single row.
     #[test]
-    fn local_recall_cache_reads_a_symmetric_providers_passage_row() {
+    fn a_symmetric_provider_answers_a_query_from_the_passage_row() {
         struct Symmetric {
             calls: AtomicU64,
         }
@@ -1610,7 +1535,6 @@ mod tests {
         });
         let d = scoped(&cache, NS, &inner);
         let passage = block_on(d.embed("cue")).unwrap();
-        assert_eq!(d.cached_query("cue"), Some(passage));
         let query = block_on(d.embed_query("cue")).unwrap();
         assert_eq!(passage, query);
         assert_eq!(inner.calls.load(Ordering::Relaxed), 1);

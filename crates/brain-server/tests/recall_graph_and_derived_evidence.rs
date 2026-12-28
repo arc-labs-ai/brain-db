@@ -312,9 +312,9 @@ async fn recall_uses_published_evidence_without_model_calls() {
         .contributing_retrievers
         .contains(&brain_protocol::RetrieverNameWire::Semantic));
     assert_eq!(
-        embed.calls_matching(|_| true),
-        before,
-        "recall uses the fixture's local vector without dispatch"
+        embed.calls_matching(|_| true) - before,
+        1,
+        "only text-cue preparation calls the embedder"
     );
     assert_eq!(
         provider.calls(),
