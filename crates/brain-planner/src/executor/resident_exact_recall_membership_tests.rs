@@ -178,6 +178,10 @@ fn a_score_population_has_a_spread_only_when_a_score_lies_outside_its_central_ba
         assert!(!TopicFloor::of(pair).unwrap().spread(), "{pair:?}");
     }
     assert!(!TopicFloor::of([0.75, 0.5, 0.25]).unwrap().spread());
+    // One value with weaker scores under it: nothing lies above the band.
+    assert!(!TopicFloor::of([0.52, 0.52, 0.52, 0.52, 0.31])
+        .unwrap()
+        .spread());
 }
 
 #[test]

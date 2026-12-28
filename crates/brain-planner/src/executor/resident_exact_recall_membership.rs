@@ -229,7 +229,7 @@ impl TopicFloor {
         let median = median_of(&mut scores)?;
         let mut deviations: Vec<f64> = scores.iter().map(|s| (s - median).abs()).collect();
         let deviation = median_of(&mut deviations)?;
-        let spread = deviations.last().is_some_and(|&widest| widest > deviation);
+        let spread = scores.last().is_some_and(|&top| top - median > deviation);
         let scale = f64::from(MEMBERSHIP_OUTLIER_Z) * f64::from(MAD_NORMAL_SCALE);
         Some(Self {
             floor: (median + scale * deviation) as f32,
@@ -243,10 +243,11 @@ impl TopicFloor {
     }
 
     /// Whether the population has a measurable spread: at least one of its
-    /// own scores lies outside its central band, the median plus or minus
-    /// the median absolute deviation. A population whose every score lies
-    /// within the band (one value, two scores, scores evenly about the
-    /// median) has no tail its deviation can be measured against, and
+    /// own scores lies above its central band, the median plus or minus
+    /// the median absolute deviation. The floor sets apart only scores above
+    /// it, so only an upper tail measures it: a population whose every score
+    /// lies within the band or below it (one value, two scores, scores
+    /// evenly about the median, one value with weaker scores under it)
     /// separates no score.
     #[must_use]
     pub const fn spread(self) -> bool {
