@@ -7,7 +7,6 @@ use brain_metadata::sets::{DatedCitation, MemberRole};
 use super::{
     bound_entities, reaches_of, ClaimStanding, HeldClaim, HeldPopulation, Membership,
     MembershipAdmission, MembershipCue, MembershipExclusion, Reach, TopicFloor,
-    MEMBERSHIP_MIN_CLAIMS,
 };
 use crate::plan::recall::{ModalitySlot, RecallSlots};
 use crate::query::RowPredicateSummary;
@@ -160,6 +159,28 @@ fn the_topic_floor_is_the_median_plus_two_normal_scaled_absolute_deviations() {
 }
 
 #[test]
+fn a_score_population_has_a_spread_only_when_a_score_lies_outside_its_central_band() {
+    // Scores outside median ± deviation: the deviation measures a spread.
+    assert!(TopicFloor::of([0.1, 0.2, 0.3, 0.4, 0.5]).unwrap().spread());
+    assert!(TopicFloor::of([0.04, 0.035, 0.034, 0.033, 0.031])
+        .unwrap()
+        .spread());
+    // Most scores one value and others apart from it: the band is that
+    // value, and the floor sets apart the scores above it.
+    let crowd = TopicFloor::of([0.41, 0.18, 0.18, 0.18, 0.18]).unwrap();
+    assert!(crowd.spread() && crowd.admits(0.41) && !crowd.admits(0.18));
+    // Every score one value.
+    assert!(!TopicFloor::of([0.3]).unwrap().spread());
+    assert!(!TopicFloor::of([0.3; 12]).unwrap().spread());
+    // Every score on the band's edge: two scores, or three evenly spaced,
+    // however close or far apart.
+    for pair in [[0.035, 0.034], [0.089, 0.050], [0.9, 0.1]] {
+        assert!(!TopicFloor::of(pair).unwrap().spread(), "{pair:?}");
+    }
+    assert!(!TopicFloor::of([0.75, 0.5, 0.25]).unwrap().spread());
+}
+
+#[test]
 fn a_list_question_admits_every_on_topic_claim_even_past_the_page() {
     let cue = MembershipCue::default();
     let membership = Membership::judge(
@@ -244,22 +265,43 @@ fn claims_of_a_bound_entity_on_an_unrelated_topic_are_excluded() {
     assert!(floors.iter().all(|floor| floor.is_some_and(|f| f < 0.68)));
 }
 
+/// Claims of `holder` under `predicate` scored `topics`, slots in order.
+fn scored(holder: EntityId, predicate: u32, topics: &[f32]) -> Vec<HeldClaim> {
+    topics
+        .iter()
+        .enumerate()
+        .map(|(slot, &topic)| claim(holder, slot as u8, predicate, Some(topic)))
+        .collect()
+}
+
 #[test]
-fn an_entity_with_fewer_claims_than_the_minimum_admits_every_claim() {
-    let small = MEMBERSHIP_MIN_CLAIMS as u8 - 1;
-    let mut clinical = population(PATIENT, (PRESCRIBED, 1), (ATTENDED, small - 2));
-    clinical.claims.push(claim(PATIENT, 50, ATTENDED, None));
-    let infra = population(SERVICE, (SUFFERED, 0), (DEPLOYED, 3));
+fn an_entity_whose_scores_have_no_spread_admits_every_claim() {
+    // The patient's scores are one value. The service's lie evenly about
+    // their median: none outside the central band. Neither floor separates
+    // a claim, the unscored one included.
+    let mut clinical = scored(PATIENT, ATTENDED, &[0.5; 5]);
+    clinical[4].predicate = PredicateId::from(PRESCRIBED);
+    clinical.push(claim(PATIENT, 50, ATTENDED, None));
+    let clinical = HeldPopulation {
+        entity: PATIENT,
+        claims: clinical,
+        truncated: false,
+    };
+    let infra = HeldPopulation {
+        entity: SERVICE,
+        claims: scored(SERVICE, DEPLOYED, &[0.25, 0.5, 0.75]),
+        truncated: false,
+    };
 
     let membership = Membership::judge(&MembershipCue::default(), vec![clinical, infra]);
 
-    assert_eq!(member_slots(&membership, PATIENT).len(), usize::from(small));
+    assert_eq!(member_slots(&membership, PATIENT), vec![0, 1, 2, 3, 4, 50]);
     assert_eq!(member_slots(&membership, SERVICE), vec![0, 1, 2]);
     assert_eq!(
         membership
             .account()
-            .admitted(MembershipAdmission::SmallEntity),
-        u64::from(small) + 3
+            .admitted(MembershipAdmission::Unseparated),
+        6 + 3
     );
     assert_eq!(membership.account().floors(), &[None, None]);
 }
@@ -277,14 +319,9 @@ fn without_a_bound_entity_or_a_member_membership_admits_nothing() {
         assert_eq!(none.admit(&mut ranks), 0);
         assert_eq!(ids(&ranks), before);
 
-        // Every claim scores alike, so none lies above its entity's median.
-        let flat = HeldPopulation {
-            entity: holder,
-            claims: (0..10)
-                .map(|slot| claim(holder, slot, HIRED, Some(0.3)))
-                .collect(),
-            truncated: false,
-        };
+        // The claims' scores spread evenly, so none lies above its entity's
+        // floor.
+        let flat = population(holder, (HIRED, 0), (HIRED, 10));
         let flat = Membership::judge(&MembershipCue::default(), vec![flat]);
         assert!(flat.admitted().next().is_none());
         assert_eq!(flat.admit(&mut ranks), 0);
@@ -555,9 +592,9 @@ fn an_intent_cue_binds_intended_claims_and_keeps_the_relations_its_slot_binds() 
 }
 
 #[test]
-fn a_named_modality_excludes_other_modalities_in_a_small_entity_and_respects_the_time_window() {
+fn a_named_modality_excludes_other_modalities_and_respects_the_time_window() {
     const FROM: u64 = 5_000;
-    // Clinical and retail entities too small for a topic floor.
+    // Clinical and retail entities whose topic floors separate nothing.
     let mut clinical = modal_population(PATIENT, PRESCRIBED, (ClaimModality::Recommended, 2), 2);
     clinical.claims[0].event_at_unix_nanos = Some(FROM - 1);
     clinical.claims[1].event_at_unix_nanos = Some(FROM + 1);
@@ -575,7 +612,7 @@ fn a_named_modality_excludes_other_modalities_in_a_small_entity_and_respects_the
     assert_eq!(member_slots(&membership, PATIENT), vec![1]);
     assert_eq!(member_slots(&membership, STORE), vec![1]);
     let account = membership.account();
-    assert_eq!(account.admitted(MembershipAdmission::SmallEntity), 0);
+    assert_eq!(account.admitted(MembershipAdmission::Unseparated), 0);
     assert_eq!(account.admitted(MembershipAdmission::ModalityBound), 2);
     // The patient's undated actual claim and its claim dated before the
     // window fall outside it; its dated actual claim and the store's
@@ -701,8 +738,8 @@ fn a_modality_cue_admits_what_the_bound_entity_stated_about_others() {
 #[test]
 fn a_cue_naming_no_modality_never_admits_a_claim_the_entity_only_stated() {
     // Infrastructure: an on-call engineer's advice about other services;
-    // legal: counsel's advice about other parties. Both small populations,
-    // where every held claim is a member.
+    // legal: counsel's advice about other parties. Both populations whose
+    // floor separates nothing, where every held claim is a member.
     for (holder, predicate) in [(SERVICE, DEPLOYED), (FIRM, FILED)] {
         let mut population = advisor_population(holder, predicate, 2, 2);
         population.claims[2].topic = Some(0.99);
@@ -711,7 +748,7 @@ fn a_cue_naming_no_modality_never_admits_a_claim_the_entity_only_stated() {
 
         assert_eq!(member_slots(&membership, holder), vec![0, 1]);
         let account = membership.account();
-        assert_eq!(account.admitted(MembershipAdmission::SmallEntity), 2);
+        assert_eq!(account.admitted(MembershipAdmission::Unseparated), 2);
         assert_eq!(account.excluded(MembershipExclusion::StatedOnly), 3);
         assert_eq!(membership.listings(|_| true).len(), 1);
         assert_eq!(membership.listings(|_| true)[0].members().len(), 2);
@@ -828,10 +865,10 @@ fn a_claim_the_bound_entity_is_the_subject_of_stays_a_member_among_claims_that_o
 }
 
 #[test]
-fn a_small_entity_admits_the_claims_it_holds_but_not_those_that_only_mention_it() {
-    // A patient and a store hold three claims each and are named by more
-    // claims about others than the minimum: the held claims alone decide
-    // that the entity is small.
+fn an_unseparated_entity_admits_the_claims_it_holds_but_not_those_that_only_mention_it() {
+    // A patient and a store hold three equally scored claims each and are
+    // named by more claims about others, scored apart from them: the held
+    // claims alone decide that the entity's floor separates nothing.
     for (holder, topical, about) in [(PATIENT, PRESCRIBED, ATTENDED), (STORE, STOCKED, RECALLED)] {
         let mut claims: Vec<HeldClaim> = (0..3)
             .map(|slot| claim(holder, slot, topical, Some(0.2)))
@@ -847,7 +884,7 @@ fn a_small_entity_admits_the_claims_it_holds_but_not_those_that_only_mention_it(
 
         assert_eq!(member_slots(&membership, holder), vec![0, 1, 2]);
         let account = membership.account();
-        assert_eq!(account.admitted(MembershipAdmission::SmallEntity), 3);
+        assert_eq!(account.admitted(MembershipAdmission::Unseparated), 3);
         assert_eq!(account.excluded(MembershipExclusion::MentionOnly), 10);
         assert_eq!(account.floors(), &[None]);
         assert_eq!(

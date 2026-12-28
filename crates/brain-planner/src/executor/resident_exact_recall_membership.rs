@@ -16,11 +16,12 @@
 //! scores plus [`MEMBERSHIP_OUTLIER_Z`] scaled median absolute deviations
 //! (the robust-outlier convention: a score that far above the median is not
 //! one of the entity's ordinary claims), or when its relation is one the
-//! cue's relation slot binds. An entity holding a role in fewer than
-//! [`MEMBERSHIP_MIN_CLAIMS`] claims has no measurable spread, so each claim
-//! it holds a role in is a member; the floor and this count are taken over
+//! cue's relation slot binds. An entity whose scores have no measurable
+//! spread ([`TopicFloor::spread`]: no score of its own lies outside their
+//! central band) separates none of its claims, so each claim it holds a
+//! role in is a member, unseparated; the floor and its spread are taken over
 //! those claims only. The cue's event-time lower bound excludes members
-//! dated before it, slot-bound and small-entity members included.
+//! dated before it, slot-bound and unseparated members included.
 //!
 //! When the cue names a stored claim modality, membership is exactly the
 //! claims of a named modality the entity holds a role in and the claims
@@ -76,10 +77,6 @@ pub const MEMBERSHIP_OUTLIER_Z: f32 = 2.0;
 /// The factor that makes the median absolute deviation a consistent
 /// estimator of a normal population's standard deviation.
 const MAD_NORMAL_SCALE: f32 = 1.4826;
-
-/// The fewest claims an entity must hold for its topic scores to have a
-/// measurable spread; an entity holding fewer has every claim a member.
-pub const MEMBERSHIP_MIN_CLAIMS: usize = 8;
 
 /// The most claim postings membership reads per bound entity at each end,
 /// and among the claims it stated.
@@ -213,22 +210,30 @@ impl MembershipCue {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TopicFloor {
     floor: f32,
-    deviation: f32,
+    spread: bool,
 }
 
 impl TopicFloor {
     /// The median of `scores` plus [`MEMBERSHIP_OUTLIER_Z`] times their
     /// median absolute deviation scaled to a normal standard deviation;
-    /// `None` without a finite score.
+    /// `None` without a finite score. The median and the deviations are
+    /// exact for scores of one magnitude, so scores equally far from the
+    /// median compare equal.
     #[must_use]
     pub fn of(scores: impl IntoIterator<Item = f32>) -> Option<Self> {
-        let mut scores: Vec<f32> = scores.into_iter().filter(|s| s.is_finite()).collect();
+        let mut scores: Vec<f64> = scores
+            .into_iter()
+            .filter(|s| s.is_finite())
+            .map(f64::from)
+            .collect();
         let median = median_of(&mut scores)?;
-        let mut deviations: Vec<f32> = scores.iter().map(|s| (s - median).abs()).collect();
+        let mut deviations: Vec<f64> = scores.iter().map(|s| (s - median).abs()).collect();
         let deviation = median_of(&mut deviations)?;
+        let spread = deviations.last().is_some_and(|&widest| widest > deviation);
+        let scale = f64::from(MEMBERSHIP_OUTLIER_Z) * f64::from(MAD_NORMAL_SCALE);
         Some(Self {
-            floor: median + MEMBERSHIP_OUTLIER_Z * MAD_NORMAL_SCALE * deviation,
-            deviation,
+            floor: (median + scale * deviation) as f32,
+            spread,
         })
     }
 
@@ -237,11 +242,15 @@ impl TopicFloor {
         self.floor
     }
 
-    /// Whether the population has a measurable spread: a nonzero median
-    /// absolute deviation. A population without one separates no score.
+    /// Whether the population has a measurable spread: at least one of its
+    /// own scores lies outside its central band, the median plus or minus
+    /// the median absolute deviation. A population whose every score lies
+    /// within the band (one value, two scores, scores evenly about the
+    /// median) has no tail its deviation can be measured against, and
+    /// separates no score.
     #[must_use]
-    pub fn spread(self) -> bool {
-        self.deviation > 0.0
+    pub const fn spread(self) -> bool {
+        self.spread
     }
 
     /// Whether `score` lies above the floor.
@@ -251,11 +260,11 @@ impl TopicFloor {
     }
 }
 
-fn median_of(values: &mut [f32]) -> Option<f32> {
+fn median_of(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_unstable_by(f32::total_cmp);
+    values.sort_unstable_by(f64::total_cmp);
     let middle = values.len() / 2;
     Some(if values.len().is_multiple_of(2) {
         (values[middle - 1] + values[middle]) / 2.0
@@ -271,7 +280,9 @@ pub enum MembershipAdmission {
     /// The claim's relation is one the cue binds: a bound fact, whatever
     /// the size of its entity.
     SlotBound,
-    SmallEntity,
+    /// The claim's entity has no measurable spread of topic scores, so its
+    /// floor separates none of its claims.
+    Unseparated,
     /// The claim's modality is one the cue names.
     ModalityBound,
 }
@@ -302,7 +313,7 @@ pub struct MembershipAccount {
     members: u64,
     above_floor: u64,
     slot_bound: u64,
-    small_entity: u64,
+    unseparated: u64,
     modality_bound: u64,
     below_floor: u64,
     unscored: u64,
@@ -338,8 +349,7 @@ impl MembershipAccount {
     }
 
     /// Each entity's topic floor, in entity order; `None` for an entity
-    /// holding a role in fewer than [`MEMBERSHIP_MIN_CLAIMS`] claims or in no
-    /// scored claim.
+    /// whose held claims' scores have no measurable spread, or no score.
     #[must_use]
     pub fn floors(&self) -> &[Option<f32>] {
         &self.floors
@@ -369,7 +379,7 @@ impl MembershipAccount {
         match reason {
             MembershipAdmission::AboveFloor => self.above_floor,
             MembershipAdmission::SlotBound => self.slot_bound,
-            MembershipAdmission::SmallEntity => self.small_entity,
+            MembershipAdmission::Unseparated => self.unseparated,
             MembershipAdmission::ModalityBound => self.modality_bound,
         }
     }
@@ -390,7 +400,7 @@ impl MembershipAccount {
         let tally = match judgement {
             Ok(MembershipAdmission::AboveFloor) => &mut self.above_floor,
             Ok(MembershipAdmission::SlotBound) => &mut self.slot_bound,
-            Ok(MembershipAdmission::SmallEntity) => &mut self.small_entity,
+            Ok(MembershipAdmission::Unseparated) => &mut self.unseparated,
             Ok(MembershipAdmission::ModalityBound) => &mut self.modality_bound,
             Err(MembershipExclusion::BelowFloor) => &mut self.below_floor,
             Err(MembershipExclusion::Unscored) => &mut self.unscored,
@@ -448,15 +458,11 @@ impl Membership {
                     .filter(|(_, role)| role.is_ok())
                     .map(|(claim, _)| claim)
             };
-            let small = held().count() < MEMBERSHIP_MIN_CLAIMS;
-            let floor = if small {
-                None
-            } else {
-                TopicFloor::of(held().filter_map(|claim| claim.topic))
-            };
+            let floor = TopicFloor::of(held().filter_map(|claim| claim.topic))
+                .filter(|floor| floor.spread());
             account.floors.push(floor.map(TopicFloor::value));
             for (claim, role) in population.claims.into_iter().zip(roles) {
-                let judgement = judge_claim(cue, role, small, floor, &claim);
+                let judgement = judge_claim(cue, role, floor, &claim);
                 account.judged(judgement);
                 if let Ok(admission) = judgement {
                     if admitted.insert(claim.statement) {
@@ -621,7 +627,6 @@ fn role_of(cue: &MembershipCue, claim: &HeldClaim) -> Result<ClaimRole, Membersh
 fn judge_claim(
     cue: &MembershipCue,
     role: Result<ClaimRole, MembershipExclusion>,
-    small: bool,
     floor: Option<TopicFloor>,
     claim: &HeldClaim,
 ) -> Result<MembershipAdmission, MembershipExclusion> {
@@ -641,13 +646,13 @@ fn judge_claim(
     if cue.binds(claim.predicate) {
         return Ok(MembershipAdmission::SlotBound);
     }
-    if small {
-        return Ok(MembershipAdmission::SmallEntity);
-    }
-    match (claim.topic, floor) {
-        (Some(topic), Some(floor)) if floor.admits(topic) => Ok(MembershipAdmission::AboveFloor),
-        (Some(_), _) => Err(MembershipExclusion::BelowFloor),
-        (None, _) => Err(MembershipExclusion::Unscored),
+    let Some(floor) = floor else {
+        return Ok(MembershipAdmission::Unseparated);
+    };
+    match claim.topic {
+        Some(topic) if floor.admits(topic) => Ok(MembershipAdmission::AboveFloor),
+        Some(_) => Err(MembershipExclusion::BelowFloor),
+        None => Err(MembershipExclusion::Unscored),
     }
 }
 

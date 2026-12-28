@@ -20,24 +20,25 @@
 //!      when those other scores are all one value, while it is at least that
 //!      value, since nothing separates it from them; and when it is the
 //!      lane's only candidate. The first candidate that is not admitted ends
-//!      the lane. A lane of at most [`MEMBERSHIP_MIN_CLAIMS`] candidates is
-//!      too small to measure a spread, so it ends nowhere: every candidate
-//!      its floor does not set apart is still admitted, as unjudged. A
-//!      candidate admitted by any lane is admitted, and the recall's
-//!      relevance judgement can still refute it; candidates some lane set
-//!      apart come before those only a lane too small to judge admitted;
+//!      the lane, unless the other scores at that candidate have no
+//!      measurable spread ([`TopicFloor::spread`]: none of them lies outside
+//!      their central band), in which case the floor cannot separate it and
+//!      the lane ends nowhere: that candidate and every one after it are
+//!      still admitted, as unjudged. A candidate admitted by any lane is
+//!      admitted, and the recall's relevance judgement can still refute it;
+//!      candidates some lane set apart come before those only a lane that
+//!      could not judge them admitted;
 //!    - a member claim is admitted when membership found its topic above its
 //!      entity's floor, its relation bound by the cue or its modality named
-//!      by the cue. A claim of an entity too small for a floor is admitted
-//!      only when a lane set one of its memories apart.
+//!      by the cue. A claim of an entity whose floor separates nothing is
+//!      admitted only when a lane set one of its memories apart.
 //!
 //!    With admitted members the answer groups are the member claims, scored
 //!    by topic; otherwise each admitted lane candidate is its own group,
 //!    scored by its weighted fused score. No group is `none`. One group, or a top group
-//!    above the floor of the other groups' scores while those scores are at
-//!    least [`MEMBERSHIP_MIN_CLAIMS`] and have a measurable spread, is
-//!    `single`. Anything else is `multi`: groups too few to measure a spread
-//!    separate none of them.
+//!    above the floor of the other groups' scores while those scores have a
+//!    measurable spread, is `single`. Anything else is `multi`: other groups
+//!    without a measurable spread separate none of the groups.
 //! 2. **Bound.** The page holds only what the shape admits. `single` holds
 //!    the answering group's evidence: the bound fact's memories, the claim's
 //!    memories, or the one memory; when the bound intent's proof already
@@ -70,9 +71,7 @@ use std::collections::{HashMap, HashSet};
 use brain_core::{MemoryId, StatementId};
 use brain_index::RankedItemId;
 
-use super::membership::{
-    HeldClaim, Membership, MembershipAdmission, TopicFloor, MEMBERSHIP_MIN_CLAIMS,
-};
+use super::membership::{HeldClaim, Membership, MembershipAdmission, TopicFloor};
 use crate::plan::recall::AnswerCardinality;
 use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::Retriever;
@@ -320,7 +319,7 @@ pub fn shape(
         .into_iter()
         .flat_map(Membership::admitted)
         .filter(|(claim, admission)| {
-            *admission != MembershipAdmission::SmallEntity
+            *admission != MembershipAdmission::Unseparated
                 || claim
                     .citations
                     .iter()
@@ -451,7 +450,8 @@ fn with_history(memories: Vec<MemoryId>, history: &[(MemoryId, MemoryId)]) -> Ve
 }
 
 /// The memories some retrieval lane of `ranks` sets apart as relevant, those
-/// only a lane too small to judge admits, and each lane's judgement.
+/// a lane admits only because it could not judge them, and each lane's
+/// judgement.
 fn admit_lanes(ranks: &[FusedItem]) -> (HashSet<MemoryId>, HashSet<MemoryId>, Vec<LaneFloor>) {
     let mut lanes: Vec<(Retriever, HashMap<MemoryId, f32>)> = Vec::new();
     for item in ranks {
@@ -498,8 +498,8 @@ fn admit_lanes(ranks: &[FusedItem]) -> (HashSet<MemoryId>, HashSet<MemoryId>, Ve
 struct LaneAdmission {
     /// Candidates the lane's scores set apart.
     judged: Vec<MemoryId>,
-    /// Candidates admitted only because the lane is too small to measure a
-    /// spread.
+    /// Candidates admitted only because the lane's other scores had no
+    /// measurable spread where its floor first failed to separate one.
     unjudged: Vec<MemoryId>,
     /// The floor of the first candidate the lane did not admit.
     floor: Option<f32>,
@@ -508,7 +508,6 @@ struct LaneAdmission {
 /// The leading candidates of one lane's `scores` (highest first) it admits,
 /// and the floor of the first one it does not.
 fn admit_lane(scores: &[(MemoryId, f32)]) -> LaneAdmission {
-    let small = scores.len() <= MEMBERSHIP_MIN_CLAIMS;
     let mut admitted = Vec::new();
     for (at, &(memory, score)) in scores.iter().enumerate() {
         let rest = || {
@@ -523,18 +522,18 @@ fn admit_lane(scores: &[(MemoryId, f32)]) -> LaneAdmission {
             (None, _) => admitted.push(memory),
             (Some(value), _) if !value.is_nan() && score >= value => admitted.push(memory),
             (_, Some(floor)) if floor.admits(score) => admitted.push(memory),
-            _ if small => {
+            (_, Some(floor)) if floor.spread() => {
+                return LaneAdmission {
+                    judged: admitted,
+                    unjudged: Vec::new(),
+                    floor: Some(floor.value()),
+                }
+            }
+            _ => {
                 return LaneAdmission {
                     judged: admitted,
                     unjudged: scores[at..].iter().map(|&(memory, _)| memory).collect(),
                     floor: None,
-                }
-            }
-            (_, floor) => {
-                return LaneAdmission {
-                    judged: admitted,
-                    unjudged: Vec::new(),
-                    floor: floor.map(TopicFloor::value),
                 }
             }
         }
@@ -553,7 +552,7 @@ fn evidence_shape(groups: &[Group]) -> RecallShape {
         [_] => RecallShape::Single,
         [top, rest @ ..] => {
             let scores: Option<Vec<f32>> = rest.iter().map(|group| group.score).collect();
-            match (top.score, scores.and_then(floor_of)) {
+            match (top.score, scores.and_then(TopicFloor::of)) {
                 (Some(score), Some(floor)) if floor.spread() && floor.admits(score) => {
                     RecallShape::Single
                 }
@@ -561,16 +560,6 @@ fn evidence_shape(groups: &[Group]) -> RecallShape {
             }
         }
     }
-}
-
-/// The floor of `scores`; `None` for fewer than [`MEMBERSHIP_MIN_CLAIMS`]
-/// finite scores, too few to measure a spread.
-fn floor_of(scores: impl IntoIterator<Item = f32>) -> Option<TopicFloor> {
-    let scores: Vec<f32> = scores.into_iter().filter(|s| s.is_finite()).collect();
-    if scores.len() < MEMBERSHIP_MIN_CLAIMS {
-        return None;
-    }
-    TopicFloor::of(scores)
 }
 
 /// Scored groups first, highest score first; unscored groups keep their

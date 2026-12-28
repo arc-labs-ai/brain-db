@@ -268,15 +268,15 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
         assert_eq!(page(&shaped), relevant);
         assert_eq!(shaped.account().lane_admitted(), 3);
 
-        // Three answers are too few to measure a spread: weighing setting
-        // one above the other two separates none of them.
+        // The other two answers have no score outside their central band,
+        // so no spread: weighing setting one above them separates none.
         ranks[1].fused_score = 0.035;
         ranks[2].fused_score = 0.034;
         let shaped = shape(ranks, None, &[], BoundAnswer::Unbound);
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), relevant);
 
-        // One answer standing out above enough others is a single answer.
+        // One answer standing out above others that spread is a single answer.
         let answers: Vec<MemoryId> = (1..=10).map(|slot| memory(holder, slot)).collect();
         let ranks: Vec<FusedItem> = answers
             .iter()
@@ -299,7 +299,7 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
 }
 
 #[test]
-fn a_lane_too_small_to_measure_a_spread_returns_every_candidate() {
+fn a_lane_without_a_measurable_spread_returns_every_candidate() {
     for holder in [SERVICE, FIRM] {
         let held = [memory(holder, 1), memory(holder, 2), memory(holder, 3)];
         let ranks = vec![
@@ -316,13 +316,15 @@ fn a_lane_too_small_to_measure_a_spread_returns_every_candidate() {
 }
 
 #[test]
-fn a_small_entitys_claim_is_admitted_only_when_its_memory_stands_out_in_the_lanes() {
+fn an_unseparated_entitys_claim_is_admitted_only_when_its_memory_stands_out_in_the_lanes() {
     for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (STORE, RECALLED, STOCKED)] {
-        // Three claims: too few for a floor, so membership admits each.
+        // Three claims scored evenly about their median: none lies outside
+        // the central band, so the floor separates none and membership
+        // admits each.
         let claims = vec![
-            claim(holder, 0, topical, 0.6),
-            claim(holder, 1, other, 0.2),
-            claim(holder, 2, other, 0.1),
+            claim(holder, 0, topical, 0.75),
+            claim(holder, 1, other, 0.5),
+            claim(holder, 2, other, 0.25),
         ];
         let membership = judged(holder, claims);
         assert_eq!(membership.admitted().count(), 3);
