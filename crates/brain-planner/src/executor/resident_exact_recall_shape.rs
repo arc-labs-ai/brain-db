@@ -15,18 +15,24 @@
 //!      when those other scores are all one value, while it is at least that
 //!      value, since nothing separates it from them; and when it is the
 //!      lane's only candidate. The first candidate that is not admitted ends
-//!      the lane. A candidate admitted by any lane is admitted, and the
-//!      recall's relevance judgement can still refute it;
+//!      the lane. A lane of at most [`MEMBERSHIP_MIN_CLAIMS`] candidates is
+//!      too small to measure a spread, so it ends nowhere: every candidate
+//!      its floor does not set apart is still admitted, as unjudged. A
+//!      candidate admitted by any lane is admitted, and the recall's
+//!      relevance judgement can still refute it; candidates some lane set
+//!      apart come before those only a lane too small to judge admitted;
 //!    - a member claim is admitted when membership found its topic above its
 //!      entity's floor, its relation bound by the cue or its modality named
 //!      by the cue. A claim of an entity too small for a floor is admitted
-//!      only when one of its memories is an admitted lane candidate.
+//!      only when a lane set one of its memories apart.
 //!
 //!    With admitted members the answer groups are the member claims, scored
 //!    by topic; otherwise each admitted lane candidate is its own group,
 //!    scored by its weighted fused score. No group is `none`. One group, or a top group
-//!    above the floor of the other groups' scores while those scores have a
-//!    measurable spread, is `single`. Anything else is `multi`.
+//!    above the floor of the other groups' scores while those scores are at
+//!    least [`MEMBERSHIP_MIN_CLAIMS`] and have a measurable spread, is
+//!    `single`. Anything else is `multi`: groups too few to measure a spread
+//!    separate none of them.
 //! 2. **Bound.** The page holds only what the shape admits. `single` holds
 //!    the answering group's evidence: the claim's memories, or the one
 //!    memory; when the bound intent's proof already placed the answer's
@@ -59,7 +65,9 @@ use std::collections::{HashMap, HashSet};
 use brain_core::{MemoryId, StatementId};
 use brain_index::RankedItemId;
 
-use super::membership::{HeldClaim, Membership, MembershipAdmission, TopicFloor};
+use super::membership::{
+    HeldClaim, Membership, MembershipAdmission, TopicFloor, MEMBERSHIP_MIN_CLAIMS,
+};
 use crate::plan::recall::AnswerCardinality;
 use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::Retriever;
@@ -282,11 +290,16 @@ pub fn shape(
             _ => None,
         })
         .collect();
-    let (admitted_lane, lanes) = admit_lanes(&ranks);
+    let (judged, unjudged, lanes) = admit_lanes(&ranks);
     let lane_admitted: Vec<MemoryId> = lane
         .iter()
         .map(|&(memory, _)| memory)
-        .filter(|memory| admitted_lane.contains(memory))
+        .filter(|memory| judged.contains(memory))
+        .chain(
+            lane.iter()
+                .map(|&(memory, _)| memory)
+                .filter(|memory| !judged.contains(memory) && unjudged.contains(memory)),
+        )
         .collect();
     let held: HashSet<MemoryId> = ranks
         .iter()
@@ -304,7 +317,7 @@ pub fn shape(
                 || claim
                     .citations
                     .iter()
-                    .any(|citation| admitted_lane.contains(&citation.memory))
+                    .any(|citation| judged.contains(&citation.memory))
         })
         .map(|(claim, _)| Group {
             memories: claim
@@ -419,9 +432,9 @@ fn with_history(memories: Vec<MemoryId>, history: &[(MemoryId, MemoryId)]) -> Ve
     out
 }
 
-/// The memories some retrieval lane of `ranks` admits as relevant, and
-/// each lane's judgement.
-fn admit_lanes(ranks: &[FusedItem]) -> (HashSet<MemoryId>, Vec<LaneFloor>) {
+/// The memories some retrieval lane of `ranks` sets apart as relevant, those
+/// only a lane too small to judge admits, and each lane's judgement.
+fn admit_lanes(ranks: &[FusedItem]) -> (HashSet<MemoryId>, HashSet<MemoryId>, Vec<LaneFloor>) {
     let mut lanes: Vec<(Retriever, HashMap<MemoryId, f32>)> = Vec::new();
     for item in ranks {
         let RankedItemId::Memory(memory) = item.id else {
@@ -442,28 +455,42 @@ fn admit_lanes(ranks: &[FusedItem]) -> (HashSet<MemoryId>, Vec<LaneFloor>) {
             *best = best.max(vote.raw_score);
         }
     }
-    let mut admitted = HashSet::new();
+    let mut judged = HashSet::new();
+    let mut unjudged = HashSet::new();
     let floors = lanes
         .into_iter()
         .map(|(retriever, scores)| {
             let mut scores: Vec<(MemoryId, f32)> = scores.into_iter().collect();
             scores.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(&right.0)));
-            let (kept, floor) = admit_lane(&scores);
-            admitted.extend(kept.iter().copied());
+            let lane = admit_lane(&scores);
+            judged.extend(lane.judged.iter().copied());
+            unjudged.extend(lane.unjudged.iter().copied());
             LaneFloor {
                 retriever,
                 candidates: scores.len() as u64,
-                admitted: kept.len() as u64,
-                floor,
+                admitted: (lane.judged.len() + lane.unjudged.len()) as u64,
+                floor: lane.floor,
             }
         })
         .collect();
-    (admitted, floors)
+    (judged, unjudged, floors)
+}
+
+/// One lane's admitted candidates, highest score first.
+struct LaneAdmission {
+    /// Candidates the lane's scores set apart.
+    judged: Vec<MemoryId>,
+    /// Candidates admitted only because the lane is too small to measure a
+    /// spread.
+    unjudged: Vec<MemoryId>,
+    /// The floor of the first candidate the lane did not admit.
+    floor: Option<f32>,
 }
 
 /// The leading candidates of one lane's `scores` (highest first) it admits,
 /// and the floor of the first one it does not.
-fn admit_lane(scores: &[(MemoryId, f32)]) -> (Vec<MemoryId>, Option<f32>) {
+fn admit_lane(scores: &[(MemoryId, f32)]) -> LaneAdmission {
+    let small = scores.len() <= MEMBERSHIP_MIN_CLAIMS;
     let mut admitted = Vec::new();
     for (at, &(memory, score)) in scores.iter().enumerate() {
         let rest = || {
@@ -478,10 +505,27 @@ fn admit_lane(scores: &[(MemoryId, f32)]) -> (Vec<MemoryId>, Option<f32>) {
             (None, _) => admitted.push(memory),
             (Some(value), _) if !value.is_nan() && score >= value => admitted.push(memory),
             (_, Some(floor)) if floor.admits(score) => admitted.push(memory),
-            (_, floor) => return (admitted, floor.map(TopicFloor::value)),
+            _ if small => {
+                return LaneAdmission {
+                    judged: admitted,
+                    unjudged: scores[at..].iter().map(|&(memory, _)| memory).collect(),
+                    floor: None,
+                }
+            }
+            (_, floor) => {
+                return LaneAdmission {
+                    judged: admitted,
+                    unjudged: Vec::new(),
+                    floor: floor.map(TopicFloor::value),
+                }
+            }
         }
     }
-    (admitted, None)
+    LaneAdmission {
+        judged: admitted,
+        unjudged: Vec::new(),
+        floor: None,
+    }
 }
 
 /// The shape the admitted `groups` (most relevant first) evidence.
@@ -491,7 +535,7 @@ fn evidence_shape(groups: &[Group]) -> RecallShape {
         [_] => RecallShape::Single,
         [top, rest @ ..] => {
             let scores: Option<Vec<f32>> = rest.iter().map(|group| group.score).collect();
-            match (top.score, scores.and_then(TopicFloor::of)) {
+            match (top.score, scores.and_then(floor_of)) {
                 (Some(score), Some(floor)) if floor.spread() && floor.admits(score) => {
                     RecallShape::Single
                 }
@@ -499,6 +543,16 @@ fn evidence_shape(groups: &[Group]) -> RecallShape {
             }
         }
     }
+}
+
+/// The floor of `scores`; `None` for fewer than [`MEMBERSHIP_MIN_CLAIMS`]
+/// finite scores, too few to measure a spread.
+fn floor_of(scores: impl IntoIterator<Item = f32>) -> Option<TopicFloor> {
+    let scores: Vec<f32> = scores.into_iter().filter(|s| s.is_finite()).collect();
+    if scores.len() < MEMBERSHIP_MIN_CLAIMS {
+        return None;
+    }
+    TopicFloor::of(scores)
 }
 
 /// Scored groups first, highest score first; unscored groups keep their

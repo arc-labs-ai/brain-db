@@ -264,12 +264,50 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
         assert_eq!(page(&shaped), relevant);
         assert_eq!(shaped.account().lane_admitted(), 3);
 
-        // One memory standing out alone is a single answer.
+        // Three answers are too few to measure a spread: weighing setting
+        // one above the other two separates none of them.
         ranks[1].fused_score = 0.035;
         ranks[2].fused_score = 0.034;
         let shaped = shape(ranks, None, &[], BoundAnswer::Unbound);
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        assert_eq!(page(&shaped), relevant);
+
+        // One answer standing out above enough others is a single answer.
+        let answers: Vec<MemoryId> = (1..=10).map(|slot| memory(holder, slot)).collect();
+        let ranks: Vec<FusedItem> = answers
+            .iter()
+            .enumerate()
+            .map(|(at, &memory)| {
+                let mut item = lane_item(memory, 0.080);
+                item.fused_score = if at == 0 {
+                    0.090
+                } else {
+                    0.040 - at as f64 * 0.001
+                };
+                item
+            })
+            .collect();
+        let shaped = shape(ranks, None, &[], BoundAnswer::Unbound);
+        assert_eq!(shaped.account().lane_admitted(), 10);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
-        assert_eq!(page(&shaped), [relevant[0]]);
+        assert_eq!(page(&shaped), [answers[0]]);
+    }
+}
+
+#[test]
+fn a_lane_too_small_to_measure_a_spread_returns_every_candidate() {
+    for holder in [SERVICE, FIRM] {
+        let held = [memory(holder, 1), memory(holder, 2), memory(holder, 3)];
+        let ranks = vec![
+            lane_item(held[0], 0.090),
+            lane_item(held[1], 0.089),
+            lane_item(held[2], 0.050),
+        ];
+        let shaped = shape(ranks, None, &[], BoundAnswer::Unbound);
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        assert_eq!(page(&shaped), held);
+        assert_eq!(shaped.account().lane_admitted(), 3);
+        assert_eq!(shaped.account().relevance_floor(Retriever::Semantic), None);
     }
 }
 
