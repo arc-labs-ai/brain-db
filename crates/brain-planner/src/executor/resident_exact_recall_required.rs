@@ -684,23 +684,38 @@ pub fn as_event_interval(time: ProjectedAssertionTime) -> Scalar {
         .map_or(unknown, Scalar::Interval)
 }
 
-pub fn claim_event_interval(
+/// Why a claim's cited event interval could not be read.
+#[derive(Debug)]
+pub enum CitedTimeFault {
+    Assertion(brain_metadata::AssertionTableError),
+    Projection(brain_metadata::SpaceDerivationError),
+}
+
+/// The event interval `claim` carries: the occurred interval stated by the
+/// first of its sampled citing sources whose assertion states one; unknown
+/// when a citing assertion states a time but no occurred interval; else the
+/// claim's authored event instant as a one-nanosecond interval. Every reader
+/// of a claim's event interval, row and witness alike, reads it here.
+pub fn cited_event_interval<E>(
     read: &ScopedRead<'_>,
     id: StatementId,
     claim: &VisibleClaim,
-    budget: &mut WorkBudget,
-) -> Result<Scalar, PullError> {
+    mut charge: impl FnMut() -> Result<(), E>,
+    fault: impl Fn(CitedTimeFault) -> E,
+) -> Result<Scalar, E> {
     let unknown = Scalar::Null(ScalarType::Interval(TimeAxis::Event));
     let mut projected = false;
     for &source in claim.evidence().sample() {
-        budget.charge(1)?;
+        charge()?;
         let time = AssertionProjection::Statement(id)
             .time_for_source(read.transaction(), source, |_| true)
-            .map_err(|error| read_error(Box::new(error).into()))?;
+            .map_err(|error| fault(CitedTimeFault::Assertion(error)))?;
         if let Some((_, time)) = time {
             projected = true;
-            let interval =
-                as_event_interval(time.projected().map_err(|_| QueryFault::SourceContract)?);
+            let interval = as_event_interval(
+                time.projected()
+                    .map_err(|error| fault(CitedTimeFault::Projection(error)))?,
+            );
             if interval != unknown {
                 return Ok(interval);
             }
@@ -714,6 +729,25 @@ pub fn claim_event_interval(
         .event_at_unix_nanos
         .and_then(|start| TimeRange::new(TimeAxis::Event, Some(start), start.checked_add(1)).ok());
     Ok(interval.map_or(unknown, Scalar::Interval))
+}
+
+/// [`cited_event_interval`] charged to a row read's work budget.
+pub fn claim_event_interval(
+    read: &ScopedRead<'_>,
+    id: StatementId,
+    claim: &VisibleClaim,
+    budget: &mut WorkBudget,
+) -> Result<Scalar, PullError> {
+    cited_event_interval(
+        read,
+        id,
+        claim,
+        || budget.charge(1).map_err(PullError::from),
+        |fault| match fault {
+            CitedTimeFault::Assertion(error) => read_error(Box::new(error).into()),
+            CitedTimeFault::Projection(_) => QueryFault::SourceContract.into(),
+        },
+    )
 }
 
 fn canonical(

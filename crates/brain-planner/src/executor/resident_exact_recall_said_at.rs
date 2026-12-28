@@ -31,9 +31,10 @@ use brain_metadata::tables::statement::{
     evidence_overflow_key, statements_occurred_between, OccurredIndexError, OpenStatementRows,
     StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
 };
-use brain_metadata::{EventPosting, RowScope, VersionId};
+use brain_metadata::{EventPosting, RowScope, VersionId, VersionRow};
 use redb::{ReadTransaction, ReadableTable};
 
+use super::required::{cited_event_interval, CitedTimeFault};
 use crate::executor::{
     RequiredResidentReadError, ResidentReadFamily, ResidentRecallRead, ResidentSpaceRecordsError,
 };
@@ -67,7 +68,9 @@ impl ResidentRecallRead<'_> {
         }))
     }
 
-    /// Resolve claim time from its selected retained image.
+    /// Resolve claim time from its selected retained image; its event
+    /// interval is the one its rows carry ([`cited_event_interval`]), so a
+    /// witness is judged by the time its row was matched by.
     pub fn required_claim_time(
         &self,
         claim: VersionId,
@@ -75,9 +78,28 @@ impl ResidentRecallRead<'_> {
         form: TimeForm,
         budget: &mut impl ReadBudget,
     ) -> Result<Option<Scalar>, RequiredResidentReadError> {
+        let VersionRow::Statement(id) = claim.row() else {
+            return Err(ScopedReadError::WitnessMismatch.into());
+        };
         let Some(claim) = self.reopen_claim(claim, None, budget)? else {
             return Ok(None);
         };
+        if (axis, form) == (TimeAxis::Event, TimeForm::Interval) {
+            let pin = self.required_pin(ResidentReadFamily::Claims)?;
+            return cited_event_interval(
+                pin,
+                id,
+                &claim,
+                || budget.lookup().map_err(RequiredResidentReadError::from),
+                |fault| match fault {
+                    CitedTimeFault::Assertion(error) => {
+                        ScopedReadError::from(Box::new(error)).into()
+                    }
+                    CitedTimeFault::Projection(error) => RequiredResidentReadError::Event(error),
+                },
+            )
+            .map(Some);
+        }
         let row = claim.row();
         let validity = row.validity_interval();
         Ok(Some(match (axis, form) {
