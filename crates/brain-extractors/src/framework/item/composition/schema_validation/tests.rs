@@ -318,3 +318,24 @@ fn a_garbled_hint_is_dropped_and_never_refuses_its_role_or_fact() {
         assert!(probe.get("holding").is_none(), "{holding}");
     }
 }
+
+#[test]
+fn a_role_citing_a_known_entity_keeps_its_citation_and_a_garbled_one_is_dropped() {
+    // Clinical nickname and ops abbreviation.
+    for quote in ["Jo", "the NOC"] {
+        for known in [json!("e1"), Value::Null] {
+            let mut role =
+                json!({"role": "subject", "quote": quote, "ref": "named", "known": known});
+            check(role_schema(), &mut role, role_path(), false, &mut None)
+                .unwrap_or_else(|refusal| panic!("{quote} {known}: refused {refusal:?}"));
+            assert_eq!(role["known"], known, "{quote}");
+        }
+        for garbled in [json!(1), json!(["e1"]), json!({"id": "e1"})] {
+            let mut role =
+                json!({"role": "subject", "quote": quote, "ref": "named", "known": garbled});
+            check(role_schema(), &mut role, role_path(), false, &mut None)
+                .unwrap_or_else(|refusal| panic!("{quote} {garbled}: refused {refusal:?}"));
+            assert!(role.get("known").is_none(), "{quote} {garbled}: {role}");
+        }
+    }
+}

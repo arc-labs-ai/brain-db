@@ -54,7 +54,8 @@ pub use resident_event_query::{
     EventOperatorOutcome, EventPageValue,
 };
 pub use resident_exact_recall_sets::{
-    execute_exact_set, recall_sets, ExactSetRows, RecallSets, RecallSetsError, RecalledSet,
+    execute_exact_set, member_sets, recall_sets, ExactSetRows, MemberListing, RecallSets,
+    RecallSetsError, RecalledSet,
 };
 pub use resident_hype_scorer::ResidentHypeScorer;
 pub use resident_question_subject_scorer::{QuestionSubjectScorer, QUESTION_SUBJECT_LANE};
@@ -85,6 +86,7 @@ pub use resident_space_records::{
     TermSummaryInstall, TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath,
     WalkReport, WalkStop, WeighingAccount,
 };
+pub use resident_space_records::{MembershipAccount, MembershipAdmission, MembershipExclusion};
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, with_vector_snapshot_on,
     AnnBuildStart, AnnBuildStep, AnnGraph, AnnStepRead, EntityHits, HypeAdmission, HypeHit,

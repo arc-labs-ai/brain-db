@@ -8,7 +8,7 @@ use crate::executor::claim_text::{
     MAX_LISTED_SOURCES,
 };
 use crate::executor::resident_exact_recall_sets::admitted_quotes;
-use crate::executor::{recall_sets, RecallSets, ResidentRecallRead};
+use crate::executor::{member_sets, recall_sets, MemberListing, RecallSets, ResidentRecallRead};
 use brain_metadata::StepFar;
 use brain_protocol::ops::memory::OccurrenceQuote;
 
@@ -1943,15 +1943,17 @@ pub struct EvidenceOmissions {
 
 impl RecallEvidence {
     /// Describe each hit's matched statements, execute the aggregate `work`
-    /// planned and describe the paths of `walk`, over `read`. A walk whose
-    /// claims a fault left unreadable is left out whole.
+    /// planned, list the recall's `members` and describe the paths of
+    /// `walk`, over `read`. A walk whose claims a fault left unreadable is
+    /// left out whole.
     pub fn read<'h>(
         read: &ResidentRecallRead<'_>,
         work: Option<(&RankedRecallWork, crate::query::QueryScope)>,
         hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
         walk: Option<RecalledWalk>,
+        members: Vec<MemberListing>,
     ) -> Self {
-        Self::default().with_optional(read, work, hits, walk)
+        Self::default().with_optional(read, work, hits, walk, members)
     }
 
     pub fn with_optional<'h>(
@@ -1960,6 +1962,7 @@ impl RecallEvidence {
         work: Option<(&RankedRecallWork, crate::query::QueryScope)>,
         hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
         walk: Option<RecalledWalk>,
+        members: Vec<MemberListing>,
     ) -> Self {
         let mut evidence = self;
         let mut reader = match EvidenceReader::open(read) {
@@ -1968,7 +1971,8 @@ impl RecallEvidence {
                 tracing::warn!(error = %error, "recall evidence unreadable; claims and sets omitted");
                 evidence.omitted = EvidenceOmissions {
                     claims: true,
-                    sets: work.is_some_and(|(work, _)| work.aggregate().is_some()),
+                    sets: !members.is_empty()
+                        || work.is_some_and(|(work, _)| work.aggregate().is_some()),
                 };
                 return evidence;
             }
@@ -1994,6 +1998,18 @@ impl RecallEvidence {
                 Ok(sets) => evidence.sets = sets,
                 Err(error) => {
                     tracing::warn!(error = %error, "recall sets unreadable; sets omitted");
+                    evidence.omitted.sets = true;
+                }
+            }
+        }
+        if !members.is_empty() {
+            match member_sets(read, members)
+                .map_err(|error| QueryExecutionError::from(index_error(error)))
+                .and_then(|sets| reader.set_labels(&sets).map(|()| sets))
+            {
+                Ok(sets) => evidence.sets.absorb(sets),
+                Err(error) => {
+                    tracing::warn!(error = %error, "recall member sets unreadable; sets omitted");
                     evidence.omitted.sets = true;
                 }
             }

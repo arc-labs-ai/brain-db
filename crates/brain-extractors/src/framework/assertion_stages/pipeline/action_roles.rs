@@ -165,7 +165,9 @@ pub fn settle<E>(
     second
 }
 
-fn replaces(first: &ComposedAssertions, second: &ComposedAssertions) -> bool {
+/// Whether a second composition of a memory replaces the first: it decodes
+/// at least one fact and no fewer than the first.
+pub fn replaces(first: &ComposedAssertions, second: &ComposedAssertions) -> bool {
     let decoded = |composed: &ComposedAssertions| {
         composed
             .as_slice()

@@ -7,8 +7,8 @@
 use std::borrow::Cow;
 
 use brain_core::{
-    nodes::Assertion, time::Span, LiteralSubject, Statement, StatementObject, StatementValue,
-    SubjectRef,
+    nodes::Assertion, time::Span, ClaimModality, LiteralSubject, Statement, StatementObject,
+    StatementValue, SubjectRef,
 };
 
 use crate::entity::ops::entity_get;
@@ -36,6 +36,13 @@ pub fn assertion_text(assertion: &Assertion, remaining: usize) -> Option<(&str, 
 /// Render `(subject, predicate, object)` to the canonical embed text
 /// per `crates/brain-index/src/statement_hnsw.rs` module docs.
 /// The byte budget is filled by the subject and predicate before the object.
+///
+/// A claim whose modality is not actual opens with its modality's label, and
+/// with who asserted it when the claim names an asserter
+/// (`recommended by <asserter>: <subject> <predicate> <object>`), so a modal
+/// claim never embeds as the fact it names. An actual claim renders the
+/// triple alone. A claim row stores no asserter entity, so a stored claim
+/// opens with its label alone.
 ///
 /// `Err(reason)` indicates the statement is structurally fine but
 /// cannot produce a useful embedding (subject entity missing,
@@ -89,7 +96,9 @@ pub fn render_embed_text(
         }
     };
 
+    let frame = claim_frame(s.modality, None);
     let parts = [
+        frame.as_deref().unwrap_or(""),
         subject_text.as_ref(),
         " ",
         predicate_text,
@@ -107,6 +116,35 @@ pub fn render_embed_text(
         }
     }
     Ok(text)
+}
+
+/// The label a claim modality is stored under; `None` for an actual claim.
+fn modality_label(modality: ClaimModality) -> Option<&'static str> {
+    Some(match modality {
+        ClaimModality::Actual => return None,
+        ClaimModality::Intended => "intended",
+        ClaimModality::Scheduled => "scheduled",
+        ClaimModality::Required => "required",
+        ClaimModality::Permitted => "permitted",
+        ClaimModality::Possible => "possible",
+        ClaimModality::Expected => "expected",
+        ClaimModality::Desired => "desired",
+        ClaimModality::Counterfactual => "counterfactual",
+        ClaimModality::Recommended => "recommended",
+    })
+}
+
+/// The words a claim's embedding text opens with: `<label>: ` for a
+/// non-actual claim, `<label> by <asserter>: ` when the asserter's name is
+/// known and not blank; `None` for an actual claim.
+pub fn claim_frame(modality: ClaimModality, asserter: Option<&str>) -> Option<String> {
+    let label = modality_label(modality)?;
+    Some(
+        match asserter.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(asserter) => format!("{label} by {asserter}: "),
+            None => format!("{label}: "),
+        },
+    )
 }
 
 /// A question a memory subject states embeds as its text; no other memory
@@ -174,6 +212,10 @@ mod tests {
     const T0: u64 = 1_700_000_000_000_000_000;
 
     fn render_value(value: String) -> String {
+        render_claim(value, ClaimModality::Actual)
+    }
+
+    fn render_claim(value: String, modality: ClaimModality) -> String {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::test_support::open_fixture_store(
             dir.path().join("md.redb"),
@@ -219,6 +261,10 @@ mod tests {
             T0,
             1,
         );
+        let statement = Statement {
+            modality,
+            ..statement
+        };
         render_embed_text(&db.read_txn().unwrap(), &keys, &statement).unwrap()
     }
 
@@ -255,5 +301,56 @@ mod tests {
     #[test]
     fn preserves_short_statement_text() {
         assert_eq!(render_value("tea".into()), "Ada likes tea");
+    }
+
+    #[test]
+    fn an_actual_claim_embeds_as_its_triple_alone() {
+        assert_eq!(claim_frame(ClaimModality::Actual, Some("Dr. Okafor")), None);
+        assert_eq!(
+            render_claim("tea".into(), ClaimModality::Actual),
+            "Ada likes tea"
+        );
+    }
+
+    #[test]
+    fn a_modal_claim_embeds_with_its_modality_label() {
+        assert_eq!(
+            render_claim("tea".into(), ClaimModality::Recommended),
+            "recommended: Ada likes tea"
+        );
+        assert_eq!(
+            render_claim("a failover drill".into(), ClaimModality::Intended),
+            "intended: Ada likes a failover drill"
+        );
+    }
+
+    #[test]
+    fn a_known_asserter_is_named_in_the_claim_frame() {
+        // Clinical: a clinician advises a treatment.
+        assert_eq!(
+            claim_frame(ClaimModality::Recommended, Some("Dr. Okafor")).as_deref(),
+            Some("recommended by Dr. Okafor: ")
+        );
+        // Operations: an on-call engineer plans a change.
+        assert_eq!(
+            claim_frame(ClaimModality::Intended, Some(" the on-call engineer ")).as_deref(),
+            Some("intended by the on-call engineer: ")
+        );
+        // Legal: a duty with no named asserter, and a blank one.
+        assert_eq!(
+            claim_frame(ClaimModality::Required, None).as_deref(),
+            Some("required: ")
+        );
+        assert_eq!(
+            claim_frame(ClaimModality::Required, Some("  ")).as_deref(),
+            Some("required: ")
+        );
+    }
+
+    #[test]
+    fn a_modal_frame_still_fits_the_byte_budget() {
+        let rendered = render_claim("🙂".repeat(16 * 1024 / 4), ClaimModality::Recommended);
+        assert!(rendered.starts_with("recommended: Ada likes "));
+        assert!(rendered.len() <= EMBED_TEXT_MAX_BYTES);
     }
 }

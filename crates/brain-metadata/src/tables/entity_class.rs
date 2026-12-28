@@ -192,7 +192,9 @@ impl<'txn> ClassTagWriter<'txn> {
         })
     }
 
-    /// Record that `entity` is a `class` in `scope`.
+    /// Record that `entity` is a `class` in `scope`. A class with no stored
+    /// vector and no queued row is queued for its embedding in the same
+    /// transaction.
     ///
     /// Idempotent: returns `false` when the pair was already recorded.
     pub fn tag(
@@ -215,6 +217,7 @@ impl<'txn> ClassTagWriter<'txn> {
             .insert(&(ns, space, class_raw, entity_bytes), &())?;
         if fresh {
             crate::set_members::refile_class(self.txn, scope, entity, class, true)?;
+            crate::space_class_vectors::class_embed_enqueue_type(self.txn, scope, class)?;
             #[cfg(target_os = "linux")]
             if let Some(sources) = &mut self.term_sources {
                 sources.toggle_class((ns, space, entity_bytes, class_raw))?;

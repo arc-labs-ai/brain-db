@@ -6,7 +6,7 @@
 //! her for 3 years") takes the name an earlier turn spelled ("Brimla"); a
 //! memory of another session is offered none. A pro-form the composer names
 //! by its own words ("They" named `They`), or by a name no turn spells, never
-//! becomes an entity. A name the composer gives no referent kind becomes an
+//! becomes an entity and is never stored as its words. A name the composer gives no referent kind becomes an
 //! entity only when the space already knows it; otherwise the words stay a
 //! literal of the fact. A detector's or composer's `person` stands only for
 //! a name the writing grounds as one individual's: a pronoun or a word for
@@ -114,11 +114,23 @@ async fn a_turn_of_another_session_is_never_offered_and_its_name_never_binds() {
         lab.composer.preceding_turns_for(YEARS).is_none(),
         "another session's turn is not this memory's context"
     );
+    assert_eq!(
+        lab.composer.calls_for(YEARS),
+        2,
+        "the unresolved pronoun is asked for once more"
+    );
     let object = object_of(&mut lab, written.memory).await;
     assert_eq!(
-        object,
-        Some(json!({"literal": "her"})),
-        "a name nothing offered spells is never the pronoun's referent; the pro-form keeps its words"
+        object, None,
+        "a name nothing offered spells is never the pronoun's referent; the unresolved role is dropped"
+    );
+    let assertions = lab.assertions(written.memory).await;
+    assert!(
+        assertions
+            .iter()
+            .flat_map(|assertion| assertion["roles"].as_array().into_iter().flatten())
+            .all(|role| role["value"] != json!({"literal": "her"})),
+        "the pronoun's words are never stored as a value: {assertions:?}"
     );
     assert!(lab.entities_named("Brimla").await.is_empty());
     assert!(lab.entities_named("her").await.is_empty());

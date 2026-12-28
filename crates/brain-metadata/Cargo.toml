@@ -44,6 +44,9 @@ parking_lot.workspace = true
 # composed vs decomposed spellings of the same name ("São Paulo") share one
 # canonical key instead of splitting into duplicate entities.
 unicode-normalization = { workspace = true }
+# Case and number fold of common-noun entity names: the Snowball stemmer
+# of the lexical index's language.
+rust-stemmers = { workspace = true }
 uuid.workspace = true
 
 [dev-dependencies]

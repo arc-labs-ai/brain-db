@@ -109,6 +109,7 @@ mod hype_graph;
 mod known_properties;
 mod lexical_publication;
 mod memory_links;
+mod name_fold;
 mod receipts;
 mod requeue;
 mod restatement;
@@ -130,8 +131,9 @@ pub use hype_graph::{
     MAX_QUESTIONS_PER_ENTITY, MAX_QUESTION_ENTITIES,
 };
 pub use known_properties::{
-    known_properties, known_relations, KnownPropertiesError, MAX_KNOWN_HOLDERS,
-    MAX_KNOWN_RELATION_ROWS_PER_HOLDER, MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS,
+    known_entities, known_properties, known_relations, KnownPropertiesError,
+    MAX_KNOWN_FOLD_CANDIDATES, MAX_KNOWN_HOLDERS, MAX_KNOWN_RELATION_ROWS_PER_HOLDER,
+    MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS, MAX_KNOWN_TURN_MENTIONS,
 };
 pub use lexical_publication::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
@@ -2995,6 +2997,7 @@ impl DerivationProgress {
             ));
         }
         let mut running_vectors = Vec::new();
+        let mut awaits_vectors = false;
         let mut seen = HashSet::with_capacity(rows.statements.len());
         for id in rows.statements.iter().filter(|id| seen.insert(**id)) {
             let token = crate::space_statement_vectors::statement_embed_token(txn, *id)
@@ -3007,8 +3010,16 @@ impl DerivationProgress {
                     running_vectors.push(entry);
                 }
                 publications.push(entry);
+                awaits_vectors = true;
             }
         }
+        // A write none of whose statements waits for a vector (it filed none,
+        // or each one it filed is embedded already or cannot be embedded)
+        // still records its statement-vector stage: queued after statement
+        // indexing and skipped in this transaction.
+        let skipped_vectors = (!awaits_vectors)
+            .then(|| memory_obligation(self.root, self.memory_id, Stage::StatementVectors));
+        publications.extend(skipped_vectors);
         let extracted = ExtractionYield {
             entities: rows.counts.entities,
             statements: rows.counts.statements,
@@ -3048,6 +3059,9 @@ impl DerivationProgress {
             None,
             publications,
         )?;
+        if let Some(obligation) = skipped_vectors {
+            self.record(txn, 6, ProgressChange::Skip(obligation))?;
+        }
         if publishes {
             lexical_publication::track(txn, self.root, self.memory_id, self.operation)
                 .map_err(derivation_settlement_error)?;
@@ -7397,6 +7411,7 @@ mod tests {
     mod denial_in_time;
     mod derived_texts;
     mod described_subjects;
+    mod description_identity;
     mod event_occurrences;
     mod followup_window;
     mod kinded_identity;
@@ -7404,6 +7419,7 @@ mod tests {
     mod literal_subject;
     mod liveness;
     mod lossless_projection;
+    mod meaning_record;
     mod memory_links;
     mod naming;
     mod occurred_time;

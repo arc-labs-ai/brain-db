@@ -20,6 +20,72 @@ use brain_core::{EntityId, EntityTypeId, PredicateId};
 use crate::assertion_ports::AdmissionInput;
 use crate::space_assertion::REFERENT_QUALIFIER;
 
+/// How the composer's labels mark the words naming a referent. The marking
+/// decides whether a description may create an individual person and
+/// whether its name resolves under the case and number fold.
+///
+/// - Chat "Leah called" (`named`) → `Proper`.
+/// - Clinical note "Dr. Patel's nurse" (`described`, holder `Dr. Patel`) →
+///   `Particular`; court record "The defendant appealed" (`described`, name
+///   `defendant`) → `Particular`.
+/// - Chat "friend said so" (`described`, name `friend`, no holder) → `Bare`.
+/// - Ticket "it leaks", it → payments-api (`pro_form`) → `Antecedent`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Naming {
+    /// A proper name, or words a declared agent resolves: matched by its
+    /// case fold, never stemmed.
+    Proper,
+    /// A description of one particular referent: a holder marks whose it
+    /// is, or its words carry more than its name.
+    Particular,
+    /// A description whose words are its name alone, with no holder: a bare
+    /// role or kind ("friend", "woman", "person").
+    Bare,
+    /// Words standing for a referent named elsewhere, resolved by the name
+    /// of that referent.
+    Antecedent,
+    /// Words the composer labels with no reference.
+    Unlabelled,
+}
+
+impl Naming {
+    /// Whether the words may create an entity of kind person: every marking
+    /// but a bare description.
+    #[must_use]
+    pub const fn creates_person(self) -> bool {
+        !matches!(self, Self::Bare)
+    }
+
+    /// Whether the name resolves under the case and number fold: a
+    /// description's, never a proper name's.
+    #[must_use]
+    pub const fn folds_number(self) -> bool {
+        matches!(self, Self::Particular | Self::Bare)
+    }
+
+    /// The marking of words the composer labels `label`, citing `quote` and
+    /// naming `name`, with or without a composed holder. A description is
+    /// bare when its quoted words are exactly its name's words.
+    #[must_use]
+    pub fn of(label: Option<ReferenceLabel>, held: bool, quote: &str, name: &str) -> Self {
+        match label {
+            None => Self::Unlabelled,
+            Some(label) if label.is_deictic() => Self::Proper,
+            Some(ReferenceLabel::Named) => Self::Proper,
+            Some(ReferenceLabel::ProForm) => Self::Antecedent,
+            Some(_) if held => Self::Particular,
+            Some(_) => {
+                let words = crate::entity::partial_names::name_words;
+                if words(quote) == words(name) {
+                    Self::Bare
+                } else {
+                    Self::Particular
+                }
+            }
+        }
+    }
+}
+
 pub enum EntityEvidence<'a> {
     Finding(&'a DetectedSpan),
     Source {
@@ -45,11 +111,14 @@ pub struct ResolvedEntity {
 pub trait AdmissionResolver {
     fn resolve_predicate(&self, surface: &str) -> Option<PredicateId>;
 
+    /// The entity `evidence` names, resolved, or staged as a new one when
+    /// its `naming` and kind allow.
     fn resolve_entity(
         &self,
         input: &AdmissionInput<'_>,
         evidence: EntityEvidence<'_>,
         proposed_type: Option<&AssertionEntityType>,
+        naming: Naming,
     ) -> Option<ResolvedEntity>;
 
     /// The live entity of the space, or one this admission already resolved,
@@ -253,7 +322,8 @@ impl<'a> AdmissionBindings<'a> {
         let mut references = Vec::new();
         let mut fields = Vec::with_capacity(candidate.filler_count());
         for (index, field) in candidate.fields().enumerate() {
-            let (mut bound, reason, time_diagnostic) = self.bind_field(field, span)?;
+            let naming = self.role_naming(candidate, field);
+            let (mut bound, reason, time_diagnostic) = self.bind_field(field, span, naming)?;
             bound.value.reference = self.role_reference(candidate, field, &bound.value)?;
             if let Some(reason) = reason {
                 downgrades.push(SlotDowngrade {
@@ -413,7 +483,8 @@ impl<'a> AdmissionBindings<'a> {
         let mut holdings: Vec<BoundHolding> = Vec::new();
         let mut dropped = Vec::new();
         for holder in candidate.holders() {
-            match self.bind_holding(holder, fields, &fillers, span, references) {
+            let naming = self.holder_naming(candidate, holder);
+            match self.bind_holding(holder, naming, fields, &fillers, span, references) {
                 Ok(holding) => {
                     if !holdings
                         .iter()
@@ -431,6 +502,7 @@ impl<'a> AdmissionBindings<'a> {
     fn bind_holding(
         &self,
         holder: &CandidateHolder,
+        naming: Naming,
         fields: &[BoundField<'_>],
         fillers: &[(usize, Span)],
         span: Span,
@@ -449,6 +521,7 @@ impl<'a> AdmissionBindings<'a> {
                 entity.resolved_name(),
                 span,
                 entity.proposed_type.as_ref(),
+                naming,
             )
             .map_err(|_| MissingHolderEvidence::NothingBound)?;
         let named = match field.candidate.value() {
@@ -639,6 +712,43 @@ impl<'a> AdmissionBindings<'a> {
         })
     }
 
+    /// How the composer marks the words of the role `field`: the label of
+    /// its words, whether a holder is composed for them, and whether they
+    /// carry more than the referent's name.
+    fn role_naming(&self, candidate: &AssertionCandidate, field: &CandidateRole) -> Naming {
+        let cited = field
+            .value()
+            .citation()
+            .and_then(|citation| self.input.citation(citation).ok());
+        let span = cited.as_ref().map(|quote| quote.span());
+        let label = candidate
+            .reference_of(field, span)
+            .map(|reference| reference.label);
+        let held = span.is_some_and(|span| candidate.holder_of(span).is_some());
+        let quote = cited.as_ref().map_or("", |quote| quote.text());
+        let name = match field.value() {
+            CandidateSlot::Entity(entity) => entity.resolved_name().unwrap_or(quote),
+            _ => quote,
+        };
+        Naming::of(label, held, quote, name)
+    }
+
+    /// How the composer marks the words of a composed holder: the label of
+    /// the holder's quoted words; a holder has no holder of its own.
+    fn holder_naming(&self, candidate: &AssertionCandidate, holder: &CandidateHolder) -> Naming {
+        let quote = holder.quote();
+        let label = candidate
+            .labelled_references()
+            .find(|reference| reference.agent.is_none() && reference.span == Some(quote))
+            .map(|reference| reference.label);
+        let text = self
+            .input
+            .citation(CitationRef::Text(quote))
+            .map_or("", |cited| cited.text());
+        let name = holder.holder().resolved_name().unwrap_or(text);
+        Naming::of(label, false, text, name)
+    }
+
     /// The reference record of the role `field` bound as `value`: the
     /// composer's label for its words, resolved by the declared agent the
     /// role binds, by the identity rule that bound its words to an entity,
@@ -676,6 +786,7 @@ impl<'a> AdmissionBindings<'a> {
         &self,
         field: &'b CandidateRole,
         span: Span,
+        naming: Naming,
     ) -> Result<
         (
             BoundField<'b>,
@@ -694,6 +805,7 @@ impl<'a> AdmissionBindings<'a> {
                     reference.resolved_name(),
                     span,
                     reference.proposed_type.as_ref(),
+                    naming,
                 )?;
                 entity_type = bound.entity_type;
                 downgrade = bound.downgrade;
@@ -765,6 +877,7 @@ impl<'a> AdmissionBindings<'a> {
         name: Option<&str>,
         span: Span,
         proposed_type: Option<&AssertionEntityType>,
+        naming: Naming,
     ) -> Result<BoundEntity, AdmissionReason> {
         let (evidence, spelling, citation, mention) = match reference {
             CandidateEntityRef::Finding(id) => {
@@ -831,9 +944,9 @@ impl<'a> AdmissionBindings<'a> {
                 )
             }
         };
-        if let Some(entity) = self
-            .resolver
-            .resolve_entity(self.input, evidence, proposed_type)
+        if let Some(entity) =
+            self.resolver
+                .resolve_entity(self.input, evidence, proposed_type, naming)
         {
             let open_type = entity
                 .declared_type
@@ -939,7 +1052,7 @@ impl<'a> AdmissionBindings<'a> {
         let agent = match &step.agent {
             CandidateAttributionAgent::Entity(reference) => {
                 match self
-                    .bind_entity(*reference, None, agent_span, None)?
+                    .bind_entity(*reference, None, agent_span, None, Naming::Unlabelled)?
                     .value
                     .value
                 {
@@ -992,7 +1105,9 @@ impl<'a> AdmissionBindings<'a> {
         let parts = quantity.parts();
         let (of, entity_span) = match &parts.of {
             Some(CandidateQuantityOf::Entity(reference)) => {
-                let entity = self.bind_entity(*reference, None, span, None)?.value;
+                let entity = self
+                    .bind_entity(*reference, None, span, None, Naming::Unlabelled)?
+                    .value;
                 match entity.value {
                     Value::Entity { id, .. } => (
                         Some(QuantityOf::Entity(id)),

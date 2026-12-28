@@ -743,6 +743,8 @@ impl SpaceOperations {
                 )
                 .map_err(port_unavailable)?;
                 let mut turns = Vec::with_capacity(PrecedingTurns::MAX);
+                let mut turn_words: Vec<String> = Vec::with_capacity(PrecedingTurns::MAX);
+                let mut turn_memories = Vec::with_capacity(PrecedingTurns::MAX);
                 for earlier in
                     session_predecessors(txn, memory, &row, PrecedingTurns::MAX)
                         .map_err(port_unavailable)?
@@ -762,18 +764,33 @@ impl SpaceOperations {
                     // An earlier turn is context only: one whose words cannot
                     // be read is left out, and the memory composes without it.
                     match records.memory_source_from(txn, earlier, &earlier_row, read.keys()) {
-                        Ok((words, said, _)) => turns.extend(PrecedingTurn::new(
-                            said.as_ref()
-                                .and_then(|said| said.creator())
-                                .map(|creator| creator.name()),
-                            &words,
-                        )),
+                        Ok((words, said, _)) => {
+                            turns.extend(PrecedingTurn::new(
+                                said.as_ref()
+                                    .and_then(|said| said.creator())
+                                    .map(|creator| creator.name()),
+                                &words,
+                            ));
+                            turn_memories.push(earlier);
+                            turn_words.push(words);
+                        }
                         Err(error) => {
                             tracing::debug!(error = %error, "an earlier turn of the session is unreadable");
                         }
                     }
                 }
                 turns.reverse();
+                let preceding: Vec<&str> = turn_words.iter().map(String::as_str).collect();
+                let entities = brain_metadata::known_entities(
+                    txn,
+                    read.keys(),
+                    scope,
+                    &entity_types,
+                    &text,
+                    &preceding,
+                    &turn_memories,
+                )
+                .map_err(port_unavailable)?;
                 let attempt = DerivationAttemptContext::new(
                     key,
                     row.encoded_at_lsn,
@@ -784,6 +801,7 @@ impl SpaceOperations {
                 .map_err(port_unavailable)?
                 .with_known_properties(known)
                 .with_known_relations(relations)
+                .with_known_entities(entities)
                 .with_preceding_turns(PrecedingTurns::new(turns));
                 inputs.push(
                     SpaceDerivationInput::new(

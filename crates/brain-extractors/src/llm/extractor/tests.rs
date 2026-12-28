@@ -661,7 +661,18 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .unwrap()
         .iter()
         .any(|role| role["required"]
-            == serde_json::json!(["role", "quote", "name", "kind", "ref", "holder", "class"])));
+            == serde_json::json!([
+                "role", "quote", "name", "kind", "ref", "known", "holder", "class"
+            ])));
+    for variant in &schema["$defs"]["role"]["anyOf"].as_array().unwrap()[..3] {
+        assert!(
+            variant["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("known")),
+            "every role carrying a referent cites a known entity or null: {variant}"
+        );
+    }
     assert_eq!(
         schema["$defs"]["holder"]["required"],
         serde_json::json!(["quote", "ref", "name"])
@@ -803,7 +814,8 @@ fn compose_rules_resolve_pronouns_in_every_role_and_read_ability_as_actual() {
     for clause in [
         "A pronoun or other pro-form in any role, not only a possessive, is never a value",
         "give the role ref pro_form and the name of the referent it refers to",
-        "leave the role out when nothing in the memory or preceding_turns resolves it",
+        "leave the role out when nothing in the memory, preceding_turns or known_entities resolves it",
+        "a pro_form role with neither a name nor known is refused, and its words are never kept as a value",
     ] {
         assert!(predication.contains(clause), "{clause}");
     }
@@ -906,6 +918,7 @@ fn compose_reference_time_is_the_said_at_else_the_ingestion_time() {
                 ingested_at: memory.ingested_at,
                 known: brain_core::nodes::KnownProperties::none(),
                 relations: brain_core::nodes::KnownRelations::none(),
+                entities: brain_core::nodes::KnownEntities::none(),
                 preceding: brain_core::nodes::PrecedingTurns::none(),
             },
             &findings,
@@ -2461,6 +2474,7 @@ fn compose_retains_the_provider_retry_hint_for_deferred_windows() {
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
             relations: brain_core::nodes::KnownRelations::none(),
+            entities: brain_core::nodes::KnownEntities::none(),
             preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
@@ -2586,6 +2600,7 @@ async fn compose_provider_request(
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
             relations: brain_core::nodes::KnownRelations::none(),
+            entities: brain_core::nodes::KnownEntities::none(),
             preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
@@ -2764,6 +2779,7 @@ fn the_compose_task_offers_the_known_properties_of_the_memorys_referents_in_each
                     ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                     known,
                     relations: brain_core::nodes::KnownRelations::none(),
+                    entities: brain_core::nodes::KnownEntities::none(),
                     preceding: brain_core::nodes::PrecedingTurns::none(),
                 },
                 &findings,
@@ -2838,6 +2854,7 @@ fn an_entity_valued_cell_is_offered_by_its_recorded_name_and_kind_and_a_restated
                 ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                 known,
                 relations: brain_core::nodes::KnownRelations::none(),
+                entities: brain_core::nodes::KnownEntities::none(),
                 preceding: brain_core::nodes::PrecedingTurns::none(),
             },
             &findings,
@@ -2927,6 +2944,7 @@ fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_with
                 ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                 known: brain_core::nodes::KnownProperties::none(),
                 relations: brain_core::nodes::KnownRelations::none(),
+                entities: brain_core::nodes::KnownEntities::none(),
                 preceding,
             },
             &findings,
@@ -3073,6 +3091,7 @@ fn the_compose_task_offers_the_known_relations_of_the_memorys_referents_in_each_
                     ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                     known: brain_core::nodes::KnownProperties::none(),
                     relations,
+                    entities: brain_core::nodes::KnownEntities::none(),
                     preceding: brain_core::nodes::PrecedingTurns::none(),
                 },
                 &findings,
@@ -3111,5 +3130,120 @@ fn the_compose_task_offers_the_known_relations_of_the_memorys_referents_in_each_
             .as_str()
             .unwrap()
             .contains("known_relations"));
+    }
+}
+
+#[test]
+fn the_compose_task_offers_the_known_entities_and_asks_again_for_unresolved_references_in_each_domain(
+) {
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    // Clinical nickname and ops abbreviation, each with a pro-form left
+    // unresolved by an earlier composition.
+    let cases = [
+        (
+            "Jo started physiotherapy. She feels stronger.",
+            ("Joanna Reyes", "person", &["Jo"][..]),
+            ("She feels stronger", "subject", "She"),
+        ),
+        (
+            "The NOC failed over the cluster. It recovered.",
+            ("Network Operations Center", "organization", &[][..]),
+            ("It recovered", "subject", "It"),
+        ),
+    ];
+    for (text, (name, kind, also_called), (quote, role, words)) in cases {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let findings = DetectInput {
+            memory_id: memory(text).id,
+            text,
+            schema: &schema,
+            deadline,
+            limits: DetectLimits {
+                max_group_windows: 1,
+                max_findings: 1,
+            },
+        }
+        .complete(Vec::new())
+        .unwrap();
+        let entities =
+            brain_core::nodes::KnownEntities::new(vec![brain_core::nodes::KnownEntity::new(
+                name,
+                kind,
+                also_called
+                    .iter()
+                    .map(|alias| Box::<str>::from(*alias))
+                    .collect(),
+            )]);
+        let start = text.find(quote).unwrap();
+        let unresolved = [
+            crate::framework::assertion_stages::UnresolvedReference::new(
+                brain_core::time::Span::new(start as u32, (start + quote.len()) as u32).unwrap(),
+                role,
+                words,
+            ),
+        ];
+        let task =
+            |entities: &brain_core::nodes::KnownEntities,
+             unresolved: &[crate::framework::assertion_stages::UnresolvedReference]| {
+                let input = ComposeInput::new(
+                    text,
+                    MemoryOrigin {
+                        source: None,
+                        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+                        known: brain_core::nodes::KnownProperties::none(),
+                        relations: brain_core::nodes::KnownRelations::none(),
+                        entities,
+                        preceding: brain_core::nodes::PrecedingTurns::none(),
+                    },
+                    &findings,
+                    &schema,
+                    deadline,
+                    ComposeStageLimits {
+                        max_document_bytes: 1024,
+                        candidates: ComposeLimits {
+                            max_candidates: 4,
+                            max_roles: 4,
+                        },
+                    },
+                )
+                .unwrap()
+                .with_unresolved_references(unresolved);
+                serde_json::from_str::<Value>(&super::compose_message(&input).unwrap()).unwrap()
+            };
+        let offered = task(&entities, &unresolved);
+        assert_eq!(
+            offered["known_entities"],
+            serde_json::json!([{"id": "e1", "name": name, "kind": kind, "also_called": also_called}]),
+            "{text}"
+        );
+        let instruction = offered["instruction"].as_str().unwrap();
+        assert!(instruction.contains("known_entities"), "{text}");
+        assert!(instruction.contains("unresolved_references"), "{text}");
+        let asked = &offered["unresolved_references"][0];
+        assert_eq!(asked["quote"], quote, "{text}");
+        assert_eq!(asked["role"], role, "{text}");
+        assert_eq!(asked["words"], words, "{text}");
+        let reason = asked["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!("\u{201c}{words}\u{201d}"))
+                && reason.contains("preceding_turns"),
+            "{text}: the reason names the role's words and where the name comes from: {reason}"
+        );
+
+        let unoffered = task(brain_core::nodes::KnownEntities::none(), &[]);
+        assert!(unoffered.get("known_entities").is_none(), "{text}");
+        assert!(unoffered.get("unresolved_references").is_none(), "{text}");
+        let instruction = unoffered["instruction"].as_str().unwrap();
+        assert!(!instruction.contains("known_entities"), "{text}");
+        assert!(!instruction.contains("unresolved_references"), "{text}");
     }
 }

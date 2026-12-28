@@ -13,8 +13,8 @@ use brain_core::{
 use brain_metadata::query_access::{ClaimEnd, CursorItem, IndexKey, ScopedRead, VisibleClaim};
 use brain_metadata::sets::{
     dated_at, occurrences_of, same_names, DatedCitation, HoldsPredicate, ListedMember,
-    MemberCurrency, MemberRole, Occurrence, OccurrenceCounts, SetPostings, SetQuery, SetReading,
-    SetSpan, SetsReadError, SET_SHAPE_MEMBERS,
+    MemberCurrency, MemberRole, Occurrence, OccurrenceCounts, RelationSenses, SetPostings,
+    SetQuery, SetReading, SetSpan, SetsReadError, SET_SHAPE_MEMBERS,
 };
 use brain_metadata::tables::set_members::{SetKey, SetMember};
 use brain_metadata::{PredicateOpError, RecordStamp, RowScope, TextReader, VersionRow};
@@ -164,6 +164,127 @@ impl RecallSets {
     pub fn quote(&self, memory: MemoryId) -> Option<&OccurrenceQuote> {
         self.quotes.get(&memory)
     }
+
+    /// These sets followed by `other`'s, keeping the first quote of each
+    /// memory.
+    pub fn absorb(&mut self, other: Self) {
+        self.sets.extend(other.sets);
+        for (memory, quote) in other.quotes {
+            self.quotes.entry(memory).or_insert(quote);
+        }
+    }
+}
+
+/// One bound entity's members as a recall's membership admitted them:
+/// `members` lists at most the listing bound of the `total` distinct
+/// members found; `truncated` when the read left the entity's claims partly
+/// unread, so `total` is a lower bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberListing {
+    holder: EntityId,
+    members: Vec<ListedMember>,
+    total: u32,
+    truncated: bool,
+}
+
+impl MemberListing {
+    #[must_use]
+    pub fn new(holder: EntityId, members: Vec<ListedMember>, total: u32, truncated: bool) -> Self {
+        let listed = u32::try_from(members.len()).unwrap_or(u32::MAX);
+        Self {
+            holder,
+            members,
+            total: total.max(listed),
+            truncated,
+        }
+    }
+
+    #[must_use]
+    pub const fn holder(&self) -> EntityId {
+        self.holder
+    }
+
+    #[must_use]
+    pub fn members(&self) -> &[ListedMember] {
+        &self.members
+    }
+
+    #[must_use]
+    pub const fn total(&self) -> u32 {
+        self.total
+    }
+
+    #[must_use]
+    pub const fn truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+/// The sets of a recall's member listings, each member's first occurrence
+/// quoted while the recall's deadline allows.
+pub fn member_sets(
+    read: &ResidentRecallRead<'_>,
+    listings: Vec<MemberListing>,
+) -> Result<RecallSets, RecallSetsError> {
+    let sets: Vec<RecalledSet> = listings.into_iter().filter_map(membership_set).collect();
+    if sets.is_empty() {
+        return Ok(RecallSets::default());
+    }
+    let mut sources = AdmittedSources::open(read)?;
+    let mut quotes = HashMap::new();
+    for member in sets.iter().flat_map(|set| &set.members) {
+        let Some(first) = member.occurrences.first() else {
+            continue;
+        };
+        if quotes.contains_key(&first.memory) {
+            continue;
+        }
+        if read.deadline().check().is_err() {
+            break;
+        }
+        if let Some(text) = sources.admitted_text(first.memory)? {
+            quotes.insert(first.memory, quote_of(&text, value_anchor(&member.value)));
+        }
+    }
+    Ok(RecallSets { sets, quotes })
+}
+
+/// A listing as a set of its holder under one span: the relations its
+/// members hold the holder by, read from the holder for object members and
+/// towards it for subject members. `None` for a listing below the set shape.
+fn membership_set(listing: MemberListing) -> Option<RecalledSet> {
+    let MemberListing {
+        holder,
+        members,
+        total,
+        truncated,
+    } = listing;
+    let senses = |role: MemberRole| -> Vec<_> {
+        members
+            .iter()
+            .filter(|member| member.role == role)
+            .map(|member| member.predicate)
+            .collect()
+    };
+    let mut readings = Vec::with_capacity(2);
+    if let Ok(senses) = RelationSenses::new(&senses(MemberRole::Object)) {
+        readings.push(SetReading::Relation(senses));
+    }
+    if let Ok(senses) = RelationSenses::new(&senses(MemberRole::Subject)) {
+        readings.push(SetReading::RelationOf(senses));
+    }
+    let query = SetQuery::new(holder, vec![SetSpan::new(readings).ok()?]).ok()?;
+    let set = RecalledSet {
+        query,
+        relaxed: Vec::new(),
+        candidate_window: None,
+        occurrences: vec![None],
+        members,
+        total,
+        stopped: truncated,
+    };
+    (set.total >= SET_SHAPE_MEMBERS || set.occurrences() >= SET_SHAPE_MEMBERS as usize)
+        .then_some(set)
 }
 
 /// What one holder has under its spans, as the reader may see it.

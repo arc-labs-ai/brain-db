@@ -306,6 +306,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
             ),
             known: brain_core::nodes::KnownProperties::none(),
             relations: brain_core::nodes::KnownRelations::none(),
+            entities: brain_core::nodes::KnownEntities::none(),
             preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,

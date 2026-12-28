@@ -165,6 +165,7 @@ pub fn materialize_space_statement_vector_tables(txn: &WriteTransaction) -> Resu
     txn.open_table(STATEMENT_VECTOR_META)?;
     txn.open_table(AWAITING_VISIBILITY)?;
     txn.open_table(RUNNING)?;
+    crate::space_class_vectors::materialize_space_class_vector_tables(txn)?;
     Ok(())
 }
 
@@ -214,12 +215,18 @@ pub fn statement_embed_dequeue(
         .is_some())
 }
 
+/// Statement and class embedding work still outstanding in this store: rows
+/// queued for the provider and stored statement vectors awaiting visibility.
 pub fn statement_embed_queue_len(txn: &ReadTransaction) -> Result<u64, SpaceEntityVectorsError> {
     let queued = txn.open_table(STATEMENT_EMBED_QUEUE)?.len()?;
     let publishing = txn.open_table(AWAITING_VISIBILITY)?.len()?;
-    queued.checked_add(publishing).ok_or_else(|| {
-        StorageError::Corrupted("statement vector work count overflow".into()).into()
-    })
+    let classes = crate::space_class_vectors::class_embed_queue_len(txn)?;
+    queued
+        .checked_add(publishing)
+        .and_then(|work| work.checked_add(classes))
+        .ok_or_else(|| {
+            StorageError::Corrupted("statement vector work count overflow".into()).into()
+        })
 }
 
 pub fn associate_write(
@@ -735,6 +742,7 @@ pub fn statement_source(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementEmbedInput {
     kind: u8,
+    modality: u8,
     subject_kind: u8,
     subject_entity_bytes: [u8; 16],
     predicate_id: u32,
@@ -746,6 +754,7 @@ impl StatementEmbedInput {
     pub fn of(row: &StatementMetadata) -> Self {
         Self {
             kind: row.kind,
+            modality: row.modality,
             subject_kind: row.subject_kind,
             subject_entity_bytes: row.subject_entity_bytes,
             predicate_id: row.predicate_id,
@@ -1101,5 +1110,11 @@ mod tests {
         let mut after = before.clone();
         after.object_blob = row(text("different claim")).object_blob;
         assert!(changed(after));
+        let mut after = before.clone();
+        after.modality = after.modality.wrapping_add(1);
+        assert!(
+            changed(after),
+            "the embedding text names a modal claim's modality"
+        );
     }
 }

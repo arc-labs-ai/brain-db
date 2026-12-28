@@ -323,9 +323,11 @@ async fn detect_windows(
 
 /// Composes the memory window by window and grounds the facts. A
 /// composition that files a party or place as an action's object while a
-/// thing its words name fills no role ([`action_roles`]) is composed once
-/// more, told which facts have that shape; [`action_roles::settle`] decides
-/// which composition commits.
+/// thing its words name fills no role ([`action_roles`]), or that leaves a
+/// pro-form naming nothing ([`super::unresolved`]), is composed once more,
+/// told which facts have that shape and which roles are unresolved; the
+/// second composition commits when it decodes at least one fact and no fewer
+/// than the first.
 pub async fn compose_windows<F: Future<Output = ()>>(
     composer: &dyn ComposePort,
     input: ComposeInput<'_>,
@@ -346,17 +348,65 @@ async fn compose_windows_until<F: Future<Output = ()>>(
     deadline: Instant,
     sleep: &impl Fn(Duration) -> F,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
-    let first = compose_once(composer, input, limits, deadline, sleep).await?;
+    let record = UnresolvedReferences::default();
+    let first = compose_once(
+        composer,
+        ComposeInput {
+            unresolved_record: Some(&record),
+            ..input
+        },
+        limits,
+        deadline,
+        sleep,
+    )
+    .await?;
     let misfiled = action_roles::misfiled_objects(&input, first.value().as_slice());
-    if misfiled.is_empty() {
+    let unresolved = record.take();
+    if misfiled.is_empty() && unresolved.is_empty() {
         return Ok(first);
     }
     let again = ComposeInput {
         misfiled: &misfiled,
         ..input
-    };
+    }
+    .with_unresolved_references(&unresolved);
     let second = compose_once(composer, again, limits, deadline, sleep).await;
+    if misfiled.is_empty() {
+        return Ok(settle_unresolved(first, second, unresolved.len()));
+    }
     Ok(action_roles::settle(&input, first, second))
+}
+
+/// Which composition of a memory composed again for its unresolved
+/// references commits: the second when it decodes at least one fact and no
+/// fewer than the first, else the first. Either way, a role still unresolved
+/// was dropped when its composition decoded.
+fn settle_unresolved<E>(
+    first: StageOutput<ComposedAssertions>,
+    second: Result<StageOutput<ComposedAssertions>, E>,
+    unresolved: usize,
+) -> StageOutput<ComposedAssertions> {
+    match second
+        .ok()
+        .filter(|second| action_roles::replaces(first.value(), second.value()))
+    {
+        Some(second) => {
+            tracing::debug!(
+                target: "brain_extractors::compose_audit",
+                unresolved,
+                "a composition with unresolved references was composed again",
+            );
+            second
+        }
+        None => {
+            tracing::debug!(
+                target: "brain_extractors::compose_audit",
+                unresolved,
+                "a composition with unresolved references was composed again without a usable reply; the first commits",
+            );
+            first
+        }
+    }
 }
 
 async fn compose_once<F: Future<Output = ()>>(
@@ -1105,3 +1155,6 @@ mod deixis_tests;
 
 #[cfg(test)]
 mod window_tests;
+
+#[cfg(test)]
+mod unresolved_tests;

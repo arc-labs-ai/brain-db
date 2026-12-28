@@ -36,7 +36,7 @@ use super::{
     quote_locator::{QuoteLocator, SharedRoleQuotes},
 };
 use crate::framework::{
-    assertion_stages::{ComposeInput, StageOutput},
+    assertion_stages::{ComposeInput, StageOutput, UnresolvedReference},
     fact_validation::{compose_failure, fact_path, ValidationPath},
 };
 use FactField::{
@@ -661,6 +661,9 @@ struct Role {
     /// The referent the role's own words mark as having its filler.
     #[serde(default)]
     holder: Option<WireHolder>,
+    /// The key of the known entity that is the role's referent.
+    #[serde(default)]
+    known: Option<Box<str>>,
     /// The plainest generic noun for what the role's referent is.
     #[serde(default)]
     class: Option<Box<str>>,
@@ -1069,6 +1072,7 @@ impl Fact {
                 kind: named_kind,
                 reference,
                 holder,
+                known,
                 class,
                 quantity,
             },
@@ -1121,30 +1125,40 @@ impl Fact {
                     }
                 }
             }
+            let cited = known
+                .as_deref()
+                .and_then(|key| input.known_entities().cited(key));
             if reference == Some(Reference::ProForm) {
                 let words = match &surface {
                     Surface::Quote(words) | Surface::Value(words) => words.as_ref(),
                     Surface::Flag(_) => continue,
                 };
-                if !name
-                    .as_deref()
-                    .is_some_and(|name| names_antecedent(input, span, words, name))
-                {
+                // A cited known entity resolves only quoted words: it files
+                // the words' referent, and a value has no words to file.
+                let resolved = (cited.is_some() && matches!(surface, Surface::Quote(_)))
+                    || name
+                        .as_deref()
+                        .is_some_and(|name| names_antecedent(input, span, words, name));
+                if !resolved {
                     evidence
                         .diagnostics
                         .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
-                    // Quoted words stay the role's unresolved literal and are
-                    // never a referent of their own.
-                    let Surface::Quote(quote) = &surface else {
-                        continue;
-                    };
-                    let Some(words) =
-                        quoted_span(evidence.text, evidence.locator, &evidence.scopes, quote)
-                    else {
-                        continue;
-                    };
-                    deictic.push(words);
-                    unresolved = true;
+                    input.record_unresolved(UnresolvedReference::new(span, &role, words));
+                    // The words are never a referent of their own, and never
+                    // the role's value: the role is dropped, and a fact whose
+                    // subject they were states nothing about anyone.
+                    if let Surface::Quote(quote) = &surface {
+                        deictic.extend(quoted_span(
+                            evidence.text,
+                            evidence.locator,
+                            &evidence.scopes,
+                            quote,
+                        ));
+                    }
+                    if slot == StructuralSlot::Subject {
+                        return Err(role_path.refuse(ComposeReason::InvalidReference));
+                    }
+                    continue;
                 }
             }
             let name = name.filter(|_| !unresolved);
@@ -1194,6 +1208,24 @@ impl Fact {
                     roles.push(CandidateRole::Qualifier { label: role, value });
                     continue;
                 }
+            };
+            let filed = match (cited, &value) {
+                (
+                    Some(entity),
+                    CandidateSlot::Literal {
+                        citation: CandidateCitation::Quote(CitationRef::Text(_)),
+                        ..
+                    },
+                ) if !unresolved => Some(entity),
+                (Some(_), _) => {
+                    tracing::debug!(path = %role_path, "compose known entity citation dropped");
+                    None
+                }
+                (None, _) => None,
+            };
+            let (name, named_kind) = match filed {
+                Some(entity) => (Some(entity.name().into()), Some(entity.kind().into())),
+                None => (name, named_kind),
             };
             if let Some(name) = name {
                 let name_path = path.field(Roles)?.item(index)?.field(Name)?;

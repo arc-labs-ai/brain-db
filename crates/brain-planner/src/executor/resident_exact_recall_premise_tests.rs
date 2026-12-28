@@ -2437,7 +2437,8 @@ fn historical_required_reads_use_retained_rows_and_current_custody() {
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].object().as_entity(), Some(expected));
 
-        let evidence = RecallEvidence::read(&read, None, [(&row, matched.as_slice())], None);
+        let evidence =
+            RecallEvidence::read(&read, None, [(&row, matched.as_slice())], None, Vec::new());
         let evidence = evidence.claim(statement).unwrap();
         assert_eq!(evidence.value.as_entity(), Some(expected));
         assert_eq!(evidence.sources, [memory]);

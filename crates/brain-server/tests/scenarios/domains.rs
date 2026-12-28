@@ -8,11 +8,12 @@
 //! English one.
 //!
 //! - Every span a composed role cites is stored in its slot, as a referent,
-//!   its own words or a value.
+//!   its own words or a value, except a pro-form no name resolves: that role
+//!   is dropped, and when it is the subject its fact is refused.
 //! - Respelling a domain's concept and pronoun words consistently, in the
 //!   text and the composer's answer, changes no stored decision.
-//! - A pro-form binds only the referent the composer names and never names
-//!   an entity by its own words; a deictic reference binds only a declared
+//! - A pro-form binds only the referent the composer names, never names an
+//!   entity by its own words and is never stored as its words; a deictic reference binds only a declared
 //!   source agent; every referent records how it was decided.
 //! - A reference nothing resolved stays searchable by its words, a question
 //!   or an unresolved reference is never premise support, and one name is
@@ -164,6 +165,76 @@ impl Corpus {
         written
     }
 
+    /// The composed facts of the `index`th memory.
+    fn facts(&self, index: usize) -> &'static [Value] {
+        self.memories()[index]["composition"]["assertions"]
+            .as_array()
+            .expect("facts")
+    }
+
+    /// The names of the memories' source agents: the creator and every
+    /// participant.
+    fn agents(&self) -> Vec<&'static str> {
+        self.value["participants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(Some(self.field("creator")).filter(|creator| !creator.is_empty()))
+            .collect()
+    }
+
+    /// Whether the composed `role` of a memory whose text is `text` is a
+    /// pro-form no name resolves: it has no name, is named by its own words,
+    /// or is named by a name neither the text nor a source agent spells.
+    fn unresolved_pro_form(&self, text: &str, role: &Value) -> bool {
+        if role["ref"].as_str() != Some("pro_form") {
+            return false;
+        }
+        let words = role["quote"].as_str().unwrap_or_default();
+        let Some(name) = role["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return true;
+        };
+        name.to_lowercase() == words.to_lowercase()
+            || (find_words(text, name).is_none()
+                && !self
+                    .agents()
+                    .iter()
+                    .any(|agent| agent.eq_ignore_ascii_case(name)))
+    }
+
+    /// Whether the composed `fact` of a memory whose text is `text` is
+    /// refused: a subject of it is a pro-form no name resolves.
+    fn refused(&self, text: &str, fact: &Value) -> bool {
+        fact["roles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|role| role["role"] == "subject" && self.unresolved_pro_form(text, role))
+    }
+
+    /// Whether some kept fact of the `index`th memory quoting `fact` holds a
+    /// resolved role of `slot` quoting `quote`, so those words are stored.
+    fn kept(&self, index: usize, text: &str, fact: &str, slot: &str, quote: &str) -> bool {
+        self.facts(index).iter().any(|composed| {
+            composed["quote"].as_str() == Some(fact)
+                && !self.refused(text, composed)
+                && composed["roles"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|role| {
+                        role["role"].as_str() == Some(slot)
+                            && role["quote"].as_str() == Some(quote)
+                            && !self.unresolved_pro_form(text, role)
+                    })
+        })
+    }
+
     /// Every composed role quoting words, with its fact's quote.
     fn roles(&self, index: usize) -> Vec<(&'static str, &'static Value)> {
         self.memories()[index]["composition"]["assertions"]
@@ -272,6 +343,17 @@ fn stored_for<'a>(
                 .any(|cited| overlaps(cited, span))
         })
         .collect()
+}
+
+/// Whether any stored filler holds `words` as a literal value citing words
+/// overlapping `span`.
+fn words_kept(assertions: &[Value], span: (u64, u64), words: &str) -> bool {
+    assertions.iter().flat_map(fillers).any(|filler| {
+        filler["value"]["literal"].as_str() == Some(words)
+            && cited_spans(filler)
+                .into_iter()
+                .any(|cited| overlaps(cited, span))
+    })
 }
 
 /// The canonical name of the entity a stored filler binds.
@@ -396,7 +478,10 @@ async fn written(corpus: &Corpus) -> (Lab, Vec<Written>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_span_a_composed_role_cites_is_stored_as_a_referent_or_its_words_in_every_domain() {
+async fn every_span_a_kept_role_cites_is_stored_and_a_pro_form_no_name_resolves_never_is_in_every_domain(
+) {
+    let mut unresolved = 0;
+    let mut refused = 0;
     for name in DOMAINS {
         let corpus = Corpus::of(name);
         let (mut lab, written) = written(&corpus).await;
@@ -410,14 +495,53 @@ async fn every_span_a_composed_role_cites_is_stored_as_a_referent_or_its_words_i
                 let slot = role["role"].as_str().expect("a slot");
                 let span = span_of(text, fact, quote).expect("a role quotes its fact");
                 let kept = stored_for(&stored, fact, slot, span);
-                assert!(
-                    !kept.is_empty(),
-                    "{name}: {slot} {quote:?} of {fact:?} is not stored: {stored:#?}"
-                );
+                if corpus.kept(index, text, fact, slot, quote) {
+                    assert!(
+                        !kept.is_empty(),
+                        "{name}: {slot} {quote:?} of {fact:?} is not stored: {stored:#?}"
+                    );
+                } else {
+                    assert!(
+                        kept.is_empty(),
+                        "{name}: {slot} {quote:?} of {fact:?} is an unresolved pro-form or in a refused fact and is not stored: {kept:#?}"
+                    );
+                }
+                if corpus.unresolved_pro_form(text, role) {
+                    unresolved += 1;
+                    assert!(
+                        !words_kept(&stored, span, quote),
+                        "{name}: the unresolved pro-form {quote:?} of {fact:?} is never stored as its words: {stored:#?}"
+                    );
+                }
+            }
+            for composed in corpus.facts(index) {
+                let fact = composed["quote"].as_str().expect("a fact quote");
+                let all_refused = corpus
+                    .facts(index)
+                    .iter()
+                    .filter(|other| other["quote"].as_str() == Some(fact))
+                    .all(|other| corpus.refused(text, other));
+                if all_refused {
+                    refused += 1;
+                    assert!(
+                        stored
+                            .iter()
+                            .all(|assertion| assertion["text"].as_str() != Some(fact)),
+                        "{name}: {fact:?}, whose subject no name resolves, is refused: {stored:#?}"
+                    );
+                }
             }
         }
         lab.stop().await;
     }
+    assert!(
+        unresolved > 0,
+        "the corpora hold pro-forms no name resolves"
+    );
+    assert!(
+        refused > 0,
+        "the corpora hold facts whose subject no name resolves"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -476,35 +600,48 @@ async fn a_pro_form_binds_only_the_referent_named_for_it_and_never_names_an_enti
                 pro_forms.insert(quote.to_lowercase());
                 let slot = role["role"].as_str().expect("a slot");
                 let span = span_of(text, fact, quote).expect("a role quotes its fact");
-                for filler in stored_for(&stored, fact, slot, span) {
+                let kept = stored_for(&stored, fact, slot, span);
+                if corpus.unresolved_pro_form(text, role) {
+                    assert!(
+                        kept.is_empty(),
+                        "{name}: {quote:?}, which nothing names, is dropped: {kept:#?}"
+                    );
+                    assert!(
+                        !words_kept(&stored, span, quote),
+                        "{name}: {quote:?}, which nothing names, is never stored as its words"
+                    );
+                    unresolved += 1;
+                    continue;
+                }
+                assert_eq!(
+                    kept.is_empty(),
+                    !corpus.kept(index, text, fact, slot, quote),
+                    "{name}: {quote:?} is stored exactly when its fact is kept: {stored:#?}"
+                );
+                for filler in kept {
                     assert_eq!(
                         filler["reference"]["label"], "pro_form",
                         "{name}: {quote:?} keeps its label"
                     );
-                    if filler["value"].get("entity").is_some() {
-                        let named = bound_name(&entities, filler).expect("a live entity");
-                        assert!(
-                            !named.eq_ignore_ascii_case(quote),
-                            "{name}: {quote:?} names no entity by its own words: {filler}"
-                        );
-                        let composed = role["name"].as_str().expect("a named pro-form");
-                        assert!(
-                            named.eq_ignore_ascii_case(composed),
-                            "{name}: {quote:?} binds {composed:?}, the referent named for it: {named:?}"
-                        );
-                        assert!(
-                            matches!(basis(filler), Some("composer" | "identity")),
-                            "{name}: {quote:?} binds by the composer's name: {filler}"
-                        );
-                        bound += 1;
-                    } else {
-                        assert_eq!(
-                            basis(filler),
-                            Some("unresolved"),
-                            "{name}: {quote:?} kept as its words is unresolved: {filler}"
-                        );
-                        unresolved += 1;
-                    }
+                    assert!(
+                        filler["value"].get("entity").is_some(),
+                        "{name}: a stored pro-form {quote:?} is a referent, never its words: {filler}"
+                    );
+                    let named = bound_name(&entities, filler).expect("a live entity");
+                    assert!(
+                        !named.eq_ignore_ascii_case(quote),
+                        "{name}: {quote:?} names no entity by its own words: {filler}"
+                    );
+                    let composed = role["name"].as_str().expect("a named pro-form");
+                    assert!(
+                        named.eq_ignore_ascii_case(composed),
+                        "{name}: {quote:?} binds {composed:?}, the referent named for it: {named:?}"
+                    );
+                    assert!(
+                        matches!(basis(filler), Some("composer" | "identity")),
+                        "{name}: {quote:?} binds by the composer's name: {filler}"
+                    );
+                    bound += 1;
                 }
             }
         }
@@ -520,7 +657,7 @@ async fn a_pro_form_binds_only_the_referent_named_for_it_and_never_names_an_enti
     assert!(bound > 0, "some pro-form binds its named referent");
     assert!(
         unresolved > 0,
-        "some pro-form nothing names stays its words"
+        "some pro-form nothing names is dropped, never kept as its words"
     );
 }
 
@@ -696,14 +833,38 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
     )
     .await
     .settled();
+    // A pro-form subject nothing names refuses its fact.
+    let refused = lab
+        .write(
+            &Memory::new("She started metformin last week.")
+                .authored_by("Dr. Okafor", SourceKind::Note)
+                .said_on("2026-05-02"),
+            &Composition::new()
+                .fact(
+                    Fact::new("She started metformin", "start", "begin taking")
+                        .subject(Role::raw(json!({"quote": "She", "ref": "pro_form"})))
+                        .object(Role::named("metformin", Kind::Thing)),
+                )
+                .name("metformin", Kind::Thing),
+        )
+        .await
+        .settled();
+    let stored = lab.assertions(refused.memory).await;
+    assert!(
+        stored
+            .iter()
+            .all(|assertion| assertion["text"] != "She started metformin"),
+        "a fact whose pro-form subject nothing names is refused: {stored:#?}"
+    );
+    // A subject no declared audience resolves is stored as its words.
     lab.write(
-        &Memory::new("She started metformin last week.")
+        &Memory::new("You started metformin last week.")
             .authored_by("Dr. Okafor", SourceKind::Note)
             .said_on("2026-05-02"),
         &Composition::new()
             .fact(
-                Fact::new("She started metformin", "start", "begin taking")
-                    .subject(Role::raw(json!({"quote": "She", "ref": "pro_form"})))
+                Fact::new("You started metformin", "start", "begin taking")
+                    .subject(Role::raw(json!({"quote": "You", "ref": "addressee"})))
                     .object(Role::named("metformin", Kind::Thing)),
             )
             .name("metformin", Kind::Thing),

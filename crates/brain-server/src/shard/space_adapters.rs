@@ -206,6 +206,16 @@ impl SpaceStatementVectorPort for SpaceStatementVectorAdapter {
         )
     }
 
+    /// Stores the class vectors through their space owner and returns the number stored.
+    fn commit_classes(
+        &self,
+        target: SpaceDerivationTarget,
+        model_fp: [u8; 16],
+        classes: Vec<brain_metadata::EmbeddedClassVector>,
+    ) -> PortFuture<'_, usize> {
+        Box::pin(Arc::clone(&self.owner).store_class_vectors(target, model_fp, classes))
+    }
+
     /// Lists up to `limit` spaces that need their resident statement vectors warmed.
     fn warm_requests(&self, limit: NonZeroUsize) -> Vec<SpaceDerivationTarget> {
         self.owner

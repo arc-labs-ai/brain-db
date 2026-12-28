@@ -557,6 +557,7 @@ dependencies = [
  "redb",
  "rkyv",
  "roaring",
+ "rust-stemmers",
  "serde",
  "serde_json",
  "smallvec",

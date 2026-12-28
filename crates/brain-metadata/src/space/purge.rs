@@ -353,6 +353,10 @@ pub fn space_purge(
         wtxn,
         crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
     )?;
+    crate::space_class_vectors::purge_class_vectors(
+        wtxn,
+        crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+    )?;
 
     purge_scoped_indexes(wtxn, namespace_id, space_id)?;
     crate::space_stats::purge_space_stats(

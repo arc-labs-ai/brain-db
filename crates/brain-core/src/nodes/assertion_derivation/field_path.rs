@@ -132,7 +132,16 @@ impl FactFieldPath {
                     Field(Roles),
                     Index(_),
                     Field(
-                        Role | Quote | Value | Name | Kind | Ref | Holder | Class | Quantity | Flag
+                        Role | Quote
+                            | Value
+                            | Name
+                            | Kind
+                            | Ref
+                            | Holder
+                            | Class
+                            | Quantity
+                            | Flag
+                            | Known
                     )
                 ]
                 | [

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, AssertionSchema, CandidateEntityRef, CandidateOutcome, CandidateReference,
-    CandidateSlot, CandidateSourceRole, ComposeLimits, SchemaGenerationId, SchemaViewLimits,
+    CandidateSlot, CandidateSourceRole, ComposeLimits, ComposedCandidate, SchemaGenerationId,
+    SchemaViewLimits,
 };
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
@@ -38,8 +39,14 @@ fn fact(quote: &str, predicate: Value, roles: Value) -> Value {
     })
 }
 
-/// Composes `facts` over `text` written by `creator` to `audience`.
-fn compose(text: &str, creator: &str, audience: &[&str], facts: Vec<Value>) -> AssertionCandidate {
+/// Every composed row of `facts` over `text` written by `creator` to
+/// `audience`, in order.
+fn compose_rows(
+    text: &str,
+    creator: &str,
+    audience: &[&str],
+    facts: Vec<Value>,
+) -> Vec<ComposedCandidate> {
     let schema = AssertionSchema::new(
         SchemaGenerationId::from_bytes([9; 32]),
         Box::default(),
@@ -92,6 +99,7 @@ fn compose(text: &str, creator: &str, audience: &[&str], facts: Vec<Value>) -> A
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: KnownProperties::none(),
             relations: brain_core::nodes::KnownRelations::none(),
+            entities: brain_core::nodes::KnownEntities::none(),
             preceding: PrecedingTurns::none(),
         },
         &findings,
@@ -107,8 +115,17 @@ fn compose(text: &str, creator: &str, audience: &[&str], facts: Vec<Value>) -> A
     )
     .unwrap();
     let document = json!({ "assertions": facts }).to_string();
-    let composed = decode(input, &document).unwrap().into_value();
-    let rows = composed.as_slice();
+    decode(input, &document)
+        .unwrap()
+        .into_value()
+        .as_slice()
+        .to_vec()
+}
+
+/// Composes `facts` over `text` written by `creator` to `audience`; the last
+/// fact decodes.
+fn compose(text: &str, creator: &str, audience: &[&str], facts: Vec<Value>) -> AssertionCandidate {
+    let rows = compose_rows(text, creator, audience, facts);
     let Some(CandidateOutcome::Decoded(candidate)) = rows.last().map(|row| &row.outcome) else {
         panic!("{text}: the last fact decodes: {rows:?}");
     };
@@ -224,26 +241,29 @@ fn a_pro_form_keeps_its_words_and_label_in_every_domain_and_language() {
 }
 
 #[test]
-fn an_unresolved_pro_form_is_kept_as_its_words_with_its_label() {
+fn an_unresolved_pro_form_subject_refuses_its_fact_and_is_never_kept_as_its_words() {
     for case in &PRO_FORMS {
-        let candidate = compose(case.text, "Ana", &[], pro_form_facts(case, None));
-        let words = span(case.text, case.words);
-        let subject = candidate.parts().roles.first().map(|role| role.value());
+        let rows = compose_rows(case.text, "Ana", &[], pro_form_facts(case, None));
         assert!(
-            matches!(
-                subject,
-                Some(CandidateSlot::Literal { text, .. }) if text.as_ref() == case.words
-            ),
-            "{}: the unresolved words stay the role's literal: {subject:?}",
+            matches!(rows[0].outcome, CandidateOutcome::Decoded(_)),
+            "{}: the antecedent's own fact decodes",
+            case.domain
+        );
+        let CandidateOutcome::Rejected(refusal) = &rows[1].outcome else {
+            panic!(
+                "{}: a fact whose subject names nothing is refused: {:?}",
+                case.domain, rows[1].outcome
+            );
+        };
+        assert_eq!(
+            refusal.reason(),
+            brain_core::nodes::assertion_derivation::ComposeReason::InvalidReference,
+            "{}",
             case.domain
         );
         assert_eq!(
-            records(&candidate),
-            [CandidateReference {
-                span: Some(words),
-                label: ReferenceLabel::ProForm,
-                agent: None,
-            }],
+            refusal.path().to_string(),
+            "facts[1].roles[0]",
             "{}",
             case.domain
         );

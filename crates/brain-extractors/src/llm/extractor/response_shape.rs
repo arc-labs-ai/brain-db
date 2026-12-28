@@ -114,6 +114,12 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
             instruction.push(' ');
             instruction.push_str(MISFILED_INSTRUCTION);
         }
+        let unresolved = unresolved_values(input);
+        if !unresolved.is_empty() {
+            task["unresolved_references"] = Value::Array(unresolved);
+            instruction.push(' ');
+            instruction.push_str(UNRESOLVED_INSTRUCTION);
+        }
         task["instruction"] = json!(instruction);
         task
     };
@@ -185,6 +191,29 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
         );
         task["instruction"] = json!(instruction);
     }
+    let entities = input.known_entities();
+    if !entities.is_empty() {
+        task["known_entities"] = Value::Array(
+            entities
+                .iter()
+                .enumerate()
+                .map(|(index, entity)| {
+                    json!({
+                        "id": brain_core::nodes::KnownEntities::key(index),
+                        "name": entity.name(),
+                        "kind": entity.kind(),
+                        "also_called": entity.also_called(),
+                    })
+                })
+                .collect(),
+        );
+        let instruction = format!(
+            "{} {}",
+            task["instruction"].as_str().unwrap_or_default(),
+            KNOWN_ENTITIES_INSTRUCTION
+        );
+        task["instruction"] = json!(instruction);
+    }
     if !input.schema().predicates().is_empty() {
         task["predicates"] = Value::Array(input.schema().predicates().iter().map(|predicate| json!({
             "id": predicate.id, "key": predicate.key, "definition": predicate.description, "aliases": predicate.aliases,
@@ -204,6 +233,37 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
 /// Told to a composition offered the relations the space already records:
 /// one relation told in other words is filed under the relation it states.
 const KNOWN_RELATIONS_INSTRUCTION: &str = "known_relations lists relations the memory store already records for the people and things this memory names. When a fact states one of them — the same relation in the same sense, whatever words the memory uses for it, including the same relation seen from the other participant's side with the roles kept as the relation defines them — set predicate.known to that relation's id. Set it to null when the fact states a relation none of them is, and give the fact its own base_form and definition as usual.";
+
+/// Told to a composition offered the entities the space already records:
+/// a role whose referent is one of them cites it, so the referent keeps one
+/// identity whatever words the memory uses for it.
+const KNOWN_ENTITIES_INSTRUCTION: &str = "known_entities lists people, places and things the memory store already records, each with its id, name, kind and the other names it is also_called. When a role's referent is the same individual as one of them, set that role's known to its id — also when the memory calls it by a nickname, an abbreviation, the singular or plural of its name, a description of it, or a pro_form standing for it. Set known to null when the referent is none of them, and never cite an entry for a different individual of the same kind: another draft, another site or another patient is not the one listed.";
+
+/// Told to a composition of a memory whose earlier composition left a role
+/// standing in for a referent it named nothing for.
+const UNRESOLVED_INSTRUCTION: &str = "Each entry of unresolved_references is a role an earlier composition of this memory gave ref pro_form without naming the referent its words stand for, so that role was refused. For each, give the role the name of the referent as this memory or preceding_turns spell it, or set known to the known_entities entry it refers to; when nothing names it, leave the role out. Never give the pro_form words themselves as the name or the value.";
+
+/// The roles an earlier composition left unresolved, as the memory's words:
+/// the fact, the role, its words and why it was refused.
+fn unresolved_values(input: &ComposeInput<'_>) -> Vec<Value> {
+    let text = input.memory_text();
+    input
+        .unresolved_references()
+        .iter()
+        .filter_map(|unresolved| {
+            Some(json!({
+                "quote": unresolved.fact().slice(text).ok()?,
+                "role": unresolved.role(),
+                "words": unresolved.words(),
+                "reason": format!(
+                    "the {} quoted \u{201c}{}\u{201d} stands in for a referent but names none: give that referent's name from this memory or preceding_turns",
+                    unresolved.role(),
+                    unresolved.words()
+                ),
+            }))
+        })
+        .collect()
+}
 
 /// Told to a composition whose offer marks a known property restated: an
 /// earlier composition of the same memory stated or denied that property's

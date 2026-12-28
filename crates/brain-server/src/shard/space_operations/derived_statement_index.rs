@@ -8,9 +8,10 @@ use std::time::Instant;
 use brain_core::bounds::STATEMENT_EMBED_TEXT_MAX_BYTES;
 use brain_core::{NamespaceId, RequestId, StatementId, VECTOR_DIM};
 use brain_metadata::{
-    check_space_statement_vectors, commit_space_statement_vectors, hype_question_count,
-    hype_vector_page, statement_embed_queue, statement_vector_count, statement_vector_pointer,
-    statement_vector_revision, statement_vector_rows, HypeVectorRow, RowScope,
+    check_space_statement_vectors, class_embed_queue, commit_space_statement_vectors,
+    hype_question_count, hype_vector_page, statement_embed_queue, statement_vector_count,
+    statement_vector_pointer, statement_vector_revision, statement_vector_rows,
+    store_class_vectors, ClassVectorsStored, EmbeddedClassVector, HypeVectorRow, RowScope,
     SealedSpaceStatementVectors, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
     SpaceEntityVectorsOutcome, SpaceStatementVectors, SpaceStatementVectorsApplied, SpaceWork,
     StatementEmbedCandidate, StatementVectorEntry, StatementVectorSettlement, SubjectDataKeys,
@@ -228,21 +229,24 @@ impl SpaceOperations {
         };
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let (name, queued, pending_visibility) = brain_blocking::spawn(move || {
+        let (name, queued, classes, pending_visibility) = brain_blocking::spawn(move || {
             span.in_scope(|| {
-                let (queued, pending_visibility) =
+                let (queued, classes, pending_visibility) =
                     read.records()
                         .with_scoped_snapshot(port_unavailable, |txn, scope| {
                             let queued = statement_embed_queue(txn, read.keys(), scope, limit)
                                 .map_err(port_unavailable)?;
+                            let classes =
+                                class_embed_queue(txn, scope, limit.saturating_sub(queued.len()))
+                                    .map_err(port_unavailable)?;
                             let pending = StatementEmbedCandidate::has_pending_visibility(txn)
                                 .map_err(port_unavailable)?;
-                            Ok((queued, pending))
+                            Ok((queued, classes, pending))
                         })?;
                 let name = operations
                     .namespace_name(target.namespace())
                     .map_err(port_error)?;
-                Ok::<_, SpaceDerivationPortError>((name, queued, pending_visibility))
+                Ok::<_, SpaceDerivationPortError>((name, queued, classes, pending_visibility))
             })
         })
         .await?;
@@ -279,8 +283,9 @@ impl SpaceOperations {
                 StatementEmbedCandidate::Withdrawn { id, token } => withdrawn.push((id, token)),
             }
         }
-        let needs_visibility = jobs.is_empty() && withdrawn.is_empty() && pending_visibility;
-        let load = StatementEmbedLoad::new(Arc::from(name), jobs, withdrawn);
+        let needs_visibility =
+            jobs.is_empty() && withdrawn.is_empty() && classes.is_empty() && pending_visibility;
+        let load = StatementEmbedLoad::new(Arc::from(name), jobs, withdrawn).with_classes(classes);
         if needs_visibility {
             Arc::clone(&self).warm_statement_vectors(target).await?;
         }
@@ -354,6 +359,34 @@ impl SpaceOperations {
             .iter()
             .filter(|(_, settlement)| *settlement == StatementVectorSettlement::Stored)
             .count())
+    }
+
+    /// Stores each embedded class still queued in the target under
+    /// `model_fp`, as a background job on the space's write lane, and returns
+    /// the number stored.
+    pub async fn store_class_vectors(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        model_fp: [u8; 16],
+        classes: Vec<EmbeddedClassVector>,
+    ) -> Result<usize, SpaceDerivationPortError> {
+        if self.statement_vector_settings().is_none() || classes.is_empty() {
+            return Ok(0);
+        }
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        let stored = self
+            .submit(
+                key,
+                ClassVectorsStore {
+                    model: model_fp,
+                    classes,
+                },
+                JobClass::Background,
+                None,
+            )
+            .await
+            .map_err(port_error)?;
+        Ok(stored.stored)
     }
 
     /// Warms the target's statement vectors and answered questions when they
@@ -647,6 +680,25 @@ impl StatementEmbedClaim {
         ctx.records()
             .commit_usage(ctx.placement(), unavailable, |txn| {
                 StatementEmbedCandidate::claim_batch(txn, self.queued).map_err(unavailable)
+            })
+    }
+}
+
+/// Stores embedded class vectors under the space's single writer, as a
+/// background job on its write lane; records only.
+pub struct ClassVectorsStore {
+    model: [u8; 16],
+    classes: Vec<EmbeddedClassVector>,
+}
+
+impl ClassVectorsStore {
+    /// Stores each class still queued when the job runs; a class whose queue
+    /// row is gone is skipped.
+    pub fn commit(self, ctx: &LaneCtx<'_>) -> Result<ClassVectorsStored, OpError> {
+        let scope = RowScope::new(ctx.namespace(), ctx.identity().space());
+        ctx.records()
+            .commit_usage(ctx.placement(), unavailable, |txn| {
+                store_class_vectors(txn, scope, self.model, &self.classes).map_err(unavailable)
             })
     }
 }

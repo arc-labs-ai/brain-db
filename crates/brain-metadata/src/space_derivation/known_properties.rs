@@ -27,19 +27,23 @@
 //! - Chat "Priya moved to Amsterdam" → `Priya (Priya Raman) · place of residence · Berlin (place)`.
 
 use brain_core::nodes::{
-    KnownProperties, KnownProperty, KnownRelation, KnownRelations, StatementObject, StatementValue,
+    KnownEntities, KnownEntity, KnownProperties, KnownProperty, KnownRelation, KnownRelations,
+    StatementObject, StatementValue,
 };
-use brain_core::{EntityId, EntityTypeId};
+use brain_core::{EntityId, EntityTypeId, MemoryId};
 use redb::{ReadTransaction, ReadableTable};
 
 use super::admission_bind::{word_spans, MAX_KNOWN_NAME_WORDS};
+use super::name_fold::{folded_words, FoldedName};
 use crate::entity::ops::{
-    entity_identity_get, entity_lookup_by_name_tag, entity_rendered_name, normalize_name,
-    EntityOpError,
+    entity_get, entity_identity_get, entity_lookup_by_alias, entity_lookup_by_name_tag,
+    entity_rendered_name, normalize_name, EntityOpError,
 };
 use crate::entity::trigram::{bounded_candidates, extract_trigrams, TrigramBounds, TrigramOpError};
 use crate::statement::StatementOpError;
-use crate::tables::entity_mention::EntityKeys;
+use crate::tables::entity_mention::{
+    mentions_of_memory_bounds, EntityKeys, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+};
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
@@ -308,6 +312,226 @@ pub fn known_relations(
         }
     }
     Ok(KnownRelations::new(offered))
+}
+
+/// Entities read as trigram candidates of a memory's words and compared to
+/// its words under the case and number fold; later candidates are not read.
+pub const MAX_KNOWN_FOLD_CANDIDATES: usize = 64;
+
+/// Mention-index rows read per earlier turn of the session.
+pub const MAX_KNOWN_TURN_MENTIONS: usize = 64;
+
+/// The space entities offered to a memory's composition, bounded by
+/// [`KnownEntities::MAX`]: first those `text` or its session's `preceding`
+/// turns mention, in the order they are first mentioned, then those the
+/// `earlier` memories of the session cite, the most-citing memories first and
+/// then the most mentioned in the space. Each is offered by its recorded name,
+/// its kind and at most [`KnownEntity::MAX_ALSO_CALLED`] other recorded names.
+///
+/// A text mentions an entity when a run of at most [`MAX_KNOWN_NAME_WORDS`] of
+/// its words is the entity's name or an alias under the case fold, or when the
+/// entity's name or an alias occurs among its words under the case and number
+/// fold ([`FoldedName`]): "the turtles" mentions the `turtle` thing. Fold
+/// candidates are the bounded trigram candidates of the texts' distinct
+/// folded words of three or more characters.
+///
+/// - Chat "Jo said the turtles are fine" → `Joanna Reyes` (person, also `Jo`),
+///   `turtle` (thing).
+/// - Ops note "both failing builds are green" → `failing build` (thing).
+///
+/// # Errors
+/// Storage and key errors from the snapshot.
+pub fn known_entities(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_types: &[EntityTypeId],
+    text: &str,
+    preceding: &[&str],
+    earlier: &[MemoryId],
+) -> Result<KnownEntities, KnownPropertiesError> {
+    let mut offered: Vec<EntityId> = Vec::new();
+    let mut budget = MAX_KNOWN_SCAN_WORDS;
+    let texts: Vec<&str> = std::iter::once(text)
+        .chain(preceding.iter().copied())
+        .collect();
+    let mut folded_texts: Vec<Vec<String>> = Vec::with_capacity(texts.len());
+    for &said in &texts {
+        if budget == 0 {
+            break;
+        }
+        let words = word_spans(said);
+        let scanned = &words[..words.len().min(budget)];
+        budget -= scanned.len();
+        let end = scanned.last().map_or(0, |&(_, end)| end);
+        folded_texts.push(folded_words(&said[..end]));
+        let mut first = 0;
+        while first < scanned.len() && offered.len() < KnownEntities::MAX {
+            let longest = scanned.len().min(first + MAX_KNOWN_NAME_WORDS);
+            let mut matched = None;
+            for last in (first..longest).rev() {
+                let spelling = &said[scanned[first].0..scanned[last].1];
+                if let Some(entity) = live_entity_called(txn, keys, scope, entity_types, spelling)?
+                {
+                    matched = Some((entity, last));
+                    break;
+                }
+            }
+            match matched {
+                Some((entity, last)) => {
+                    if !offered.contains(&entity) {
+                        offered.push(entity);
+                    }
+                    first = last + 1;
+                }
+                None => first += 1,
+            }
+        }
+    }
+    let mut probed: Vec<&str> = Vec::new();
+    let mut read = 0;
+    'probe: for word in folded_texts.iter().flatten() {
+        if offered.len() >= KnownEntities::MAX || probed.len() >= MAX_DISTINCT_WORD_PROBES {
+            break;
+        }
+        // A word shorter than a trigram window has no inflected form to fold.
+        if word.chars().count() < 3 || probed.contains(&word.as_str()) {
+            continue;
+        }
+        probed.push(word);
+        let trigrams = extract_trigrams(word).len();
+        if trigrams == 0 {
+            continue;
+        }
+        let bounds = TrigramBounds::new(trigrams, DISTINCT_WORD_POSTINGS, 16);
+        for &entity_type in entity_types {
+            let candidates = bounded_candidates(txn, scope, entity_type, word, bounds)?;
+            for &(id, _) in candidates.candidates() {
+                if read >= MAX_KNOWN_FOLD_CANDIDATES {
+                    break 'probe;
+                }
+                let Some(live) = survivor(txn, scope, id)? else {
+                    continue;
+                };
+                if offered.contains(&live) {
+                    continue;
+                }
+                read += 1;
+                let Some(entity) = entity_get(txn, keys, live)? else {
+                    continue;
+                };
+                let mentioned = entity
+                    .canonical_name
+                    .iter()
+                    .chain(&entity.aliases)
+                    .filter_map(|name| FoldedName::of(name))
+                    .any(|name| folded_texts.iter().any(|words| name.occurs_in(words)));
+                if mentioned {
+                    offered.push(live);
+                }
+            }
+        }
+    }
+    let mut known: Vec<KnownEntity> = Vec::with_capacity(KnownEntities::MAX);
+    for &entity in &offered {
+        if let Some(offer) = known_entity(txn, keys, entity)? {
+            known.push(offer.0);
+        }
+    }
+    if known.len() < KnownEntities::MAX {
+        let mentions = txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        // (entity, citing memories, first position)
+        let mut cited: Vec<(EntityId, usize, usize)> = Vec::new();
+        for &memory in earlier {
+            let (low, high) = mentions_of_memory_bounds(scope, memory);
+            let mut this_memory: Vec<EntityId> = Vec::new();
+            for entry in mentions.range(low..=high)?.take(MAX_KNOWN_TURN_MENTIONS) {
+                let Some(live) = survivor(txn, scope, EntityId::from_bytes(entry?.0.value().3))?
+                else {
+                    continue;
+                };
+                if offered.contains(&live) || this_memory.contains(&live) {
+                    continue;
+                }
+                this_memory.push(live);
+                match cited.iter_mut().find(|(known, _, _)| *known == live) {
+                    Some(row) => row.1 += 1,
+                    None => {
+                        let at = cited.len();
+                        cited.push((live, 1, at));
+                    }
+                }
+            }
+        }
+        cited.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+        cited.truncate(KnownEntities::MAX - known.len());
+        let mut fill: Vec<(KnownEntity, usize, u32, usize)> = Vec::with_capacity(cited.len());
+        for (entity, citing, at) in cited {
+            if let Some((offer, mentions)) = known_entity(txn, keys, entity)? {
+                fill.push((offer, citing, mentions, at));
+            }
+        }
+        fill.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
+        known.extend(fill.into_iter().map(|(offer, _, _, _)| offer));
+    }
+    Ok(KnownEntities::new(known))
+}
+
+/// The offer of the live entity `id`: its recorded name, kind and other
+/// names, with how many memories mention it; `None` for an unnamed entity.
+fn known_entity(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<(KnownEntity, u32)>, KnownPropertiesError> {
+    let Some(entity) = entity_get(txn, keys, id)? else {
+        return Ok(None);
+    };
+    let Some(name) = entity.canonical_name else {
+        return Ok(None);
+    };
+    let kind = entity
+        .kind
+        .as_ref()
+        .map_or("", brain_core::EntityKind::as_str)
+        .to_owned();
+    let also_called = entity
+        .aliases
+        .into_iter()
+        .take(KnownEntity::MAX_ALSO_CALLED * 2)
+        .map(String::into_boxed_str)
+        .collect();
+    Ok(Some((
+        KnownEntity::new(name, kind, also_called),
+        entity.mention_count,
+    )))
+}
+
+/// The one live entity of `scope` that `spelling` names, as its name or as an
+/// alias, under any of `entity_types`; `None` when none does or several do.
+fn live_entity_called(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_types: &[EntityTypeId],
+    spelling: &str,
+) -> Result<Option<EntityId>, KnownPropertiesError> {
+    if let Some(entity) = live_entity_named(txn, keys, scope, entity_types, spelling)? {
+        return Ok(Some(entity));
+    }
+    let mut found = None;
+    for &entity_type in entity_types {
+        for id in entity_lookup_by_alias(txn, keys, scope, entity_type, spelling)? {
+            let Some(live) = survivor(txn, scope, id)? else {
+                continue;
+            };
+            if found.is_some_and(|other| other != live) {
+                return Ok(None);
+            }
+            found = Some(live);
+        }
+    }
+    Ok(found)
 }
 
 /// `cell` with the value its current affirming claim states: a value's

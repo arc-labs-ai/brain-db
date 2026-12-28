@@ -17,6 +17,7 @@ use crate::tables::entity_mention::{EntityKeys, NameTag};
 use super::assertion_projection::{
     decode_assertion_effects, EntityCreation, ProjectedPredicate, ProjectedRelation,
 };
+use super::name_fold::FoldedName;
 use super::{SpaceDerivationError, ASSERTION_LIMITS};
 
 /// Most distinct keys one result carries: for every fact a set holds, its
@@ -74,6 +75,21 @@ pub fn word_keys(
             ))
         })
         .collect()
+}
+
+/// The fold entry of a description's name: the tag of its case and number
+/// fold ([`FoldedName`]). Every creation writes it, and a description's vacant
+/// name reads it, so two memories staging names that fold alike conflict.
+pub fn fold_key(
+    keys: &dyn EntityKeys,
+    entity_type: EntityTypeId,
+    folded: &FoldedName,
+) -> Result<ConflictKey, EntityOpError> {
+    let tag = keys.name_tag(entity_type, &folded.preimage())?;
+    Ok(digest(
+        ConflictKind::Word,
+        &[&entity_type.raw().to_le_bytes(), &tag],
+    ))
 }
 
 /// The kind entity `id` holds.
@@ -185,7 +201,7 @@ pub fn result_keys(
     Ok(set.finish())
 }
 
-/// The identity and word entries a new entity takes.
+/// The identity, word and fold entries a new entity takes.
 fn creation_keys(
     set: &mut ConflictKeySet,
     keys: &dyn EntityKeys,
@@ -198,6 +214,9 @@ fn creation_keys(
     set.write(name_key(creation.entity_type, tag));
     for key in word_keys(keys, creation.entity_type, &creation.spelling)? {
         set.write(key);
+    }
+    if let Some(folded) = FoldedName::of(&creation.spelling) {
+        set.write(fold_key(keys, creation.entity_type, &folded)?);
     }
     Ok(())
 }

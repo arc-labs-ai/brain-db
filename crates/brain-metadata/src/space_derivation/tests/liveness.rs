@@ -288,6 +288,44 @@ impl<'a> FixtureExtraction<'a> {
             .unwrap();
     }
 
+    /// Marks the referent quoted at `holder_quote` in the last pushed
+    /// candidate as the holder of the filler quoted at `filler`, naming it
+    /// `holder_name` with the referent label `holder_kind`.
+    pub fn held_by(
+        &mut self,
+        filler: &str,
+        holder_quote: &str,
+        holder_name: &str,
+        holder_kind: &str,
+    ) {
+        let mut holder =
+            CandidateEntity::named(citation(self.text, holder_quote), holder_name, None).unwrap();
+        if let CandidateEntityRef::Named(mention) = &mut holder.reference {
+            mention.label = self
+                .vocabulary
+                .detection_labels()
+                .groups()
+                .iter()
+                .flat_map(|group| &group.labels)
+                .find(|label| label.key.rsplit(':').next() == Some(holder_kind))
+                .map(|label| label.id);
+        }
+        let holder = brain_core::nodes::assertion_derivation::CandidateHolder::new(
+            citation(self.text, filler),
+            citation(self.text, holder_quote),
+            holder,
+        )
+        .unwrap();
+        let Some(ComposedCandidate {
+            outcome: CandidateOutcome::Decoded(candidate),
+            ..
+        }) = self.candidates.last_mut()
+        else {
+            panic!("a holder marks a decoded candidate");
+        };
+        candidate.hold(holder).unwrap();
+    }
+
     /// Every candidate pushed from now on states its fact with `polarity`.
     pub fn with_polarity(&mut self, polarity: Polarity) {
         self.polarity = polarity;

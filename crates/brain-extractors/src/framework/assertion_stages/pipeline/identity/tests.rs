@@ -171,6 +171,7 @@ fn ground_all(
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
             relations: brain_core::nodes::KnownRelations::none(),
+            entities: brain_core::nodes::KnownEntities::none(),
             preceding,
         },
         &findings,

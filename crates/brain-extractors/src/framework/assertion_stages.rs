@@ -24,12 +24,14 @@ use brain_llm::client::{ProviderCallDetail, ProviderCallDiagnostics};
 #[cfg(test)]
 mod deep_compose_window;
 mod pipeline;
+mod unresolved;
 mod windows;
 pub use pipeline::{
     compose_windows, extract_assertions, extract_assertions_observed,
     extract_with_settled_detection, ComposeWindowsError, ExtractionObservation, ExtractionPlan,
     MisfiledObject,
 };
+pub use unresolved::{UnresolvedReference, UnresolvedReferences};
 pub use windows::{
     estimate_tokens, sentence_spans, CodePoints, ComposeWindowLimits, DEFAULT_COMPOSE_WINDOW_TOKENS,
 };
@@ -122,6 +124,9 @@ pub struct MemoryOrigin<'a> {
     /// The open relations the space records for the referents the memory
     /// names; a composed fact stating one of them cites it.
     pub relations: &'a brain_core::nodes::KnownRelations,
+    /// The entities the space records that the memory may name; a composed
+    /// role naming one of them cites it.
+    pub entities: &'a brain_core::nodes::KnownEntities,
     /// The earlier turns of the memory's session, oldest first: context for
     /// the memory's references, never evidence for its facts.
     pub preceding: &'a brain_core::nodes::PrecedingTurns,
@@ -135,6 +140,7 @@ impl<'a> MemoryOrigin<'a> {
             ingested_at: attempt.ingested_at(),
             known: attempt.known_properties(),
             relations: attempt.known_relations(),
+            entities: attempt.known_entities(),
             preceding: attempt.preceding_turns(),
         }
     }
@@ -158,6 +164,8 @@ pub struct ComposeInput<'a> {
     detection: Option<&'a OnceCell<Result<StageOutput<DetectedSpans>, DetectFailure>>>,
     followup: Option<Followup<'a>>,
     misfiled: &'a [MisfiledObject],
+    unresolved: &'a [UnresolvedReference],
+    unresolved_record: Option<&'a UnresolvedReferences>,
     planned: Option<&'a [Span]>,
     failure_observer: Option<&'a dyn Fn(ComposeCallFailure)>,
     provider_diagnostics: Option<&'a ProviderCallDiagnostics>,
@@ -203,11 +211,22 @@ impl<'a> ComposeInput<'a> {
             detection: None,
             followup: None,
             misfiled: &[],
+            unresolved: &[],
+            unresolved_record: None,
             planned: None,
             failure_observer: None,
             provider_diagnostics: None,
             observation: None,
         })
+    }
+
+    /// The input of a memory composed once more for the roles an earlier
+    /// composition left unresolved; it records none of its own.
+    #[must_use]
+    pub fn with_unresolved_references(mut self, unresolved: &'a [UnresolvedReference]) -> Self {
+        self.unresolved = unresolved;
+        self.unresolved_record = None;
+        self
     }
 
     #[must_use]
@@ -285,6 +304,13 @@ impl<'a> ComposeInput<'a> {
         self.origin.relations
     }
 
+    /// The entities the space records that the memory may name, offered to
+    /// the composer in order.
+    #[must_use]
+    pub const fn known_entities(&self) -> &'a brain_core::nodes::KnownEntities {
+        self.origin.entities
+    }
+
     /// The earlier turns of the memory's session offered to the composer,
     /// oldest first.
     #[must_use]
@@ -332,6 +358,23 @@ impl<'a> ComposeInput<'a> {
     #[must_use]
     pub const fn misfiled_objects(&self) -> &'a [MisfiledObject] {
         self.misfiled
+    }
+
+    /// The roles an earlier composition of this memory left standing in for
+    /// a referent it named nothing for; empty for a memory's first
+    /// composition.
+    #[must_use]
+    pub const fn unresolved_references(&self) -> &'a [UnresolvedReference] {
+        self.unresolved
+    }
+
+    /// Records a role this composition leaves unresolved, so the memory is
+    /// composed once more asking for its referent; a composition that is
+    /// already that second one records nothing.
+    pub fn record_unresolved(&self, reference: UnresolvedReference) {
+        if let Some(record) = self.unresolved_record {
+            record.record(reference);
+        }
     }
 
     #[must_use]

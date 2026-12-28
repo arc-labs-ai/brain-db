@@ -431,6 +431,7 @@ pub struct DerivationAttemptContext {
     schema: Arc<AssertionSchema>,
     known: crate::nodes::KnownProperties,
     relations: crate::nodes::KnownRelations,
+    entities: crate::nodes::KnownEntities,
     preceding: crate::nodes::PrecedingTurns,
 }
 
@@ -450,6 +451,7 @@ impl DerivationAttemptContext {
             schema,
             known: crate::nodes::KnownProperties::default(),
             relations: crate::nodes::KnownRelations::default(),
+            entities: crate::nodes::KnownEntities::default(),
             preceding: crate::nodes::PrecedingTurns::default(),
         })
     }
@@ -480,6 +482,20 @@ impl DerivationAttemptContext {
     #[must_use]
     pub const fn known_relations(&self) -> &crate::nodes::KnownRelations {
         &self.relations
+    }
+
+    /// The attempt with the entities the space records that the memory may
+    /// name, offered to its composition.
+    #[must_use]
+    pub fn with_known_entities(mut self, entities: crate::nodes::KnownEntities) -> Self {
+        self.entities = entities;
+        self
+    }
+
+    /// The entities offered to the memory's composition.
+    #[must_use]
+    pub const fn known_entities(&self) -> &crate::nodes::KnownEntities {
+        &self.entities
     }
 
     /// The attempt with the earlier turns of the memory's session, offered

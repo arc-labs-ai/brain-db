@@ -83,6 +83,7 @@ pub use space_occurrence::{
     OccurrencePage, OccurrenceParticipants, OccurrenceProjection, MAX_OCCURRENCE_LOOKUP,
     MAX_OCCURRENCE_RECORDS,
 };
+mod space_class_vectors;
 pub mod space_edit;
 mod space_encode_receipt;
 mod space_entity_vectors;
@@ -318,6 +319,10 @@ pub use space_claim::{
     apply_space_claim_in_txn, commit_space_claim, read_space_claim_receipt, SpaceClaim,
     SpaceClaimCorruption, SpaceClaimError, SpaceClaimInvalid, SpaceClaimOutcome, SpaceClaimReceipt,
 };
+pub use space_class_vectors::{
+    class_embed_queue, class_vector_count, purge_class_vectors, store_class_vectors, ClassVector,
+    ClassVectors, ClassVectorsStored, EmbeddedClassVector,
+};
 pub use space_derivation::{
     apply_space_derivation_in_txn, apply_space_derivation_requeue, commit_space_derivation,
     commit_space_derivations, commit_space_derivations_settling, complete_lexical_change,
@@ -351,8 +356,9 @@ pub use space_derivation::{
     MAX_QUESTIONS_PER_ENTITY, MAX_QUESTION_ENTITIES,
 };
 pub use space_derivation::{
-    known_properties, known_relations, KnownPropertiesError, MAX_KNOWN_HOLDERS,
-    MAX_KNOWN_RELATION_ROWS_PER_HOLDER, MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS,
+    known_entities, known_properties, known_relations, KnownPropertiesError,
+    MAX_KNOWN_FOLD_CANDIDATES, MAX_KNOWN_HOLDERS, MAX_KNOWN_RELATION_ROWS_PER_HOLDER,
+    MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS, MAX_KNOWN_TURN_MENTIONS,
 };
 pub use space_derivation::{result_keys, MAX_RESULT_KEYS};
 pub use space_encode_receipt::{

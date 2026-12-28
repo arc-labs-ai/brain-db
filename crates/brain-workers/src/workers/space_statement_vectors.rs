@@ -1,6 +1,8 @@
 //! One statement embedding task runs per shard on the scheduler's worker task
-//! queue. It embeds statements off the acknowledgement path, owns its permit
-//! pool, and never awaits the extractor.
+//! queue. It embeds statements, and the classes their entities are tagged
+//! with, off the acknowledgement path, owns its permit pool, and never awaits
+//! the extractor. A batch's statement and class texts go to the provider in
+//! one call.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -13,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{StatementId, SubjectId, VECTOR_DIM};
 use brain_embed::EmbedError;
+use brain_metadata::EmbeddedClassVector;
 use brain_ops::OpsContext;
 use futures_lite::future::or;
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
@@ -77,6 +80,7 @@ pub struct StatementEmbedLoad {
     namespace_name: Arc<str>,
     jobs: Vec<StatementEmbedJob>,
     withdrawn: Vec<(StatementId, u64)>,
+    classes: Vec<Box<str>>,
 }
 
 impl StatementEmbedLoad {
@@ -89,7 +93,13 @@ impl StatementEmbedLoad {
             namespace_name,
             jobs,
             withdrawn,
+            classes: Vec::new(),
         }
+    }
+
+    /// This load with the queued class texts to embed beside its statements.
+    pub fn with_classes(self, classes: Vec<Box<str>>) -> Self {
+        Self { classes, ..self }
     }
 
     pub fn namespace_name(&self) -> &str {
@@ -104,8 +114,12 @@ impl StatementEmbedLoad {
         &self.withdrawn
     }
 
+    pub fn classes(&self) -> &[Box<str>] {
+        &self.classes
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.jobs.is_empty() && self.withdrawn.is_empty()
+        self.jobs.is_empty() && self.withdrawn.is_empty() && self.classes.is_empty()
     }
 }
 
@@ -171,6 +185,15 @@ pub trait SpaceStatementVectorPort {
         withdrawn: Vec<(StatementId, u64)>,
     ) -> PortFuture<'_, usize>;
 
+    /// Stores class vectors for classes still queued in the target and
+    /// returns the number stored.
+    fn commit_classes(
+        &self,
+        target: SpaceDerivationTarget,
+        model_fp: [u8; 16],
+        classes: Vec<EmbeddedClassVector>,
+    ) -> PortFuture<'_, usize>;
+
     /// Lists up to `limit` spaces that need their resident vectors warmed.
     fn warm_requests(&self, limit: NonZeroUsize) -> Vec<SpaceDerivationTarget>;
 
@@ -227,6 +250,7 @@ struct StatementVectorReport {
     provider_calls: usize,
     embedded: usize,
     stored: usize,
+    classes_stored: usize,
     withdrawn: usize,
     warmed: usize,
     drained: usize,
@@ -244,6 +268,7 @@ impl StatementVectorReport {
             provider_calls = self.provider_calls,
             embedded = self.embedded,
             stored = self.stored,
+            classes_stored = self.classes_stored,
             withdrawn = self.withdrawn,
             warmed = self.warmed,
             drained = self.drained,
@@ -399,18 +424,19 @@ impl StatementVectorTask {
             namespace_name,
             jobs,
             withdrawn,
+            classes,
         } = load;
-        let (model_fp, vectors) = if jobs.is_empty() {
-            ([0; 16], Vec::new())
+        let (model_fp, vectors, class_vectors) = if jobs.is_empty() && classes.is_empty() {
+            ([0; 16], Vec::new(), Vec::new())
         } else {
             let mut identities = Vec::with_capacity(jobs.len());
-            let texts = jobs
-                .into_iter()
-                .map(|job| {
-                    identities.push((job.id, job.token, job.sealed_under));
-                    job.text
-                })
-                .collect();
+            let mut texts = Vec::with_capacity(jobs.len() + classes.len());
+            for job in jobs {
+                identities.push((job.id, job.token, job.sealed_under));
+                texts.push(job.text);
+            }
+            texts.extend(classes.iter().map(|class| class.to_string()));
+            let expected = texts.len();
             let embed = async {
                 report.borrow_mut().provider_calls += 1;
                 self.ops.embed(target, &namespace_name, texts).await
@@ -419,13 +445,13 @@ impl StatementVectorTask {
                 return;
             };
             let embedded = match result {
-                Ok(embedded) if embedded.vectors.len() == identities.len() => embedded,
+                Ok(embedded) if embedded.vectors.len() == expected => embedded,
                 Ok(embedded) => {
                     self.embed_error(
                         target,
                         EmbedError::ProviderRowCountMismatch {
                             provider: "statement-vectors",
-                            expected: identities.len(),
+                            expected,
                             got: embedded.vectors.len(),
                         },
                         report,
@@ -437,30 +463,57 @@ impl StatementVectorTask {
                     return;
                 }
             };
+            let mut lanes = embedded.vectors.into_iter();
             let vectors: Vec<_> = identities
                 .into_iter()
-                .zip(embedded.vectors)
+                .zip(lanes.by_ref())
                 .map(|((id, token, sealed_under), vector)| {
                     EmbeddedStatement::new(id, token, sealed_under, Box::new(vector))
                 })
                 .collect();
-            report.borrow_mut().embedded += vectors.len();
-            (embedded.model_fp, vectors)
+            let class_vectors: Vec<_> = classes
+                .into_iter()
+                .zip(lanes)
+                .map(|(class, vector)| EmbeddedClassVector::new(class, Box::new(vector)))
+                .collect();
+            report.borrow_mut().embedded += vectors.len() + class_vectors.len();
+            (embedded.model_fp, vectors, class_vectors)
         };
-        if stop.now_or_never().is_some() {
+        if stop.clone().now_or_never().is_some() {
             return;
         }
-        let withdrawn_count = withdrawn.len();
-        report.borrow_mut().batches += 1;
-        match self.port.commit(target, model_fp, vectors, withdrawn).await {
-            Ok(stored) => {
-                let mut report = report.borrow_mut();
-                report.stored += stored;
-                report.withdrawn += withdrawn_count;
-                self.backoff.borrow_mut().forget(target);
+        if !vectors.is_empty() || !withdrawn.is_empty() {
+            let withdrawn_count = withdrawn.len();
+            report.borrow_mut().batches += 1;
+            match self.port.commit(target, model_fp, vectors, withdrawn).await {
+                Ok(stored) => {
+                    let mut report = report.borrow_mut();
+                    report.stored += stored;
+                    report.withdrawn += withdrawn_count;
+                }
+                Err(error) => {
+                    self.port_error(Some(target), error, report);
+                    return;
+                }
             }
-            Err(error) => self.port_error(Some(target), error, report),
         }
+        if !class_vectors.is_empty() {
+            if stop.now_or_never().is_some() {
+                return;
+            }
+            match self
+                .port
+                .commit_classes(target, model_fp, class_vectors)
+                .await
+            {
+                Ok(stored) => report.borrow_mut().classes_stored += stored,
+                Err(error) => {
+                    self.port_error(Some(target), error, report);
+                    return;
+                }
+            }
+        }
+        self.backoff.borrow_mut().forget(target);
     }
 
     fn port_error(

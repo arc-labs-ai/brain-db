@@ -31,13 +31,17 @@ use crate::tables::entity_mention::{EntityKeys, NameTag, SubjectId};
 use crate::StatementWriteTransaction;
 
 use super::admission_bind::{
-    names_known_entity, AdmissionBindings, AdmissionResolver, EntityEvidence, ResolvedEntity,
+    names_known_entity, AdmissionBindings, AdmissionResolver, EntityEvidence, Naming,
+    ResolvedEntity,
 };
 use super::admission_graph::ValidatedCandidateGraph;
 use super::assertion_projection::{
     project_assertions, EntityCreation, ParticipantMention, StagedEntities,
 };
-use super::conflict_keys::{kind_key, name_key, spelling_keys, word_keys, MAX_RESULT_KEYS};
+use super::conflict_keys::{
+    fold_key, kind_key, name_key, spelling_keys, word_keys, MAX_RESULT_KEYS,
+};
+use super::name_fold::{entity_folded_alike, FoldedName};
 use super::{
     active_memory, admission_graph, assertion_projection, check_active_schema, citation_text_error,
     holder_of_tag, live_entity_in, open_source_text, receipts, restatement,
@@ -61,6 +65,10 @@ enum KnownName {
 /// under.
 type StagedNames = BTreeMap<(EntityTypeId, NameTag), Vec<(Option<EntityKind>, EntityId)>>;
 
+/// Entities an admission staged under a description's name, per type, kind
+/// and folded name.
+type StagedFolds = HashMap<(EntityTypeId, EntityKind, FoldedName), EntityId>;
+
 struct OwnerAdmission<'a> {
     txn: &'a StatementWriteTransaction,
     keys: &'a dyn EntityKeys,
@@ -75,6 +83,8 @@ struct OwnerAdmission<'a> {
     settled: RefCell<BTreeMap<EntityId, EntityKind>>,
     /// Entities staged per name, each with the kind it was staged under.
     names: RefCell<StagedNames>,
+    /// Entities staged under a description's name, by its fold.
+    folds: RefCell<StagedFolds>,
     /// Known-name lookups by normalised spelling; cleared when a name is staged.
     known: RefCell<HashMap<String, KnownName>>,
     /// For a derived memory, the entities its sources bound: it refers to
@@ -99,6 +109,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         input: &AdmissionInput<'_>,
         evidence: EntityEvidence<'_>,
         proposed_type: Option<&AssertionEntityType>,
+        naming: Naming,
     ) -> Option<ResolvedEntity> {
         let proposed_declaration = || {
             self.vocabulary
@@ -157,12 +168,15 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                     .unwrap_or(OPEN_ASSERTION_ENTITY_TYPE);
                 let id = match name {
                     // A role's referent resolves by the composer's name.
-                    Some(name) => self.resolve_spelling(entity_type, name, kind.clone(), false),
+                    Some(name) => {
+                        self.resolve_spelling(entity_type, name, kind.clone(), false, naming)
+                    }
                     None => self.resolve_identity(
                         entity_type,
                         AssertionEntityEvidence::Text(span),
                         kind.clone(),
                         false,
+                        naming,
                     ),
                 };
                 (id, entity_type)
@@ -176,6 +190,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                             AssertionEntityEvidence::Finding(finding.id),
                             kind.clone(),
                             false,
+                            naming,
                         ),
                         declared,
                     )
@@ -193,6 +208,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                             AssertionEntityEvidence::Finding(finding.id),
                             kind.clone(),
                             false,
+                            naming,
                         ),
                         entity_type,
                     )
@@ -223,7 +239,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                     .or_else(proposed_declaration)
                     .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
                 (
-                    self.resolve_spelling(entity_type, identity, kind, true),
+                    self.resolve_spelling(entity_type, identity, kind, true, naming),
                     entity_type,
                 )
             }
@@ -443,7 +459,7 @@ impl OwnerAdmission<'_> {
                             OPEN_ASSERTION_ENTITY_TYPE,
                             Ok(AssertionEntityResolution::Vacant { tag, spelling }),
                             kind,
-                            true,
+                            (true, Naming::Proper),
                             qualifier,
                         )
                     }
@@ -458,9 +474,13 @@ impl OwnerAdmission<'_> {
                     }
                 }
             }
-            KnownName::Absent => {
-                self.resolve_spelling(OPEN_ASSERTION_ENTITY_TYPE, spelling, kind, true)
-            }
+            KnownName::Absent => self.resolve_spelling(
+                OPEN_ASSERTION_ENTITY_TYPE,
+                spelling,
+                kind,
+                true,
+                Naming::Proper,
+            ),
             KnownName::Several => None,
         }
     }
@@ -548,6 +568,48 @@ impl OwnerAdmission<'_> {
         }
     }
 
+    /// The entity of `entity_type` and `kind` whose name or alias folds like
+    /// `folded`, the fold of `spelling`: one this admission staged, else the
+    /// one live entity of the space. A match reads the fold's entry as an
+    /// alias would; a miss reads it too, so a concurrent creation of a name
+    /// folding alike conflicts.
+    fn folded_alike(
+        &self,
+        entity_type: EntityTypeId,
+        kind: &EntityKind,
+        spelling: &str,
+        folded: &FoldedName,
+    ) -> Result<Option<EntityId>, SpaceDerivationError> {
+        let read = fold_key(self.keys, entity_type, folded)?;
+        let staged = self
+            .folds
+            .borrow()
+            .get(&(entity_type, kind.clone(), folded.clone()))
+            .copied();
+        if staged.is_some() {
+            return Ok(staged);
+        }
+        let found = entity_folded_alike(
+            self.txn,
+            self.keys,
+            self.input.scope(),
+            entity_type,
+            kind,
+            spelling,
+            folded,
+        )?
+        .filter(|&id| {
+            self.restating
+                .as_ref()
+                .is_none_or(|bound| bound.contains(id))
+        });
+        match found {
+            Some(_) => self.note(IdentityPath::Alias, [read]),
+            None => self.read([read]),
+        }
+        Ok(found)
+    }
+
     /// Records one resolution that took `path` and read the index entries
     /// `reads`.
     fn note(&self, path: IdentityPath, reads: impl IntoIterator<Item = ConflictKey>) {
@@ -581,6 +643,7 @@ impl OwnerAdmission<'_> {
         spelling: &str,
         kind: Option<EntityKind>,
         sourced: bool,
+        naming: Naming,
     ) -> Option<EntityId> {
         self.subject?;
         let scope = self.input.scope();
@@ -615,7 +678,7 @@ impl OwnerAdmission<'_> {
                     }
                 })
             });
-        self.stage_identity(entity_type, resolved, kind, sourced, None)
+        self.stage_identity(entity_type, resolved, kind, (sourced, naming), None)
     }
 
     fn resolve_identity(
@@ -624,6 +687,7 @@ impl OwnerAdmission<'_> {
         evidence: AssertionEntityEvidence,
         kind: Option<EntityKind>,
         sourced: bool,
+        naming: Naming,
     ) -> Option<EntityId> {
         self.subject?;
         let resolved = resolve_assertion_entity(
@@ -635,7 +699,7 @@ impl OwnerAdmission<'_> {
             kind.as_ref(),
         )
         .map_err(SpaceDerivationError::from);
-        self.stage_identity(entity_type, resolved, kind, sourced, None)
+        self.stage_identity(entity_type, resolved, kind, (sourced, naming), None)
     }
 
     /// The entity the evidence resolved to, or, when the name is vacant, the
@@ -649,12 +713,18 @@ impl OwnerAdmission<'_> {
     /// refers only to the entities its sources bound. Otherwise the referent
     /// stays unresolved and admission keeps its cited words. One name staged
     /// under several kinds stages one entity, which keeps the first kind.
+    ///
+    /// A description's vacant name of a kind resolves first to the one entity
+    /// of its type and kind, staged here or live in the space, whose name or
+    /// alias folds alike ([`FoldedName`]): "turtles" binds the `turtle`
+    /// thing. A bare description ([`Naming::Bare`]) creates no person: "friend"
+    /// with no holder stays its cited words.
     fn stage_identity(
         &self,
         entity_type: EntityTypeId,
         evidence: Result<AssertionEntityResolution<'_>, SpaceDerivationError>,
         kind: Option<EntityKind>,
-        sourced: bool,
+        (sourced, naming): (bool, Naming),
         qualified_by: Option<EntityKind>,
     ) -> Option<EntityId> {
         match evidence {
@@ -713,6 +783,26 @@ impl OwnerAdmission<'_> {
                     }
                     return Some(id);
                 }
+                let folded = kind
+                    .as_ref()
+                    .filter(|_| naming.folds_number() && qualified_by.is_none())
+                    .and_then(|kind| Some((kind, FoldedName::of(spelling)?)));
+                if let Some((kind, folded)) = &folded {
+                    match self.folded_alike(entity_type, kind, spelling, folded) {
+                        Ok(Some(id)) => {
+                            self.settle_kind(id, Some(*kind));
+                            return Some(id);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.error.set(Some(error));
+                            return None;
+                        }
+                    }
+                }
+                if kind.as_ref().is_some_and(EntityKind::is_person) && !naming.creates_person() {
+                    return None;
+                }
                 let words = match &kind {
                     Some(_) => match word_keys(self.keys, entity_type, spelling) {
                         Ok(words) => words,
@@ -769,6 +859,12 @@ impl OwnerAdmission<'_> {
                         candidates,
                     },
                 );
+                if let Some((kind, folded)) = folded {
+                    self.folds
+                        .borrow_mut()
+                        .entry((entity_type, kind.clone(), folded))
+                        .or_insert(id);
+                }
                 self.names
                     .borrow_mut()
                     .entry((entity_type, tag))
@@ -875,6 +971,7 @@ impl SpaceDerivation {
             creations: RefCell::default(),
             settled: RefCell::default(),
             names: RefCell::default(),
+            folds: RefCell::default(),
             known: RefCell::default(),
             restating: source_claims
                 .as_ref()

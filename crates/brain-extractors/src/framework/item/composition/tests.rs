@@ -115,6 +115,7 @@ fn compose_knowing(
         named,
         known,
         brain_core::nodes::KnownRelations::none(),
+        brain_core::nodes::KnownEntities::none(),
         brain_core::nodes::PrecedingTurns::none(),
     )
 }
@@ -130,6 +131,7 @@ fn compose_in_session(
     named: &[&str],
     known: &brain_core::nodes::KnownProperties,
     relations: &brain_core::nodes::KnownRelations,
+    entities: &brain_core::nodes::KnownEntities,
     preceding: &brain_core::nodes::PrecedingTurns,
 ) -> ComposedAssertions {
     let groups = if named.is_empty() {
@@ -221,6 +223,7 @@ fn compose_in_session(
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(ingested_at),
             known,
             relations,
+            entities,
             preceding,
         },
         &findings,
@@ -2825,6 +2828,7 @@ fn compose_after_turns(
         &[],
         brain_core::nodes::KnownProperties::none(),
         brain_core::nodes::KnownRelations::none(),
+        brain_core::nodes::KnownEntities::none(),
         &preceding,
     )
 }
@@ -2884,6 +2888,10 @@ fn a_pro_form_no_turn_names_is_left_out_and_the_fact_kept() {
         assert!(rejections(&output).is_empty(), "{name}");
         assert!(role_names(&output, 0).is_empty(), "{name}");
         assert!(
+            !holds_words(&output, 0, "them"),
+            "{name}: the pro-form is never kept as a value"
+        );
+        assert!(
             has_diagnostic(
                 &output,
                 AdmissionDiagnosticKind::UnresolvedReference,
@@ -2894,8 +2902,21 @@ fn a_pro_form_no_turn_names_is_left_out_and_the_fact_kept() {
     }
 }
 
+/// Whether any role or circumstance of the decoded fact at `index` holds
+/// `words` as its value.
+fn holds_words(output: &ComposedAssertions, index: usize, words: &str) -> bool {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
+        panic!("fact {index} is decoded")
+    };
+    candidate.fields().any(|field| match field.value() {
+        CandidateSlot::Literal { text, .. } => text.as_ref() == words,
+        CandidateSlot::Entity(entity) => entity.resolved_name() == Some(words),
+        _ => false,
+    })
+}
+
 #[test]
-fn a_pro_form_named_by_its_own_words_or_unnamed_is_never_a_referent() {
+fn a_pro_form_subject_named_by_its_own_words_or_unnamed_refuses_its_fact() {
     let text = "They are so cute.";
     // Live-dumped shape: the composer named the pronoun by itself.
     for subject in [
@@ -2908,8 +2929,7 @@ fn a_pro_form_named_by_its_own_words_or_unnamed_is_never_a_referent() {
             json!([subject]),
             &["Here is a sketch of my ferrets!"],
         );
-        assert!(rejections(&output).is_empty());
-        assert!(role_names(&output, 0).is_empty());
+        assert_eq!(rejections(&output), [ComposeReason::InvalidReference]);
         assert!(has_diagnostic(
             &output,
             AdmissionDiagnosticKind::UnresolvedReference,
@@ -2919,7 +2939,7 @@ fn a_pro_form_named_by_its_own_words_or_unnamed_is_never_a_referent() {
 }
 
 #[test]
-fn a_pro_form_whose_antecedent_no_memory_or_turn_spells_stays_unresolved_in_any_domain() {
+fn a_pro_form_subject_whose_antecedent_no_memory_or_turn_spells_refuses_its_fact_in_any_domain() {
     // Ward note, service log and a Spanish chat: the composer names a referent
     // that neither the memory nor its earlier turns spell.
     for (text, words, name, turns) in [
@@ -2944,8 +2964,11 @@ fn a_pro_form_whose_antecedent_no_memory_or_turn_spells_stays_unresolved_in_any_
             json!([{"role": "subject", "quote": words, "name": name, "kind": "person", "ref": "pro_form"}]),
             turns,
         );
-        assert!(rejections(&output).is_empty(), "{text}");
-        assert!(role_names(&output, 0).is_empty(), "{text}");
+        assert_eq!(
+            rejections(&output),
+            [ComposeReason::InvalidReference],
+            "{text}"
+        );
         assert!(
             has_diagnostic(
                 &output,
@@ -3228,6 +3251,7 @@ fn compose_relating(
         &[],
         brain_core::nodes::KnownProperties::none(),
         relations,
+        brain_core::nodes::KnownEntities::none(),
         brain_core::nodes::PrecedingTurns::none(),
     )
 }
@@ -3330,6 +3354,201 @@ fn a_fact_citing_no_offered_relation_keeps_its_own_relation() {
                 (retold.base_form.to_owned(), retold.definition.to_owned()),
                 "{} {cited}",
                 retold.text
+            );
+        }
+    }
+}
+
+/// Composes `text` as one fact quoting `quote` with `roles`, offered
+/// `entities`.
+fn compose_citing(
+    text: &str,
+    quote: &str,
+    roles: Value,
+    entities: &brain_core::nodes::KnownEntities,
+) -> ComposedAssertions {
+    let mut row = fact(quote);
+    row["roles"] = roles;
+    compose_in_session(
+        text,
+        json!({"assertions": [row]}),
+        Box::default(),
+        None,
+        0,
+        &[],
+        brain_core::nodes::KnownProperties::none(),
+        brain_core::nodes::KnownRelations::none(),
+        entities,
+        brain_core::nodes::PrecedingTurns::none(),
+    )
+}
+
+/// One referent the memory calls by other words than the name the space
+/// records for it.
+struct Recalled {
+    text: &'static str,
+    words: &'static str,
+    reference: &'static str,
+    known_name: &'static str,
+    known_kind: &'static str,
+    also_called: &'static [&'static str],
+}
+
+const RECALLED: [Recalled; 4] = [
+    // Clinical note: a nickname.
+    Recalled {
+        text: "Jo started physiotherapy.",
+        words: "Jo",
+        reference: "named",
+        known_name: "Joanna Reyes",
+        known_kind: "person",
+        also_called: &["Jo"],
+    },
+    // Ops log: an abbreviation.
+    Recalled {
+        text: "The NOC started a failover.",
+        words: "The NOC",
+        reference: "described",
+        known_name: "Network Operations Center",
+        known_kind: "organization",
+        also_called: &[],
+    },
+    // Retail stock note: the plural of the recorded name.
+    Recalled {
+        text: "Pallet jacks started arriving.",
+        words: "Pallet jacks",
+        reference: "described",
+        known_name: "pallet jack",
+        known_kind: "thing",
+        also_called: &[],
+    },
+    // Legal filing: a pro-form whose referent the space records.
+    Recalled {
+        text: "It started an appeal.",
+        words: "It",
+        reference: "pro_form",
+        known_name: "Northwind Holdings",
+        known_kind: "organization",
+        also_called: &["Northwind"],
+    },
+];
+
+fn known_entities(recalled: &Recalled) -> brain_core::nodes::KnownEntities {
+    brain_core::nodes::KnownEntities::new(vec![
+        brain_core::nodes::KnownEntity::new("Kestrel Instruments", "organization", Vec::new()),
+        brain_core::nodes::KnownEntity::new(
+            recalled.known_name,
+            recalled.known_kind,
+            recalled
+                .also_called
+                .iter()
+                .map(|alias| Box::<str>::from(*alias))
+                .collect(),
+        ),
+    ])
+}
+
+fn citing_role(recalled: &Recalled, known: Value) -> Value {
+    let mut role = json!({"role": "subject", "quote": recalled.words,
+                          "ref": recalled.reference, "known": known});
+    if recalled.reference != "pro_form" {
+        role["name"] = json!(recalled.words.trim_start_matches("The "));
+        role["kind"] = json!(recalled.known_kind);
+    }
+    json!([role])
+}
+
+#[test]
+fn a_role_citing_a_known_entity_is_filed_under_that_entity_in_each_domain() {
+    for recalled in &RECALLED {
+        let entities = known_entities(recalled);
+        let output = compose_citing(
+            recalled.text,
+            recalled.text.trim_end_matches('.'),
+            citing_role(recalled, json!("e2")),
+            &entities,
+        );
+        assert!(rejections(&output).is_empty(), "{}", recalled.text);
+        assert_eq!(
+            role_names(&output, 0),
+            [recalled.known_name],
+            "{}",
+            recalled.text
+        );
+        assert!(
+            !has_diagnostic(
+                &output,
+                AdmissionDiagnosticKind::UnresolvedReference,
+                "facts[0].roles[0]"
+            ),
+            "{}",
+            recalled.text
+        );
+    }
+}
+
+#[test]
+fn a_role_citing_no_offered_entity_keeps_its_own_name_and_an_unnamed_pro_form_stays_unresolved() {
+    for recalled in &RECALLED {
+        let entities = known_entities(recalled);
+        // Absent, null, an unknown id, another kind of key and a name instead
+        // of an id cite nothing.
+        for cited in [
+            None,
+            Some(Value::Null),
+            Some(json!("e9")),
+            Some(json!("r1")),
+            Some(json!(recalled.known_name)),
+        ] {
+            let mut roles = citing_role(recalled, Value::Null);
+            match &cited {
+                Some(cited) => roles[0]["known"] = cited.clone(),
+                None => {
+                    roles[0].as_object_mut().unwrap().remove("known");
+                }
+            }
+            let output = compose_citing(
+                recalled.text,
+                recalled.text.trim_end_matches('.'),
+                roles,
+                &entities,
+            );
+            if recalled.reference == "pro_form" {
+                assert_eq!(
+                    rejections(&output),
+                    [ComposeReason::InvalidReference],
+                    "{} {cited:?}",
+                    recalled.text
+                );
+            } else {
+                assert_eq!(
+                    role_names(&output, 0),
+                    [recalled.words.trim_start_matches("The ")],
+                    "{} {cited:?}",
+                    recalled.text
+                );
+            }
+        }
+        // Offered nothing, the same citation cites nothing.
+        let output = compose_citing(
+            recalled.text,
+            recalled.text.trim_end_matches('.'),
+            citing_role(recalled, json!("e2")),
+            brain_core::nodes::KnownEntities::none(),
+        );
+        if recalled.reference == "pro_form" {
+            assert_eq!(
+                rejections(&output),
+                [ComposeReason::InvalidReference],
+                "{}",
+                recalled.text
+            );
+        } else {
+            assert_eq!(
+                role_names(&output, 0),
+                [recalled.words.trim_start_matches("The ")],
+                "{}",
+                recalled.text
             );
         }
     }

@@ -1748,3 +1748,165 @@ fn a_relaxed_read_never_keeps_a_broad_relation_span_over_a_narrow_one() {
     assert!(keeps_narrower(&with_class, &[2]));
     assert!(!keeps_narrower(&with_class, &[0, 1]));
 }
+
+fn listed_member(
+    predicate: u32,
+    role: super::MemberRole,
+    value: EntityId,
+    memory: u128,
+) -> brain_metadata::sets::ListedMember {
+    let statement = StatementId::from_bytes(memory.to_be_bytes());
+    brain_metadata::sets::ListedMember {
+        statement,
+        claims: vec![statement],
+        predicate: PredicateId::from(predicate),
+        value: StatementObject::Entity(value),
+        role,
+        kind: StatementKind::Fact,
+        modality: brain_core::ClaimModality::Actual,
+        currency: super::MemberCurrency::Current,
+        event_at_unix_nanos: None,
+        occurrences: vec![super::Occurrence {
+            memory: MemoryId::from_raw(memory),
+            at_unix_nanos: Some(NOW + DAY * memory as u64),
+            citations: 1,
+        }],
+        shared: false,
+    }
+}
+
+#[test]
+fn a_member_listing_is_a_set_of_its_holder_under_the_relations_its_members_hold() {
+    use super::{membership_set, MemberListing, MemberRole};
+
+    // Operations: the team owns two services and one build box deploys it.
+    let listing = MemberListing::new(
+        ATLAS,
+        vec![
+            listed_member(OWN, MemberRole::Object, BILLING, 1),
+            listed_member(OWN, MemberRole::Object, LEDGER, 2),
+            listed_member(DEPLOY, MemberRole::Subject, BUILD_BOX, 3),
+        ],
+        5,
+        false,
+    );
+    let set = membership_set(listing).expect("three members make a set");
+
+    assert_eq!(set.holder(), ATLAS);
+    assert_eq!(set.spans().len(), 1);
+    assert_eq!(
+        set.spans()[0].readings(),
+        &[
+            SetReading::Relation(RelationSenses::new(&[PredicateId::from(OWN)]).unwrap()),
+            SetReading::RelationOf(RelationSenses::new(&[PredicateId::from(DEPLOY)]).unwrap()),
+        ]
+    );
+    assert_eq!(set.members().len(), 3);
+    assert_eq!(
+        set.total(),
+        5,
+        "a listing past its bound keeps the count found"
+    );
+    assert!(!set.stopped());
+    assert!(set.relaxed().is_empty());
+    assert_eq!(set.occurrence_counts(), &[None]);
+    assert_eq!(set.candidate_window(), None);
+
+    // Clinical: a patient's two prescriptions, read where the patient is
+    // the subject only.
+    const PATIENT: EntityId = EntityId::from_bytes([9; 16]);
+    const PRESCRIBED: u32 = 70;
+    let clinical = MemberListing::new(
+        PATIENT,
+        vec![
+            listed_member(PRESCRIBED, MemberRole::Object, BILLING, 4),
+            listed_member(PRESCRIBED, MemberRole::Object, LEDGER, 5),
+        ],
+        0,
+        false,
+    );
+    let set = membership_set(clinical).expect("two members make a set");
+    assert_eq!(
+        set.total(),
+        2,
+        "the count is never below the listed members"
+    );
+    assert_eq!(
+        set.spans()[0].readings(),
+        &[SetReading::Relation(
+            RelationSenses::new(&[PredicateId::from(PRESCRIBED)]).unwrap()
+        )]
+    );
+}
+
+#[test]
+fn a_listing_below_the_set_shape_is_no_set_and_a_truncated_one_is_stopped() {
+    use super::{membership_set, MemberListing, MemberRole};
+
+    let single = MemberListing::new(
+        ORION,
+        vec![listed_member(PATCH, MemberRole::Object, LEDGER, 6)],
+        1,
+        false,
+    );
+    assert!(membership_set(single).is_none());
+    assert!(membership_set(MemberListing::new(ORION, Vec::new(), 0, false)).is_none());
+
+    let truncated = MemberListing::new(
+        ORION,
+        vec![
+            listed_member(PATCH, MemberRole::Object, LEDGER, 7),
+            listed_member(PATCH, MemberRole::Object, BILLING, 8),
+        ],
+        2,
+        true,
+    );
+    assert!(membership_set(truncated).expect("two members").stopped());
+}
+
+#[test]
+fn absorbed_sets_follow_the_planned_sets_and_keep_the_first_quote() {
+    use super::{membership_set, MemberListing, MemberRole};
+
+    let set = |holder, memory| {
+        membership_set(MemberListing::new(
+            holder,
+            vec![
+                listed_member(OWN, MemberRole::Object, BILLING, memory),
+                listed_member(OWN, MemberRole::Object, LEDGER, memory + 1),
+            ],
+            2,
+            false,
+        ))
+        .expect("two members")
+    };
+    let shared = MemoryId::from_raw(1);
+    let mut planned = RecallSets {
+        sets: vec![set(ATLAS, 1)],
+        quotes: HashMap::from([(shared, quote_of("planned quote", None))]),
+    };
+    let members = RecallSets {
+        sets: vec![set(ORION, 10)],
+        quotes: HashMap::from([
+            (shared, quote_of("member quote", None)),
+            (MemoryId::from_raw(10), quote_of("orion quote", None)),
+        ]),
+    };
+
+    planned.absorb(members);
+
+    let holders: Vec<EntityId> = planned.sets().iter().map(|set| set.holder()).collect();
+    assert_eq!(holders, vec![ATLAS, ORION]);
+    assert_eq!(
+        planned.quote(shared),
+        Some(&quote_of("planned quote", None))
+    );
+    assert_eq!(
+        planned.quote(MemoryId::from_raw(10)),
+        Some(&quote_of("orion quote", None))
+    );
+
+    let mut empty = RecallSets::default();
+    empty.absorb(RecallSets::default());
+    assert!(empty.is_empty());
+}

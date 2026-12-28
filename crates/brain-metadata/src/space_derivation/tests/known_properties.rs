@@ -569,3 +569,250 @@ fn a_single_valued_property_is_offered_as_a_cell_and_not_as_a_relation() {
     assert!(!offered(&db, domain.later.text).is_empty());
     assert!(offered_relations(&db, domain.later.text).is_empty());
 }
+
+/// One domain's earlier memory naming an entity by a detected name and an
+/// alias, and later wordings that mention it.
+struct Called {
+    label: &'static str,
+    text: &'static str,
+    surface: &'static str,
+    name: &'static str,
+    alias: &'static str,
+    other: &'static str,
+    by_alias: &'static str,
+    by_name: &'static str,
+}
+
+const CALLED: [Called; 3] = [
+    Called {
+        label: "person",
+        text: "Joanna Reyes joined the climbing club.",
+        surface: "joined",
+        name: "Joanna Reyes",
+        alias: "Jo",
+        other: "the climbing club",
+        by_alias: "Jo said the club meets on Friday.",
+        by_name: "JOANNA REYES said the club meets on Friday.",
+    },
+    Called {
+        label: "thing",
+        text: "Pump P-7 tripped the breaker.",
+        surface: "tripped",
+        name: "Pump P-7",
+        alias: "P7",
+        other: "the breaker",
+        by_alias: "P7 restarted overnight.",
+        by_name: "pump p-7 restarted overnight.",
+    },
+    Called {
+        label: "organization",
+        text: "Northwind Holdings filed the motion.",
+        surface: "filed",
+        name: "Northwind Holdings",
+        alias: "Northwind",
+        other: "the motion",
+        by_alias: "Northwind withdrew the motion.",
+        by_name: "Northwind Holdings withdrew the motion.",
+    },
+];
+
+fn publish_called(db: &crate::MetadataDb, memory_id: MemoryId, lsn: u64, called: &Called) {
+    if memory_id != memory(1) {
+        seed_memory(db, memory_id, Some(SUBJECT));
+    }
+    let vocabulary = vocabulary(db);
+    let mut input =
+        FixtureExtraction::new(&vocabulary, called.text, &[(called.name, called.label)])
+            .with_resolved_subject(called.alias);
+    input.candidate(
+        brain_core::nodes::AssertionKind::State,
+        called.surface,
+        &[called.name, called.other],
+    );
+    input.publish(db, memory_id, lsn);
+}
+
+fn offered_entities(
+    db: &crate::MetadataDb,
+    text: &str,
+    preceding: &[&str],
+    earlier: &[MemoryId],
+) -> brain_core::nodes::KnownEntities {
+    known_entities(
+        &db.read_txn().unwrap(),
+        &keys(),
+        scope(),
+        &[OPEN_ASSERTION_ENTITY_TYPE],
+        text,
+        preceding,
+        earlier,
+    )
+    .unwrap()
+}
+
+fn names(offered: &brain_core::nodes::KnownEntities) -> Vec<(&str, &str)> {
+    offered
+        .iter()
+        .map(|entity| (entity.name(), entity.kind()))
+        .collect()
+}
+
+#[test]
+fn a_memory_is_offered_the_entities_it_mentions_by_name_or_alias_in_each_domain() {
+    for called in &CALLED {
+        let (_dir, db, first) = fixture();
+        publish_called(&db, first, 10, called);
+        for later in [called.by_alias, called.by_name] {
+            let offered = offered_entities(&db, later, &[], &[]);
+            assert_eq!(
+                names(&offered),
+                [(called.name, called.label)],
+                "{later}: the entity it mentions"
+            );
+            let entity = offered
+                .cited(&brain_core::nodes::KnownEntities::key(0))
+                .unwrap();
+            assert_eq!(
+                entity.also_called(),
+                [Box::<str>::from(called.alias)],
+                "{later}: offered with its other recorded name"
+            );
+        }
+        assert!(
+            offered_entities(&db, "Nothing here names a known referent.", &[], &[]).is_empty(),
+            "{}: a memory mentioning no entity of a session with no earlier turn is offered none",
+            called.name
+        );
+    }
+}
+
+#[test]
+fn a_memory_is_offered_the_entities_its_session_mentions_in_each_domain() {
+    for called in &CALLED {
+        let (_dir, db, first) = fixture();
+        publish_called(&db, first, 10, called);
+        let quiet = "It happened again today.";
+        assert_eq!(
+            names(&offered_entities(&db, quiet, &[called.by_alias], &[])),
+            [(called.name, called.label)],
+            "{}: an entity a preceding turn mentions",
+            called.name
+        );
+        assert_eq!(
+            names(&offered_entities(&db, quiet, &[], &[first])),
+            [(called.name, called.label)],
+            "{}: an entity an earlier memory of the session cites",
+            called.name
+        );
+        assert_eq!(
+            names(&offered_entities(
+                &db,
+                called.by_name,
+                &[called.by_alias],
+                &[first]
+            ))
+            .len(),
+            1,
+            "{}: one entity mentioned and cited several ways is offered once",
+            called.name
+        );
+    }
+}
+
+#[test]
+fn a_memory_using_the_plural_is_offered_the_entity_named_in_the_singular_in_each_domain() {
+    let cases = [
+        (
+            "The turtle ate lettuce.",
+            "turtle",
+            "ate",
+            "lettuce",
+            "Both turtles are asleep.",
+        ),
+        (
+            "The failing build blocked the release.",
+            "failing build",
+            "blocked",
+            "the release",
+            "Two failing builds are green now.",
+        ),
+        (
+            "The blood panel showed anemia.",
+            "blood panel",
+            "showed",
+            "anemia",
+            "Both BLOOD PANELS were repeated.",
+        ),
+    ];
+    for (text, name, surface, other, later) in cases {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let mut input = FixtureExtraction::new(&vocabulary, text, &[(name, "thing")]);
+        input.candidate(
+            brain_core::nodes::AssertionKind::State,
+            surface,
+            &[name, other],
+        );
+        input.publish(&db, first, 10);
+        assert_eq!(
+            names(&offered_entities(&db, later, &[], &[])),
+            [(name, "thing")],
+            "{later}"
+        );
+        assert!(
+            offered_entities(&db, "The second turtle bed is empty.", &[], &[])
+                .iter()
+                .all(|entity| entity.name() != "failing build" && entity.name() != "blood panel"),
+            "{name}: a memory not mentioning it is not offered it"
+        );
+    }
+}
+
+#[test]
+fn the_entities_offered_to_one_memory_are_bounded() {
+    let (_dir, db, first) = fixture();
+    let count = brain_core::nodes::KnownEntities::MAX + 6;
+    let spelled: Vec<String> = (0..count).map(|index| format!("Sensor S{index}")).collect();
+    let mut cited = Vec::with_capacity(count);
+    for (index, name) in spelled.iter().enumerate() {
+        let memory_id = if index == 0 {
+            first
+        } else {
+            memory(index as u64 + 1)
+        };
+        if index > 0 {
+            seed_memory(&db, memory_id, Some(SUBJECT));
+        }
+        let text = format!("{name} tripped the breaker.");
+        let vocabulary = vocabulary(&db);
+        let mut input = FixtureExtraction::new(&vocabulary, &text, &[(name.as_str(), "thing")]);
+        input.candidate(
+            brain_core::nodes::AssertionKind::State,
+            "tripped",
+            &[name.as_str(), "the breaker"],
+        );
+        input.publish(&db, memory_id, 10 + index as u64);
+        cited.push(memory_id);
+    }
+    let every_name = spelled.join(", ");
+    let offered = offered_entities(&db, &every_name, &[], &[]);
+    assert_eq!(offered.len(), brain_core::nodes::KnownEntities::MAX);
+    assert_eq!(offered.iter().next().unwrap().name(), "Sensor S0");
+    let session = offered_entities(&db, "It happened again.", &[], &cited);
+    assert_eq!(session.len(), brain_core::nodes::KnownEntities::MAX);
+}
+
+#[test]
+fn a_memory_of_an_empty_space_is_offered_no_entity() {
+    let (_dir, db, _first) = fixture();
+    for text in [
+        "Joanna Reyes joined the climbing club.",
+        "Pump P-7 tripped the breaker.",
+        "",
+    ] {
+        assert!(
+            offered_entities(&db, text, &[text], &[memory(1)]).is_empty(),
+            "{text}"
+        );
+    }
+}

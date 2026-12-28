@@ -101,6 +101,7 @@ fn compose(
             ingested_at: IngestedAt::from_commit_clock(0),
             known: KnownProperties::none(),
             relations: brain_core::nodes::KnownRelations::none(),
+            entities: brain_core::nodes::KnownEntities::none(),
             preceding: PrecedingTurns::none(),
         },
         &findings,

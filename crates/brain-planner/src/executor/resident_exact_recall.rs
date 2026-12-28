@@ -101,6 +101,8 @@ mod gate;
 mod hop;
 #[path = "resident_exact_recall_lexical.rs"]
 mod lexical;
+#[path = "resident_exact_recall_membership.rs"]
+pub mod membership;
 pub use lexical::CoveredLexicalRead;
 #[path = "resident_exact_recall_occurrences.rs"]
 mod occurrences;
@@ -1724,6 +1726,7 @@ pub struct ExactRecallOutput {
     planning: Option<RecallPlanning>,
     binding: Option<SlotBinding>,
     required_evidence_complete: Option<bool>,
+    members: Vec<crate::executor::MemberListing>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1885,6 +1888,7 @@ impl ExactRecallOutput {
             planning: None,
             binding: None,
             required_evidence_complete: None,
+            members: Vec::new(),
         }
     }
 
@@ -2097,9 +2101,16 @@ pub struct ExactRecallMetrics {
     graph_only: Vec<RankedItemId>,
     occurrence: brain_protocol::ops::memory::RecallTraceOccurrence,
     diagnostics: RecallTraceDiagnostics,
+    membership: Option<membership::MembershipAccount>,
 }
 
 impl ExactRecallMetrics {
+    /// What the recall's membership read and decided; `None` when it ran no
+    /// membership.
+    pub fn membership(&self) -> Option<&membership::MembershipAccount> {
+        self.membership.as_ref()
+    }
+
     pub fn occurrence(&self) -> &brain_protocol::ops::memory::RecallTraceOccurrence {
         &self.occurrence
     }
@@ -3219,6 +3230,7 @@ impl ResidentSpaceRead {
             output.binding = binding;
             if let Some(read) = admitted.as_ref() {
                 let walk = output.walk.take();
+                let members = std::mem::take(&mut output.members);
                 let optional = output
                     .hits
                     .iter()
@@ -3230,6 +3242,7 @@ impl ResidentSpaceRead {
                             work.as_ref().map(|work| (work, context.scope())),
                             optional,
                             None,
+                            members,
                         )
                     } else {
                         required.evidence
@@ -3247,6 +3260,7 @@ impl ResidentSpaceRead {
                         work.as_ref().map(|work| (work, context.scope())),
                         optional,
                         walk,
+                        members,
                     );
                 }
             }
@@ -3370,6 +3384,7 @@ impl ResidentSpaceUse {
         };
         let mut trace = new_trace()?;
         let mut walk_outcome = None;
+        let mut members = Vec::new();
         let mut hits = Vec::new();
         let mut relevance = Relevance::Unjudged;
         let mut premise = None;
@@ -4024,6 +4039,25 @@ impl ResidentSpaceUse {
                         reservation = reservation.with_walk(answer.reserved_memories());
                         reservation.admit_walk(&mut ranks);
                     }
+                    let membership = match (admitted, inputs.vector) {
+                        (Some(recall), Some(query)) => {
+                            membership::read(recall, slots, query, inputs.statement_vectors)?
+                        }
+                        _ => None,
+                    };
+                    if let Some(membership) = &membership {
+                        let added = membership.admit(&mut ranks);
+                        let account = membership.account();
+                        tracing::debug!(
+                            entities = account.entities().len() as u64,
+                            candidates = account.candidates(),
+                            members = account.members(),
+                            memories = membership.memories().len() as u64,
+                            added = added as u64,
+                            truncated = !account.truncated().is_empty(),
+                            "recall membership"
+                        );
+                    }
                     if let (Some(report), Some(start)) = (walked.as_ref(), walk_start) {
                         tracing::debug!(
                             reads = u64::from(report.reads()),
@@ -4163,6 +4197,9 @@ impl ResidentSpaceUse {
                     let mut weighing = BoundedWeighing::new(limit).ordered_through(COVERAGE_POOL);
                     weighing.weigh_candidates(&mut reads, ranks)?;
                     weighing.weigh_held(&mut reads, reservation.memories())?;
+                    if let Some(membership) = &membership {
+                        weighing.weigh_held(&mut reads, membership.memories().iter().copied())?;
+                    }
                     let fused = weighing.len() as u64;
                     if let (Some(metrics), Some(start)) = (&mut metrics, fusion_start) {
                         let slot =
@@ -4196,6 +4233,13 @@ impl ResidentSpaceUse {
                     if let Some(required) = required {
                         let covered: HashSet<_> = required.hits.iter().map(|hit| hit.ranking.id).collect();
                         ranks.retain(|rank| !covered.contains(&rank.id));
+                    }
+                    if let Some(membership) = &membership {
+                        membership.place(&mut ranks);
+                        members = membership.listings();
+                    }
+                    if let (Some(metrics), Some(membership)) = (&mut metrics, &membership) {
+                        metrics.membership = Some(membership.account().clone());
                     }
                     reservation.place(&mut ranks, limit);
                     let on_page = ranks
@@ -4470,6 +4514,7 @@ impl ResidentSpaceUse {
             planning: None,
             binding: None,
             required_evidence_complete: None,
+            members,
         })
     }
 
