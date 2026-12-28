@@ -44,6 +44,15 @@
 //!
 //! The member claims a `multi` recall lists in its sets are exactly its
 //! admitted members.
+//!
+//! The admitted set is every admitted group's evidence, members by topic
+//! first and then every admitted lane candidate, each followed by its cell
+//! history, whatever the shape; `none` admits nothing. Every judgement the
+//! recall makes about its question reads the admitted set, never the bounded
+//! or capped page: relevance is judged over it, and the premise reads its
+//! strongest answering memories from it and then from the rest of the
+//! weighed candidates in weighted order. The shape and the cap decide only
+//! what is returned; a page size never changes a judgement.
 
 use std::collections::{HashMap, HashSet};
 
@@ -205,10 +214,12 @@ pub struct LaneFloor {
     pub floor: Option<f32>,
 }
 
-/// A recall's bounded page, in page order, with the members its sets list.
+/// A recall's bounded page, in page order, with the members its sets list
+/// and the admitted set its judgements read.
 #[derive(Debug)]
 pub struct ShapedPage {
     ranks: Vec<FusedItem>,
+    admitted: Vec<MemoryId>,
     listed: HashSet<StatementId>,
     account: ShapeAccount,
 }
@@ -219,6 +230,13 @@ impl ShapedPage {
     #[must_use]
     pub fn ranks(&self) -> &[FusedItem] {
         &self.ranks
+    }
+
+    /// The admitted set, most relevant first: every memory the shape
+    /// admits whatever it bounds the page to. It holds every page memory.
+    #[must_use]
+    pub fn admitted(&self) -> &[MemoryId] {
+        &self.admitted
     }
 
     /// Whether the recall's sets list `claim`.
@@ -326,6 +344,13 @@ pub fn shape(
     };
     let answered = matches!(bound, BoundAnswer::Intent { answered: true, .. });
 
+    let mut admitted: Vec<MemoryId> = groups
+        .iter()
+        .flat_map(|group| group.memories.iter().copied())
+        .collect();
+    if member_count > 0 {
+        admitted.extend(lane_admitted.iter().copied());
+    }
     let (memories, listed): (Vec<MemoryId>, HashSet<StatementId>) = match shape {
         RecallShape::None => (Vec::new(), HashSet::new()),
         RecallShape::Single if answered => (Vec::new(), HashSet::new()),
@@ -336,20 +361,16 @@ pub fn shape(
                 .unwrap_or_default(),
             HashSet::new(),
         ),
-        RecallShape::Multi => {
-            let mut memories: Vec<MemoryId> = groups
-                .iter()
-                .flat_map(|group| group.memories.iter().copied())
-                .collect();
-            if member_count > 0 {
-                memories.extend(lane_admitted.iter().copied());
-            }
-            (
-                memories,
-                groups.iter().filter_map(|group| group.statement).collect(),
-            )
-        }
+        RecallShape::Multi => (
+            admitted.clone(),
+            groups.iter().filter_map(|group| group.statement).collect(),
+        ),
     };
+    let mut seen = HashSet::new();
+    let admitted: Vec<MemoryId> = with_history(admitted, history)
+        .into_iter()
+        .filter(|memory| held.contains(memory) && seen.insert(*memory))
+        .collect();
 
     let memories = with_history(memories, history);
     let mut items: HashMap<RankedItemId, FusedItem> =
@@ -370,6 +391,7 @@ pub fn shape(
     };
     ShapedPage {
         ranks: page,
+        admitted,
         listed,
         account,
     }

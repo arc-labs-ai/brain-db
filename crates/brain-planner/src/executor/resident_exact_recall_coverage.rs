@@ -123,6 +123,63 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         }
     }
 
+    /// The row of the ranked memory `id` as this read may show it: a pending
+    /// row the read sees and accepts, else the committed row the ranking
+    /// gate admits. `None` when the read may not show it.
+    fn visible_row(&mut self, id: MemoryId) -> RecallResult<Option<MemoryMetadata>> {
+        let pending = self
+            .inputs
+            .overlay
+            .as_ref()
+            .filter(|overlay| !overlay.is_tombstoned(id))
+            .and_then(|overlay| overlay.pending(id))
+            .map(|(row, _)| row.clone());
+        Ok(match pending {
+            Some(row) if self.read.pending(&row)? && (self.accepts)(&row) => Some(row),
+            Some(_) => None,
+            None => self.evidence.ranked_source(id)?.ok(),
+        })
+    }
+
+    /// The row and text of the admitted memory `id` as the recall's
+    /// question-level judgements read it, whether or not the page holds it:
+    /// the text a page hit of it carries (empty when the recall returns no
+    /// text), charged to no page budget. `None` when the read may not show
+    /// it.
+    pub fn judged<K, F>(
+        &mut self,
+        id: MemoryId,
+        keys: &mut RecallKeys<'_, K, F>,
+    ) -> RecallResult<Option<(MemoryMetadata, String)>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        self.read.context.check()?;
+        let Some(row) = self.visible_row(id)? else {
+            return Ok(None);
+        };
+        if !self.inputs.include_text {
+            return Ok(Some((row, String::new())));
+        }
+        let pending = self
+            .inputs
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.pending(id))
+            .map(|(_, text)| text.to_owned());
+        let text = match pending {
+            Some(text) => text,
+            None => {
+                let keys = keys.for_subject(self.read.context, row.subject())?;
+                self.space
+                    .read_text(self.read.snapshot.txn, &row, keys)?
+                    .unwrap_or_default()
+            }
+        };
+        Ok(Some((row, text)))
+    }
+
     /// Whether `candidate` restates a hit already on the page.
     fn restates(&mut self, candidate: &Candidate, page: &[Utterance]) -> RecallResult<bool> {
         self.restatements.restates(
@@ -221,26 +278,9 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
     {
         self.read.context.check()?;
         let id = memory_id_for_hydration(ranking.id)?;
-        let row = self
-            .inputs
-            .overlay
-            .as_ref()
-            .filter(|overlay| !overlay.is_tombstoned(id))
-            .and_then(|overlay| overlay.pending(id))
-            .map(|(row, _)| row.clone());
-        let row = match row {
-            Some(row) if self.read.pending(&row)? && (self.accepts)(&row) => row,
-            Some(_) => {
-                note_hidden_anchor(trace);
-                return Ok(None);
-            }
-            None => match self.evidence.ranked_source(id)? {
-                Ok(row) => row,
-                Err(_) => {
-                    note_hidden_anchor(trace);
-                    return Ok(None);
-                }
-            },
+        let Some(row) = self.visible_row(id)? else {
+            note_hidden_anchor(trace);
+            return Ok(None);
         };
 
         let anchor_bytes = if self.inputs.include_text {

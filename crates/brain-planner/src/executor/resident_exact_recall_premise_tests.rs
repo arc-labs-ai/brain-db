@@ -2459,3 +2459,223 @@ fn historical_required_reads_use_retained_rows_and_current_custody() {
             .is_none());
     }
 }
+
+/// Page sizes a caller may ask for, from below any answer to far above it.
+const TOP_KS: [usize; 4] = [1, 3, 10, 1000];
+
+/// A recall's weighted candidates in which `answers` stand out, in order,
+/// from thirty background memories in the semantic lane.
+fn standing_out(answers: &[MemoryId]) -> Vec<crate::retrieval::fusion::FusedItem> {
+    use crate::retrieval::fusion::{FusedItem, RetrieverContribution};
+    let lane = |memory: MemoryId, score: f64| FusedItem {
+        id: brain_index::RankedItemId::Memory(memory),
+        fused_score: score,
+        contributing: vec![RetrieverContribution {
+            retriever: crate::retrieval::router::Retriever::Semantic,
+            rank: 1,
+            raw_score: score as f32,
+        }],
+        rerank_score: None,
+    };
+    answers
+        .iter()
+        .enumerate()
+        .map(|(at, &memory)| lane(memory, 0.090 - at as f64 * 0.002))
+        .chain((0..30).map(|at| lane(next_memory(), 0.03 - at as f64 * 0.001)))
+        .collect()
+}
+
+/// The memories of `shaped`'s page the caller receives at `top_k`.
+fn capped(shaped: &super::super::shape::ShapedPage, top_k: usize) -> Vec<MemoryId> {
+    shaped
+        .ranks()
+        .iter()
+        .take(top_k)
+        .map(|item| match item.id {
+            brain_index::RankedItemId::Memory(id) => id,
+            _ => unreachable!("memory items only"),
+        })
+        .collect()
+}
+
+/// What a judgement decided, apart from the ids of the claims it read.
+fn verdict(check: &PremiseCheck) -> (PremiseState, Vec<EntityId>, Vec<MemoryId>, Vec<MemoryId>) {
+    (
+        check.state(),
+        check.found().to_vec(),
+        check.contested().to_vec(),
+        check.memories().iter().map(|read| read.memory).collect(),
+    )
+}
+
+/// `evidence` in the order of `memories`, each memory once.
+fn read_in(
+    memories: &[MemoryId],
+    evidence: &[(MemoryId, fn(MemoryId) -> Evidence)],
+) -> Vec<Evidence> {
+    memories
+        .iter()
+        .filter_map(|memory| {
+            evidence
+                .iter()
+                .find(|(held, _)| held == memory)
+                .map(|(held, read)| read(*held))
+        })
+        .collect()
+}
+
+#[test]
+fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_memory_off_it() {
+    use super::super::shape::{shape, BoundAnswer, RecallShape};
+    let single = BoundAnswer::Intent {
+        cardinality: crate::plan::recall::AnswerCardinality::Single,
+        answered: false,
+    };
+    // Clinical note: "When did Neria start metformin?" over a visit note
+    // and "Someone started metformin". Infrastructure: "When did
+    // payments-api leak connections?" over a deploy note and "it leaked
+    // connections", nothing naming it.
+    let cases: [(
+        u8,
+        u8,
+        u32,
+        fn(MemoryId) -> Evidence,
+        fn(MemoryId) -> Evidence,
+    ); 2] = [
+        (
+            NERIA,
+            METFORMIN,
+            START,
+            |id| Evidence {
+                memory: id,
+                ..memory(vec![about(NERIA, VISIT, METFORMIN)])
+            },
+            |id| Evidence {
+                memory: id,
+                ..read_as(
+                    Extraction::Settled,
+                    Vec::new(),
+                    vec![unresolved(START, METFORMIN)],
+                )
+            },
+        ),
+        (
+            PAYMENTS_API,
+            CONNECTIONS,
+            LEAK,
+            |id| Evidence {
+                memory: id,
+                ..memory(vec![about(PAYMENTS_API, RUN, CONNECTIONS)])
+            },
+            |id| Evidence {
+                memory: id,
+                ..read_as(
+                    Extraction::Settled,
+                    Vec::new(),
+                    vec![unresolved(LEAK, CONNECTIONS)],
+                )
+            },
+        ),
+    ];
+    for (holder, thing, relation, top, generic) in cases {
+        let premise = cue(&[holder, thing]);
+        let elements = role(&[holder], &[thing], Some(relation));
+        let memories = [next_memory(), next_memory()];
+        let evidence = [(memories[0], top), (memories[1], generic)];
+        let shaped = shape(standing_out(&memories), None, &[], single);
+        assert_eq!(shaped.account().shape(), RecallShape::Single);
+        assert_eq!(shaped.admitted(), memories);
+
+        let over_admitted = judged(&premise, &elements, &read_in(shaped.admitted(), &evidence));
+        assert_eq!(
+            over_admitted.state(),
+            PremiseState::Unknown(Unknown::Unresolved)
+        );
+        for top_k in TOP_KS {
+            let page = capped(&shaped, top_k);
+            assert_eq!(page, [memories[0]], "top_k {top_k}");
+            // The page alone holds nothing bearing on the premise.
+            let over_page = judged(&premise, &elements, &read_in(&page, &evidence));
+            assert_eq!(over_page.state(), PremiseState::NoEvidence, "top_k {top_k}");
+            assert_eq!(
+                verdict(&judged(
+                    &premise,
+                    &elements,
+                    &read_in(shaped.admitted(), &evidence)
+                )),
+                verdict(&over_admitted),
+                "top_k {top_k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
+    use super::super::shape::{shape, BoundAnswer, RecallShape};
+    // Pet adoption: "Did Alice adopt the dog?" over "Alice adopted the dog"
+    // and "Alice never adopted the dog". Clinical: "Did Neria start
+    // metformin?" over "Neria started metformin" and "Neria never started
+    // metformin".
+    let cases: [(
+        u8,
+        u8,
+        u32,
+        fn(MemoryId) -> Evidence,
+        fn(MemoryId) -> Evidence,
+    ); 2] = [
+        (
+            ALICE,
+            DOG,
+            ADOPT,
+            |id| Evidence {
+                memory: id,
+                ..memory(vec![about(ALICE, ADOPT, DOG)])
+            },
+            |id| Evidence {
+                memory: id,
+                ..memory(vec![denied(about(ALICE, ADOPT, DOG))])
+            },
+        ),
+        (
+            NERIA,
+            METFORMIN,
+            START,
+            |id| Evidence {
+                memory: id,
+                ..memory(vec![about(NERIA, START, METFORMIN)])
+            },
+            |id| Evidence {
+                memory: id,
+                ..memory(vec![denied(about(NERIA, START, METFORMIN))])
+            },
+        ),
+    ];
+    for (holder, thing, relation, affirmed, denial) in cases {
+        let premise = cue(&[holder, thing]);
+        let elements = role(&[holder], &[thing], Some(relation));
+        let memories = [next_memory(), next_memory()];
+        let evidence = [(memories[0], affirmed), (memories[1], denial)];
+        let shaped = shape(standing_out(&memories), None, &[], BoundAnswer::Unbound);
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        assert_eq!(shaped.admitted(), memories);
+
+        let at = |top_k: usize| {
+            assert_eq!(capped(&shaped, top_k).len(), top_k.min(memories.len()));
+            judged(&premise, &elements, &read_in(shaped.admitted(), &evidence))
+        };
+        let widest = at(1000);
+        assert_eq!(widest.state(), PremiseState::Contested);
+        assert_eq!(widest.contested(), memories);
+        for top_k in TOP_KS {
+            assert_eq!(verdict(&at(top_k)), verdict(&widest), "top_k {top_k}");
+        }
+        // The one-memory page alone would read the denial as unheard.
+        let over_page = judged(
+            &premise,
+            &elements,
+            &read_in(&capped(&shaped, 1), &evidence),
+        );
+        assert_eq!(over_page.state(), PremiseState::Supported);
+    }
+}

@@ -526,7 +526,8 @@ impl SemanticRelevance {
     /// rotating share of the other read memories' statements, at most
     /// [`UNRELATED_PAIRS`] in all, are the pairs that do not answer. A vector
     /// whose width differs from the cue's is never compared, and without a
-    /// statement read the scale stays unmeasured.
+    /// statement read the scale stays unmeasured. A measured scale is kept:
+    /// a later call measures only its `hits`.
     pub fn measure_statements<R: StatementVectorReads>(
         &mut self,
         reads: &R,
@@ -535,13 +536,46 @@ impl SemanticRelevance {
         if self.sample.questions.is_empty() {
             return Ok(());
         }
+        let mut statements: BTreeMap<MemoryId, Vec<QuantizedVector>> = BTreeMap::new();
+        if self.statement_scale.is_none() {
+            self.calibrate_statements(reads, &mut statements)?;
+        }
+        for hit in hits {
+            if self.statement_cosines.contains_key(&hit) {
+                continue;
+            }
+            let read;
+            let vectors = match statements.get(&hit) {
+                Some(vectors) => vectors,
+                None => {
+                    read = reads.statement_vectors(hit, STATEMENTS_PER_MEMORY)?;
+                    &read
+                }
+            };
+            let closest = vectors
+                .iter()
+                .filter_map(|statement| dot_stored(&self.cue, statement))
+                .reduce(f32::max);
+            if let Some(closest) = closest {
+                self.statement_cosines.insert(hit, closest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Measures the statement scale from the sampled questions' memories,
+    /// holding the statements it read in `statements`.
+    fn calibrate_statements<R: StatementVectorReads>(
+        &mut self,
+        reads: &R,
+        statements: &mut BTreeMap<MemoryId, Vec<QuantizedVector>>,
+    ) -> Result<(), R::Error> {
         let sources: BTreeSet<MemoryId> = self
             .sample
             .questions
             .iter()
             .map(|question| question.source)
             .collect();
-        let mut statements: BTreeMap<MemoryId, Vec<QuantizedVector>> = BTreeMap::new();
         let mut held = 0;
         for source in sources {
             if held >= STATEMENT_SAMPLE {
@@ -559,7 +593,7 @@ impl SemanticRelevance {
         let per_question = (UNRELATED_PAIRS / questions).clamp(1, read.len().max(1));
         let mut answering = Vec::new();
         let mut other = Vec::new();
-        for (memory, own) in &statements {
+        for (memory, own) in statements.iter() {
             for contrast in reads.contrast_vectors(*memory) {
                 let contrast = dequantized(&contrast);
                 other.extend(own.iter().filter_map(|s| dot_stored(&contrast, s)));
@@ -581,26 +615,6 @@ impl SemanticRelevance {
             }
         }
         self.statement_scale = CosineScale::new(answering, other);
-        for hit in hits {
-            if self.statement_cosines.contains_key(&hit) {
-                continue;
-            }
-            let read;
-            let vectors = match statements.get(&hit) {
-                Some(vectors) => vectors,
-                None => {
-                    read = reads.statement_vectors(hit, STATEMENTS_PER_MEMORY)?;
-                    &read
-                }
-            };
-            let closest = vectors
-                .iter()
-                .filter_map(|statement| dot_stored(&self.cue, statement))
-                .reduce(f32::max);
-            if let Some(closest) = closest {
-                self.statement_cosines.insert(hit, closest);
-            }
-        }
         Ok(())
     }
 }

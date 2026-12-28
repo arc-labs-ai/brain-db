@@ -2081,6 +2081,15 @@ fn observation(
     OperatorMetrics::new(counts, counts, elapsed).expect("observation fits its own counts")
 }
 
+/// One memory of a recall's admitted set as its question-level judgements
+/// read it: its row, the text a page hit of it carries, and the answered
+/// question that matched it.
+struct AdmittedMemory {
+    row: MemoryMetadata,
+    text: String,
+    question: Option<MatchedQuestion>,
+}
+
 #[derive(Default)]
 pub struct ExactRecallMetrics {
     elapsed: Duration,
@@ -4203,7 +4212,10 @@ impl ResidentSpaceUse {
                         matched: &by_memory,
                     };
                     let candidates = ranks.len() as u64;
-                    let mut weighing = BoundedWeighing::new(limit).ordered_through(COVERAGE_POOL);
+                    // Weighing reads as deep as the coverage pool whatever the
+                    // page size, so the successions and summaries it places, and
+                    // every judgement over them, never depend on the page size.
+                    let mut weighing = BoundedWeighing::new(COVERAGE_POOL);
                     weighing.weigh_candidates(&mut reads, ranks)?;
                     if let Some(membership) = &membership {
                         weighing.weigh_held(&mut reads, membership.memories().iter().copied())?;
@@ -4249,6 +4261,14 @@ impl ResidentSpaceUse {
                         },
                         _ => shape::BoundAnswer::Unbound,
                     };
+                    let pool: Vec<MemoryId> = ranks
+                        .iter()
+                        .filter_map(|item| match item.id {
+                            RankedItemId::Memory(id) => Some(id),
+                            _ => None,
+                        })
+                        .take(COVERAGE_POOL)
+                        .collect();
                     let shaped = shape::shape(ranks, membership.as_ref(), &history, bound);
                     if let Some(membership) = &membership {
                         members = membership.listings(|claim| shaped.lists(claim));
@@ -4267,6 +4287,7 @@ impl ResidentSpaceUse {
                                 .any(|memory| item.id == RankedItemId::Memory(*memory))
                         })
                         .count();
+                    let admitted_set = shaped.admitted().to_vec();
                     let ranks = shaped.into_ranks();
                     walk_outcome = walked.take().map(|report| RecalledWalk::new(report, on_page));
                     if let Some(metrics) = &mut metrics {
@@ -4400,109 +4421,178 @@ impl ResidentSpaceUse {
                         metrics.as_mut(),
                     )?;
                     let relevance = if claim_lane.is_none() {
-                        if let (Some((vectors, _)), Some((questions, _)), Some(lane)) = (
-                            inputs.statement_vectors,
-                            inputs.answered_questions,
-                            &pipeline.semantic,
-                        ) {
-                            let reads = EvidenceStatementVectors {
-                                weigher: &weigher,
-                                vectors,
-                                questions,
-                                model: lane.vector.0,
-                            };
-                            semantic_relevance.measure_statements(
-                                &reads,
-                                hits.iter().map(|hit| hit.row.memory_id()),
-                            )?;
+                        // Every judgement about the question reads the
+                        // admitted set, whatever the page holds.
+                        let mut judged_read =
+                            CoverageRead::new(self, read, inputs, accepts, &weigher, &by_memory);
+                        let mut judged: Vec<AdmittedMemory> = Vec::with_capacity(admitted_set.len());
+                        for &memory in &admitted_set {
+                            if let Some(admitted) = self.admitted_memory(
+                                &mut judged_read,
+                                read,
+                                &questions,
+                                memory,
+                                &mut payload_keys,
+                            )? {
+                                judged.push(admitted);
+                            }
                         }
-                        let evidence: Vec<HitEvidence> = hits
+                        let measure = |semantic: &mut SemanticRelevance,
+                                       memories: &[AdmittedMemory]|
+                         -> RecallResult<()> {
+                            if let (Some((vectors, _)), Some((questions, _)), Some(lane)) = (
+                                inputs.statement_vectors,
+                                inputs.answered_questions,
+                                &pipeline.semantic,
+                            ) {
+                                let reads = EvidenceStatementVectors {
+                                    weigher: &weigher,
+                                    vectors,
+                                    questions,
+                                    model: lane.vector.0,
+                                };
+                                semantic.measure_statements(
+                                    &reads,
+                                    memories.iter().map(|memory| memory.row.memory_id()),
+                                )?;
+                            }
+                            Ok(())
+                        };
+                        let judge = |semantic: &SemanticRelevance, memory: &AdmittedMemory| {
+                            let id = memory.row.memory_id();
+                            let question = memory
+                                .question
+                                .as_ref()
+                                .map(|question| question.text.as_str());
+                            let text: Vec<&str> =
+                                std::iter::once(memory.text.as_str()).chain(question).collect();
+                            HitEvidence::judge(
+                                semantic,
+                                &weighted_cue,
+                                (
+                                    id,
+                                    question_cosines.get(&id).copied(),
+                                    structured.contains(&id),
+                                ),
+                                &text,
+                            )
+                        };
+                        measure(&mut semantic_relevance, &judged)?;
+                        let mut evidence: Vec<HitEvidence> = judged
                             .iter()
-                            .map(|hit| {
-                                let id = hit.row.memory_id();
-                                let question = hit
-                                    .matched_question
-                                    .as_ref()
-                                    .map(|question| question.text.as_str());
-                                let text: Vec<&str> =
-                                    std::iter::once(hit.text.as_str()).chain(question).collect();
-                                HitEvidence::judge(
-                                    &semantic_relevance,
-                                    &weighted_cue,
-                                    (
-                                        id,
-                                        question_cosines.get(&id).copied(),
-                                        structured.contains(&id),
-                                    ),
-                                    &text,
-                                )
-                            })
+                            .map(|memory| judge(&semantic_relevance, memory))
                             .collect();
-                        for (hit, evidence) in hits.iter_mut().zip(&evidence) {
-                            hit.confidence = evidence.confidence();
+                        let confidence: HashMap<MemoryId, f32> = judged
+                            .iter()
+                            .zip(&evidence)
+                            .map(|(memory, evidence)| (memory.row.memory_id(), evidence.confidence()))
+                            .collect();
+                        for hit in &mut hits {
+                            hit.confidence = confidence
+                                .get(&hit.row.memory_id())
+                                .copied()
+                                .unwrap_or_default();
                         }
                         let relevance = Relevance::of(&evidence, &semantic_relevance);
                         if let Some(metrics) = &mut metrics {
                             metrics.diagnostics.relevance = Some(relevance::trace(
                                 relevance,
                                 &semantic_relevance,
-                                hits.iter().map(|hit| hit.row.memory_id()).zip(&evidence),
+                                judged.iter().map(|memory| memory.row.memory_id()).zip(&evidence),
                             ));
+                        }
+                        let premise_cue = PremiseCue::of(slots);
+                        if admitted.is_some() && required.is_none() {
+                            // The premise reads its strongest answering
+                            // memories from the admitted set, then from the
+                            // rest of the weighed candidates in weighted order.
+                            let weighed = relevance == Relevance::Matched;
+                            let answers = |evidence: &HitEvidence| {
+                                !weighed || PremiseCheck::answers(evidence.confidence())
+                            };
+                            let (mut answering, wanted) = if relevance == Relevance::NoMatch {
+                                (judged.len(), PREMISE_HITS)
+                            } else {
+                                (
+                                    evidence.iter().filter(|evidence| answers(evidence)).count(),
+                                    premise_cue.memories_wanted(),
+                                )
+                            };
+                            let shaped: HashSet<MemoryId> = admitted_set.iter().copied().collect();
+                            let mut rest = pool.iter().filter(|memory| !shaped.contains(memory));
+                            while answering < wanted {
+                                let Some(&memory) = rest.next() else { break };
+                                let Some(admitted) = self.admitted_memory(
+                                    &mut judged_read,
+                                    read,
+                                    &questions,
+                                    memory,
+                                    &mut payload_keys,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                measure(&mut semantic_relevance, std::slice::from_ref(&admitted))?;
+                                let judged_evidence = judge(&semantic_relevance, &admitted);
+                                if relevance == Relevance::NoMatch || answers(&judged_evidence) {
+                                    answering += 1;
+                                }
+                                judged.push(admitted);
+                                evidence.push(judged_evidence);
+                            }
                         }
                         if let Some(premise_read) = admitted.filter(|_| required.is_none()) {
                         let lexicon = StoredLexicon::new(premise_read, inputs.cue);
-                        let premise_cue = PremiseCue::of(slots);
                         let space = self.identity();
                         // A memory's claims, with the references its assertions record
                         // for their subjects; any fault reads as a read fault.
-                        let mut claims = |hit: &ResidentMemoryHit| -> EvidenceRead {
-                            let scope =
-                                RowScope::from_bytes(hit.row.namespace_id, hit.row.space_id_bytes);
-                            let memory = hit.row.memory_id();
+                        let mut claims = |judged: &AdmittedMemory| -> EvidenceRead {
+                            let row = &judged.row;
+                            let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+                            let memory = row.memory_id();
                             let fault = ReadFault::new(memory);
                             let held = premise_read.scoped().memory_evidence(
                                 memory,
                                 &mut premise_read.cursor_budget(CLAIM_READS, usize::MAX),
                             ).map_err(|_| fault)?;
                             let keys = payload_keys
-                                .for_subject(context, hit.row.subject())
+                                .for_subject(context, row.subject())
                                 .map_err(|_| fault)?;
                             let whole;
-                            let text = if hit.text.len() == hit.row.text_size as usize {
-                                hit.text.as_str()
+                            let text = if judged.text.len() == row.text_size as usize {
+                                judged.text.as_str()
                             } else {
                                 whole = self
-                                    .read_text(txn, &hit.row, keys)
+                                    .read_text(txn, row, keys)
                                     .ok()
                                     .flatten()
                                     .ok_or(fault)?;
                                 whole.as_str()
                             };
-                            let text = hit
-                                .row
+                            let text = row
                                 .derivation_text(Some(keys), text)
                                 .map_err(|_| fault)?;
                             let assertions =
                                 SpaceAssertionTable::for_generation(space, scope.namespace(), keys);
                             let references =
-                                subject_references(txn, &assertions, &hit.row, &text, held.claims())
+                                subject_references(txn, &assertions, row, &text, held.claims())
                                     .map_err(|_| fault)?;
                             Ok(held.with_references(references))
                         };
                         if relevance == Relevance::NoMatch {
                             judged_premise =
                                 PremiseCheck::of_unanswered(&premise_cue, slots, &lexicon, || {
-                                    hits.iter().take(PREMISE_HITS).map(&mut claims).collect()
+                                    judged.iter().take(PREMISE_HITS).map(&mut claims).collect()
                                 });
                         } else {
-                            // An unjudged recall weighed no hit, so its ranked hits answer the cue.
-                            let judged = relevance == Relevance::Matched;
+                            // An unjudged recall weighed no memory, so its admitted memories answer the cue.
+                            let weighed = relevance == Relevance::Matched;
                             judged_premise = PremiseCheck::of_slots(
                                 &premise_cue,
                                 slots,
                                 &lexicon,
-                                hits.iter().map(|hit| {
-                                    (if judged { hit.confidence } else { 1.0 }, hit)
+                                judged.iter().zip(&evidence).map(|(memory, evidence)| {
+                                    (if weighed { evidence.confidence() } else { 1.0 }, memory)
                                 }),
                                 claims,
                             );
@@ -4939,6 +5029,35 @@ impl ResidentSpaceUse {
             metrics.hydration = Some(measured);
         }
         Ok(hits)
+    }
+
+    /// The admitted memory `memory` as the recall's question-level
+    /// judgements read it: its row and text from `reader`, and the answered
+    /// question that matched it. `None` when the read may not show it.
+    fn admitted_memory<K, F>(
+        &self,
+        reader: &mut CoverageRead<'_, '_>,
+        read: RecallRead<'_>,
+        questions: &MatchedQuestions,
+        memory: MemoryId,
+        keys: &mut RecallKeys<'_, K, F>,
+    ) -> RecallResult<Option<AdmittedMemory>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let Some((row, text)) = reader.judged(memory, keys)? else {
+            return Ok(None);
+        };
+        let question = match questions.get(memory) {
+            Some(question) => self.matched_question(read, &row, question, keys)?,
+            None => None,
+        };
+        Ok(Some(AdmittedMemory {
+            row,
+            text,
+            question,
+        }))
     }
 
     /// Reads the stored answered question `question` of the hit's memory. `None`

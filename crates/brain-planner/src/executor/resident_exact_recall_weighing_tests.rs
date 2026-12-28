@@ -567,15 +567,14 @@ fn bounded_pages_match_weighing_every_candidate() {
     );
 }
 
-/// Weighs `direct` ordered through `depth` and returns the first `depth` of the order with
-/// each one's weight.
+/// Weighs `direct` through `depth` and returns the first `depth` of the order with each
+/// one's weight.
 fn ordered_through(
     snapshot: &mut Snapshot,
     direct: &[(MemoryId, f64)],
-    limit: usize,
     depth: usize,
 ) -> (Page, HashMap<MemoryId, RecallWeight>) {
-    let mut weighing = BoundedWeighing::new(limit).ordered_through(depth);
+    let mut weighing = BoundedWeighing::new(depth);
     let ranks = direct
         .iter()
         .map(|(id, score)| fused(*id, *score))
@@ -586,8 +585,8 @@ fn ordered_through(
 }
 
 /// Every random space of summaries, sources, stale and faded hits orders its first `depth`
-/// candidates exactly as weighing every candidate does, for any depth at or past the page, and
-/// every one of them carries its full weight.
+/// candidates exactly as weighing every candidate does, for any depth, and every one of them
+/// carries its full weight.
 #[test]
 fn weighing_through_a_depth_orders_it_as_weighing_every_candidate() {
     let mut cases = Cases(0xD1B5_4A32_D192_ED03);
@@ -631,15 +630,14 @@ fn weighing_through_a_depth_orders_it_as_weighing_every_candidate() {
         let direct: Vec<(MemoryId, f64)> = (0..total)
             .map(|slot| (id(slot), scores[slot as usize]))
             .collect();
-        let limit = 1 + cases.below(6) as usize;
-        let depth = limit + cases.below(30) as usize;
+        let depth = 1 + cases.below(36) as usize;
 
-        let (expected, _) = unbounded_order(&snapshot, &direct, None, limit);
-        let (order, weights) = ordered_through(&mut snapshot, &direct, limit, depth);
+        let (expected, _) = unbounded_order(&snapshot, &direct, None, depth);
+        let (order, weights) = ordered_through(&mut snapshot, &direct, depth);
         assert_eq!(
             order,
             page(&expected, depth),
-            "limit {limit}, depth {depth}, direct {direct:?}"
+            "depth {depth}, direct {direct:?}"
         );
         for (id, _) in &order {
             assert_eq!(Some(weights[id]), snapshot.full_weight(*id));
@@ -660,7 +658,7 @@ fn weighing_through_a_depth_orders_it_as_weighing_every_candidate() {
 /// weighted score stay unread at any size.
 #[test]
 fn weighing_reads_a_number_of_candidates_independent_of_how_many_matched() {
-    let (limit, depth) = (10, 100);
+    let depth = 100;
     let reads = |matched: u64| {
         let mut snapshot = Snapshot::default();
         let mut direct = Vec::new();
@@ -669,7 +667,7 @@ fn weighing_reads_a_number_of_candidates_independent_of_how_many_matched() {
             let rank = (slot + 1) as f64;
             direct.push((id(slot), 1.0 / (f64::from(DEFAULT_K) + rank)));
         }
-        let (order, _) = ordered_through(&mut snapshot, &direct, limit, depth);
+        let (order, _) = ordered_through(&mut snapshot, &direct, depth);
         assert_eq!(order.len(), depth);
         snapshot.weighs.len()
     };
@@ -692,7 +690,7 @@ fn a_successor_below_the_weighed_depth_is_weighed_and_takes_its_predecessors_pla
     let (successor, predecessor) = (id(199), id(0));
     snapshot.displaced.push((successor, predecessor));
 
-    let (order, weights) = ordered_through(&mut snapshot, &direct, 2, 4);
+    let (order, weights) = ordered_through(&mut snapshot, &direct, 4);
     assert_eq!(order[0].0, successor);
     assert!(weights.contains_key(&successor));
     assert!(snapshot.weighs.len() < direct.len());
@@ -712,7 +710,7 @@ fn a_memory_placed_by_rule_is_weighed_whatever_its_score() {
         ));
     }
     let reserved = id(150);
-    let mut weighing = BoundedWeighing::new(2).ordered_through(4);
+    let mut weighing = BoundedWeighing::new(4);
     weighing.weigh_candidates(&mut snapshot, ranks).unwrap();
     assert!(!snapshot.weighs.contains(&reserved));
     weighing.weigh_held(&mut snapshot, [reserved]).unwrap();

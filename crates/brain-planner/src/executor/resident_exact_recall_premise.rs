@@ -346,6 +346,13 @@ impl PremiseCue {
         }
         Self { asked, values }
     }
+
+    /// The most answering memories a judgement of this premise reads: the
+    /// strongest [`PREMISE_HITS`] and one more for each further named entity.
+    #[must_use]
+    pub fn memories_wanted(&self) -> usize {
+        PREMISE_HITS + self.asked.len().saturating_sub(1)
+    }
 }
 
 /// What the space records about the cue's words, its predicates and its
@@ -1371,6 +1378,13 @@ impl PremiseCheck {
     #[must_use]
     pub fn memories(&self) -> &[PremiseMemory] {
         &self.memories
+    }
+
+    /// Whether a memory judged at `confidence` answers the cue, as
+    /// [`Self::of_slots`] reads it.
+    #[must_use]
+    pub fn answers(confidence: f32) -> bool {
+        confidence >= ANSWERS_CUE
     }
 
     /// Judges the premise `cue` of a recall whose slots are `slots` against

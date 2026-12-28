@@ -1,7 +1,8 @@
 //! Bounded weighing of one recall's fused candidates. Weighing orders exactly
-//! the candidates a recall can read past its page: diversity reads the
-//! weighted order as deep as its pool, so weighing reaches that depth and
-//! leaves every candidate whose fused score cannot climb into it unread.
+//! the first `depth` candidates: the recall weighs through its coverage pool,
+//! whatever its page size, and leaves every candidate whose fused score
+//! cannot climb into that depth unread. Successions and summaries are placed
+//! over the same depth, so no page size changes what weighing decides.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
@@ -124,6 +125,10 @@ pub struct BoundedWeighing {
 }
 
 impl BoundedWeighing {
+    /// Weighing that orders the first `limit` candidates exactly as weighing
+    /// every candidate would: a candidate is read only while its fused score,
+    /// raised by the largest weight, could still reach the `limit`-th
+    /// weighted score.
     pub fn new(limit: usize) -> Self {
         Self {
             items: Vec::new(),
@@ -136,16 +141,6 @@ impl BoundedWeighing {
             summaries: ConsolidatedHits::default(),
             weights: HashMap::new(),
         }
-    }
-
-    /// Orders the first `depth` candidates exactly as weighing every candidate
-    /// would, never fewer than the page: a candidate is read only while its
-    /// fused score, raised by the largest weight, could still reach the
-    /// `depth`-th weighted score.
-    #[must_use]
-    pub fn ordered_through(mut self, depth: usize) -> Self {
-        self.page = TopScores::new(depth.max(self.limit));
-        self
     }
 
     /// Weighs each of `memories` the candidates hold, whatever its score:
