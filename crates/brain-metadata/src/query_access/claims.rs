@@ -250,6 +250,13 @@ impl ScopedRead<'_> {
                         ClaimEnd::Object => object.as_entity() == Some(entity),
                     }
             }
+            IndexKey::StatedBy {
+                entity,
+                predicate: sense,
+            } => {
+                sense.is_none_or(|sense| sense == predicate)
+                    && row.stated_by_bytes == Some(entity.to_bytes())
+            }
             _ => false,
         };
         if !matches {

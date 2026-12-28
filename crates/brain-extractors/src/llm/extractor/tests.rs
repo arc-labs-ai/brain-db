@@ -662,15 +662,26 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .iter()
         .any(|role| role["required"]
             == serde_json::json!([
-                "role", "quote", "name", "kind", "ref", "known", "holder", "class"
+                "role", "quote", "name", "kind", "ref", "known", "number", "definite", "holder",
+                "class"
             ])));
     for variant in &schema["$defs"]["role"]["anyOf"].as_array().unwrap()[..3] {
-        assert!(
-            variant["required"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::json!("known")),
-            "every role carrying a referent cites a known entity or null: {variant}"
+        for field in ["known", "number", "definite"] {
+            assert!(
+                variant["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(field)),
+                "every role carrying a referent states {field} or null: {variant}"
+            );
+        }
+        assert_eq!(
+            variant["properties"]["number"]["anyOf"][0]["enum"],
+            serde_json::json!(["one", "several"])
+        );
+        assert_eq!(
+            variant["properties"]["definite"]["anyOf"][0]["type"],
+            "boolean"
         );
     }
     assert_eq!(

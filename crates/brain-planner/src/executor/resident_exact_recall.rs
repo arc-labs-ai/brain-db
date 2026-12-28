@@ -4055,6 +4055,11 @@ impl ResidentSpaceUse {
                             memories = membership.memories().len() as u64,
                             added = added as u64,
                             truncated = !account.truncated().is_empty(),
+                            modalities = %account.modality_labels(),
+                            admitted_modality_bound =
+                                account.admitted(membership::MembershipAdmission::ModalityBound),
+                            excluded_other_modality =
+                                account.excluded(membership::MembershipExclusion::OtherModality),
                             "recall membership"
                         );
                     }
@@ -4234,14 +4239,15 @@ impl ResidentSpaceUse {
                         let covered: HashSet<_> = required.hits.iter().map(|hit| hit.ranking.id).collect();
                         ranks.retain(|rank| !covered.contains(&rank.id));
                     }
+                    let mut led = 0;
                     if let Some(membership) = &membership {
-                        membership.place(&mut ranks);
+                        led = membership.place(&mut ranks);
                         members = membership.listings();
                     }
                     if let (Some(metrics), Some(membership)) = (&mut metrics, &membership) {
                         metrics.membership = Some(membership.account().clone());
                     }
-                    reservation.place(&mut ranks, limit);
+                    reservation.place_after(&mut ranks, led, limit);
                     let on_page = ranks
                         .iter()
                         .take(limit)

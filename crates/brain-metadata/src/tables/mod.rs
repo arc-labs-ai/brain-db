@@ -368,6 +368,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     crate::space_stats::materialize_statement_rows(wtxn)?;
     let _ = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
+    let _ = wtxn.open_table(statement::STATEMENTS_BY_STATED_BY_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;

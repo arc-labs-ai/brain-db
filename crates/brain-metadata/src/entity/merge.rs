@@ -79,9 +79,10 @@ use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::relation_type::RELATION_TYPES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    cell_index_bounds, encode_object, object_index_bounds, OpenStatementRows, StatementMetadata,
-    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
-    STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    cell_index_bounds, encode_object, object_index_bounds, stated_by_index_bounds,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
+    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_STATED_BY_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
@@ -380,7 +381,11 @@ pub fn merge_entity(
         relation_settle_merged_slots(wtxn, scope, &rerouted_ids, now_unix_nanos)?;
     let statements_rerouted = rerouted_statements
         .iter()
-        .filter(|record| record.subject_changed != 0 || record.object_changed != 0)
+        .filter(|record| {
+            record.subject_changed != 0
+                || record.object_changed != 0
+                || record.stated_by_changed != 0
+        })
         .count() as u32;
     let relations_rerouted = u32::try_from(rerouted_relations.len()).unwrap_or(u32::MAX);
 
@@ -405,6 +410,9 @@ pub fn merge_entity(
         let mut t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
         t.insert(&merged_from_key(scope, survivor, merged), &now_unix_nanos)?;
     }
+    // A merged entity is no longer ranked among its space's most mentioned.
+    crate::tables::entity_mention::unrank_entity(wtxn, scope, merged)
+        .map_err(EntityOpError::from)?;
 
     // 8. Write merge audit row.
     let merge_id = merge_audit_id(survivor, merged, scope, now_unix_nanos);
@@ -569,6 +577,8 @@ pub fn unmerge_entity(
         let mut t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
         t.remove(&merged_from_key(scope, survivor, merged))?;
     }
+    crate::tables::entity_mention::rerank_entity(wtxn, scope, merged)
+        .map_err(EntityOpError::from)?;
 
     adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, 1)?;
     return_classes(wtxn, scope, &audit.moved_classes, merged, survivor)?;
@@ -652,7 +662,10 @@ fn return_classes(
 /// their `version` bumped, and the by-subject / by-event-time / chain
 /// indexes rewritten. Object-side rows (object == `Entity(merged)`) have
 /// their object re-pointed and the by-object-entity index rewritten
-/// (no version bump). A self-referential row gets both.
+/// (no version bump). A self-referential row gets both. Rows the merged
+/// entity stated (`stated_by == merged`) have their stating entity
+/// re-pointed, which the row writer refiles in the stating index; a row may
+/// change on any combination of the three.
 ///
 /// Every chain entry, including a retained entry for a reclaimed row, is
 /// appended after the chain's current last version in chain order: the
@@ -680,8 +693,8 @@ fn reroute_statements(
     let ag = scope.space_id_bytes;
     let merged_b = merged.to_bytes();
 
-    // Phase A — enumerate subject-side and object-side statement ids.
-    let mut sides: BTreeMap<[u8; 16], (bool, bool)> = BTreeMap::new();
+    // Phase A — enumerate subject-side, object-side and stated statement ids.
+    let mut sides: BTreeMap<[u8; 16], (bool, bool, bool)> = BTreeMap::new();
     {
         let t = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
         let lo = (ns, ag, merged_b, 0u8, 0u32, 0u8, [0u8; 16]);
@@ -692,7 +705,7 @@ fn reroute_statements(
             if k_ns != ns || k_ag != ag || k_subj != merged_b {
                 continue;
             }
-            sides.entry(v.value()).or_insert((false, false)).0 = true;
+            sides.entry(v.value()).or_insert((false, false, false)).0 = true;
         }
     }
     {
@@ -700,7 +713,15 @@ fn reroute_statements(
         let (lo, hi) = object_index_bounds(scope, merged_b, None);
         for entry in t.range(lo..=hi)? {
             let (_, v) = entry?;
-            sides.entry(v.value()).or_insert((false, false)).1 = true;
+            sides.entry(v.value()).or_insert((false, false, false)).1 = true;
+        }
+    }
+    {
+        let t = wtxn.open_table(STATEMENTS_BY_STATED_BY_TABLE)?;
+        let (lo, hi) = stated_by_index_bounds(scope, merged_b);
+        for entry in t.range(lo..=hi)? {
+            let (k, _) = entry?;
+            sides.entry(k.value().3).or_insert((false, false, false)).2 = true;
         }
     }
 
@@ -711,10 +732,10 @@ fn reroute_statements(
     }
 
     // Phase B — load the affected rows.
-    let mut rows: Vec<(bool, bool, StatementMetadata)> = Vec::with_capacity(sides.len());
+    let mut rows: Vec<(bool, bool, bool, StatementMetadata)> = Vec::with_capacity(sides.len());
     {
         let t = wtxn.open_statement_rows()?;
-        for (sid, (subj, obj)) in &sides {
+        for (sid, (subj, obj, stated)) in &sides {
             let Some(m) = t.get(sid)?.map(|g| g.value()) else {
                 continue;
             };
@@ -723,7 +744,11 @@ fn reroute_statements(
             if m.namespace_id != ns || m.space_id_bytes != ag {
                 continue;
             }
-            rows.push((*subj, *obj, m));
+            let stated = *stated && m.stated_by_bytes == Some(merged_b);
+            if !*subj && !*obj && !stated {
+                continue;
+            }
+            rows.push((*subj, *obj, stated, m));
         }
     }
 
@@ -734,7 +759,7 @@ fn reroute_statements(
     {
         let mut chain = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
         let mut record_count = sides.len();
-        for (subj, _obj, m) in &rows {
+        for (subj, _obj, _stated, m) in &rows {
             if !*subj {
                 continue;
             }
@@ -776,6 +801,7 @@ fn reroute_statements(
                         statement_id_bytes: id,
                         subject_changed: 0,
                         object_changed: 0,
+                        stated_by_changed: 0,
                         old_version,
                         new_version,
                         chain_root_bytes: root,
@@ -803,7 +829,7 @@ fn reroute_statements(
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let mut byo = ObjectAdjacencyWriter::open(wtxn)?;
-    for (subj, obj, mut m) in rows {
+    for (subj, obj, stated, mut m) in rows {
         let old_version = m.version;
         let mut record = chain_moves
             .remove(&m.statement_id_bytes)
@@ -811,12 +837,18 @@ fn reroute_statements(
                 statement_id_bytes: m.statement_id_bytes,
                 subject_changed: 0,
                 object_changed: 0,
+                stated_by_changed: 0,
                 old_version,
                 new_version: old_version,
                 chain_root_bytes: m.chain_root_bytes,
             });
         record.subject_changed = u8::from(subj);
         record.object_changed = u8::from(obj);
+        record.stated_by_changed = u8::from(stated);
+
+        if stated {
+            m.stated_by_bytes = Some(survivor_bytes);
+        }
 
         if obj {
             byo.rekey(&m, merged, survivor)?;
@@ -1064,8 +1096,9 @@ fn merged_from_key(
 type RestoredChainKeys = BTreeMap<[u8; 16], BTreeSet<u32>>;
 
 /// Reverse [`reroute_statements`] using the recorded diff: re-point each
-/// statement's subject / object back to `merged` and restore the version
-/// + chain-table key.
+/// statement's subject / object / stating entity back to `merged` and
+/// restore the version + chain-table key. A stating entity a later write
+/// changed away from the survivor is left as that write set it.
 fn reverse_statement_reroutes(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
@@ -1145,8 +1178,13 @@ fn reverse_statement_reroutes(
 
         let move_object = r.object_changed != 0 && byo.contains(&m, survivor)?;
         let move_subject = r.subject_changed != 0 && m.subject_entity_bytes == survivor_b;
-        if !move_object && !move_subject && restored_version.is_none() {
+        let move_stated = r.stated_by_changed != 0 && m.stated_by_bytes == Some(survivor_b);
+        if !move_object && !move_subject && !move_stated && restored_version.is_none() {
             continue;
+        }
+
+        if move_stated {
+            m.stated_by_bytes = Some(merged_b);
         }
 
         if move_object {
@@ -3639,6 +3677,160 @@ mod tests {
         crate::statement::crud::statement_get(&db.read_txn().unwrap(), id)
             .unwrap()
             .unwrap()
+    }
+
+    /// A recommended text claim about `subject` that `stated_by` stated.
+    fn make_stated_claim(
+        db: &MetadataDb,
+        subject: EntityId,
+        predicate: PredicateId,
+        value: &str,
+        stated_by: EntityId,
+    ) -> StatementId {
+        let mut s = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(brain_core::StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        s.modality = brain_core::ClaimModality::Recommended;
+        s.stated_by = Some(stated_by);
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
+        let id =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, NOW).unwrap();
+        wtxn.publish();
+        id
+    }
+
+    /// The claims the stating index names for `entity`, in id order.
+    fn stated_by_index(db: &MetadataDb, entity: EntityId) -> Vec<StatementId> {
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(STATEMENTS_BY_STATED_BY_TABLE).unwrap();
+        let (lo, hi) = stated_by_index_bounds(test_scope(), entity.to_bytes());
+        table
+            .range(lo..=hi)
+            .unwrap()
+            .map(|entry| StatementId::from_bytes(entry.unwrap().0.value().3))
+            .collect()
+    }
+
+    /// A merge hands every claim the merged entity stated to the survivor,
+    /// even a claim the merged entity is neither subject nor object of, in
+    /// the stored row and in the stating index; a claim another entity stated
+    /// is untouched; an unmerge returns each stated claim to the merged
+    /// entity.
+    #[test]
+    fn a_merge_hands_what_the_merged_entity_stated_to_the_survivor_and_an_unmerge_returns_it() {
+        // (survivor, merged, holder, bystander, relation, value)
+        let domains = [
+            (
+                "Dr. Priya Patel",
+                "Dr Patel",
+                "Ana Ruiz",
+                "Nurse Okafor",
+                "should_take",
+                "ibuprofen 200 mg twice daily",
+            ),
+            (
+                "Northside Hardware",
+                "Northside",
+                "Lee Chen",
+                "Counter Clerk",
+                "should_buy",
+                "the cordless drill",
+            ),
+        ];
+        for (survivor_name, merged_name, holder_name, bystander_name, relation, value) in domains {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let survivor = person(survivor_name);
+            let merged = person(merged_name);
+            let holder = person(holder_name);
+            let bystander = person(bystander_name);
+            for entity in [&survivor, &merged, &holder, &bystander] {
+                put(&mut db, entity);
+            }
+            let pred = intern_single_text_pred(&db, relation);
+            let other_pred = intern_single_text_pred(&db, &format!("{relation}_later"));
+            let stated = make_stated_claim(&db, holder.id, pred, value, merged.id);
+            let untouched = make_stated_claim(&db, holder.id, other_pred, value, bystander.id);
+            assert_eq!(stated_by_index(&db, merged.id), vec![stated]);
+
+            let out = do_merge(&db, survivor.id, merged.id);
+            assert_eq!(
+                out.statements_rerouted, 1,
+                "{merged_name}: the stated claim is rerouted"
+            );
+            assert_eq!(load_claim(&db, stated).stated_by, Some(survivor.id));
+            assert_eq!(
+                load_claim(&db, stated).subject,
+                SubjectRef::Entity(holder.id)
+            );
+            assert!(stated_by_index(&db, merged.id).is_empty());
+            assert_eq!(stated_by_index(&db, survivor.id), vec![stated]);
+            assert_eq!(load_claim(&db, untouched).stated_by, Some(bystander.id));
+            assert_eq!(stated_by_index(&db, bystander.id), vec![untouched]);
+
+            unmerge(&db, merged.id);
+            assert_eq!(load_claim(&db, stated).stated_by, Some(merged.id));
+            assert_eq!(stated_by_index(&db, merged.id), vec![stated]);
+            assert!(stated_by_index(&db, survivor.id).is_empty());
+            assert_eq!(load_claim(&db, untouched).stated_by, Some(bystander.id));
+        }
+    }
+
+    /// A merge of an entity that stated nothing reroutes no claim through
+    /// the stating index, and a claim the merged entity both holds and
+    /// stated moves its subject and its stating entity together.
+    #[test]
+    fn a_claim_the_merged_entity_holds_and_stated_moves_both_ends_once() {
+        let domains = [
+            (
+                "Ravi Menon",
+                "R. Menon",
+                "should_restart",
+                "the primary database",
+            ),
+            (
+                "Judge Alvarez",
+                "Alvarez",
+                "should_file",
+                "the motion to dismiss",
+            ),
+        ];
+        for (survivor_name, merged_name, relation, value) in domains {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let survivor = person(survivor_name);
+            let merged = person(merged_name);
+            put(&mut db, &survivor);
+            put(&mut db, &merged);
+            let pred = intern_single_text_pred(&db, relation);
+            assert!(stated_by_index(&db, merged.id).is_empty());
+
+            let own = make_stated_claim(&db, merged.id, pred, value, merged.id);
+            let out = do_merge(&db, survivor.id, merged.id);
+            assert_eq!(out.statements_rerouted, 1, "{merged_name}: one row, once");
+            let claim = load_claim(&db, own);
+            assert_eq!(claim.subject, SubjectRef::Entity(survivor.id));
+            assert_eq!(claim.stated_by, Some(survivor.id));
+            assert_eq!(stated_by_index(&db, survivor.id), vec![own]);
+
+            unmerge(&db, merged.id);
+            let claim = load_claim(&db, own);
+            assert_eq!(claim.subject, SubjectRef::Entity(merged.id));
+            assert_eq!(claim.stated_by, Some(merged.id));
+            assert_eq!(stated_by_index(&db, merged.id), vec![own]);
+        }
     }
 
     /// After a merge, a read of the survivor — by its own id or through the

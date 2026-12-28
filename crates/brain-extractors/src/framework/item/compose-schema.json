@@ -464,6 +464,32 @@
               ],
               "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known."
             },
+            "number": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "one",
+                    "several"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How many individuals the role's referent is, judged by meaning in any language: one when the words denote one individual, several when they denote more than one individual (people, things or places referred to together, as a plural or a collective description does), and null for a value, an amount, an event, or when the memory does not tell. Examples: court record “The defendant appealed” → one; ops log “some engineers restarted the cluster” → several; chat “my colleagues loved it” → several; clinical note “a nurse checked the drip” → one."
+            },
+            "definite": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether the words refer to a particular individual the memory or its reader can single out, judged by meaning in any language: true for a proper name, a definite description, a possessed description, or a pro_form standing for a referent named elsewhere; false for an indefinite or generic mention — an individual introduced without being singled out, any one of a kind, or the kind in general; null when the memory does not tell. Examples: court record “The defendant appealed” → true; clinical note “Dr. Patel's nurse called” → true; clinical note “a nurse checked the drip” → false; retail chat “customers love this blend” → false."
+            },
             "holder": {
               "anyOf": [
                 {
@@ -485,6 +511,8 @@
             "kind",
             "ref",
             "known",
+            "number",
+            "definite",
             "holder",
             "class"
           ],
@@ -525,6 +553,32 @@
               ],
               "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known."
             },
+            "number": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "one",
+                    "several"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How many individuals the role's referent is, judged by meaning in any language: one when the words denote one individual, several when they denote more than one individual (people, things or places referred to together, as a plural or a collective description does), and null for a value, an amount, an event, or when the memory does not tell. Examples: court record “The defendant appealed” → one; ops log “some engineers restarted the cluster” → several; chat “my colleagues loved it” → several; clinical note “a nurse checked the drip” → one."
+            },
+            "definite": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether the words refer to a particular individual the memory or its reader can single out, judged by meaning in any language: true for a proper name, a definite description, a possessed description, or a pro_form standing for a referent named elsewhere; false for an indefinite or generic mention — an individual introduced without being singled out, any one of a kind, or the kind in general; null when the memory does not tell. Examples: court record “The defendant appealed” → true; clinical note “Dr. Patel's nurse called” → true; clinical note “a nurse checked the drip” → false; retail chat “customers love this blend” → false."
+            },
             "holder": {
               "anyOf": [
                 {
@@ -544,6 +598,8 @@
             "quote",
             "ref",
             "known",
+            "number",
+            "definite",
             "holder",
             "class"
           ],
@@ -584,13 +640,41 @@
                 }
               ],
               "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known."
+            },
+            "number": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "one",
+                    "several"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How many individuals the role's referent is, judged by meaning in any language: one when the words denote one individual, several when they denote more than one individual (people, things or places referred to together, as a plural or a collective description does), and null for a value, an amount, an event, or when the memory does not tell. Examples: court record “The defendant appealed” → one; ops log “some engineers restarted the cluster” → several; chat “my colleagues loved it” → several; clinical note “a nurse checked the drip” → one."
+            },
+            "definite": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether the words refer to a particular individual the memory or its reader can single out, judged by meaning in any language: true for a proper name, a definite description, a possessed description, or a pro_form standing for a referent named elsewhere; false for an indefinite or generic mention — an individual introduced without being singled out, any one of a kind, or the kind in general; null when the memory does not tell. Examples: court record “The defendant appealed” → true; clinical note “Dr. Patel's nurse called” → true; clinical note “a nurse checked the drip” → false; retail chat “customers love this blend” → false."
             }
           },
           "required": [
             "role",
             "value",
             "ref",
-            "known"
+            "known",
+            "number",
+            "definite"
           ],
           "additionalProperties": false
         },

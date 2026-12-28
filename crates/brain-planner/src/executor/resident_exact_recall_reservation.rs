@@ -19,6 +19,10 @@
 //! the candidates below every lane candidate with no lane vote, so it never
 //! reorders lane evidence, and weighing judges it like any other. However
 //! many places are reserved, at least one page place stays with the lanes.
+//!
+//! Recall members lead the page. A walk memory takes only a page place no
+//! member holds; an answering question head may displace the lowest member,
+//! which stays listed among the recall's member sets.
 
 use brain_core::MemoryId;
 use brain_index::{RankedItem, RankedItemId};
@@ -109,19 +113,57 @@ impl PageReservation {
     /// reserved, which moves, in its order, to just below the page.
     /// Returns the memories placed.
     pub fn place(&self, ranks: &mut Vec<FusedItem>, limit: usize) -> Vec<MemoryId> {
+        self.place_after(ranks, 0, limit)
+    }
+
+    /// [`Self::place`] on a page whose first `led` candidates are recall
+    /// members. A walk memory takes only a page place no member holds, so
+    /// members filling the page hold it against every walk answer. An
+    /// answering question head may displace the lowest member on the page,
+    /// one member per head, while the page keeps at least one place for
+    /// members or lanes. With `led` zero this is exactly [`Self::place`].
+    /// Returns the memories placed.
+    pub fn place_after(
+        &self,
+        ranks: &mut Vec<FusedItem>,
+        led: usize,
+        limit: usize,
+    ) -> Vec<MemoryId> {
         let page = limit.min(ranks.len());
         let room = page.saturating_sub(1);
-        let mut held = Vec::new();
-        let mut below: Vec<(usize, MemoryId)> = Vec::new();
-        for &memory in self.walk.iter().chain(&self.heads) {
+        let position = |memory: MemoryId| {
             let target = RankedItemId::Memory(memory);
-            match ranks.iter().position(|item| item.id == target) {
-                Some(at) if at < page => held.push(at),
-                Some(at) if below.len() < room && below.iter().all(|&(placed, _)| placed != at) => {
-                    below.push((at, memory));
-                }
-                _ => {}
+            ranks.iter().position(|item| item.id == target)
+        };
+        let held: Vec<usize> = self
+            .memories()
+            .filter_map(position)
+            .filter(|&at| at < page)
+            .collect();
+        let mut walk_room = (led.min(page)..page)
+            .filter(|at| !held.contains(at))
+            .count();
+        let mut below: Vec<(usize, MemoryId)> = Vec::new();
+        let reserved = self
+            .walk
+            .iter()
+            .map(|&memory| (memory, true))
+            .chain(self.heads.iter().map(|&memory| (memory, false)));
+        for (memory, walk) in reserved {
+            let Some(at) = position(memory) else {
+                continue;
+            };
+            if at < page
+                || below.len() >= room
+                || below.iter().any(|&(placed, _)| placed == at)
+                || (walk && walk_room == 0)
+            {
+                continue;
             }
+            if walk {
+                walk_room -= 1;
+            }
+            below.push((at, memory));
         }
         below.truncate(room.saturating_sub(held.len()));
         let displaced: Vec<usize> = (0..page)

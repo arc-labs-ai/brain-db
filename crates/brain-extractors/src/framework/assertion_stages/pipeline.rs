@@ -14,6 +14,7 @@ use futures_util::stream::{self, StreamExt};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{
+    unresolved::UnresolvedCount,
     windows::{contains, plan},
     *,
 };
@@ -361,20 +362,90 @@ async fn compose_windows_until<F: Future<Output = ()>>(
     )
     .await?;
     let misfiled = action_roles::misfiled_objects(&input, first.value().as_slice());
+    let first_count = record.count();
     let unresolved = record.take();
     if misfiled.is_empty() && unresolved.is_empty() {
         return Ok(first);
     }
+    let again_record = UnresolvedReferences::default();
     let again = ComposeInput {
         misfiled: &misfiled,
         ..input
     }
     .with_unresolved_references(&unresolved);
+    let again = ComposeInput {
+        unresolved_record: Some(&again_record),
+        ..again
+    };
     let second = compose_once(composer, again, limits, deadline, sleep).await;
+    let second_commits = second
+        .as_ref()
+        .is_ok_and(|second| action_roles::replaces(first.value(), second.value()));
+    UnresolvedTally::of(first_count, second_commits.then(|| again_record.count())).emit();
     if misfiled.is_empty() {
         return Ok(settle_unresolved(first, second, unresolved.len()));
     }
     Ok(action_roles::settle(&input, first, second))
+}
+
+/// What one memory's further composition did with the pro-form roles its
+/// first composition left naming nothing, counted once per memory against
+/// the composition that commits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UnresolvedTally {
+    reasked: usize,
+    resolved: usize,
+    dropped_roles: usize,
+    refused_facts: usize,
+}
+
+impl UnresolvedTally {
+    /// The tally of a memory whose first composition left `first`, and whose
+    /// further composition, when it commits, left `committed_again`. A role
+    /// the committed composition leaves naming nothing is dropped, or refuses
+    /// its fact when it was the subject.
+    fn of(first: UnresolvedCount, committed_again: Option<UnresolvedCount>) -> Self {
+        let committed = committed_again.unwrap_or(first);
+        Self {
+            reasked: first.references,
+            resolved: committed_again
+                .map_or(0, |again| first.references.saturating_sub(again.references)),
+            dropped_roles: committed.dropped_roles(),
+            refused_facts: committed.refused_facts,
+        }
+    }
+
+    fn emit(self) {
+        for (outcome, count) in [
+            (derivation_timing::UnresolvedProForm::Reasked, self.reasked),
+            (
+                derivation_timing::UnresolvedProForm::Resolved,
+                self.resolved,
+            ),
+            (
+                derivation_timing::UnresolvedProForm::RoleDropped,
+                self.dropped_roles,
+            ),
+            (
+                derivation_timing::UnresolvedProForm::FactRefused,
+                self.refused_facts,
+            ),
+        ] {
+            if count > 0 {
+                derivation_timing::unresolved_pro_forms_add(outcome, count as u64);
+            }
+        }
+        if self != Self::default() {
+            tracing::debug!(
+                target: "brain_extractors::compose_audit",
+                reasked = self.reasked,
+                resolved = self.resolved,
+                dropped_roles = self.dropped_roles,
+                refused_facts = self.refused_facts,
+                "unresolved pro-forms settled",
+            );
+        }
+    }
 }
 
 /// Which composition of a memory composed again for its unresolved
@@ -1158,3 +1229,6 @@ mod window_tests;
 
 #[cfg(test)]
 mod unresolved_tests;
+
+#[cfg(test)]
+mod unresolved_tally_tests;

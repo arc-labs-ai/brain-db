@@ -64,6 +64,12 @@ pub enum IndexKey {
         entity: EntityId,
         predicate: Option<PredicateId>,
     },
+    /// The claims `entity` stated, under `predicate` when one is given,
+    /// whatever their subject and object.
+    StatedBy {
+        entity: EntityId,
+        predicate: Option<PredicateId>,
+    },
     Entity(EntityId),
     Entities,
     Binding(EntityBinding),

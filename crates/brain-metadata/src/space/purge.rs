@@ -114,7 +114,8 @@ use crate::tables::statement::{
     OpenStatementRows, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
     STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
     STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    STATEMENTS_BY_STATED_BY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
@@ -1026,6 +1027,12 @@ fn purge_scoped_indexes(
     purge_range!(
         wtxn,
         STATEMENTS_BY_SUBJECT_ID_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_STATED_BY_TABLE,
         (ns, sp, [0u8; 16], [0u8; 16]),
         (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
     );
@@ -3610,6 +3617,7 @@ mod tests {
                 crate::statement::CELL_LOG_BY_ORIGIN_TABLE
             ),
             count!("statements_by_subject_id", STATEMENTS_BY_SUBJECT_ID_TABLE),
+            count!("statements_by_stated_by", STATEMENTS_BY_STATED_BY_TABLE),
             count!("statements_by_predicate", STATEMENTS_BY_PREDICATE_TABLE),
             count!(
                 "statements_by_predicate_id",

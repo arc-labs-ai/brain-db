@@ -443,6 +443,36 @@ fn emit_derivation_timing(out: &mut String) {
             derivation_timing::claims_refused_total(check)
         );
     }
+    const UNRESOLVED: &str = "brain_derivation_unresolved_pro_forms_total";
+    emit_header(
+        out,
+        UNRESOLVED,
+        "Pro-form roles a first composition left naming nothing: re-asked, then resolved, dropped or refusing their fact in the committed composition.",
+        "counter",
+    );
+    for outcome in derivation_timing::UnresolvedProForm::ALL {
+        let _ = writeln!(
+            out,
+            "{UNRESOLVED}{{outcome=\"{}\"}} {}",
+            outcome.label(),
+            derivation_timing::unresolved_pro_forms(outcome)
+        );
+    }
+    const CITED: &str = "brain_derivation_known_entity_citations_total";
+    emit_header(
+        out,
+        CITED,
+        "Roles citing one of the space's known entities, per decoded composition: filed under the entity or dropped.",
+        "counter",
+    );
+    for outcome in derivation_timing::KnownEntityCitation::ALL {
+        let _ = writeln!(
+            out,
+            "{CITED}{{outcome=\"{}\"}} {}",
+            outcome.label(),
+            derivation_timing::known_entity_citations(outcome)
+        );
+    }
     emit_header(
         out,
         "brain_llm_provider_throttles_total",

@@ -39,6 +39,7 @@ fields! {
     ValueTime => "value_time", Ref => "ref", SpeechAct => "speech_act", Rule => "rule",
     Holder => "holder", Holding => "holding", Class => "class", Text => "text",
     Quantity => "quantity", Flag => "flag", Approximate => "approximate",
+    Number => "number", Definite => "definite",
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -61,6 +62,23 @@ pub struct InvalidFactFieldPath;
 impl FactFieldPath {
     pub fn depth(self) -> usize {
         self.segments.iter().flatten().count()
+    }
+
+    /// Whether this path is `field` of one of its fact's roles
+    /// (`facts[i].roles[j].<field>`).
+    ///
+    /// - `facts[0].roles[1].known` with `Known` → `true`.
+    /// - `facts[0].predicate.known` with `Known` → `false`.
+    #[must_use]
+    pub fn is_role_field(self, field: FactField) -> bool {
+        matches!(
+            self.segments,
+            [
+                Some(FactPathSegment::Field(FactField::Roles)),
+                Some(FactPathSegment::Index(_)),
+                Some(FactPathSegment::Field(named)),
+            ] if named == field
+        )
     }
 
     pub fn child(self, segment: FactPathSegment) -> Result<Self, InvalidFactFieldPath> {
@@ -90,10 +108,11 @@ impl FactFieldPath {
 
     pub fn new(fact: u32, segments: &[FactPathSegment]) -> Result<Self, InvalidFactFieldPath> {
         use FactField::{
-            Anchor, Approximate, BaseForm, Basis, Circumstances, Class, Definition, Flag, Holder,
-            Holding, Id, Kind, Known, Links, Modality, Name, Polarity, Precision, Predicate,
-            Property, Quantity, Quote, Recurrence, Ref, Relation, RelayedBy, Role, Roles, Rule,
-            Source, SpeechAct, Symmetric, Target, Text, Time, Value, ValueTime, Values, Who,
+            Anchor, Approximate, BaseForm, Basis, Circumstances, Class, Definite, Definition, Flag,
+            Holder, Holding, Id, Kind, Known, Links, Modality, Name, Number, Polarity, Precision,
+            Predicate, Property, Quantity, Quote, Recurrence, Ref, Relation, RelayedBy, Role,
+            Roles, Rule, Source, SpeechAct, Symmetric, Target, Text, Time, Value, ValueTime,
+            Values, Who,
         };
         use FactPathSegment::{Field, Index};
         let valid = matches!(
@@ -142,6 +161,8 @@ impl FactFieldPath {
                             | Quantity
                             | Flag
                             | Known
+                            | Number
+                            | Definite
                     )
                 ]
                 | [
@@ -270,6 +291,35 @@ mod tests {
             let path: FactFieldPath = text.parse().unwrap();
             assert_eq!(path.to_string(), text);
         }
+    }
+
+    #[test]
+    fn number_and_definiteness_have_paths_only_on_roles() {
+        for text in ["facts[0].roles[1].number", "facts[3].roles[0].definite"] {
+            let path: FactFieldPath = text.parse().unwrap();
+            assert_eq!(path.to_string(), text);
+        }
+        for text in [
+            "facts[0].number",
+            "facts[0].definite",
+            "facts[0].circumstances[0].number",
+            "facts[0].property.number",
+            "facts[0].roles[0].holder.definite",
+        ] {
+            assert_eq!(text.parse::<FactFieldPath>(), Err(InvalidFactFieldPath));
+        }
+    }
+
+    #[test]
+    fn a_role_field_is_told_apart_from_the_same_field_of_a_predicate_or_property() {
+        let path = |text: &str| text.parse::<FactFieldPath>().unwrap();
+        assert!(path("facts[0].roles[1].known").is_role_field(FactField::Known));
+        assert!(path("facts[2].roles[0].number").is_role_field(FactField::Number));
+        assert!(!path("facts[0].roles[1].known").is_role_field(FactField::Name));
+        assert!(!path("facts[0].predicate.known").is_role_field(FactField::Known));
+        assert!(!path("facts[0].property.known").is_role_field(FactField::Known));
+        assert!(!path("facts[0].roles[1]").is_role_field(FactField::Known));
+        assert!(!path("facts[0]").is_role_field(FactField::Known));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use brain_core::derivation_timing::{known_entity_citation, KnownEntityCitation};
 use brain_core::nodes::assertion_derivation::{
     ComposeReason, ComposeRefusal, FactField, FactFieldPath, MAX_SLOT_DOWNGRADES,
 };
@@ -16,12 +17,16 @@ mod tests;
 const UNLABELLED_WHEN_ABSENT: [&str; 3] = ["ref", "speech_act", "approximate"];
 
 /// What the composer may add to a fact or a role beyond its claim: a role's
-/// holder and class, whether the fact states a holding, the predicate's own
-/// words, and the known relation or property the fact cites. A hint that is
-/// absent, or that does not fit its schema, is dropped and the fact decodes
-/// as one without it — a fact citing nothing keeps its own relation and
-/// property; a hint never refuses its fact.
-pub const HINTS: [&str; 5] = ["holder", "class", "holding", "text", "known"];
+/// holder and class, its referent's number and definiteness, whether the
+/// fact states a holding, the predicate's own words, and the known relation
+/// or property the fact cites. A hint that is absent, or that does not fit
+/// its schema, is dropped and the fact decodes as one without it — a fact
+/// citing nothing keeps its own relation and property, and a role with no
+/// number or definiteness keeps its unstated determination; a hint never
+/// refuses its fact.
+pub const HINTS: [&str; 7] = [
+    "holder", "class", "holding", "text", "known", "number", "definite",
+];
 
 /// Labels checked whole against their schema, whose inner fields have no fact
 /// field path of their own: a typed quantity. One that does not fit refuses
@@ -116,6 +121,11 @@ pub fn check(
                 if HINTS.contains(&name.as_str()) {
                     if !fits(child, value) {
                         tracing::debug!(path = %field_path, "compose hint dropped");
+                        if field_path.is_role_field(FactField::Known) {
+                            // A role's known-entity citation that does not fit
+                            // cites nothing.
+                            known_entity_citation(KnownEntityCitation::Dropped);
+                        }
                         unfit.push(name.clone());
                     }
                     continue;

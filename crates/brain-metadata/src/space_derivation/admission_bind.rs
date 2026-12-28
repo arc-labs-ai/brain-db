@@ -9,10 +9,10 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::statement::{StatementObject, StatementValue};
 use brain_core::nodes::{
     Assertion, AssertionEntityType, AssertionError, AssertionParts, AssertionPredicate,
-    AssertionTime, Attribution, AttributionAgent, Circumstance, Citation, CitedValue, Fallback,
-    Link, PredicateResolution, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
-    QuantityValue, ReferenceLabel, ReferenceResolution, Role, RoleReference, StructuralSlot,
-    TimeAnchor, Value, ValueError,
+    AssertionTime, Attribution, AttributionAgent, Circumstance, Citation, CitedValue,
+    Determination, Fallback, Link, PredicateResolution, Quantity, QuantityOf, QuantityParts,
+    QuantityRef, QuantitySpans, QuantityValue, ReferenceLabel, ReferenceResolution, ReferentNumber,
+    Role, RoleReference, StructuralSlot, TimeAnchor, Value, ValueError,
 };
 use brain_core::time::{CivilDateTime, Span};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
@@ -26,20 +26,26 @@ use crate::space_assertion::REFERENT_QUALIFIER;
 ///
 /// - Chat "Leah called" (`named`) → `Proper`.
 /// - Clinical note "Dr. Patel's nurse" (`described`, holder `Dr. Patel`) →
-///   `Particular`; court record "The defendant appealed" (`described`, name
-///   `defendant`) → `Particular`.
-/// - Chat "friend said so" (`described`, name `friend`, no holder) → `Bare`.
+///   `Particular`; court record "The defendant appealed" (`described`, one,
+///   definite) → `Particular`.
+/// - Chat "friend said so" (`described`, name `friend`, no holder, no
+///   determination) → `Bare`; clinical note "a nurse called" (one,
+///   indefinite) → `Bare`; chat "my colleagues loved it" (several, holder
+///   `my`) → `Bare`.
 /// - Ticket "it leaks", it → payments-api (`pro_form`) → `Antecedent`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Naming {
     /// A proper name, or words a declared agent resolves: matched by its
     /// case fold, never stemmed.
     Proper,
-    /// A description of one particular referent: a holder marks whose it
-    /// is, or its words carry more than its name.
+    /// A description of one particular referent: the composer marks it as
+    /// one definite individual, a holder marks whose it is, or, with no
+    /// determination stated, its words carry more than its name.
     Particular,
-    /// A description whose words are its name alone, with no holder: a bare
-    /// role or kind ("friend", "woman", "person").
+    /// A description of no particular individual: the composer marks it as
+    /// several individuals or as an indefinite or generic mention, or, with
+    /// no determination stated and no holder, its words are its name alone
+    /// ("friend", "woman", "person").
     Bare,
     /// Words standing for a referent named elsewhere, resolved by the name
     /// of that referent.
@@ -63,17 +69,30 @@ impl Naming {
         matches!(self, Self::Particular | Self::Bare)
     }
 
-    /// The marking of words the composer labels `label`, citing `quote` and
-    /// naming `name`, with or without a composed holder. A description is
-    /// bare when its quoted words are exactly its name's words.
+    /// The marking of words the composer labels `label` with `determination`,
+    /// citing `quote` and naming `name`, with or without a composed holder.
+    ///
+    /// A description of several individuals is bare even with a holder. A
+    /// held description, or one the composer marks as one definite
+    /// individual, is particular; an indefinite or generic one with no
+    /// holder is bare. With no determination stated, a description is bare
+    /// when its quoted words are exactly its name's words.
     #[must_use]
-    pub fn of(label: Option<ReferenceLabel>, held: bool, quote: &str, name: &str) -> Self {
+    pub fn of(
+        label: Option<ReferenceLabel>,
+        determination: Determination,
+        held: bool,
+        quote: &str,
+        name: &str,
+    ) -> Self {
         match label {
             None => Self::Unlabelled,
             Some(label) if label.is_deictic() => Self::Proper,
             Some(ReferenceLabel::Named) => Self::Proper,
             Some(ReferenceLabel::ProForm) => Self::Antecedent,
-            Some(_) if held => Self::Particular,
+            Some(_) if determination.number == Some(ReferentNumber::Several) => Self::Bare,
+            Some(_) if held || determination.is_particular() => Self::Particular,
+            Some(_) if determination.is_general() => Self::Bare,
             Some(_) => {
                 let words = crate::entity::partial_names::name_words;
                 if words(quote) == words(name) {
@@ -721,32 +740,35 @@ impl<'a> AdmissionBindings<'a> {
             .citation()
             .and_then(|citation| self.input.citation(citation).ok());
         let span = cited.as_ref().map(|quote| quote.span());
-        let label = candidate
-            .reference_of(field, span)
-            .map(|reference| reference.label);
+        let reference = candidate.reference_of(field, span);
+        let label = reference.map(|reference| reference.label);
+        let determination =
+            reference.map_or(Determination::UNSTATED, |reference| reference.determination);
         let held = span.is_some_and(|span| candidate.holder_of(span).is_some());
         let quote = cited.as_ref().map_or("", |quote| quote.text());
         let name = match field.value() {
             CandidateSlot::Entity(entity) => entity.resolved_name().unwrap_or(quote),
             _ => quote,
         };
-        Naming::of(label, held, quote, name)
+        Naming::of(label, determination, held, quote, name)
     }
 
     /// How the composer marks the words of a composed holder: the label of
     /// the holder's quoted words; a holder has no holder of its own.
     fn holder_naming(&self, candidate: &AssertionCandidate, holder: &CandidateHolder) -> Naming {
         let quote = holder.quote();
-        let label = candidate
+        let reference = candidate
             .labelled_references()
-            .find(|reference| reference.agent.is_none() && reference.span == Some(quote))
-            .map(|reference| reference.label);
+            .find(|reference| reference.agent.is_none() && reference.span == Some(quote));
+        let label = reference.map(|reference| reference.label);
+        let determination =
+            reference.map_or(Determination::UNSTATED, |reference| reference.determination);
         let text = self
             .input
             .citation(CitationRef::Text(quote))
             .map_or("", |cited| cited.text());
         let name = holder.holder().resolved_name().unwrap_or(text);
-        Naming::of(label, false, text, name)
+        Naming::of(label, determination, false, text, name)
     }
 
     /// The reference record of the role `field` bound as `value`: the
@@ -1693,6 +1715,118 @@ fn value_refusal(error: ValueError) -> AdmissionReason {
 mod tests {
     use super::*;
     use brain_core::nodes::DeclaredAgent;
+
+    #[test]
+    fn a_description_is_particular_only_when_one_and_definite_or_held_and_never_when_several() {
+        let described = Some(ReferenceLabel::Described);
+        let of = |number, definite| Determination { number, definite };
+        let one = Some(ReferentNumber::One);
+        let several = Some(ReferentNumber::Several);
+        // (quote, name, determination, held, expected): clinical, legal, ops
+        // and chat descriptions.
+        for (quote, name, determination, held, expected) in [
+            (
+                "a nurse",
+                "nurse",
+                of(one, Some(false)),
+                false,
+                Naming::Bare,
+            ),
+            (
+                "some engineers",
+                "engineers",
+                of(several, None),
+                false,
+                Naming::Bare,
+            ),
+            (
+                "my colleagues",
+                "colleagues",
+                of(several, Some(true)),
+                true,
+                Naming::Bare,
+            ),
+            (
+                "The defendant",
+                "defendant",
+                of(one, Some(true)),
+                false,
+                Naming::Particular,
+            ),
+            (
+                "defendant",
+                "defendant",
+                of(one, Some(true)),
+                false,
+                Naming::Particular,
+            ),
+            (
+                "Dr. Patel's nurse",
+                "nurse",
+                of(one, Some(true)),
+                true,
+                Naming::Particular,
+            ),
+            (
+                "a friend of mine",
+                "friend",
+                of(one, Some(false)),
+                true,
+                Naming::Particular,
+            ),
+            // Unstated: today's word comparison decides.
+            (
+                "friend",
+                "friend",
+                Determination::UNSTATED,
+                false,
+                Naming::Bare,
+            ),
+            (
+                "The defendant",
+                "defendant",
+                Determination::UNSTATED,
+                false,
+                Naming::Particular,
+            ),
+            (
+                "the on-call engineer",
+                "on-call engineer",
+                of(one, None),
+                false,
+                Naming::Particular,
+            ),
+            (
+                "engineer",
+                "engineer",
+                of(None, Some(true)),
+                false,
+                Naming::Bare,
+            ),
+        ] {
+            assert_eq!(
+                Naming::of(described, determination, held, quote, name),
+                expected,
+                "{quote} {determination:?} held={held}"
+            );
+        }
+        // A proper name, a pro-form, a deictic label or no label is never
+        // decided by its determination.
+        for determination in [of(several, Some(false)), of(one, Some(true))] {
+            for (label, expected) in [
+                (Some(ReferenceLabel::Named), Naming::Proper),
+                (Some(ReferenceLabel::Speaker), Naming::Proper),
+                (Some(ReferenceLabel::ProForm), Naming::Antecedent),
+                (None, Naming::Unlabelled),
+            ] {
+                assert_eq!(
+                    Naming::of(label, determination, false, "Sam", "Sam"),
+                    expected,
+                    "{label:?} {determination:?}"
+                );
+            }
+        }
+    }
 
     fn span(text: &str, quote: &str) -> Span {
         let start = text.find(quote).expect("quote in text");

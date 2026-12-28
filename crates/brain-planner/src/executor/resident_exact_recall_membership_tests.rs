@@ -4,11 +4,13 @@ use brain_core::{
 use brain_index::{RankedItem, RankedItemId};
 use brain_metadata::sets::{DatedCitation, MemberRole};
 
+use super::super::relevance::CosineScale;
+use super::super::reservation::PageReservation;
 use super::{
-    bound_entities, HeldClaim, HeldPopulation, Membership, MembershipAdmission, MembershipCue,
-    MembershipExclusion, TopicFloor, MEMBERSHIP_MIN_CLAIMS,
+    bound_entities, ClaimStanding, HeldClaim, HeldPopulation, Membership, MembershipAdmission,
+    MembershipCue, MembershipExclusion, Reach, TopicFloor, MEMBERSHIP_MIN_CLAIMS,
 };
-use crate::plan::recall::RecallSlots;
+use crate::plan::recall::{ModalitySlot, RecallSlots};
 use crate::query::RowPredicateSummary;
 use crate::retrieval::fusion::{fuse_recall_rrf, FusedItem, DEFAULT_K};
 
@@ -61,6 +63,8 @@ fn claim(holder: EntityId, slot: u8, predicate: u32, topic: Option<f32>) -> Held
         statement: statement(holder, slot),
         holder,
         role: MemberRole::Object,
+        standing: ClaimStanding::Held,
+        stated_by: None,
         predicate: PredicateId::from(predicate),
         value: value(holder, slot),
         kind: StatementKind::Fact,
@@ -513,4 +517,465 @@ fn a_truncated_read_marks_its_listing_truncated() {
     let listings = membership.listings();
     assert!(listings[0].truncated());
     assert!(!listings[1].truncated());
+}
+
+fn modal(mut held: HeldClaim, modality: ClaimModality) -> HeldClaim {
+    held.modality = modality;
+    held
+}
+
+/// `modal` claims of `modality` scoring 0.1 under `predicate`, then
+/// `actual` actual claims scoring near 0.7 under the same predicate.
+fn modal_population(
+    holder: EntityId,
+    predicate: u32,
+    (modality, modal_claims): (ClaimModality, u8),
+    actual: u8,
+) -> HeldPopulation {
+    let mut claims: Vec<HeldClaim> = (0..modal_claims)
+        .map(|slot| modal(claim(holder, slot, predicate, Some(0.1)), modality))
+        .collect();
+    claims.extend((modal_claims..modal_claims + actual).map(|slot| {
+        claim(
+            holder,
+            slot,
+            predicate,
+            Some(0.68 + f32::from(slot % 5) * 0.01),
+        )
+    }));
+    HeldPopulation {
+        entity: holder,
+        claims,
+        truncated: false,
+    }
+}
+
+#[test]
+fn a_recommendation_cue_admits_recommended_claims_and_excludes_actual_ones() {
+    let populations = || {
+        vec![
+            // Retail: products suggested to a store, and stock it holds.
+            modal_population(STORE, STOCKED, (ClaimModality::Recommended, 4), 8),
+            // Clinical: treatments advised for a patient, and ones given.
+            modal_population(PATIENT, PRESCRIBED, (ClaimModality::Recommended, 3), 9),
+        ]
+    };
+    let cue = MembershipCue::default()
+        .with_modality(ModalitySlot::of_cue("What was recommended to the store?"));
+
+    let membership = Membership::judge(&cue, populations());
+
+    assert_eq!(member_slots(&membership, STORE), vec![0, 1, 2, 3]);
+    assert_eq!(member_slots(&membership, PATIENT), vec![0, 1, 2]);
+    assert!(membership
+        .members()
+        .iter()
+        .all(|claim| claim.modality == ClaimModality::Recommended));
+    let account = membership.account();
+    assert_eq!(account.modalities(), &[ClaimModality::Recommended]);
+    assert_eq!(account.modality_labels(), "recommended");
+    assert_eq!(account.admitted(MembershipAdmission::ModalityBound), 7);
+    assert_eq!(account.excluded(MembershipExclusion::OtherModality), 8 + 9);
+    assert_eq!(account.admitted(MembershipAdmission::AboveFloor), 0);
+
+    // The same claims under a cue naming no modality are judged by topic.
+    let plain =
+        MembershipCue::default().with_modality(ModalitySlot::of_cue("What does the store carry?"));
+    let unchanged = Membership::judge(&plain, populations());
+    assert_eq!(
+        unchanged,
+        Membership::judge(&MembershipCue::default(), populations())
+    );
+    let account = unchanged.account();
+    assert!(account.modalities().is_empty());
+    assert_eq!(account.modality_labels(), "");
+    assert_eq!(account.admitted(MembershipAdmission::ModalityBound), 0);
+    assert_eq!(account.excluded(MembershipExclusion::OtherModality), 0);
+}
+
+#[test]
+fn an_intent_cue_binds_intended_claims_and_keeps_the_relations_its_slot_binds() {
+    // Infrastructure: a service's planned changes; legal: a firm's planned
+    // filings. Each also holds one actual claim under the bound relation.
+    let mut infra = modal_population(SERVICE, SUFFERED, (ClaimModality::Intended, 3), 7);
+    infra.claims.push(claim(SERVICE, 10, DEPLOYED, Some(0.05)));
+    let mut legal = modal_population(FIRM, HIRED, (ClaimModality::Intended, 3), 7);
+    legal.claims.push(claim(FIRM, 10, FILED, None));
+    let modality = ModalitySlot::of_cue("What does the team intend for the service?");
+    assert_eq!(modality.modalities(), &[ClaimModality::Intended]);
+    let cue = MembershipCue::new(
+        vec![PredicateId::from(DEPLOYED), PredicateId::from(FILED)],
+        None,
+    )
+    .with_modality(modality);
+
+    let membership = Membership::judge(&cue, vec![infra, legal]);
+
+    assert_eq!(member_slots(&membership, SERVICE), vec![0, 1, 2, 10]);
+    assert_eq!(member_slots(&membership, FIRM), vec![0, 1, 2, 10]);
+    let account = membership.account();
+    assert_eq!(account.admitted(MembershipAdmission::ModalityBound), 6);
+    assert_eq!(account.admitted(MembershipAdmission::SlotBound), 2);
+    assert_eq!(account.excluded(MembershipExclusion::OtherModality), 14);
+    assert_eq!(account.excluded(MembershipExclusion::Unscored), 0);
+}
+
+#[test]
+fn a_named_modality_excludes_other_modalities_in_a_small_entity_and_respects_the_time_window() {
+    const FROM: u64 = 5_000;
+    // Clinical and retail entities too small for a topic floor.
+    let mut clinical = modal_population(PATIENT, PRESCRIBED, (ClaimModality::Recommended, 2), 2);
+    clinical.claims[0].event_at_unix_nanos = Some(FROM - 1);
+    clinical.claims[1].event_at_unix_nanos = Some(FROM + 1);
+    clinical.claims[2].event_at_unix_nanos = Some(FROM + 1);
+    let mut retail = modal_population(STORE, RECALLED, (ClaimModality::Desired, 1), 2);
+    for held in &mut retail.claims {
+        held.event_at_unix_nanos = Some(FROM);
+    }
+    retail.claims[1].modality = ClaimModality::Recommended;
+    let cue = MembershipCue::new(Vec::new(), Some(FROM))
+        .with_modality(ModalitySlot::bound(&[ClaimModality::Recommended]));
+
+    let membership = Membership::judge(&cue, vec![clinical, retail]);
+
+    assert_eq!(member_slots(&membership, PATIENT), vec![1]);
+    assert_eq!(member_slots(&membership, STORE), vec![1]);
+    let account = membership.account();
+    assert_eq!(account.admitted(MembershipAdmission::SmallEntity), 0);
+    assert_eq!(account.admitted(MembershipAdmission::ModalityBound), 2);
+    // The patient's undated actual claim and its claim dated before the
+    // window fall outside it; its dated actual claim and the store's
+    // desired and actual claims are of another modality.
+    assert_eq!(account.excluded(MembershipExclusion::OutsideTime), 2);
+    assert_eq!(account.excluded(MembershipExclusion::OtherModality), 3);
+}
+
+#[test]
+fn members_filling_the_page_hold_every_place_against_walk_answers() {
+    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (FIRM, FILED, HIRED)] {
+        let membership = Membership::judge(
+            &MembershipCue::default(),
+            vec![population(holder, (topical, 6), (other, 18))],
+        );
+        assert_eq!(
+            member_slots(&membership, holder),
+            (0..6).collect::<Vec<_>>()
+        );
+
+        // The lanes rank the six members among eighteen other memories.
+        let mut lane_memories: Vec<MemoryId> = (6..24).map(|slot| memory(holder, slot)).collect();
+        for (slot, at) in [(0, 3), (1, 8), (2, 10), (3, 13), (4, 15), (5, 17)] {
+            lane_memories.insert(at, memory(holder, slot));
+        }
+        let walk = memory(holder, 23);
+        let reservation = PageReservation::default().with_walk(vec![walk]);
+
+        // Placed alone, the walk answer would take the lowest page place.
+        let mut alone = ranked(&lane_memories);
+        let led = membership.place(&mut alone);
+        assert_eq!(led, 6);
+        let mut unguarded = alone.clone();
+        reservation.place(&mut unguarded, PAGE);
+        assert!(ids(&unguarded)[..PAGE].contains(&walk));
+
+        let placed = reservation.place_after(&mut alone, led, PAGE);
+        assert!(placed.is_empty());
+        let page = ids(&alone);
+        assert_eq!(
+            page[..PAGE],
+            (0..5).map(|slot| memory(holder, slot)).collect::<Vec<_>>()[..],
+            "the page is exactly the top members"
+        );
+        assert_eq!(page.len(), lane_memories.len(), "the page never shrinks");
+    }
+}
+
+/// Question pairs that answer sit near 0.8; pairs that do not, near 0.2.
+fn question_scale() -> CosineScale {
+    CosineScale::new(
+        vec![0.78, 0.80, 0.82, 0.79, 0.81, 0.83],
+        vec![0.18, 0.20, 0.22, 0.19, 0.21, 0.17, 0.23],
+    )
+    .expect("both populations hold a cosine")
+}
+
+/// The answered-question lane ranking `memories` first to last, each at an
+/// answering cosine.
+fn answering_heads(memories: &[MemoryId]) -> Vec<RankedItem> {
+    memories
+        .iter()
+        .enumerate()
+        .map(|(at, &memory)| RankedItem {
+            id: RankedItemId::Memory(memory),
+            rank: at as u32 + 1,
+            score: 0.82,
+            snippet: None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_answering_question_head_keeps_the_last_page_place_against_members_filling_it() {
+    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (FIRM, FILED, HIRED)] {
+        let membership = Membership::judge(
+            &MembershipCue::default(),
+            vec![population(holder, (topical, 6), (other, 18))],
+        );
+        let mut lane_memories: Vec<MemoryId> = (6..24).map(|slot| memory(holder, slot)).collect();
+        for (slot, at) in [(0, 3), (1, 8), (2, 10), (3, 13), (4, 15), (5, 17)] {
+            lane_memories.insert(at, memory(holder, slot));
+        }
+        let (head, walk) = (memory(holder, 22), memory(holder, 23));
+        let reservation =
+            PageReservation::of_question_lane(&answering_heads(&[head]), Some(&question_scale()))
+                .with_walk(vec![walk]);
+        let mut ranks = ranked(&lane_memories);
+        let led = membership.place(&mut ranks);
+        assert_eq!(led, 6);
+
+        assert_eq!(reservation.place_after(&mut ranks, led, PAGE), vec![head]);
+        let page = ids(&ranks);
+        let mut expected: Vec<MemoryId> = (0..4).map(|slot| memory(holder, slot)).collect();
+        expected.push(head);
+        assert_eq!(
+            page[..PAGE],
+            expected[..],
+            "members lead, the head ends the page, the walk answer gets no place"
+        );
+        assert_eq!(
+            page[PAGE],
+            memory(holder, 4),
+            "the displaced member is next"
+        );
+        assert_eq!(page.len(), lane_memories.len(), "the page never shrinks");
+
+        // As many heads as the page leave the first member its place.
+        let heads: Vec<MemoryId> = (18..24).map(|slot| memory(holder, slot)).collect();
+        let reservation =
+            PageReservation::of_question_lane(&answering_heads(&heads), Some(&question_scale()));
+        let mut ranks = ranked(&lane_memories);
+        let led = membership.place(&mut ranks);
+        let placed = reservation.place_after(&mut ranks, led, PAGE);
+        assert_eq!(placed, heads[..PAGE - 1]);
+        assert_eq!(
+            ids(&ranks)[0],
+            memory(holder, 0),
+            "one member keeps its place"
+        );
+    }
+}
+
+#[test]
+fn members_fewer_than_the_page_leave_the_remaining_places_to_walk_answers() {
+    for (holder, topical, other) in [(SERVICE, SUFFERED, DEPLOYED), (STORE, RECALLED, STOCKED)] {
+        let membership = Membership::judge(
+            &MembershipCue::default(),
+            vec![population(holder, (topical, 2), (other, 18))],
+        );
+        assert_eq!(member_slots(&membership, holder), vec![0, 1]);
+
+        let mut lane_memories: Vec<MemoryId> = (2..20).map(|slot| memory(holder, slot)).collect();
+        lane_memories.insert(6, memory(holder, 0));
+        lane_memories.insert(14, memory(holder, 1));
+        let walk = memory(holder, 19);
+        let reservation = PageReservation::default().with_walk(vec![walk]);
+        let mut ranks = ranked(&lane_memories);
+
+        let led = membership.place(&mut ranks);
+        assert_eq!(led, 2);
+        assert_eq!(reservation.place_after(&mut ranks, led, PAGE), vec![walk]);
+
+        let page = ids(&ranks);
+        assert_eq!(
+            page[..PAGE],
+            [
+                memory(holder, 0),
+                memory(holder, 1),
+                memory(holder, 2),
+                memory(holder, 3),
+                walk,
+            ],
+            "members first, the ranking next, the walk answer at the page's end"
+        );
+        assert_eq!(page[PAGE], memory(holder, 4), "the displaced hit is next");
+        assert_eq!(page.len(), lane_memories.len());
+
+        // Without members the reservation places as before.
+        let mut plain = ranked(&lane_memories);
+        let before = ids(&plain);
+        assert_eq!(reservation.place_after(&mut plain, 0, PAGE), vec![walk]);
+        let mut today = ranked(&lane_memories);
+        reservation.place(&mut today, PAGE);
+        assert_eq!(ids(&plain), ids(&today));
+        assert_ne!(ids(&plain), before);
+    }
+}
+
+#[test]
+fn a_cue_saying_actually_binds_no_modality_and_leaves_membership_unchanged() {
+    for (holder, predicate, cue) in [
+        (PATIENT, PRESCRIBED, "What did the patient actually take?"),
+        (
+            SERVICE,
+            SUFFERED,
+            "Which incidents actually hit the service?",
+        ),
+    ] {
+        let modality = ModalitySlot::of_cue(cue);
+        assert!(!modality.is_bound(), "{cue:?}");
+        let populations = || {
+            vec![modal_population(
+                holder,
+                predicate,
+                (ClaimModality::Recommended, 3),
+                9,
+            )]
+        };
+
+        let membership = Membership::judge(
+            &MembershipCue::default().with_modality(modality),
+            populations(),
+        );
+
+        assert_eq!(
+            membership,
+            Membership::judge(&MembershipCue::default(), populations())
+        );
+        let account = membership.account();
+        assert!(account.modalities().is_empty());
+        assert_eq!(account.excluded(MembershipExclusion::OtherModality), 0);
+        assert_eq!(account.admitted(MembershipAdmission::ModalityBound), 0);
+    }
+}
+
+// A clinician who advises patients and an associate who advises shoppers:
+// each states claims about others without standing at either end.
+const CLINICIAN: EntityId = EntityId::from_bytes([5; 16]);
+const ADVISED_DOSE: u32 = 51;
+const ASSOCIATE: EntityId = EntityId::from_bytes([6; 16]);
+const SUGGESTED_PRODUCT: u32 = 61;
+
+/// A claim `holder` stated about another entity, of `modality`.
+fn stated(holder: EntityId, slot: u8, predicate: u32, modality: ClaimModality) -> HeldClaim {
+    HeldClaim {
+        standing: ClaimStanding::Stated,
+        stated_by: Some(holder),
+        ..modal(claim(holder, slot, predicate, Some(0.1)), modality)
+    }
+}
+
+/// `held` actual claims at `holder`'s end, then `recommended` recommended
+/// and one actual claim `holder` only stated.
+fn advisor_population(
+    holder: EntityId,
+    predicate: u32,
+    held: u8,
+    recommended: u8,
+) -> HeldPopulation {
+    let mut claims: Vec<HeldClaim> = (0..held)
+        .map(|slot| claim(holder, slot, predicate, Some(0.68)))
+        .collect();
+    claims.extend(
+        (held..held + recommended)
+            .map(|slot| stated(holder, slot, predicate, ClaimModality::Recommended)),
+    );
+    claims.push(stated(
+        holder,
+        held + recommended,
+        predicate,
+        ClaimModality::Actual,
+    ));
+    HeldPopulation {
+        entity: holder,
+        claims,
+        truncated: false,
+    }
+}
+
+#[test]
+fn a_modality_cue_admits_what_the_bound_entity_stated_about_others() {
+    let populations = || {
+        vec![
+            advisor_population(CLINICIAN, ADVISED_DOSE, 2, 3),
+            advisor_population(ASSOCIATE, SUGGESTED_PRODUCT, 1, 2),
+        ]
+    };
+    let cue =
+        MembershipCue::default().with_modality(ModalitySlot::bound(&[ClaimModality::Recommended]));
+
+    let membership = Membership::judge(&cue, populations());
+
+    // The recommendations each advisor stated are members; the actual claim
+    // each only stated and the actual claims each holds are not.
+    assert_eq!(member_slots(&membership, CLINICIAN), vec![2, 3, 4]);
+    assert_eq!(member_slots(&membership, ASSOCIATE), vec![1, 2]);
+    assert!(membership.members().iter().all(|claim| {
+        claim.standing == ClaimStanding::Stated && claim.stated_by == Some(claim.holder)
+    }));
+    let account = membership.account();
+    assert_eq!(account.admitted(MembershipAdmission::ModalityBound), 5);
+    assert_eq!(
+        account.excluded(MembershipExclusion::OtherModality),
+        (2 + 1) + (1 + 1)
+    );
+    assert_eq!(account.excluded(MembershipExclusion::StatedOnly), 0);
+    // Their memories lead the page, but a stated claim is not one of the
+    // advisor's holdings, so no listing carries it.
+    assert_eq!(membership.memories().len(), 5);
+    assert!(membership.listings().is_empty());
+}
+
+#[test]
+fn a_cue_naming_no_modality_never_admits_a_claim_the_entity_only_stated() {
+    // Infrastructure: an on-call engineer's advice about other services;
+    // legal: counsel's advice about other parties. Both small populations,
+    // where every held claim is a member.
+    for (holder, predicate) in [(SERVICE, DEPLOYED), (FIRM, FILED)] {
+        let mut population = advisor_population(holder, predicate, 2, 2);
+        population.claims[2].topic = Some(0.99);
+
+        let membership = Membership::judge(&MembershipCue::default(), vec![population]);
+
+        assert_eq!(member_slots(&membership, holder), vec![0, 1]);
+        let account = membership.account();
+        assert_eq!(account.admitted(MembershipAdmission::SmallEntity), 2);
+        assert_eq!(account.excluded(MembershipExclusion::StatedOnly), 3);
+        assert_eq!(membership.listings().len(), 1);
+        assert_eq!(membership.listings()[0].members().len(), 2);
+    }
+
+    // An empty population stays empty under a modality cue.
+    let cue =
+        MembershipCue::default().with_modality(ModalitySlot::bound(&[ClaimModality::Recommended]));
+    let empty = Membership::judge(
+        &cue,
+        vec![HeldPopulation {
+            entity: CLINICIAN,
+            claims: Vec::new(),
+            truncated: false,
+        }],
+    );
+    assert!(empty.members().is_empty());
+    assert_eq!(empty.account().excluded(MembershipExclusion::StatedOnly), 0);
+}
+
+#[test]
+fn membership_reads_what_an_entity_stated_through_the_stating_index() {
+    for entity in [CLINICIAN, ASSOCIATE] {
+        assert_eq!(
+            Reach::Stated.key(entity),
+            brain_metadata::query_access::IndexKey::StatedBy {
+                entity,
+                predicate: None,
+            }
+        );
+        assert_eq!(
+            Reach::End(brain_metadata::query_access::ClaimEnd::Object).key(entity),
+            brain_metadata::query_access::IndexKey::Endpoint {
+                end: brain_metadata::query_access::ClaimEnd::Object,
+                entity,
+                predicate: None,
+            }
+        );
+    }
 }

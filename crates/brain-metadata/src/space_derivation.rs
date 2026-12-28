@@ -132,8 +132,9 @@ pub use hype_graph::{
 };
 pub use known_properties::{
     known_entities, known_properties, known_relations, KnownPropertiesError,
-    MAX_KNOWN_FOLD_CANDIDATES, MAX_KNOWN_HOLDERS, MAX_KNOWN_RELATION_ROWS_PER_HOLDER,
-    MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS, MAX_KNOWN_TURN_MENTIONS,
+    MAX_KNOWN_FOLD_CANDIDATES, MAX_KNOWN_HOLDERS, MAX_KNOWN_RANKED,
+    MAX_KNOWN_RELATION_ROWS_PER_HOLDER, MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS,
+    MAX_KNOWN_TURN_MENTIONS,
 };
 pub use lexical_publication::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,

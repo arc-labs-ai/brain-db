@@ -12,8 +12,8 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
-    AudienceMember, KnownProperties, PrecedingTurns, ReferenceLabel, SourceContext,
-    SourceContextParts,
+    AudienceMember, Determination, KnownProperties, PrecedingTurns, ReferenceLabel, ReferentNumber,
+    SourceContext, SourceContextParts,
 };
 use brain_core::time::Span;
 use brain_core::MemoryId;
@@ -216,6 +216,7 @@ fn a_pro_form_keeps_its_words_and_label_in_every_domain_and_language() {
                 span: Some(words),
                 label: ReferenceLabel::ProForm,
                 agent: None,
+                determination: Determination::UNSTATED,
             }],
             "{}",
             case.domain
@@ -323,11 +324,13 @@ fn a_deictic_role_records_the_declared_agent_or_keeps_its_words_unresolved() {
                 span: Some(span(text, "I")),
                 label: ReferenceLabel::Speaker,
                 agent: Some(CandidateSourceRole::Creator),
+                determination: Determination::UNSTATED,
             },
             CandidateReference {
                 span: Some(span(text, "you")),
                 label: ReferenceLabel::Addressee,
                 agent: Some(CandidateSourceRole::Audience),
+                determination: Determination::UNSTATED,
             },
         ]
     );
@@ -342,5 +345,107 @@ fn a_deictic_role_records_the_declared_agent_or_keeps_its_words_unresolved() {
         span: Some(span(text, "you")),
         label: ReferenceLabel::Addressee,
         agent: None,
+        determination: Determination::UNSTATED,
     }));
+}
+
+#[test]
+fn a_role_keeps_the_number_and_definiteness_the_composer_states_in_each_domain() {
+    let one = Some(ReferentNumber::One);
+    let several = Some(ReferentNumber::Several);
+    for (domain, text, words, role, determination) in [
+        (
+            "clinical",
+            "a nurse checked the drip",
+            "a nurse",
+            json!({"role": "subject", "quote": "a nurse", "ref": "described",
+                   "number": "one", "definite": false}),
+            Determination {
+                number: one,
+                definite: Some(false),
+            },
+        ),
+        (
+            "legal",
+            "The defendant appealed",
+            "The defendant",
+            json!({"role": "subject", "quote": "The defendant", "name": "defendant",
+                   "kind": "person", "ref": "described", "number": "one", "definite": true}),
+            Determination {
+                number: one,
+                definite: Some(true),
+            },
+        ),
+        (
+            "ops",
+            "some engineers restarted the cluster",
+            "some engineers",
+            json!({"role": "subject", "quote": "some engineers", "ref": "described",
+                   "number": "several", "definite": null}),
+            Determination {
+                number: several,
+                definite: None,
+            },
+        ),
+        (
+            "retail",
+            "Mara restocked the shelf",
+            "Mara",
+            json!({"role": "subject", "quote": "Mara", "name": "Mara", "kind": "person",
+                   "ref": "named"}),
+            Determination::UNSTATED,
+        ),
+    ] {
+        let candidate = compose(
+            text,
+            "Ana",
+            &[],
+            vec![fact(
+                text,
+                json!({"base_form": "act", "definition": "fixture sense", "text": null,
+                       "symmetric": false}),
+                json!([role]),
+            )],
+        );
+        assert_eq!(
+            records(&candidate),
+            [CandidateReference {
+                span: Some(span(text, words)),
+                label: if domain == "retail" {
+                    ReferenceLabel::Named
+                } else {
+                    ReferenceLabel::Described
+                },
+                agent: None,
+                determination,
+            }],
+            "{domain}"
+        );
+    }
+}
+
+#[test]
+fn a_deictic_role_states_no_determination_whatever_the_composer_marks() {
+    // Chat and ops handover: the speaker's own words describe no referent.
+    for text in ["I moved the meeting", "I paged the on-call"] {
+        let candidate = compose(
+            text,
+            "Velk",
+            &[],
+            vec![fact(
+                text,
+                json!({"base_form": "act", "definition": "fixture sense", "text": null,
+                       "symmetric": false}),
+                json!([{"role": "subject", "quote": "I", "ref": "speaker",
+                        "number": "one", "definite": true}]),
+            )],
+        );
+        assert!(
+            records(&candidate)
+                .iter()
+                .all(|record| record.determination == Determination::UNSTATED),
+            "{text}: {:?}",
+            records(&candidate)
+        );
+    }
 }

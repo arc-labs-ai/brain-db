@@ -14,7 +14,8 @@ use brain_core::nodes::assertion_derivation::{
     CandidateEntity, CandidateEntityRef, CandidateReference, CandidateSourceRole,
 };
 use brain_core::nodes::{
-    AssertionEntityType, EntityTypeResolution, ReferenceLabel, SourceContext, SourceKind,
+    AssertionEntityType, Determination, EntityTypeResolution, ReferenceLabel, SourceContext,
+    SourceKind,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -93,6 +94,7 @@ impl Reference {
             span: words,
             label: self.label(),
             agent,
+            determination: Determination::UNSTATED,
         }
     }
 

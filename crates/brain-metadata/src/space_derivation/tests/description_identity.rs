@@ -17,18 +17,31 @@ use brain_core::nodes::assertion_derivation::{
     CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateRole, CandidateSlot,
     CitationRef,
 };
-use brain_core::nodes::{AssertionKind, ReferenceLabel, StructuralSlot};
-use brain_core::EntityId;
+use brain_core::nodes::{
+    AssertionKind, Determination, ReferenceLabel, ReferentNumber, StructuralSlot,
+};
+use brain_core::{EntityId, Statement, StatementObject, StatementValue};
 use redb::ReadableTable;
 
 /// A role's words naming a referent: the quote, the composer's name for it,
-/// the referent label of its kind and the composer's reference label.
+/// the referent label of its kind, the composer's reference label and its
+/// determination of the referent.
 #[derive(Clone, Copy)]
 struct Words {
     quote: &'static str,
     name: &'static str,
     kind: &'static str,
     label: ReferenceLabel,
+    determination: Determination,
+}
+
+impl Words {
+    const fn determined(self, number: Option<ReferentNumber>, definite: Option<bool>) -> Self {
+        Self {
+            determination: Determination { number, definite },
+            ..self
+        }
+    }
 }
 
 /// The holder the composer marks on the subject: its quote, name and kind.
@@ -51,6 +64,7 @@ const fn described(quote: &'static str, name: &'static str, kind: &'static str) 
         name,
         kind,
         label: ReferenceLabel::Described,
+        determination: Determination::UNSTATED,
     }
 }
 
@@ -60,6 +74,7 @@ const fn named(quote: &'static str, kind: &'static str) -> Words {
         name: quote,
         kind,
         label: ReferenceLabel::Named,
+        determination: Determination::UNSTATED,
     }
 }
 
@@ -127,7 +142,7 @@ fn publish(db: &crate::MetadataDb, memory_id: MemoryId, lsn: u64, told: &Told) {
         Vec::new(),
         None,
     );
-    input.labelled(words.quote, words.label);
+    input.labelled_as(words.quote, words.label, words.determination);
     if let Some((quote, name, kind)) = told.held {
         input.held_by(words.quote, quote, name, kind);
         input.labelled(quote, ReferenceLabel::Named);
@@ -155,6 +170,25 @@ fn entities(db: &crate::MetadataDb) -> Vec<(String, Option<String>)> {
             ))
         })
         .collect()
+}
+
+/// The live entity of the space whose recorded name is `name`.
+fn entity_named(db: &crate::MetadataDb, name: &str) -> Option<EntityId> {
+    let read = db.read_txn().unwrap();
+    let ids: Vec<EntityId> = read
+        .open_table(ENTITIES_TABLE)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .map(|entry| EntityId::from_bytes(entry.unwrap().0.value()))
+        .collect();
+    ids.into_iter().find(|id| {
+        entity_get(&read, &keys(), *id)
+            .unwrap()
+            .is_some_and(|entity| {
+                entity.merged_into.is_none() && entity.canonical_name.as_deref() == Some(name)
+            })
+    })
 }
 
 fn of_kind(db: &crate::MetadataDb, kind: &str) -> Vec<String> {
@@ -452,4 +486,169 @@ fn a_distinguishing_word_keeps_descriptions_apart_in_each_domain() {
         expected.sort();
         assert_eq!(things, expected, "{} / {}", earlier.text, later.text);
     }
+}
+
+const ONE: Option<ReferentNumber> = Some(ReferentNumber::One);
+const SEVERAL: Option<ReferentNumber> = Some(ReferentNumber::Several);
+
+#[test]
+fn several_or_indefinite_descriptions_of_people_stay_their_words_in_each_domain() {
+    let colleagues = Told {
+        held: Some(("my", "Ana", "person")),
+        ..told(
+            "my colleagues loved the offsite.",
+            "loved",
+            described("my colleagues", "colleagues", "person").determined(SEVERAL, Some(true)),
+            "the offsite",
+        )
+    };
+    for told in [
+        told(
+            "a nurse checked the drip.",
+            "checked",
+            described("a nurse", "nurse", "person").determined(ONE, Some(false)),
+            "the drip",
+        ),
+        told(
+            "some engineers restarted the cluster.",
+            "restarted",
+            described("some engineers", "engineers", "person").determined(SEVERAL, None),
+            "the cluster",
+        ),
+        told(
+            "a customer returned the blender.",
+            "returned",
+            described("a customer", "customer", "person").determined(ONE, Some(false)),
+            "the blender",
+        ),
+        colleagues,
+    ] {
+        let (_dir, db, first) = fixture();
+        publish(&db, first, 10, &told);
+        let people = of_kind(&db, "person");
+        assert!(
+            !people.iter().any(|person| person == told.subject.name),
+            "{}: no person entity for {}: {people:?}",
+            told.text,
+            told.subject.quote
+        );
+        // A holder's own claim holding the description's words has the
+        // holder as its subject; every other claim the memory files keeps
+        // the description's words as its subject.
+        let holder = told.held.map(|(_, name, _)| {
+            entity_named(&db, name)
+                .unwrap_or_else(|| panic!("{}: the holder {name} is an entity", told.text))
+        });
+        let filed: Vec<Statement> = statements(&db)
+            .into_iter()
+            .filter(|statement| cites(statement, first))
+            .collect();
+        let (held_claims, facts): (Vec<&Statement>, Vec<&Statement>) =
+            filed.iter().partition(|statement| {
+                holder.is_some_and(|holder| statement.subject == SubjectRef::Entity(holder))
+            });
+        assert!(
+            !facts.is_empty()
+                && facts
+                    .iter()
+                    .all(|fact| matches!(fact.subject, SubjectRef::Literal(_))),
+            "{}: the fact keeps the description's words: {filed:?}",
+            told.text
+        );
+        if holder.is_some() {
+            assert!(
+                !held_claims.is_empty()
+                    && held_claims.iter().all(|claim| claim.object
+                        == StatementObject::Value(StatementValue::Text(
+                            told.subject.name.to_owned()
+                        ))),
+                "{}: the holder holds the description's words, not an entity: {held_claims:?}",
+                told.text
+            );
+        }
+    }
+}
+
+#[test]
+fn one_definite_or_held_person_description_is_an_entity_in_each_domain() {
+    let held = Told {
+        held: Some(("Dr. Patel", "Dr. Patel", "person")),
+        ..told(
+            "Dr. Patel's nurse called the pharmacy.",
+            "called",
+            described("Dr. Patel's nurse", "nurse", "person").determined(ONE, Some(true)),
+            "the pharmacy",
+        )
+    };
+    // The quote is the name alone, yet the composer marks one definite
+    // individual: the court's defendant and the shift's on-call engineer.
+    let defendant = told(
+        "defendant appealed the ruling.",
+        "appealed",
+        described("defendant", "defendant", "person").determined(ONE, Some(true)),
+        "the ruling",
+    );
+    let on_call = told(
+        "The on-call engineer paged the vendor.",
+        "paged",
+        described("The on-call engineer", "on-call engineer", "person").determined(ONE, Some(true)),
+        "the vendor",
+    );
+    let proper = told(
+        "Sam recommended the novel.",
+        "recommended",
+        named("Sam", "person").determined(SEVERAL, Some(false)),
+        "the novel",
+    );
+    for told in [held, defendant, on_call, proper] {
+        let (_dir, db, first) = fixture();
+        publish(&db, first, 10, &told);
+        assert!(
+            of_kind(&db, "person")
+                .iter()
+                .any(|person| person == told.subject.name),
+            "{}: {} is a person entity: {:?}",
+            told.text,
+            told.subject.name,
+            entities(&db)
+        );
+        assert!(
+            subjects_of(&db, first)
+                .iter()
+                .any(|subject| matches!(subject, SubjectRef::Entity(_))),
+            "{}",
+            told.text
+        );
+    }
+}
+
+#[test]
+fn an_unstated_determination_keeps_the_word_comparison_in_each_domain() {
+    // Chat "friend" stays its words; court "The defendant" is an entity.
+    let (_dir, db, first) = fixture();
+    publish(
+        &db,
+        first,
+        10,
+        &told(
+            "friend recommended the novel.",
+            "recommended",
+            described("friend", "friend", "person"),
+            "the novel",
+        ),
+    );
+    assert!(of_kind(&db, "person").is_empty(), "{:?}", entities(&db));
+    let (_dir, db, first) = fixture();
+    publish(
+        &db,
+        first,
+        10,
+        &told(
+            "The defendant appealed the ruling.",
+            "appealed",
+            described("The defendant", "defendant", "person"),
+            "the ruling",
+        ),
+    );
+    assert_eq!(of_kind(&db, "person"), ["defendant"]);
 }

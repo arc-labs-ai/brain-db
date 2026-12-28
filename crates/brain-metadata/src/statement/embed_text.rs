@@ -38,11 +38,11 @@ pub fn assertion_text(assertion: &Assertion, remaining: usize) -> Option<(&str, 
 /// The byte budget is filled by the subject and predicate before the object.
 ///
 /// A claim whose modality is not actual opens with its modality's label, and
-/// with who asserted it when the claim names an asserter
-/// (`recommended by <asserter>: <subject> <predicate> <object>`), so a modal
-/// claim never embeds as the fact it names. An actual claim renders the
-/// triple alone. A claim row stores no asserter entity, so a stored claim
-/// opens with its label alone.
+/// with the name of the entity that stated it when that entity is stored and
+/// named (`recommended by <stating party>: <subject> <predicate> <object>`),
+/// so a modal claim never embeds as the fact it names. A stating entity that
+/// is gone or unnamed leaves the label alone. An actual claim renders the
+/// triple alone.
 ///
 /// `Err(reason)` indicates the statement is structurally fine but
 /// cannot produce a useful embedding (subject entity missing,
@@ -96,7 +96,13 @@ pub fn render_embed_text(
         }
     };
 
-    let frame = claim_frame(s.modality, None);
+    let stating_party = match s.stated_by {
+        Some(entity) if s.modality != ClaimModality::Actual => entity_get(rtxn, keys, entity)
+            .map_err(|_| "stating entity lookup failed")?
+            .and_then(|entity| entity.canonical_name),
+        _ => None,
+    };
+    let frame = claim_frame(s.modality, stating_party.as_deref());
     let parts = [
         frame.as_deref().unwrap_or(""),
         subject_text.as_ref(),
@@ -216,6 +222,17 @@ mod tests {
     }
 
     fn render_claim(value: String, modality: ClaimModality) -> String {
+        render_stated_claim(value, modality, None)
+    }
+
+    /// Renders `Ada likes <value>` under `modality`, stated by an entity named
+    /// `stated_by`'s name, or by an entity id the store never held when the
+    /// name is empty.
+    fn render_stated_claim(
+        value: String,
+        modality: ClaimModality,
+        stated_by: Option<&str>,
+    ) -> String {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::test_support::open_fixture_store(
             dir.path().join("md.redb"),
@@ -242,6 +259,29 @@ mod tests {
             0,
         )
         .unwrap();
+        let stater = stated_by.map(|name| {
+            let stater = EntityId::new();
+            if !name.is_empty() {
+                entity_put_named(
+                    &wtxn,
+                    &keys,
+                    scope,
+                    &Entity::new_active(
+                        stater,
+                        EntityType::PERSON_ID,
+                        name.into(),
+                        name.to_lowercase(),
+                        T0,
+                    ),
+                    Some(FIXTURE_SUBJECT),
+                    SessionId::NONE,
+                    MemoryId::from_raw(1),
+                    0,
+                )
+                .unwrap();
+            }
+            stater
+        });
         let predicate =
             predicate_intern_or_get(&wtxn, DeclScope::base("test"), "likes", 0, T0).unwrap();
         wtxn.commit().unwrap();
@@ -263,6 +303,7 @@ mod tests {
         );
         let statement = Statement {
             modality,
+            stated_by: stater,
             ..statement
         };
         render_embed_text(&db.read_txn().unwrap(), &keys, &statement).unwrap()
@@ -344,6 +385,51 @@ mod tests {
         assert_eq!(
             claim_frame(ClaimModality::Required, Some("  ")).as_deref(),
             Some("required: ")
+        );
+    }
+
+    #[test]
+    fn a_modal_claim_names_the_entity_that_stated_it() {
+        // Clinical: a clinician recommends a treatment to a patient.
+        assert_eq!(
+            render_stated_claim(
+                "physiotherapy".into(),
+                ClaimModality::Recommended,
+                Some("Dr. Okafor")
+            ),
+            "recommended by Dr. Okafor: Ada likes physiotherapy"
+        );
+        // Operations: an on-call engineer plans a change.
+        assert_eq!(
+            render_stated_claim(
+                "a failover drill".into(),
+                ClaimModality::Intended,
+                Some("Ravi")
+            ),
+            "intended by Ravi: Ada likes a failover drill"
+        );
+    }
+
+    #[test]
+    fn an_actual_or_unresolvable_stated_claim_keeps_its_plain_frame() {
+        // Legal: a counsel's statement of fact embeds as the fact alone.
+        assert_eq!(
+            render_stated_claim(
+                "the settlement".into(),
+                ClaimModality::Actual,
+                Some("Counsel Ibarra")
+            ),
+            "Ada likes the settlement"
+        );
+        // Retail: the stating entity is gone from the store; the claim still
+        // embeds, under its label alone.
+        assert_eq!(
+            render_stated_claim(
+                "the blue kettle".into(),
+                ClaimModality::Recommended,
+                Some("")
+            ),
+            "recommended: Ada likes the blue kettle"
         );
     }
 

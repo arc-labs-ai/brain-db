@@ -64,9 +64,11 @@ use super::{
     SpaceDerivationInvalid, SpaceStatementDocument, ASSERTION_LIMITS,
 };
 use own_ends::OwnEnds;
+use stating_party::StatingParties;
 
 mod literal_statement;
 mod own_ends;
+mod stating_party;
 
 pub const ASSERTION_WRITER: WriterChannel = WriterChannel::first_party(0);
 
@@ -329,6 +331,15 @@ pub fn apply_prepared_assertion_set(
         .iter()
         .map(|projected| (projected.row.id().ordinal(), projected.row.assertion()))
         .collect();
+    // Each claim names the entity that stated it, among the voices this
+    // memory binds.
+    let mut stating = StatingParties::new(
+        effects
+            .assertions
+            .iter()
+            .flat_map(|projected| &projected.effects.mentions),
+    );
+    stating.bind(&effects.participants);
     let window = crate::space_occurrence::discourse_window(txn, memory)?;
     // Every mention is written in fact order before any fact projects: an
     // entity is created at its first mention, whichever fact uses it first.
@@ -411,6 +422,14 @@ pub fn apply_prepared_assertion_set(
             }
             _ => (assertion, resolved_time),
         };
+        let stated_by = stating.of_assertion(
+            assertion,
+            effects
+                .told_by
+                .and_then(|teller| tellers.get(&teller))
+                .copied(),
+            source_context.as_ref(),
+        );
         let mut validity = FactValidity::of(
             assertion,
             dated_by,
@@ -550,6 +569,7 @@ pub fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
+            statement.stated_by = stated_by;
             statement.modality =
                 ClaimModality::of(assertion.modality()).ok_or(OwnerRefusal::EffectsMismatch)?;
             statement.valid_from_unix_nanos = validity.from;
@@ -718,6 +738,7 @@ pub fn apply_prepared_assertion_set(
                     tier,
                     writer,
                     asserted_by: derivation.subject,
+                    stated_by,
                     validity: (validity.from, validity.to, validity.event_at),
                     occurred: occurred_time(dated_by, dated_time),
                     at,
@@ -792,6 +813,7 @@ pub fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
+            statement.stated_by = stated_by;
             statement.modality =
                 ClaimModality::of(assertion.modality()).ok_or(OwnerRefusal::EffectsMismatch)?;
             statement.valid_from_unix_nanos = amount_validity.from;
@@ -907,6 +929,7 @@ pub fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
+            statement.stated_by = stated_by;
             statement.modality =
                 ClaimModality::of(assertion.modality()).ok_or(OwnerRefusal::EffectsMismatch)?;
             statement.valid_from_unix_nanos = amount_validity.from;

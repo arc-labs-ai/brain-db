@@ -59,9 +59,9 @@ use brain_metadata::tables::memory_payload::{open_text_in_write, put_text};
 use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
 use brain_metadata::{
     apply_space_derivation_in_txn, commit_space_derivation, extraction_queue_enqueue,
-    AdmissionInput, DerivationOrigin, DerivationSettlement, MetadataDb, OwnerRefusal,
-    PreparedAssertionSet, RowScope, SpaceAssertionTable, SpaceDerivation, SpaceDerivationError,
-    SpaceDerivationOutcome,
+    relation_type_get, AdmissionInput, DerivationOrigin, DerivationSettlement, MetadataDb,
+    OwnerRefusal, PreparedAssertionSet, RowScope, SpaceAssertionTable, SpaceDerivation,
+    SpaceDerivationError, SpaceDerivationOutcome,
 };
 use brain_protocol::schema::{parse_schema, validator::validate_composed};
 use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
@@ -1524,11 +1524,21 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
     published_relations.sort();
     applied_relations.sort();
     assert_eq!(applied_relations, published_relations);
+    // The declared relation is the one of the schema's `supply_link` type;
+    // every other relation is a projected link filed under its predicate's
+    // own type.
+    let is_declared = |relation: &brain_core::Relation| {
+        relation_type_get(&after, relation.relation_type)
+            .unwrap()
+            .unwrap()
+            .name
+            == "supply_link"
+    };
     let declared: Vec<_> = published
         .1
         .iter()
         .map(|id| relation_get(&after, *id).unwrap().unwrap())
-        .filter(|relation| relation.open_label.is_none())
+        .filter(|relation| is_declared(relation))
         .collect();
     let [relation] = declared.as_slice() else {
         panic!("expected one declared relation: {declared:?}");
@@ -1537,6 +1547,7 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
         .1
         .iter()
         .map(|id| relation_get(&after, *id).unwrap().unwrap())
+        .filter(|relation| !is_declared(relation))
         .filter_map(|relation| relation.open_label)
         .map(|label| {
             let role = label.role.expect("a projected edge names its role");

@@ -28,6 +28,7 @@ use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::namespace::namespace_intern_or_get;
 use brain_metadata::relation::ops::relation_get;
+use brain_metadata::relation_type_get;
 use brain_metadata::schema::declared::ActiveVocabulary;
 use brain_metadata::space_schema::{
     commit_space_schema, materialize_space_schema_tables, SchemaSnapshotLimits, SpaceSchemaDecls,
@@ -242,6 +243,8 @@ struct Published {
     applied: SpaceDerivationApplied,
     entity_names: BTreeMap<brain_core::EntityId, (String, brain_core::EntityTypeId)>,
     relations: Vec<brain_core::Relation>,
+    /// The name of each published relation's type.
+    relation_types: BTreeMap<brain_core::RelationTypeId, String>,
 }
 
 fn derive(malformed: bool, organized: bool) -> Published {
@@ -419,12 +422,22 @@ fn derive(malformed: bool, organized: bool) -> Published {
         .relations()
         .iter()
         .map(|&id| relation_get(&txn, id).unwrap().unwrap())
+        .collect::<Vec<brain_core::Relation>>();
+    let relation_types = relations
+        .iter()
+        .map(|relation| {
+            let relation_type = relation_type_get(&txn, relation.relation_type)
+                .unwrap()
+                .unwrap();
+            (relation.relation_type, relation_type.name)
+        })
         .collect();
     Published {
         rows,
         applied,
         entity_names,
         relations,
+        relation_types,
     }
 }
 
@@ -499,13 +512,14 @@ fn question_and_relationship_evidence() {
         organized.applied.outcome().receipt().counts().statements,
         baseline.applied.outcome().receipt().counts().statements + 1
     );
-    // Every relation beyond the declared one is a labelled `related_to` link
-    // of a fact's subject.
+    // The declared relation is the one of the schema's `assigned_to` type;
+    // every other relation is a projected link filed under its predicate's
+    // own type.
     let declared = |published: &Published| {
         published
             .relations
             .iter()
-            .filter(|relation| relation.open_label.is_none())
+            .filter(|relation| published.relation_types[&relation.relation_type] == "assigned_to")
             .cloned()
             .collect::<Vec<_>>()
     };

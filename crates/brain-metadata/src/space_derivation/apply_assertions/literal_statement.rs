@@ -44,6 +44,8 @@ pub struct Filing<'a> {
     pub tier: TrustTier,
     pub writer: WriterChannel,
     pub asserted_by: Option<SubjectId>,
+    /// The entity that stated the fact.
+    pub stated_by: Option<EntityId>,
     /// Valid from, valid to and event time.
     pub validity: (Option<u64>, Option<u64>, Option<u64>),
     pub occurred: Option<OccurredTime>,
@@ -117,6 +119,7 @@ pub fn file(
     );
     statement.literal_subject = Some(effect.subject);
     statement.asserted_by = filing.asserted_by;
+    statement.stated_by = filing.stated_by;
     statement.modality =
         ClaimModality::of(filing.assertion.modality()).ok_or(OwnerRefusal::EffectsMismatch)?;
     let (from, to, event_at) = filing.validity;

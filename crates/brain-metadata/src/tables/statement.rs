@@ -7,6 +7,7 @@
 //! - [`STATEMENTS_BY_SUBJECT_ID_TABLE`]     — subject-anchored keyset-pagination resume.
 //! - [`STATEMENTS_BY_PREDICATE_ID_TABLE`]   — predicate-anchored keyset-pagination resume.
 //! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`]  — the object index: `(object, predicate)`.
+//! - [`STATEMENTS_BY_STATED_BY_TABLE`]      — the stating index: claims each entity stated.
 //! - [`STATEMENTS_BY_OCCURRED_TABLE`]       — occurred-time ranges per space.
 //! - [`STATEMENTS_BY_EVIDENCE_TABLE`]       — reverse: which statements derive from memory M.
 //! - [`STATEMENTS_BY_EVIDENCE_AS_OF_TABLE`] — record-time evidence listing.
@@ -186,6 +187,81 @@ pub const STATEMENTS_BY_PREDICATE_ID_TABLE: TableDefinition<
     (u32, [u8; 16], u32, [u8; 16]),
     (),
 > = TableDefinition::new("statements_by_predicate_id");
+
+/// One key of [`STATEMENTS_BY_STATED_BY_TABLE`]: `(namespace_id,
+/// space_id_bytes, stating entity, statement_id)`.
+pub type StatedByIndexKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+
+/// `(namespace_id, space_id_bytes, stated_by, statement_id)` → `()`.
+///
+/// **The stating index.** Every statement row that names a stating entity
+/// ([`StatementMetadata::stated_by_bytes`]) has exactly one row here, whatever
+/// its currency or tombstone, so "which claims did X state?" is one range
+/// over X's prefix. The statement row writer refiles it on every row put and
+/// removal ([`refile_stated_by`]), so creation, merge re-pointing, unmerge,
+/// reclamation and FORGET keep it exact; a space purge drops the space's
+/// rows. A reader checks each named statement against its live row.
+pub const STATEMENTS_BY_STATED_BY_TABLE: TableDefinition<'static, StatedByIndexKey, ()> =
+    TableDefinition::new("statements_by_stated_by");
+
+/// The inclusive range of [`STATEMENTS_BY_STATED_BY_TABLE`] naming every
+/// claim `entity` stated in `scope`.
+#[must_use]
+pub fn stated_by_index_bounds(
+    scope: RowScope,
+    entity: [u8; 16],
+) -> (StatedByIndexKey, StatedByIndexKey) {
+    (
+        (scope.namespace_id, scope.space_id_bytes, entity, [0u8; 16]),
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            entity,
+            [0xffu8; 16],
+        ),
+    )
+}
+
+fn stated_by_index_key(row: &StatementMetadata) -> Option<StatedByIndexKey> {
+    row.stated_by_bytes.map(|entity| {
+        (
+            row.namespace_id,
+            row.space_id_bytes,
+            entity,
+            row.statement_id_bytes,
+        )
+    })
+}
+
+/// Refile one statement row in [`STATEMENTS_BY_STATED_BY_TABLE`] after it
+/// changed from `before` to `after` (`None` for a row that did not exist or
+/// no longer does): the old stating entity's key leaves and the new one's
+/// enters. A row whose stating entity, scope and id are unchanged touches
+/// nothing.
+pub fn refile_stated_by(
+    txn: &redb::WriteTransaction,
+    before: Option<&StatementMetadata>,
+    after: Option<&StatementMetadata>,
+) -> Result<(), redb::StorageError> {
+    let old = before.and_then(stated_by_index_key);
+    let new = after.and_then(stated_by_index_key);
+    if old == new {
+        return Ok(());
+    }
+    let mut index = txn
+        .open_table(STATEMENTS_BY_STATED_BY_TABLE)
+        .map_err(|error| match error {
+            redb::TableError::Storage(error) => error,
+            other => redb::StorageError::Io(std::io::Error::other(other)),
+        })?;
+    if let Some(old) = old {
+        index.remove(old)?;
+    }
+    if let Some(new) = new {
+        index.insert(new, ())?;
+    }
+    Ok(())
+}
 
 /// `(namespace_id, space_id_bytes, object_entity, predicate_id, kind,
 /// statement_id)` → `StatementId.to_bytes()`.
@@ -849,6 +925,10 @@ pub struct StatementMetadata {
     /// the other scope columns, so the claims an erasure would have to find
     /// can be found. `None` on a claim with no contributing end user.
     pub asserted_by_bytes: Option<[u8; 16]>,
+    /// The entity that stated this claim in its memory
+    /// ([`brain_core::Statement::stated_by`]); `None` when the memory names no
+    /// stating entity.
+    pub stated_by_bytes: Option<[u8; 16]>,
     /// The prior validity end and the bound that displaced it.
     #[rkyv(with = rkyv::with::MapNiche<rkyv::with::AsBox>)]
     displaced_end: Option<DisplacedEnd>,
@@ -1367,6 +1447,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         writer_acts_as,
         writer_acts_as_kind,
         asserted_by_bytes: s.asserted_by.map(brain_core::SubjectId::to_bytes),
+        stated_by_bytes: s.stated_by.map(EntityId::to_bytes),
     }
 }
 
@@ -1448,6 +1529,7 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
         tier: crate::statement::resolve::tier_from_byte(m.tier)?,
         writer,
         asserted_by: m.asserted_by_bytes.map(brain_core::SubjectId::from_bytes),
+        stated_by: m.stated_by_bytes.map(EntityId::from_bytes),
         currency: crate::statement::resolve::currency_from_byte(m.currency)?,
         state_since_unix_nanos: m.state_since_unix_nanos,
     })

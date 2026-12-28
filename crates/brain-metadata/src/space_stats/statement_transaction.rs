@@ -1003,6 +1003,7 @@ impl StatementRowWriter<'_> {
             self.txn.record_statement_change(row);
             self.txn.maintain_evidence(before.as_ref(), Some(row))?;
             crate::set_members::refile_statement(self.txn, before.as_ref(), Some(row))?;
+            crate::tables::statement::refile_stated_by(self.txn, before.as_ref(), Some(row))?;
             maintain_put(self.txn, before.as_ref(), row)?;
             self.txn.maintain(before, Some(row))
         })();
@@ -1020,6 +1021,7 @@ impl StatementRowWriter<'_> {
                 self.rows.remove(key)?;
                 self.txn.record_statement_change(&before);
                 crate::set_members::refile_statement(self.txn, Some(&before), None)?;
+                crate::tables::statement::refile_stated_by(self.txn, Some(&before), None)?;
                 maintain_remove(self.txn, Some(&before))?;
                 self.txn.maintain(Some(before), None)?;
             }

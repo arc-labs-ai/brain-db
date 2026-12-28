@@ -3192,10 +3192,14 @@ pub fn entity_tombstone(
     // the primary row persists for audit/unmerge, and ENTITY_LIST supports
     // `include_tombstoned`, so the row must remain range-scannable. The
     // tombstone flag on the primary row is what the listing filters on.
+    let scope = current.scope();
     let mut next = current;
     next.flags |= flags::TOMBSTONED;
-    let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-    t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
+    {
+        let mut t = wtxn.open_table(ENTITIES_TABLE)?;
+        t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
+    }
+    crate::tables::entity_mention::unrank_entity(wtxn, scope, id)?;
     Ok(proposals_removed)
 }
 

@@ -35,10 +35,10 @@ pub use time::{
 };
 pub use validate::AssertionError;
 pub use value::{
-    Alias, Citation, CitedValue, DeclaredAgent, Entity, EntityType, EntityTypeResolution,
-    IdentityRule, Predicate, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef,
-    QuantitySpans, QuantityUnit, QuantityValue, ReferenceLabel, ReferenceResolution, RoleReference,
-    Value, ValueError,
+    Alias, Citation, CitedValue, DeclaredAgent, Determination, Entity, EntityType,
+    EntityTypeResolution, IdentityRule, Predicate, Quantity, QuantityBound, QuantityOf,
+    QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, ReferenceLabel,
+    ReferenceResolution, ReferentNumber, RoleReference, Value, ValueError,
 };
 
 /// A source-cited fact whose intrinsic shape and citations have been checked.

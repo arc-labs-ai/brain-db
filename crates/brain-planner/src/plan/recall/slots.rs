@@ -14,6 +14,7 @@ use brain_metadata::tables::entity_mention::{
 use brain_metadata::tables::predicate::PredicateDefinition;
 
 use super::bind::{bind_slot_intent, BoundSpan, EndpointRole};
+use super::modality::ModalitySlot;
 use super::BoundRecall;
 use crate::query::{BoundQuery, QueryScope, RowPlanError, RowPredicateSummary};
 
@@ -589,6 +590,7 @@ pub enum SlotIntent {
 pub struct RecallSlots {
     subjects: Vec<SubjectOperand>,
     relation: Option<RelationSlot>,
+    modality: ModalitySlot,
     answer: AnswerSlot,
     time: SlotResolution<RecallTimeConstraint>,
     filter: RowPredicateSummary,
@@ -606,6 +608,7 @@ impl RecallSlots {
         Self {
             subjects: Vec::new(),
             relation: None,
+            modality: ModalitySlot::none(),
             answer: AnswerSlot {
                 values: Vec::new(),
                 head: None,
@@ -653,6 +656,13 @@ impl RecallSlots {
     #[must_use]
     pub fn relation(&self) -> Option<&RelationSlot> {
         self.relation.as_ref()
+    }
+
+    /// The stored claim modalities the cue names; unbound when it names
+    /// none.
+    #[must_use]
+    pub fn modality(&self) -> &ModalitySlot {
+        &self.modality
     }
 
     #[must_use]
@@ -1190,6 +1200,7 @@ impl<'a> RecallSlotInput<'a> {
         if cue.tokens.is_empty() {
             return Ok(slots);
         }
+        slots.modality = ModalitySlot::of_cue(self.cue);
 
         let mut budget =
             InventoryBudget::new(MAX_SPAN_BYTES, INVENTORY_PROBES, INVENTORY_CANDIDATES);
@@ -2418,6 +2429,36 @@ mod tests {
             .iter()
             .map(|operand| operand.entity().resolved().copied())
             .collect()
+    }
+
+    #[test]
+    fn a_cue_naming_a_modality_label_binds_the_modality_slot_beside_its_subjects() {
+        let inventory = Inventory {
+            probes_per_relation_span: 1,
+        };
+        // Retail: an endorsement cue.
+        let recommended = bind(&inventory, "What was recommended to Velk?");
+        assert_eq!(
+            recommended.modality().modalities(),
+            &[brain_core::ClaimModality::Recommended]
+        );
+        assert_eq!(subjects(&recommended), vec![Some(VELK)]);
+        // Clinical: an intent cue.
+        let intended = bind(&inventory, "What does Jivara intend to start next week?");
+        assert_eq!(
+            intended.modality().modalities(),
+            &[brain_core::ClaimModality::Intended]
+        );
+        assert_eq!(subjects(&intended), vec![Some(JIVARA)]);
+        // A cue without a modality word binds none and keeps its subjects.
+        let plain = bind(&inventory, LONG_CUE);
+        assert!(!plain.modality().is_bound());
+        assert_eq!(subjects(&plain), vec![Some(VELK), Some(JIVARA)]);
+        assert!(
+            !super::RecallSlots::unbound(RowPredicateSummary::Unfiltered)
+                .modality()
+                .is_bound()
+        );
     }
 
     #[test]

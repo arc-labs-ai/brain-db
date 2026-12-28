@@ -678,9 +678,16 @@ fn a_memory_is_offered_the_entities_it_mentions_by_name_or_alias_in_each_domain(
                 "{later}: offered with its other recorded name"
             );
         }
-        assert!(
-            offered_entities(&db, "Nothing here names a known referent.", &[], &[]).is_empty(),
-            "{}: a memory mentioning no entity of a session with no earlier turn is offered none",
+        assert_eq!(
+            names(&offered_entities(
+                &db,
+                "Nothing here names a known referent.",
+                &[],
+                &[]
+            )),
+            names(&offered_entities(&db, "", &[], &[])),
+            "{}: a memory mentioning no entity of a session with no earlier turn is offered \
+             only the space's most mentioned entities",
             called.name
         );
     }
@@ -759,12 +766,19 @@ fn a_memory_using_the_plural_is_offered_the_entity_named_in_the_singular_in_each
             [(name, "thing")],
             "{later}"
         );
-        assert!(
-            offered_entities(&db, "The second turtle bed is empty.", &[], &[])
-                .iter()
-                .all(|entity| entity.name() != "failing build" && entity.name() != "blood panel"),
-            "{name}: a memory not mentioning it is not offered it"
-        );
+        if name != "turtle" {
+            assert_eq!(
+                names(&offered_entities(
+                    &db,
+                    "The second turtle bed is empty.",
+                    &[],
+                    &[]
+                )),
+                names(&offered_entities(&db, "", &[], &[])),
+                "{name}: a memory not mentioning it is offered it only as one of the space's \
+                 most mentioned entities"
+            );
+        }
     }
 }
 
@@ -813,6 +827,87 @@ fn a_memory_of_an_empty_space_is_offered_no_entity() {
         assert!(
             offered_entities(&db, text, &[text], &[memory(1)]).is_empty(),
             "{text}"
+        );
+    }
+}
+
+/// Publishes `called` from each of `memories`, its first at `lsn`.
+fn publish_called_from(db: &crate::MetadataDb, memories: &[MemoryId], lsn: u64, called: &Called) {
+    for (offset, &memory_id) in memories.iter().enumerate() {
+        publish_called(db, memory_id, lsn + offset as u64, called);
+    }
+}
+
+#[test]
+fn a_memory_mentioning_nothing_is_offered_the_most_mentioned_entities_of_its_space_in_each_domain()
+{
+    // (more mentioned, less mentioned): a club member over a filed party,
+    // and a pump over a club member.
+    for (more, less) in [(&CALLED[0], &CALLED[2]), (&CALLED[1], &CALLED[0])] {
+        let (_dir, db, first) = fixture();
+        publish_called_from(&db, &[first, memory(2), memory(3)], 10, more);
+        publish_called_from(&db, &[memory(4)], 20, less);
+        let quiet = "It happened again today.";
+        assert_eq!(
+            names(&offered_entities(&db, quiet, &[], &[])),
+            [(more.name, more.label), (less.name, less.label)],
+            "{}: the most mentioned first",
+            more.name
+        );
+        // A mentioned entity still comes before the space's ranking, and is
+        // offered once.
+        assert_eq!(
+            names(&offered_entities(&db, less.by_alias, &[], &[])),
+            [(less.name, less.label), (more.name, more.label)],
+            "{}: mentioned before ranked",
+            less.name
+        );
+        // A session's cited entity comes before the ranking too.
+        assert_eq!(
+            names(&offered_entities(&db, quiet, &[], &[memory(4)])),
+            [(less.name, less.label), (more.name, more.label)],
+            "{}: cited by the session before ranked",
+            less.name
+        );
+    }
+}
+
+#[test]
+fn a_tombstoned_entity_leaves_its_spaces_mention_ranking_in_each_domain() {
+    use crate::tables::entity::ENTITIES_TABLE;
+    use crate::tables::entity_mention::EntityMentionRanking;
+    use redb::ReadableTable;
+
+    for called in [&CALLED[1], &CALLED[2]] {
+        let (_dir, db, first) = fixture();
+        publish_called_from(&db, &[first, memory(2)], 10, called);
+        let ranked = |db: &crate::MetadataDb| {
+            let read = db.read_txn().unwrap();
+            EntityMentionRanking::open(&read, scope())
+                .unwrap()
+                .most_mentioned(8)
+                .unwrap()
+        };
+        let ranking = ranked(&db);
+        assert_eq!(ranking.len(), 1, "{}: {ranking:?}", called.name);
+        assert_eq!(ranking[0].1, 2, "{}: cited by two memories", called.name);
+        let id = ranking[0].0;
+        let read = db.read_txn().unwrap();
+        assert!(read
+            .open_table(ENTITIES_TABLE)
+            .unwrap()
+            .get(id.to_bytes())
+            .unwrap()
+            .is_some());
+        drop(read);
+        let write = db.write_txn().unwrap();
+        crate::entity::ops::entity_tombstone(&write, &keys(), id).unwrap();
+        write.commit().unwrap();
+        assert!(ranked(&db).is_empty(), "{}", called.name);
+        assert!(
+            offered_entities(&db, "It happened again today.", &[], &[]).is_empty(),
+            "{}: a tombstoned entity is not offered",
+            called.name
         );
     }
 }

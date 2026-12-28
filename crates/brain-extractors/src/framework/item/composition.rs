@@ -6,6 +6,7 @@ mod schema_validation;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use brain_core::derivation_timing::{known_entity_citation, KnownEntityCitation};
 use brain_core::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AnsweredQuestion, AnsweredQuestions,
@@ -20,8 +21,8 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, CitationOrigin,
-    KnownProperties, Modality, Polarity, PredicateResolution, PropertyValues, Recurrence,
-    SourceContext, StateProperty, StructuralSlot, STATED_TIME_VALUE,
+    Determination, KnownProperties, Modality, Polarity, PredicateResolution, PropertyValues,
+    Recurrence, SourceContext, StateProperty, StructuralSlot, STATED_TIME_VALUE,
 };
 use brain_core::time::Span;
 use brain_core::{stands_as_words, stands_as_words_by};
@@ -664,12 +665,35 @@ struct Role {
     /// The key of the known entity that is the role's referent.
     #[serde(default)]
     known: Option<Box<str>>,
+    /// How many individuals the role's referent is.
+    #[serde(default)]
+    number: Option<WireNumber>,
+    /// Whether the role's words refer to a particular individual.
+    #[serde(default)]
+    definite: Option<bool>,
     /// The plainest generic noun for what the role's referent is.
     #[serde(default)]
     class: Option<Box<str>>,
     /// The composer's typed reading of an amount the role quotes.
     #[serde(default)]
     quantity: Option<TypedQuantity>,
+}
+
+/// How many individuals a role's referent is, as the composer states it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum WireNumber {
+    One,
+    Several,
+}
+
+impl WireNumber {
+    const fn number(self) -> brain_core::nodes::ReferentNumber {
+        match self {
+            Self::One => brain_core::nodes::ReferentNumber::One,
+            Self::Several => brain_core::nodes::ReferentNumber::Several,
+        }
+    }
 }
 
 /// A role's possessor as the composer marks it: its words, what they refer
@@ -1073,6 +1097,8 @@ impl Fact {
                 reference,
                 holder,
                 known,
+                number,
+                definite,
                 class,
                 quantity,
             },
@@ -1128,6 +1154,10 @@ impl Fact {
             let cited = known
                 .as_deref()
                 .and_then(|key| input.known_entities().cited(key));
+            if known.is_some() && cited.is_none() {
+                // A key that names no offered entity cites nothing.
+                known_entity_citation(KnownEntityCitation::Dropped);
+            }
             if reference == Some(Reference::ProForm) {
                 let words = match &surface {
                     Surface::Quote(words) | Surface::Value(words) => words.as_ref(),
@@ -1143,7 +1173,12 @@ impl Fact {
                     evidence
                         .diagnostics
                         .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
-                    input.record_unresolved(UnresolvedReference::new(span, &role, words));
+                    let reference = UnresolvedReference::new(span, &role, words);
+                    if slot == StructuralSlot::Subject {
+                        input.record_unresolved_refusing(reference);
+                    } else {
+                        input.record_unresolved(reference);
+                    }
                     // The words are never a referent of their own, and never
                     // the role's value: the role is dropped, and a fact whose
                     // subject they were states nothing about anyone.
@@ -1216,9 +1251,13 @@ impl Fact {
                         citation: CandidateCitation::Quote(CitationRef::Text(_)),
                         ..
                     },
-                ) if !unresolved => Some(entity),
+                ) if !unresolved => {
+                    known_entity_citation(KnownEntityCitation::Filed);
+                    Some(entity)
+                }
                 (Some(_), _) => {
                     tracing::debug!(path = %role_path, "compose known entity citation dropped");
+                    known_entity_citation(KnownEntityCitation::Dropped);
                     None
                 }
                 (None, _) => None,
@@ -1273,7 +1312,17 @@ impl Fact {
                     Some(CitationRef::Text(words)) => Some(words),
                     _ => None,
                 };
-                references.push(reference.record(words, None));
+                // A deictic label resolved to no agent keeps its words but
+                // states no determination of a referent.
+                let determination = if reference.is_deictic() {
+                    Determination::UNSTATED
+                } else {
+                    Determination {
+                        number: number.map(WireNumber::number),
+                        definite,
+                    }
+                };
+                references.push(reference.record(words, None).determined(determination));
             }
             let field = bind_role(role, value, &mut occupied, slot);
             if is_circumstance(field.slot()) {

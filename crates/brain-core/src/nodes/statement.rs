@@ -495,6 +495,14 @@ pub struct Statement {
     /// `subject`, which is the S of its triple. `None` is a permitted state: a
     /// claim with no contributing end user is still a claim.
     pub asserted_by: Option<SubjectId>,
+    /// The entity that stated this claim in its memory: the attribution's
+    /// named agent, the teller of content a subject reports of itself, else
+    /// the speaker of the stating words when the memory declares that speaker
+    /// as an entity. `None` when the memory names no stating entity.
+    ///
+    /// - Chat by Ana "you should try the clinic on 5th" → `Some(Ana)`.
+    /// - Incident note "Per Ravi, the failover is planned" → `Some(Ravi)`.
+    pub stated_by: Option<EntityId>,
 
     pub confidence: f32,
     pub evidence: EvidenceRef,
@@ -604,6 +612,7 @@ impl Statement {
             tier,
             writer,
             asserted_by: None,
+            stated_by: None,
             confidence,
             evidence,
             extractor_id,

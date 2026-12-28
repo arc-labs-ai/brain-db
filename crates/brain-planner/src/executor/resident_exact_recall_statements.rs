@@ -2360,6 +2360,7 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
             kind: statement.kind,
             polarity: statement.polarity,
             modality: statement.modality,
+            stated_by: statement.stated_by,
             event_at_unix_nanos,
             assertion_times,
             currency,

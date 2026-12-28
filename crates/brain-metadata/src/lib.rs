@@ -357,8 +357,9 @@ pub use space_derivation::{
 };
 pub use space_derivation::{
     known_entities, known_properties, known_relations, KnownPropertiesError,
-    MAX_KNOWN_FOLD_CANDIDATES, MAX_KNOWN_HOLDERS, MAX_KNOWN_RELATION_ROWS_PER_HOLDER,
-    MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS, MAX_KNOWN_TURN_MENTIONS,
+    MAX_KNOWN_FOLD_CANDIDATES, MAX_KNOWN_HOLDERS, MAX_KNOWN_RANKED,
+    MAX_KNOWN_RELATION_ROWS_PER_HOLDER, MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS,
+    MAX_KNOWN_TURN_MENTIONS,
 };
 pub use space_derivation::{result_keys, MAX_RESULT_KEYS};
 pub use space_encode_receipt::{

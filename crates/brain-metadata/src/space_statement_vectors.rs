@@ -743,6 +743,9 @@ pub fn statement_source(
 pub struct StatementEmbedInput {
     kind: u8,
     modality: u8,
+    /// The stating entity a modal claim's text names; `None` for an actual
+    /// claim, whose text names no stating entity.
+    stated_by: Option<[u8; 16]>,
     subject_kind: u8,
     subject_entity_bytes: [u8; 16],
     predicate_id: u32,
@@ -755,6 +758,10 @@ impl StatementEmbedInput {
         Self {
             kind: row.kind,
             modality: row.modality,
+            stated_by: (row.modality
+                != crate::statement::resolve::modality_to_byte(brain_core::ClaimModality::Actual))
+            .then_some(row.stated_by_bytes)
+            .flatten(),
             subject_kind: row.subject_kind,
             subject_entity_bytes: row.subject_entity_bytes,
             predicate_id: row.predicate_id,
@@ -1115,6 +1122,26 @@ mod tests {
         assert!(
             changed(after),
             "the embedding text names a modal claim's modality"
+        );
+        let actual = crate::statement::resolve::modality_to_byte(brain_core::ClaimModality::Actual);
+        let recommended =
+            crate::statement::resolve::modality_to_byte(brain_core::ClaimModality::Recommended);
+        let mut after = before.clone();
+        after.modality = actual;
+        let mut stated = after.clone();
+        stated.stated_by_bytes = Some([7; 16]);
+        assert_eq!(
+            StatementEmbedInput::of(&after),
+            StatementEmbedInput::of(&stated),
+            "an actual claim's text names no stating entity"
+        );
+        let mut modal = after.clone();
+        modal.modality = recommended;
+        let mut stated = modal.clone();
+        stated.stated_by_bytes = Some([7; 16]);
+        assert!(
+            StatementEmbedInput::needs_new_vector(Some(&modal), &stated, scope),
+            "a modal claim's text names its stating entity"
         );
     }
 }

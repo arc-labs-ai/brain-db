@@ -40,6 +40,9 @@ pub struct StatedClaim {
     pub kind: StatementKind,
     pub polarity: Polarity,
     pub modality: ClaimModality,
+    /// The entity that stated the claim in its memory; `None` when the
+    /// memory names no stating entity.
+    pub stated_by: Option<EntityId>,
     pub event_at_unix_nanos: Option<u64>,
     pub assertion_times: Vec<brain_protocol::ops::statement::CitedAssertionTime>,
     pub currency: MemberCurrency,

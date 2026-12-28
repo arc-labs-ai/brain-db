@@ -15,7 +15,8 @@ type Scope = [u8; 20];
 type Id = [u8; 16];
 type Stamp = (u64, u64, u32);
 type Key = (Scope, u8, Id, u32, Id, Stamp);
-type Coordinates = (u32, Option<Id>, Option<Id>);
+/// `(predicate, subject entity, object entity, stating entity)` of one claim version.
+type Coordinates = (u32, Option<Id>, Option<Id>, Option<Id>);
 
 const POSTINGS: TableDefinition<Key, ()> = TableDefinition::new("claim_version_postings");
 const BY_VERSION: TableDefinition<(Scope, Id, Stamp), Coordinates> =
@@ -29,6 +30,7 @@ const PREDICATE: u8 = 0;
 const SUBJECT: u8 = 1;
 const OBJECT: u8 = 2;
 const SOURCE: u8 = 3;
+const STATED_BY: u8 = 4;
 const MIN_ID: Id = [u8::MIN; 16];
 const MAX_ID: Id = [u8::MAX; 16];
 const MIN_STAMP: Stamp = (u64::MIN, u64::MIN, u32::MIN);
@@ -42,11 +44,12 @@ fn coordinates(scope: RowScope, id: StatementId, record: RecordStamp) -> (Scope,
 
 fn keys(
     (scope, id, stamp): (Scope, Id, Stamp),
-    (predicate, subject, object): Coordinates,
+    (predicate, subject, object, stated_by): Coordinates,
 ) -> impl Iterator<Item = Key> {
     std::iter::once((scope, PREDICATE, MIN_ID, predicate, id, stamp))
         .chain(subject.map(|entity| (scope, SUBJECT, entity, predicate, id, stamp)))
         .chain(object.map(|entity| (scope, OBJECT, entity, predicate, id, stamp)))
+        .chain(stated_by.map(|entity| (scope, STATED_BY, entity, predicate, id, stamp)))
 }
 
 pub fn insert(
@@ -63,6 +66,7 @@ pub fn insert(
             .ok_or(VersionStoreError::Corrupt("invalid statement object"))?
             .as_entity()
             .map(|entity| entity.to_bytes()),
+        claim.stated_by_bytes,
     );
     txn.open_table(BY_VERSION)?.insert(key, dimensions)?;
     let mut postings = txn.open_table(POSTINGS)?;
@@ -115,8 +119,8 @@ pub fn purge(txn: &WriteTransaction, scope: RowScope) -> Result<(), redb::Error>
         |_, _| false,
     )?;
     txn.open_table(POSTINGS)?.retain_in(
-        (scope, PREDICATE, MIN_ID, u32::MIN, MIN_ID, MIN_STAMP)
-            ..=(scope, SOURCE, MAX_ID, u32::MAX, MAX_ID, MAX_STAMP),
+        (scope, u8::MIN, MIN_ID, u32::MIN, MIN_ID, MIN_STAMP)
+            ..=(scope, u8::MAX, MAX_ID, u32::MAX, MAX_ID, MAX_STAMP),
         |_, _| false,
     )?;
     Ok(())
@@ -157,6 +161,10 @@ impl ClaimPostings {
                     predicate: None,
                     ..
                 }
+                | IndexKey::StatedBy {
+                    predicate: None,
+                    ..
+                }
         );
         Ok(self
             .seek(scope, key)?
@@ -189,6 +197,7 @@ impl ClaimPostings {
                 entity.to_bytes(),
                 predicate,
             ),
+            IndexKey::StatedBy { entity, predicate } => (STATED_BY, entity.to_bytes(), predicate),
             _ => return Ok(None),
         };
         let scope = space_key(scope.namespace_id, scope.space_id_bytes);

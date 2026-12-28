@@ -428,6 +428,68 @@ static BINDING_REPAIRS: [AtomicU64; BindingRepair::ALL.len()] =
     [const { AtomicU64::new(0) }; BindingRepair::ALL.len()];
 static CLAIMS_REFUSED: [AtomicU64; ClaimRefusal::ALL.len()] =
     [const { AtomicU64::new(0) }; ClaimRefusal::ALL.len()];
+static UNRESOLVED_PRO_FORMS: [AtomicU64; UnresolvedProForm::ALL.len()] =
+    [const { AtomicU64::new(0) }; UnresolvedProForm::ALL.len()];
+static KNOWN_ENTITY_CITATIONS: [AtomicU64; KnownEntityCitation::ALL.len()] =
+    [const { AtomicU64::new(0) }; KnownEntityCitation::ALL.len()];
+
+/// What became of a pro-form role a memory's first composition left naming
+/// nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnresolvedProForm {
+    /// The role was named to the memory's one further composition.
+    Reasked,
+    /// The further composition committed and names the role's referent.
+    Resolved,
+    /// The committed composition leaves the role naming nothing; the role is
+    /// dropped and its fact kept.
+    RoleDropped,
+    /// The committed composition leaves the subject naming nothing; its fact
+    /// is refused.
+    FactRefused,
+}
+
+impl UnresolvedProForm {
+    pub const ALL: [Self; 4] = [
+        Self::Reasked,
+        Self::Resolved,
+        Self::RoleDropped,
+        Self::FactRefused,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Reasked => "reasked",
+            Self::Resolved => "resolved",
+            Self::RoleDropped => "role_dropped",
+            Self::FactRefused => "fact_refused",
+        }
+    }
+}
+
+/// What a composition did with a role citing one of the space's known
+/// entities, per decoded composition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownEntityCitation {
+    /// The role names an offered entity and is filed under it.
+    Filed,
+    /// The citation names no offered entity, or cites one where no quoted
+    /// words can be filed under it; the role keeps its own name.
+    Dropped,
+}
+
+impl KnownEntityCitation {
+    pub const ALL: [Self; 2] = [Self::Filed, Self::Dropped];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Filed => "filed",
+            Self::Dropped => "dropped",
+        }
+    }
+}
 
 /// How a memory composed again for stating an offered cell's value without
 /// citing the cell committed that value outside the cell.
@@ -602,6 +664,28 @@ pub fn claims_refused(check: ClaimRefusal, count: u32) {
 #[must_use]
 pub fn claims_refused_total(check: ClaimRefusal) -> u64 {
     CLAIMS_REFUSED[check as usize].load(Relaxed)
+}
+
+/// Counts `count` unresolved pro-form roles that met `outcome`.
+pub fn unresolved_pro_forms_add(outcome: UnresolvedProForm, count: u64) {
+    UNRESOLVED_PRO_FORMS[outcome as usize].fetch_add(count, Relaxed);
+}
+
+/// Unresolved pro-form roles that met `outcome`, so far.
+#[must_use]
+pub fn unresolved_pro_forms(outcome: UnresolvedProForm) -> u64 {
+    UNRESOLVED_PRO_FORMS[outcome as usize].load(Relaxed)
+}
+
+/// Counts one known-entity citation with `outcome`.
+pub fn known_entity_citation(outcome: KnownEntityCitation) {
+    KNOWN_ENTITY_CITATIONS[outcome as usize].fetch_add(1, Relaxed);
+}
+
+/// Known-entity citations with `outcome`, so far.
+#[must_use]
+pub fn known_entity_citations(outcome: KnownEntityCitation) -> u64 {
+    KNOWN_ENTITY_CITATIONS[outcome as usize].load(Relaxed)
 }
 
 /// An identity resolution that did not name its entity by the entity's own
@@ -1018,6 +1102,29 @@ mod tests {
             assert!(CommitStage::ALL[..i]
                 .iter()
                 .all(|other| other.label() != stage.label()));
+        }
+    }
+
+    #[test]
+    fn reference_counters_advance_per_outcome_and_label_each_outcome_once() {
+        for (i, outcome) in UnresolvedProForm::ALL.into_iter().enumerate() {
+            assert_eq!(outcome as usize, i);
+            assert!(UnresolvedProForm::ALL[..i]
+                .iter()
+                .all(|other| other.label() != outcome.label()));
+            let before = unresolved_pro_forms(outcome);
+            unresolved_pro_forms_add(outcome, 2);
+            unresolved_pro_forms_add(outcome, 0);
+            assert!(unresolved_pro_forms(outcome) >= before + 2);
+        }
+        for (i, outcome) in KnownEntityCitation::ALL.into_iter().enumerate() {
+            assert_eq!(outcome as usize, i);
+            assert!(KnownEntityCitation::ALL[..i]
+                .iter()
+                .all(|other| other.label() != outcome.label()));
+            let before = known_entity_citations(outcome);
+            known_entity_citation(outcome);
+            assert!(known_entity_citations(outcome) > before);
         }
     }
 

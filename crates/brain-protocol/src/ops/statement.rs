@@ -1004,6 +1004,8 @@ impl StatementView {
             // The view names no end user, so none is recoverable here, and
             // nothing writes this projection back.
             asserted_by: None,
+            // The view names no stating entity.
+            stated_by: None,
             // A peer that carries no state is read as current, which is the
             // only reading available: the wire says nothing and a decoded
             // claim must be in some state. A peer that does carry one is

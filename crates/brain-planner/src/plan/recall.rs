@@ -14,6 +14,7 @@ use super::common::{FilterRule, FilterStage, ShardId, SortKey};
 
 mod aggregate;
 mod bind;
+mod modality;
 mod said_at_window;
 mod slots;
 pub use aggregate::{AggregateOperator, SetIntent, SetProjection};
@@ -27,6 +28,7 @@ pub use bind::{
     RoleBinding, SourceRequirement, WitnessMultiplicity, ASSERTION_RELATIONS, EVENT_COUNT,
     MEMBER_TOTAL, PATH_LITERAL_CLAIMS,
 };
+pub use modality::{bindable_label, claim_modality_label, ModalitySlot, CLAIM_MODALITIES};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
     text_subjects, AnswerSlot, AnswerTypeCandidate, BindingCandidates, BindingStop,

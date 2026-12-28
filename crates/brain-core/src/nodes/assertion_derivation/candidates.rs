@@ -10,8 +10,9 @@ use super::{AnsweredQuestions, AssertionId, ContrastQuestions, FactFieldPath, Pr
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
-    DeclaredAgent, IdentityRule, LinkKind, Modality, Polarity, QuantityBound, QuantityUnit,
-    QuantityValue, Question, Recurrence, ReferenceLabel, StateProperty, StructuralSlot,
+    DeclaredAgent, Determination, IdentityRule, LinkKind, Modality, Polarity, QuantityBound,
+    QuantityUnit, QuantityValue, Question, Recurrence, ReferenceLabel, StateProperty,
+    StructuralSlot,
 };
 use crate::time::{Span, SpanError};
 
@@ -298,11 +299,28 @@ impl From<CandidateSourceRole> for DeclaredAgent {
 /// - Chat "I moved" by Velk → `span("I"), label=speaker, agent=creator`.
 /// - Ticket "it leaks", it → payments-api → `span("it"), label=pro_form, agent=None`.
 /// - Spanish chat "Ganó" by Javier, implied subject → `span=None, label=speaker, agent=creator`.
+/// - Clinical note "a nurse called" → `span("a nurse"), label=described,
+///   determination(number=one, definite=false)`.
+///
+/// The determination is stated only for a role's referent words; a deictic
+/// label and a holder's words leave it unstated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CandidateReference {
     pub span: Option<Span>,
     pub label: ReferenceLabel,
     pub agent: Option<CandidateSourceRole>,
+    pub determination: Determination,
+}
+
+impl CandidateReference {
+    /// This record with the composer's `determination` of its referent.
+    #[must_use]
+    pub const fn determined(self, determination: Determination) -> Self {
+        Self {
+            determination,
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1119,13 +1137,17 @@ impl AssertionCandidate {
     /// Records the composer's label for one role's words. Restating a record
     /// is a no-op; labelling the same cited words differently is refused.
     pub fn label_reference(&mut self, reference: CandidateReference) -> Result<(), ComposeReason> {
-        let conflicting = self.references.iter().find(|known| {
+        let full = self.references.len() >= MAX_SLOT_FILLERS;
+        let conflicting = self.references.iter_mut().find(|known| {
             known.span.is_some() && known.span == reference.span && known.agent == reference.agent
         });
         match conflicting {
-            Some(known) if *known == reference => Ok(()),
+            Some(known) if known.label == reference.label => {
+                known.determination = known.determination.agreed(reference.determination);
+                Ok(())
+            }
             Some(_) => Err(ComposeReason::MalformedCandidate),
-            None if self.references.len() >= MAX_SLOT_FILLERS => Err(ComposeReason::LimitExceeded),
+            None if full => Err(ComposeReason::LimitExceeded),
             None => {
                 self.references.push(reference);
                 Ok(())

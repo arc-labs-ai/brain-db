@@ -42,7 +42,7 @@ use crate::entity::ops::{
 use crate::entity::trigram::{bounded_candidates, extract_trigrams, TrigramBounds, TrigramOpError};
 use crate::statement::StatementOpError;
 use crate::tables::entity_mention::{
-    mentions_of_memory_bounds, EntityKeys, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    mentions_of_memory_bounds, EntityKeys, EntityMentionRanking, ENTITY_MENTIONS_BY_MEMORY_TABLE,
 };
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
@@ -321,12 +321,19 @@ pub const MAX_KNOWN_FOLD_CANDIDATES: usize = 64;
 /// Mention-index rows read per earlier turn of the session.
 pub const MAX_KNOWN_TURN_MENTIONS: usize = 64;
 
+/// Rows of the space's mention ranking read to fill the offer with its most
+/// mentioned entities; later rows are not read.
+pub const MAX_KNOWN_RANKED: usize = 2 * KnownEntities::MAX;
+
 /// The space entities offered to a memory's composition, bounded by
 /// [`KnownEntities::MAX`]: first those `text` or its session's `preceding`
 /// turns mention, in the order they are first mentioned, then those the
 /// `earlier` memories of the session cite, the most-citing memories first and
-/// then the most mentioned in the space. Each is offered by its recorded name,
-/// its kind and at most [`KnownEntity::MAX_ALSO_CALLED`] other recorded names.
+/// then the most mentioned in the space, then the live entities most
+/// mentioned across the space, from at most [`MAX_KNOWN_RANKED`] rows of its
+/// mention ranking. Each is offered once, by its recorded name, its kind and
+/// at most [`KnownEntity::MAX_ALSO_CALLED`] other recorded names; an entity
+/// with no recorded name is not offered.
 ///
 /// A text mentions an entity when a run of at most [`MAX_KNOWN_NAME_WORDS`] of
 /// its words is the entity's name or an alias under the case fold, or when the
@@ -467,12 +474,31 @@ pub fn known_entities(
         cited.truncate(KnownEntities::MAX - known.len());
         let mut fill: Vec<(KnownEntity, usize, u32, usize)> = Vec::with_capacity(cited.len());
         for (entity, citing, at) in cited {
+            offered.push(entity);
             if let Some((offer, mentions)) = known_entity(txn, keys, entity)? {
                 fill.push((offer, citing, mentions, at));
             }
         }
         fill.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
         known.extend(fill.into_iter().map(|(offer, _, _, _)| offer));
+    }
+    if known.len() < KnownEntities::MAX {
+        let ranking = EntityMentionRanking::open(txn, scope)?;
+        for (id, _) in ranking.most_mentioned(MAX_KNOWN_RANKED)? {
+            if known.len() >= KnownEntities::MAX {
+                break;
+            }
+            let Some(live) = survivor(txn, scope, id)? else {
+                continue;
+            };
+            if offered.contains(&live) {
+                continue;
+            }
+            offered.push(live);
+            if let Some((offer, _)) = known_entity(txn, keys, live)? {
+                known.push(offer);
+            }
+        }
     }
     Ok(KnownEntities::new(known))
 }

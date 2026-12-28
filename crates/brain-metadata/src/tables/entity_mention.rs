@@ -1213,16 +1213,153 @@ const ENTITY_FACET_TOTALS: TableDefinition<EntityFacetKey, u64> =
 const ENTITY_FACET_MEMBERS: TableDefinition<EntityFacetMemberKey, ()> =
     TableDefinition::new("entity_facet_members");
 
+/// `(namespace, space, u64::MAX - distinct citing memories, entity)` → `()`.
+///
+/// The live entities of one space ordered by how many distinct memories cite
+/// them, the most cited first and equal totals by entity id, so the most
+/// mentioned entities of a space are a prefix range. A row holds exactly the
+/// entity's facet total; an entity no memory cites, one merged into another
+/// and a tombstoned one have no row.
+pub type EntityMentionRankKey = (u32, [u8; 16], u64, [u8; 16]);
+
+const ENTITY_MENTION_RANK: TableDefinition<EntityMentionRankKey, ()> =
+    TableDefinition::new("entity_mention_rank");
+
 pub fn materialize_entity_facets(txn: &WriteTransaction) -> Result<(), TableError> {
     txn.open_table(ENTITY_FACET_TOTALS)?;
     txn.open_table(ENTITY_FACET_MEMBERS)?;
+    txn.open_table(ENTITY_MENTION_RANK)?;
     Ok(())
 }
 
 pub fn validate_entity_facet_tables(txn: &ReadTransaction) -> Result<(), TableError> {
     txn.open_table(ENTITY_FACET_TOTALS)?;
     txn.open_table(ENTITY_FACET_MEMBERS)?;
+    txn.open_table(ENTITY_MENTION_RANK)?;
     Ok(())
+}
+
+fn rank_key(scope: RowScope, total: u64, entity: EntityId) -> EntityMentionRankKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        u64::MAX - total,
+        entity.to_bytes(),
+    )
+}
+
+/// Whether `entity` takes a rank: it is neither merged into another nor
+/// tombstoned. An entity with no row yet is ranked by its citations.
+fn takes_rank(wtxn: &WriteTransaction, entity: EntityId) -> Result<bool, MentionStorageError> {
+    Ok(!wtxn
+        .open_table(ENTITIES_TABLE)?
+        .get(entity.to_bytes())?
+        .is_some_and(|row| {
+            let row = row.value();
+            row.is_tombstoned() || row.merged_into().is_some()
+        }))
+}
+
+/// Moves `entity`'s rank from the facet total `from` to `to`, both counts of
+/// distinct citing memories; a total of zero holds no row.
+fn move_rank(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+    from: u64,
+    to: u64,
+) -> Result<(), MentionStorageError> {
+    let ranked = to > 0 && takes_rank(wtxn, entity)?;
+    let mut rank = wtxn.open_table(ENTITY_MENTION_RANK)?;
+    if from > 0 {
+        rank.remove(rank_key(scope, from, entity))?;
+    }
+    if ranked {
+        rank.insert(rank_key(scope, to, entity), ())?;
+    }
+    Ok(())
+}
+
+fn facet_total(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+) -> Result<u64, MentionStorageError> {
+    Ok(wtxn
+        .open_table(ENTITY_FACET_TOTALS)?
+        .get((scope.namespace_id, scope.space_id_bytes, entity.to_bytes()))?
+        .map_or(0, |row| row.value()))
+}
+
+/// Removes `entity` from its space's mention ranking: it was merged into
+/// another entity or tombstoned. Its facet total is kept.
+///
+/// # Errors
+/// Storage errors from the transaction.
+pub fn unrank_entity(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+) -> Result<(), MentionStorageError> {
+    let total = facet_total(wtxn, scope, entity)?;
+    if total > 0 {
+        wtxn.open_table(ENTITY_MENTION_RANK)?
+            .remove(rank_key(scope, total, entity))?;
+    }
+    Ok(())
+}
+
+/// Ranks `entity` again by its facet total, once it is live again: an unmerge
+/// restored it. A merged or tombstoned entity stays unranked.
+///
+/// # Errors
+/// Storage errors from the transaction.
+pub fn rerank_entity(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+) -> Result<(), MentionStorageError> {
+    let total = facet_total(wtxn, scope, entity)?;
+    move_rank(wtxn, scope, entity, total, total)
+}
+
+/// The entities of one space ranked by how many distinct memories cite them,
+/// in one records snapshot.
+pub struct EntityMentionRanking<'txn> {
+    scope: RowScope,
+    table: ReadOnlyTable<EntityMentionRankKey, ()>,
+    snapshot: PhantomData<&'txn ReadTransaction>,
+}
+
+impl<'txn> EntityMentionRanking<'txn> {
+    pub fn open(txn: &'txn ReadTransaction, scope: RowScope) -> Result<Self, TableError> {
+        Ok(Self {
+            scope,
+            table: txn.open_table(ENTITY_MENTION_RANK)?,
+            snapshot: PhantomData,
+        })
+    }
+
+    /// At most `limit` ranked entities with their totals of distinct citing
+    /// memories, the most cited first and equal totals by entity id. Reads at
+    /// most `limit` rows.
+    ///
+    /// # Errors
+    /// Storage errors from the snapshot.
+    pub fn most_mentioned(&self, limit: usize) -> Result<Vec<(EntityId, u64)>, StorageError> {
+        let ns = self.scope.namespace_id;
+        let space = self.scope.space_id_bytes;
+        let range = (ns, space, 0, [0; 16])..=(ns, space, u64::MAX, [u8::MAX; 16]);
+        self.table
+            .range(range)?
+            .take(limit)
+            .map(|entry| {
+                let (key, _) = entry?;
+                let (_, _, inverted, entity) = key.value();
+                Ok((EntityId::from_bytes(entity), u64::MAX - inverted))
+            })
+            .collect()
+    }
 }
 
 pub fn purge_entity_facets(txn: &WriteTransaction, scope: RowScope) -> Result<(), TableError> {
@@ -1236,6 +1373,13 @@ pub fn purge_entity_facets(txn: &WriteTransaction, scope: RowScope) -> Result<()
     let mut members = txn.open_table(ENTITY_FACET_MEMBERS)?;
     for entry in members.extract_if(
         (ns, space, [0; 16], [0; 16])..=(ns, space, [u8::MAX; 16], [u8::MAX; 16]),
+        |_, _| true,
+    )? {
+        entry?;
+    }
+    let mut rank = txn.open_table(ENTITY_MENTION_RANK)?;
+    for entry in rank.extract_if(
+        (ns, space, 0, [0; 16])..=(ns, space, u64::MAX, [u8::MAX; 16]),
         |_, _| true,
     )? {
         entry?;
@@ -1612,6 +1756,9 @@ fn apply_entity_facet_change(
     } else {
         totals.insert(key, next)?;
     }
+    drop(totals);
+    drop(members);
+    move_rank(wtxn, scope, entity, total, next)?;
 
     record_entity_facet_change(
         wtxn,
@@ -3003,6 +3150,120 @@ mod tests {
             prop_assert_eq!(current.totals_after(cursor).unwrap().next().transpose().unwrap(),
                 Some((later, 1)));
         }
+    }
+
+    /// The ranking of `scope` as `(entity, total)`, reading at most `limit` rows.
+    fn ranked(db: &redb::Database, scope: RowScope, limit: usize) -> Vec<(EntityId, u64)> {
+        use redb::ReadableDatabase;
+        let snapshot = db.begin_read().unwrap();
+        EntityMentionRanking::open(&snapshot, scope)
+            .unwrap()
+            .most_mentioned(limit)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_most_mentioned_entities_of_a_space_are_a_bounded_prefix_kept_in_step_with_citations() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let scope = scope();
+        let sibling = RowScope::from_bytes(scope.namespace_id, [0xCD; 16]);
+        // A ward's attending physician, a pump in an ops log and a filed
+        // contract: cited by three, two and one distinct memories.
+        let physician = EntityId::from_bytes([3; 16]);
+        let pump = EntityId::from_bytes([1; 16]);
+        let contract = EntityId::from_bytes([2; 16]);
+        let memory = |slot| MemoryId::pack(scope.namespace_id, slot, 1);
+        let write = db.begin_write().unwrap();
+        materialize_entity_facets(&write).unwrap();
+        let mut physician_citations = Vec::new();
+        for slot in 1..=3 {
+            physician_citations.push(entity_facet_citation(
+                &write,
+                scope,
+                physician,
+                memory(slot),
+                10,
+            ));
+        }
+        // One memory citing the pump under two spellings counts once.
+        entity_facet_citation(&write, scope, pump, memory(1), 10);
+        entity_facet_citation(&write, scope, pump, memory(1), 20);
+        entity_facet_citation(&write, scope, pump, memory(2), 10);
+        entity_facet_citation(&write, scope, contract, memory(4), 10);
+        entity_facet_citation(&write, sibling, contract, memory(5), 10);
+        write.commit().unwrap();
+
+        assert_eq!(
+            ranked(&db, scope, 8),
+            [(physician, 3), (pump, 2), (contract, 1)]
+        );
+        // A bounded read returns only the prefix.
+        assert_eq!(ranked(&db, scope, 2), [(physician, 3), (pump, 2)]);
+        assert!(ranked(&db, scope, 0).is_empty());
+        // Another space's citations rank only there.
+        assert_eq!(ranked(&db, sibling, 8), [(contract, 1)]);
+
+        // A count change moves the entity: its old row is gone.
+        let write = db.begin_write().unwrap();
+        for slot in 5..=7 {
+            entity_facet_citation(&write, scope, contract, memory(slot), 10);
+        }
+        remove_citation(&write, scope, None, physician_citations[0]).unwrap();
+        write.commit().unwrap();
+        assert_eq!(
+            ranked(&db, scope, 8),
+            [(contract, 4), (pump, 2), (physician, 2)],
+            "equal totals rank by entity id, and each entity holds one row"
+        );
+
+        // The last citation removed leaves no row.
+        let write = db.begin_write().unwrap();
+        for key in &physician_citations[1..] {
+            remove_citation(&write, scope, None, *key).unwrap();
+        }
+        write.commit().unwrap();
+        assert_eq!(ranked(&db, scope, 8), [(contract, 4), (pump, 2)]);
+
+        // An unranked entity leaves the ranking until it is ranked again.
+        let write = db.begin_write().unwrap();
+        unrank_entity(&write, scope, contract).unwrap();
+        write.commit().unwrap();
+        assert_eq!(ranked(&db, scope, 8), [(pump, 2)]);
+        let write = db.begin_write().unwrap();
+        rerank_entity(&write, scope, contract).unwrap();
+        write.commit().unwrap();
+        assert_eq!(ranked(&db, scope, 8), [(contract, 4), (pump, 2)]);
+
+        // A purged space ranks nothing; its sibling keeps its ranking.
+        let write = db.begin_write().unwrap();
+        purge_entity_facets(&write, scope).unwrap();
+        write.commit().unwrap();
+        assert!(ranked(&db, scope, 8).is_empty());
+        assert_eq!(ranked(&db, sibling, 8), [(contract, 1)]);
+    }
+
+    #[test]
+    fn an_aborted_citation_leaves_the_ranking_unchanged() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let scope = scope();
+        let entity = EntityId::from_bytes([9; 16]);
+        let write = db.begin_write().unwrap();
+        materialize_entity_facets(&write).unwrap();
+        write.commit().unwrap();
+        let write = db.begin_write().unwrap();
+        entity_facet_citation(
+            &write,
+            scope,
+            entity,
+            MemoryId::pack(scope.namespace_id, 1, 1),
+            10,
+        );
+        write.abort().unwrap();
+        assert!(ranked(&db, scope, 8).is_empty());
     }
 
     #[test]

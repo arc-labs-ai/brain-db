@@ -54,7 +54,7 @@ pub mod actor_kind {
 // ---------------------------------------------------------------------------
 
 /// One statement row reroute or statement chain key moved during a merge.
-/// Both change flags are clear for a chain-only entry. Its versions differ,
+/// Every change flag is clear for a chain-only entry. Its versions differ,
 /// and its statement row may be absent.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct StatementReroute {
@@ -63,6 +63,8 @@ pub struct StatementReroute {
     pub subject_changed: u8,
     /// `1` iff the object `Entity(merged)` was re-pointed to survivor.
     pub object_changed: u8,
+    /// `1` iff the stating entity was re-pointed merged → survivor.
+    pub stated_by_changed: u8,
     /// Pre-merge version. Equals `new_version` when the chain key stays in place.
     pub old_version: u32,
     /// Post-merge version.

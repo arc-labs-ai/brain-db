@@ -269,6 +269,17 @@ impl<'a> FixtureExtraction<'a> {
     /// Labels the words `quote` cites in the last pushed candidate with the
     /// composer's reference `label`.
     pub fn labelled(&mut self, quote: &str, label: brain_core::nodes::ReferenceLabel) {
+        self.labelled_as(quote, label, brain_core::nodes::Determination::UNSTATED);
+    }
+
+    /// Labels the words `quote` cites in the last pushed candidate with the
+    /// composer's reference `label` and its `determination` of the referent.
+    pub fn labelled_as(
+        &mut self,
+        quote: &str,
+        label: brain_core::nodes::ReferenceLabel,
+        determination: brain_core::nodes::Determination,
+    ) {
         let span = citation(self.text, quote);
         let Some(ComposedCandidate {
             outcome: CandidateOutcome::Decoded(candidate),
@@ -283,6 +294,7 @@ impl<'a> FixtureExtraction<'a> {
                     span: Some(span),
                     label,
                     agent: None,
+                    determination,
                 },
             )
             .unwrap();

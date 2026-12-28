@@ -3553,3 +3553,49 @@ fn a_role_citing_no_offered_entity_keeps_its_own_name_and_an_unnamed_pro_form_st
         }
     }
 }
+
+#[test]
+fn known_entity_citations_count_each_filed_and_dropped_citation_in_each_domain() {
+    use brain_core::derivation_timing::{known_entity_citations, KnownEntityCitation};
+
+    // Clinical nickname and ops abbreviation: named and described roles.
+    for recalled in &RECALLED[..2] {
+        let entities = known_entities(recalled);
+        let compose_with = |known: Value| {
+            compose_citing(
+                recalled.text,
+                recalled.text.trim_end_matches('.'),
+                citing_role(recalled, known),
+                &entities,
+            )
+        };
+
+        let filed = known_entity_citations(KnownEntityCitation::Filed);
+        let _composed = compose_with(json!("e2"));
+        assert!(
+            known_entity_citations(KnownEntityCitation::Filed) > filed,
+            "{}: a citation of an offered entity is filed",
+            recalled.text
+        );
+
+        // A key naming no offered entity, and a key of another kind.
+        for unknown in [json!("e9"), json!("r1")] {
+            let dropped = known_entity_citations(KnownEntityCitation::Dropped);
+            let _composed = compose_with(unknown.clone());
+            assert!(
+                known_entity_citations(KnownEntityCitation::Dropped) > dropped,
+                "{} {unknown}: an unknown key is dropped",
+                recalled.text
+            );
+        }
+
+        // A citation that does not fit its schema is dropped at validation.
+        let dropped = known_entity_citations(KnownEntityCitation::Dropped);
+        let _composed = compose_with(json!(2));
+        assert!(
+            known_entity_citations(KnownEntityCitation::Dropped) > dropped,
+            "{}: an unfit citation is dropped",
+            recalled.text
+        );
+    }
+}

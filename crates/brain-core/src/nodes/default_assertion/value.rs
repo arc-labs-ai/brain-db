@@ -8,7 +8,8 @@ mod reference;
 mod validate;
 
 pub use reference::{
-    DeclaredAgent, IdentityRule, ReferenceLabel, ReferenceResolution, RoleReference,
+    DeclaredAgent, Determination, IdentityRule, ReferenceLabel, ReferenceResolution,
+    ReferentNumber, RoleReference,
 };
 pub use validate::ValueError;
 

@@ -736,3 +736,89 @@ fn scoped_access_paths_agree_on_snapshot_visibility() {
         CursorItem::Stopped(crate::query_access::CursorStop::Rows)
     ));
 }
+
+/// The stating index of a pinned read names exactly the claims an entity
+/// stated at that pin: a claim whose stating entity changes is found under
+/// the new entity in later reads and under none in earlier ones, an entity
+/// that stated nothing finds nothing, and a predicate filter narrows the
+/// read to that relation.
+#[test]
+fn a_pinned_read_finds_the_claims_an_entity_stated_whatever_their_ends() {
+    use crate::VersionRow;
+
+    let ward = Ward::new();
+    let keys = fixture_entity_keys();
+    let read_claims = |read: &ScopedRead<'_>, key| {
+        let mut grant = CursorBudget::new(64, 512, None);
+        let mut cursor = read.cursor(key, &mut grant).unwrap();
+        let mut rows = Vec::new();
+        loop {
+            match cursor.next(&mut grant).unwrap() {
+                CursorItem::Claim(claim) => rows.push(claim.id()),
+                CursorItem::Refused(_) => {}
+                CursorItem::Exhausted => return rows,
+                _ => panic!("claim seek did not exhaust"),
+            }
+        }
+    };
+    let stated_by = |entity, predicate| IndexKey::StatedBy { entity, predicate };
+    let admits = |memory: &MemoryMetadata| memory.memory_id() != ward.withheld;
+    let admission = ReadAdmission::new(&keys, &|_, _| true, &admits);
+    let pin = ward.db.read_txn().unwrap();
+    let original =
+        ScopedRead::open(&pin, ward.scope, None, Some(AT.unix_nanos()), admission).unwrap();
+    let reverse = IndexKey::Endpoint {
+        end: ClaimEnd::Object,
+        entity: ward.apixaban,
+        predicate: Some(ward.prescribe),
+    };
+    let old_id = read_claims(&original, reverse)[0];
+    let VersionRow::Statement(id) = old_id.row() else {
+        unreachable!()
+    };
+    // Dr Brandt stands at neither end of Neria's apixaban prescription.
+    for entity in [ward.brandt, ward.neria, ward.apixaban] {
+        assert!(read_claims(&original, stated_by(entity, None)).is_empty());
+    }
+
+    let after = T0 + 20;
+    let rewrite = ward.db.statement_write_txn().unwrap();
+    rewrite.with_statement_versions(|_| {
+        let mut claims = rewrite.open_statement_rows_mut().unwrap();
+        let mut row = claims.get(id.to_bytes()).unwrap().unwrap().value();
+        row.stated_by_bytes = Some(ward.brandt.to_bytes());
+        claims.put_graph_row(&id.to_bytes(), &row).unwrap();
+    });
+    rewrite
+        .stage_statement_publication(
+            ward.scope,
+            brain_storage::wal::Lsn(2),
+            0,
+            after,
+            Some(&keys),
+        )
+        .unwrap();
+    rewrite.commit().unwrap();
+
+    let fresh = ward.db.read_txn().unwrap();
+    let historical = ScopedRead::open(
+        &fresh,
+        ward.scope,
+        Some(T0),
+        Some(AT.unix_nanos()),
+        admission,
+    )
+    .unwrap();
+    let current =
+        ScopedRead::open(&fresh, ward.scope, None, Some(AT.unix_nanos()), admission).unwrap();
+    assert!(read_claims(&historical, stated_by(ward.brandt, None)).is_empty());
+    let found = read_claims(&current, stated_by(ward.brandt, None));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].row(), VersionRow::Statement(id));
+    assert_eq!(
+        read_claims(&current, stated_by(ward.brandt, Some(ward.prescribe))),
+        found
+    );
+    assert!(read_claims(&current, stated_by(ward.brandt, Some(ward.see))).is_empty());
+    assert!(read_claims(&current, stated_by(ward.neria, None)).is_empty());
+}

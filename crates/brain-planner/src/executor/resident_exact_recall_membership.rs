@@ -15,11 +15,25 @@
 //! claims is a member. The cue's event-time lower bound excludes members
 //! dated before it, slot-bound and small-entity members included.
 //!
-//! The page then gives its first places to member memories, in the
-//! recall's weighted order, and fills the rest from that order, so a page
+//! When the cue names a stored claim modality, membership is exactly the
+//! claims of a named modality and the claims whose relation the relation
+//! slot binds; every other claim is excluded for its modality, whatever its
+//! topic score or its entity's size. Such a cue also reads the claims each
+//! bound entity stated, at most [`MEMBERSHIP_CLAIMS_PER_END`] of them, so
+//! "what did X recommend" finds X's recommendations about others although X
+//! stands at neither end; a claim the entity only stated is never a member
+//! of a cue that names no modality, and is never listed among the entity's
+//! holdings.
+//!
+//! The page gives its first places to member memories, in the recall's
+//! weighted order, up to the page size; walk answers and the weighted order
+//! fill only the places members leave. An answering question head keeps a
+//! place at the page's end even against members, displacing the lowest
+//! member, one per head, while at least one member keeps its place; a page
 //! never shrinks. Ranking never removes a member: every member memory is
 //! weighed whatever its fused score. The members the reader can see as
-//! affirmed claims are listed in full through the recall's sets.
+//! affirmed claims are listed in full through the recall's sets, on the
+//! page or not.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -44,7 +58,7 @@ use crate::executor::{
     quantize, reduce, MemberListing, QuantizedVector, ResidentStatementVectors,
     StatementVectorWidth,
 };
-use crate::plan::recall::RecallSlots;
+use crate::plan::recall::{claim_modality_label, ModalitySlot, RecallSlots};
 use crate::retrieval::fusion::{FusedItem, DEFAULT_K};
 
 use super::{ResidentRecallRead, ResidentSpaceRecordsError};
@@ -64,7 +78,8 @@ const MAD_NORMAL_SCALE: f32 = 1.4826;
 /// measurable spread; an entity holding fewer has every claim a member.
 pub const MEMBERSHIP_MIN_CLAIMS: usize = 8;
 
-/// The most claim postings membership reads per bound entity at each end.
+/// The most claim postings membership reads per bound entity at each end,
+/// and among the claims it stated.
 pub const MEMBERSHIP_CLAIMS_PER_END: usize = 512;
 
 /// The most classes of a claim's other end its topic is scored against.
@@ -73,16 +88,31 @@ pub const MEMBERSHIP_CLASSES_PER_ENTITY: usize = 8;
 /// The most distinct members one bound entity's listing carries.
 pub const MEMBERSHIP_LISTED_MEMBERS: usize = 256;
 
-/// One current claim holding a bound entity at one end, as membership judges
-/// it.
+/// How a bound entity takes part in a claim membership read for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClaimStanding {
+    /// The entity stands at one end of the claim.
+    #[default]
+    Held,
+    /// The entity stated the claim and stands at neither end.
+    Stated,
+}
+
+/// One current claim holding a bound entity at one end, or stated by it, as
+/// membership judges it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldClaim {
     pub statement: StatementId,
-    /// The bound entity the claim holds.
+    /// The bound entity the claim was read for.
     pub holder: EntityId,
     /// `Object` when the holder is the claim's subject and the member is its
-    /// object; `Subject` when the holder is its object.
+    /// object; `Subject` when the holder is its object. A stated claim reads
+    /// `Object`, its value the claim's object.
     pub role: MemberRole,
+    /// Whether the holder stands at an end or only stated the claim.
+    pub standing: ClaimStanding,
+    /// The entity that stated the claim in its memory, if one is known.
+    pub stated_by: Option<EntityId>,
     pub predicate: PredicateId,
     /// The claim's other end.
     pub value: StatementObject,
@@ -113,13 +143,15 @@ pub struct HeldPopulation {
 pub struct MembershipCue {
     relation: Vec<PredicateId>,
     event_from_unix_nanos: Option<u64>,
+    modality: ModalitySlot,
 }
 
 impl MembershipCue {
-    /// The relation senses and event-time lower bound `slots` bind.
+    /// The relation senses, event-time lower bound and modalities `slots`
+    /// bind.
     #[must_use]
     pub fn of(slots: &RecallSlots) -> Self {
-        Self::new(
+        let cue = Self::new(
             slots
                 .relation()
                 .map(|relation| relation.senses().to_vec())
@@ -128,7 +160,8 @@ impl MembershipCue {
                 .time()
                 .resolved()
                 .and_then(|time| time.event_from_unix_nanos),
-        )
+        );
+        cue.with_modality(slots.modality().clone())
     }
 
     #[must_use]
@@ -136,7 +169,15 @@ impl MembershipCue {
         Self {
             relation,
             event_from_unix_nanos,
+            modality: ModalitySlot::none(),
         }
+    }
+
+    /// This cue naming the modalities `modality` binds.
+    #[must_use]
+    pub fn with_modality(mut self, modality: ModalitySlot) -> Self {
+        self.modality = modality;
+        self
     }
 
     fn binds(&self, predicate: PredicateId) -> bool {
@@ -199,6 +240,8 @@ pub enum MembershipAdmission {
     AboveFloor,
     SlotBound,
     SmallEntity,
+    /// The claim's modality is one the cue names.
+    ModalityBound,
 }
 
 /// Why a claim is not a member.
@@ -207,12 +250,17 @@ pub enum MembershipExclusion {
     BelowFloor,
     Unscored,
     OutsideTime,
+    /// The cue names modalities and the claim's is none of them.
+    OtherModality,
+    /// The entity only stated the claim and the cue names no modality.
+    StatedOnly,
 }
 
 /// What one recall's membership read and decided, for its trace.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MembershipAccount {
     entities: Vec<EntityId>,
+    modalities: Vec<ClaimModality>,
     floors: Vec<Option<f32>>,
     truncated: Vec<EntityId>,
     candidates: u64,
@@ -220,9 +268,12 @@ pub struct MembershipAccount {
     above_floor: u64,
     slot_bound: u64,
     small_entity: u64,
+    modality_bound: u64,
     below_floor: u64,
     unscored: u64,
     outside_time: u64,
+    other_modality: u64,
+    stated_only: u64,
 }
 
 impl MembershipAccount {
@@ -230,6 +281,24 @@ impl MembershipAccount {
     #[must_use]
     pub fn entities(&self) -> &[EntityId] {
         &self.entities
+    }
+
+    /// The modalities the cue named, in schema order; empty when it named
+    /// none.
+    #[must_use]
+    pub fn modalities(&self) -> &[ClaimModality] {
+        &self.modalities
+    }
+
+    /// The named modalities' schema labels joined by commas; empty when the
+    /// cue named none.
+    #[must_use]
+    pub fn modality_labels(&self) -> String {
+        self.modalities
+            .iter()
+            .map(|modality| claim_modality_label(*modality))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// Each entity's topic floor, in entity order; `None` for an entity
@@ -264,6 +333,7 @@ impl MembershipAccount {
             MembershipAdmission::AboveFloor => self.above_floor,
             MembershipAdmission::SlotBound => self.slot_bound,
             MembershipAdmission::SmallEntity => self.small_entity,
+            MembershipAdmission::ModalityBound => self.modality_bound,
         }
     }
 
@@ -273,6 +343,8 @@ impl MembershipAccount {
             MembershipExclusion::BelowFloor => self.below_floor,
             MembershipExclusion::Unscored => self.unscored,
             MembershipExclusion::OutsideTime => self.outside_time,
+            MembershipExclusion::OtherModality => self.other_modality,
+            MembershipExclusion::StatedOnly => self.stated_only,
         }
     }
 
@@ -281,9 +353,12 @@ impl MembershipAccount {
             Ok(MembershipAdmission::AboveFloor) => &mut self.above_floor,
             Ok(MembershipAdmission::SlotBound) => &mut self.slot_bound,
             Ok(MembershipAdmission::SmallEntity) => &mut self.small_entity,
+            Ok(MembershipAdmission::ModalityBound) => &mut self.modality_bound,
             Err(MembershipExclusion::BelowFloor) => &mut self.below_floor,
             Err(MembershipExclusion::Unscored) => &mut self.unscored,
             Err(MembershipExclusion::OutsideTime) => &mut self.outside_time,
+            Err(MembershipExclusion::OtherModality) => &mut self.other_modality,
+            Err(MembershipExclusion::StatedOnly) => &mut self.stated_only,
         };
         *tally = tally.saturating_add(1);
     }
@@ -302,7 +377,10 @@ impl Membership {
     /// two bound entities is a member once when either admits it.
     #[must_use]
     pub fn judge(cue: &MembershipCue, populations: Vec<HeldPopulation>) -> Self {
-        let mut account = MembershipAccount::default();
+        let mut account = MembershipAccount {
+            modalities: cue.modality.modalities().to_vec(),
+            ..MembershipAccount::default()
+        };
         let mut members: Vec<HeldClaim> = Vec::new();
         let mut admitted = HashSet::new();
         for population in populations {
@@ -393,17 +471,20 @@ impl Membership {
     }
 
     /// Moves every member memory ahead of every other candidate, each group
-    /// keeping its order in `ranks`.
-    pub fn place(&self, ranks: &mut Vec<FusedItem>) {
+    /// keeping its order in `ranks`. Returns how many candidates lead: the
+    /// member memories `ranks` holds.
+    pub fn place(&self, ranks: &mut Vec<FusedItem>) -> usize {
         if self.memories.is_empty() {
-            return;
+            return 0;
         }
         let members: HashSet<MemoryId> = self.memories.iter().copied().collect();
         let (mut head, tail): (Vec<FusedItem>, Vec<FusedItem>) = ranks
             .drain(..)
             .partition(|item| matches!(item.id, RankedItemId::Memory(id) if members.contains(&id)));
+        let led = head.len();
         head.extend(tail);
         *ranks = head;
+        led
     }
 
     /// Each bound entity's affirmed members, one per distinct (role,
@@ -414,7 +495,11 @@ impl Membership {
     pub fn listings(&self) -> Vec<MemberListing> {
         let mut holders: Vec<(EntityId, Vec<ListedMember>)> = Vec::new();
         let mut index: HashMap<(EntityId, bool, PredicateId, Vec<u8>), usize> = HashMap::new();
-        for claim in self.members.iter().filter(|claim| !claim.denied) {
+        for claim in self
+            .members
+            .iter()
+            .filter(|claim| !claim.denied && claim.standing == ClaimStanding::Held)
+        {
             let at = match holders
                 .iter()
                 .position(|(holder, _)| *holder == claim.holder)
@@ -482,6 +567,18 @@ fn judge_claim(
 ) -> Result<MembershipAdmission, MembershipExclusion> {
     if !cue.in_window(claim.event_at_unix_nanos) {
         return Err(MembershipExclusion::OutsideTime);
+    }
+    if claim.standing == ClaimStanding::Stated && !cue.modality.is_bound() {
+        return Err(MembershipExclusion::StatedOnly);
+    }
+    if cue.modality.is_bound() {
+        if cue.binds(claim.predicate) {
+            return Ok(MembershipAdmission::SlotBound);
+        }
+        if cue.modality.names(claim.modality) {
+            return Ok(MembershipAdmission::ModalityBound);
+        }
+        return Err(MembershipExclusion::OtherModality);
     }
     if small {
         return Ok(MembershipAdmission::SmallEntity);
@@ -556,34 +653,64 @@ pub fn read(
     let Some(mut topics) = TopicScorer::open(recall, query, statements)? else {
         return Ok(None);
     };
+    let cue = MembershipCue::of(slots);
+    let reaches: &[Reach] = if cue.modality.is_bound() {
+        &[
+            Reach::End(ClaimEnd::Subject),
+            Reach::End(ClaimEnd::Object),
+            Reach::Stated,
+        ]
+    } else {
+        &[Reach::End(ClaimEnd::Subject), Reach::End(ClaimEnd::Object)]
+    };
     let mut populations = Vec::with_capacity(entities.len());
     for entity in entities {
-        let mut population = read_population(recall, entity)?;
+        let mut population = read_population(recall, entity, reaches)?;
         topics.score(&mut population.claims)?;
         populations.push(population);
     }
-    Ok(Some(Membership::judge(
-        &MembershipCue::of(slots),
-        populations,
-    )))
+    Ok(Some(Membership::judge(&cue, populations)))
 }
 
-/// Every current claim holding `entity` at either end that cites an
-/// admitted memory, at most [`MEMBERSHIP_CLAIMS_PER_END`] postings per end.
+/// One index membership reads a bound entity's claims through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// The claims holding the entity at this end.
+    End(ClaimEnd),
+    /// The claims the entity stated.
+    Stated,
+}
+
+impl Reach {
+    fn key(self, entity: EntityId) -> IndexKey {
+        match self {
+            Self::End(end) => IndexKey::Endpoint {
+                end,
+                entity,
+                predicate: None,
+            },
+            Self::Stated => IndexKey::StatedBy {
+                entity,
+                predicate: None,
+            },
+        }
+    }
+}
+
+/// Every current claim `reaches` find for `entity` that cites an admitted
+/// memory, at most [`MEMBERSHIP_CLAIMS_PER_END`] postings per reach; a
+/// claim found by two reaches is read once, by the first.
 fn read_population(
     recall: &ResidentRecallRead<'_>,
     entity: EntityId,
+    reaches: &[Reach],
 ) -> RecordsResult<HeldPopulation> {
     let scoped = recall.scoped();
     let mut claims = Vec::new();
     let mut seen: HashSet<StatementId> = HashSet::new();
     let mut truncated = false;
-    'ends: for end in [ClaimEnd::Subject, ClaimEnd::Object] {
-        let key = IndexKey::Endpoint {
-            end,
-            entity,
-            predicate: None,
-        };
+    'ends: for &reach in reaches {
+        let key = reach.key(entity);
         let mut visited = 0_usize;
         for entry in scoped.claim_candidates(key)? {
             let Candidate::Claim(id, stamp) = entry? else {
@@ -611,12 +738,25 @@ fn read_population(
             if MemberCurrency::of(&statement, recall.read_at()) != Some(MemberCurrency::Current) {
                 continue;
             }
-            let (role, value) = match end {
-                ClaimEnd::Subject => (MemberRole::Object, statement.object.clone()),
-                ClaimEnd::Object => match statement.subject.as_entity() {
-                    Some(subject) => (MemberRole::Subject, StatementObject::Entity(subject)),
+            let (role, value, standing) = match reach {
+                Reach::End(ClaimEnd::Subject) => (
+                    MemberRole::Object,
+                    statement.object.clone(),
+                    ClaimStanding::Held,
+                ),
+                Reach::End(ClaimEnd::Object) => match statement.subject.as_entity() {
+                    Some(subject) => (
+                        MemberRole::Subject,
+                        StatementObject::Entity(subject),
+                        ClaimStanding::Held,
+                    ),
                     None => continue,
                 },
+                Reach::Stated => (
+                    MemberRole::Object,
+                    statement.object.clone(),
+                    ClaimStanding::Stated,
+                ),
             };
             let mut citations = Vec::with_capacity(claim.evidence().sample().len());
             for &memory in claim.evidence().sample() {
@@ -643,6 +783,8 @@ fn read_population(
                 statement: id,
                 holder: entity,
                 role,
+                standing,
+                stated_by: statement.stated_by,
                 predicate: statement.predicate,
                 value,
                 kind: statement.kind,
