@@ -356,7 +356,7 @@ dependencies = [
 [[package]]
 name = "brain-db-sdk"
 version = "0.4.5"
-source = "git+https://github.com/arc-labs-ai/brain-sdk?rev=4baa49bd130dcf96f189198fbf1fa76b71f15493#4baa49bd130dcf96f189198fbf1fa76b71f15493"
+source = "git+https://github.com/arc-labs-ai/brain-sdk?rev=2c78f460be6199a1da37638bbd099697e3a62221#2c78f460be6199a1da37638bbd099697e3a62221"
 dependencies = [
  "bytes",
  "ciborium",
