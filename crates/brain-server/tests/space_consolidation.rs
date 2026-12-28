@@ -704,7 +704,22 @@ define predicate traveled_to {
             assert!(
                 matches!(&claim.value, brain_protocol::ClaimValueWire::Literal { text } if text.contains("planetarium"))
             );
-            assert_eq!(claim.event_at_unix_nanos, Some(1_579_046_400_000_000_000));
+            // The event's authored time travels as its cited assertion time,
+            // at the precision the source stated it.
+            assert_eq!(claim.event_at_unix_nanos, None);
+            assert!(claim
+                .assertion_times
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|cited| matches!(
+                    cited.time,
+                    brain_core::nodes::ProjectedAssertionTime::Stated { bounds, precision, .. }
+                    if precision == TimePrecision::Second
+                        && bounds.start() == brain_core::nodes::AssertionTimeBound::Known(
+                            brain_core::time::TimePoint::Instant(1_579_046_400_000_000_000),
+                        )
+                )));
             break;
         }
         assert!(
