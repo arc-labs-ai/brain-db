@@ -14,7 +14,6 @@ use futures_util::stream::{self, StreamExt};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{
-    unresolved::UnresolvedCount,
     windows::{contains, plan},
     *,
 };
@@ -388,30 +387,26 @@ async fn compose_windows_until<F: Future<Output = ()>>(
     Ok(action_roles::settle(&input, first, second))
 }
 
-/// What one memory's further composition did with the pro-form roles its
-/// first composition left naming nothing, counted once per memory against
-/// the composition that commits.
+/// What one memory's further composition did with the roles its first
+/// composition could not place, counted once per memory against the
+/// composition that commits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct UnresolvedTally {
     reasked: usize,
     resolved: usize,
-    dropped_roles: usize,
     refused_facts: usize,
 }
 
 impl UnresolvedTally {
-    /// The tally of a memory whose first composition left `first`, and whose
-    /// further composition, when it commits, left `committed_again`. A role
-    /// the committed composition leaves naming nothing is dropped, or refuses
-    /// its fact when it was the subject.
-    fn of(first: UnresolvedCount, committed_again: Option<UnresolvedCount>) -> Self {
-        let committed = committed_again.unwrap_or(first);
+    /// The tally of a memory whose first composition left `first` roles
+    /// unplaced, and whose further composition, when it commits, left
+    /// `committed_again`. Every role the committed composition leaves
+    /// unplaced refused its fact.
+    fn of(first: usize, committed_again: Option<usize>) -> Self {
         Self {
-            reasked: first.references,
-            resolved: committed_again
-                .map_or(0, |again| first.references.saturating_sub(again.references)),
-            dropped_roles: committed.dropped_roles(),
-            refused_facts: committed.refused_facts,
+            reasked: first,
+            resolved: committed_again.map_or(0, |again| first.saturating_sub(again)),
+            refused_facts: committed_again.unwrap_or(first),
         }
     }
 
@@ -421,10 +416,6 @@ impl UnresolvedTally {
             (
                 derivation_timing::UnresolvedProForm::Resolved,
                 self.resolved,
-            ),
-            (
-                derivation_timing::UnresolvedProForm::RoleDropped,
-                self.dropped_roles,
             ),
             (
                 derivation_timing::UnresolvedProForm::FactRefused,
@@ -440,7 +431,6 @@ impl UnresolvedTally {
                 target: "brain_extractors::compose_audit",
                 reasked = self.reasked,
                 resolved = self.resolved,
-                dropped_roles = self.dropped_roles,
                 refused_facts = self.refused_facts,
                 "unresolved pro-forms settled",
             );
@@ -450,8 +440,8 @@ impl UnresolvedTally {
 
 /// Which composition of a memory composed again for its unresolved
 /// references commits: the second when it decodes at least one fact and no
-/// fewer than the first, else the first. Either way, a role still unresolved
-/// was dropped when its composition decoded.
+/// fewer than the first, else the first. Either way, a role still unplaced
+/// refused its fact when its composition decoded.
 fn settle_unresolved<E>(
     first: StageOutput<ComposedAssertions>,
     second: Result<StageOutput<ComposedAssertions>, E>,

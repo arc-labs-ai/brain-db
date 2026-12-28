@@ -459,7 +459,7 @@ impl OwnerAdmission<'_> {
                             OPEN_ASSERTION_ENTITY_TYPE,
                             Ok(AssertionEntityResolution::Vacant { tag, spelling }),
                             kind,
-                            (true, Naming::Proper),
+                            (true, Naming::Known),
                             qualifier,
                         )
                     }
@@ -479,7 +479,7 @@ impl OwnerAdmission<'_> {
                 spelling,
                 kind,
                 true,
-                Naming::Proper,
+                Naming::Known,
             ),
             KnownName::Several => None,
         }
@@ -714,11 +714,11 @@ impl OwnerAdmission<'_> {
     /// stays unresolved and admission keeps its cited words. One name staged
     /// under several kinds stages one entity, which keeps the first kind.
     ///
-    /// A description's vacant name of a kind resolves first to the one entity
-    /// of its type and kind, staged here or live in the space, whose name or
-    /// alias folds alike ([`FoldedName`]): "turtles" binds the `turtle`
-    /// thing. A bare description ([`Naming::Bare`]) creates no person: "friend"
-    /// with no holder stays its cited words.
+    /// A particular description's vacant name of a kind resolves first to the
+    /// one entity of its type and kind, staged here or live in the space,
+    /// whose name or alias folds alike ([`FoldedName`]): "turtles" binds the
+    /// `turtle` thing. Words declared generic ([`Naming::Generic`]) create no
+    /// person.
     fn stage_identity(
         &self,
         entity_type: EntityTypeId,

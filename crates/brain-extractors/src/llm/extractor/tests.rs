@@ -662,11 +662,11 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .iter()
         .any(|role| role["required"]
             == serde_json::json!([
-                "role", "quote", "name", "kind", "ref", "known", "number", "definite", "holder",
+                "role", "quote", "name", "kind", "ref", "known", "identity", "members", "holder",
                 "class"
             ])));
     for variant in &schema["$defs"]["role"]["anyOf"].as_array().unwrap()[..3] {
-        for field in ["known", "number", "definite"] {
+        for field in ["known", "identity", "members"] {
             assert!(
                 variant["required"]
                     .as_array()
@@ -676,12 +676,12 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
             );
         }
         assert_eq!(
-            variant["properties"]["number"]["anyOf"][0]["enum"],
-            serde_json::json!(["one", "several"])
+            variant["properties"]["identity"]["enum"],
+            serde_json::json!(["known", "members", "particular", "generic"])
         );
         assert_eq!(
-            variant["properties"]["definite"]["anyOf"][0]["type"],
-            "boolean"
+            variant["properties"]["members"]["anyOf"][0]["items"]["type"],
+            "string"
         );
     }
     assert_eq!(
@@ -825,8 +825,7 @@ fn compose_rules_resolve_pronouns_in_every_role_and_read_ability_as_actual() {
     for clause in [
         "A pronoun or other pro-form in any role, not only a possessive, is never a value",
         "give the role ref pro_form and the name of the referent it refers to",
-        "leave the role out when nothing in the memory, preceding_turns or known_entities resolves it",
-        "a pro_form role with neither a name nor known is refused, and its words are never kept as a value",
+        "a pro_form role with neither a name nor known is unplaced, its fact is refused, and its words are never kept as a value",
     ] {
         assert!(predication.contains(clause), "{clause}");
     }

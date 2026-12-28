@@ -1471,7 +1471,7 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
             fact(
                 "both seem to have strong preferences",
                 "have",
-                json!([{"role": "subject", "quote": "both", "name": "ferrets", "kind": "thing", "ref": "pro_form"}]),
+                json!([{"role": "subject", "quote": "both", "name": "ferrets", "kind": "thing", "ref": "pro_form", "identity": "known"}]),
                 None,
             ),
         ],
@@ -1498,7 +1498,7 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
                 "pitched it to producers",
                 "pitch",
                 json!([{"role": "object", "quote": "it", "name": "plan", "kind": "thing",
-                    "ref": "pro_form", "class": "plan"}]),
+                    "ref": "pro_form", "identity": "known", "class": "plan"}]),
                 None,
             ),
         ],
@@ -1607,7 +1607,7 @@ const SPELLING_FIXTURES: [SpellingFixture; 7] = [
         &[("{w}", 0, "thing", 0.9)],
         r#"[{"id": null, "quote": "The patient's {w} was sequenced", "roles":
             [{"role": "subject", "quote": "The patient's {w}", "name": "{w}", "kind": "thing",
-              "ref": "described", "class": "{w}",
+              "ref": "described", "identity": "generic", "class": "{w}",
               "holder": {"quote": "The patient", "ref": "described", "name": "patient"}}]}]"#,
         "[]",
     ),
@@ -1742,7 +1742,7 @@ fn a_held_common_noun_is_its_holders_individual() {
             "Jivara's ferrets love the lake",
             "love",
             json!([{"role": "subject", "quote": "Jivara's ferrets", "name": "ferrets", "kind": "thing",
-                "ref": "described", "class": "ferret",
+                "ref": "described", "identity": "particular", "class": "ferret",
                 "holder": {"quote": "Jivara", "ref": "named", "name": "Jivara"}}]),
             None,
         )],
@@ -2060,7 +2060,7 @@ fn a_possessor_the_composer_marks_as_holder_is_a_referent_in_each_language() {
         ];
         let object = |holder: Option<Value>| {
             let mut role = json!({"role": "object", "quote": filler, "name": held_name,
-                "kind": held_kind, "ref": "described"});
+                "kind": held_kind, "ref": "described", "identity": "particular"});
             if let Some(holder) = holder {
                 role["holder"] = holder;
             }
@@ -2106,7 +2106,7 @@ fn a_detected_pronoun_never_renames_the_referent_the_composer_names() {
             fact(
                 "he is full of energy",
                 "be full of energy",
-                json!([{"role": "subject", "quote": "he", "name": "Max", "kind": "thing", "ref": "pro_form"}]),
+                json!([{"role": "subject", "quote": "he", "name": "Max", "kind": "thing", "ref": "pro_form", "identity": "known"}]),
                 None,
             ),
         ],
@@ -2167,7 +2167,7 @@ fn a_pro_form_binds_the_referent_its_memory_or_an_earlier_turn_spells_in_any_dom
             vec![fact(
                 quote,
                 base_form,
-                json!([{"role": "subject", "quote": words, "name": name, "kind": kind, "ref": "pro_form"}]),
+                json!([{"role": "subject", "quote": words, "name": name, "kind": kind, "ref": "pro_form", "identity": "known"}]),
                 None,
             )],
             json!([]),

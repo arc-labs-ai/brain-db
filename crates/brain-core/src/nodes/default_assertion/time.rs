@@ -126,6 +126,27 @@ pub struct AssertionTime {
     /// - Clinical note "Dressing changed every 3 days from Dec 1" →
     ///   `rule=FREQ=DAILY;INTERVAL=3`, `value=2026-12-01/..`.
     rule: Option<RecurrenceRule>,
+
+    /// Whether the time is the one the fact states or the memory's own time
+    /// standing in for a fact that states none.
+    ///
+    /// - Ticket "Deploy on April 2, 2026" → `basis=stated`.
+    /// - Clinical note "Patient reports dizziness", sent 2026-04-02 → `basis=memory_time`,
+    ///   `value=2026-04-02`.
+    basis: TimeBasis,
+}
+
+/// Which of the two times a fact can carry its stored time is: the time the
+/// fact states (resolved against the memory's own timestamp when it is
+/// relative), or the memory's time when the fact states none.
+///
+/// - Chat "I moved to Lisbon last week", sent 2026-04-09 → `Stated`.
+/// - Ops log "disk usage is high", logged 2026-04-09T10:00 → `MemoryTime`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeBasis {
+    Stated,
+    MemoryTime,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -4,8 +4,8 @@
 //! The composer labels what a role's words, or a holder's possessive words,
 //! refer to from a closed set; Brain decides who that is from the source
 //! context alone. A reference to an agent of the utterance never creates an
-//! entity: it binds the declared source agent; otherwise a role keeps its
-//! words as an unresolved literal and a holder is left out. "my ferrets"
+//! entity: it binds the declared source agent; otherwise the role is unplaced
+//! (see the placement gate) and a holder is left out. "my ferrets"
 //! holds by the speaker exactly as "I" acts as the speaker. Every labelled
 //! role stores its reference record: its words, the label and how the
 //! referent was decided.
@@ -14,7 +14,7 @@ use brain_core::nodes::assertion_derivation::{
     CandidateEntity, CandidateEntityRef, CandidateReference, CandidateSourceRole,
 };
 use brain_core::nodes::{
-    AssertionEntityType, Determination, EntityTypeResolution, ReferenceLabel, SourceContext,
+    AssertionEntityType, EntityTypeResolution, ReferenceLabel, RoleIdentity, SourceContext,
     SourceKind,
 };
 use brain_core::time::Span;
@@ -80,21 +80,24 @@ impl Reference {
     }
 
     /// The reference record of a role whose `words` carry this label, bound
-    /// to the declared `agent` when the source context resolves one.
+    /// to the declared `agent` when the source context resolves one, with
+    /// the identity the gate placed the role under.
     ///
-    /// - Chat "I moved" by Velk → `record(span("I"), Some(Creator))`.
-    /// - Clinical note "she started metformin" → `record(span("she"), None)`.
+    /// - Chat "I moved" by Velk → `record(span("I"), Some(Creator), Known)`.
+    /// - Clinical note "she started metformin", she → known patient →
+    ///   `record(span("she"), None, Known)`.
     #[must_use]
     pub const fn record(
         self,
         words: Option<Span>,
         agent: Option<CandidateSourceRole>,
+        identity: RoleIdentity,
     ) -> CandidateReference {
         CandidateReference {
             span: words,
             label: self.label(),
             agent,
-            determination: Determination::UNSTATED,
+            identity,
         }
     }
 

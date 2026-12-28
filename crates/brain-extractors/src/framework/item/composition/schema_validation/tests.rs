@@ -254,7 +254,7 @@ fn role_path() -> FactFieldPath {
 #[test]
 fn a_role_with_a_holder_and_a_class_keeps_both() {
     let mut role = json!({"role": "object", "quote": "the lessee's deposit", "name": "deposit",
-        "kind": "thing", "ref": "described", "class": "deposit",
+        "kind": "thing", "ref": "described", "identity": "particular", "class": "deposit",
         "holder": {"quote": "lessee", "ref": "described", "name": "lessee"}});
     let expected = role.clone();
     check(role_schema(), &mut role, role_path(), false, &mut None).expect("a holder fits");
@@ -264,8 +264,8 @@ fn a_role_with_a_holder_and_a_class_keeps_both() {
 #[test]
 fn a_role_without_hints_or_with_a_holder_missing_its_nullable_name_is_accepted() {
     for mut role in [
-        json!({"role": "object", "quote": "the deposit", "ref": "described"}),
-        json!({"role": "object", "quote": "my ferrets", "ref": "described",
+        json!({"role": "object", "quote": "the deposit", "ref": "described", "identity": "generic"}),
+        json!({"role": "object", "quote": "my ferrets", "ref": "described", "identity": "generic",
             "holder": {"quote": "my", "ref": "speaker"}, "class": null}),
     ] {
         let expected = role.clone();
@@ -294,7 +294,7 @@ fn a_garbled_hint_is_dropped_and_never_refuses_its_role_or_fact() {
         (json!({"class": 7}), "class"),
         (json!({"class": ["ferret"]}), "class"),
     ] {
-        let mut role = json!({"role": "object", "quote": "my ferrets", "ref": "described"});
+        let mut role = json!({"role": "object", "quote": "my ferrets", "ref": "described", "identity": "generic"});
         let (key, value) = garbled.as_object().unwrap().iter().next().unwrap();
         role[key] = value.clone();
         check(role_schema(), &mut role, role_path(), false, &mut None)
@@ -324,15 +324,13 @@ fn a_role_citing_a_known_entity_keeps_its_citation_and_a_garbled_one_is_dropped(
     // Clinical nickname and ops abbreviation.
     for quote in ["Jo", "the NOC"] {
         for known in [json!("e1"), Value::Null] {
-            let mut role =
-                json!({"role": "subject", "quote": quote, "ref": "named", "known": known});
+            let mut role = json!({"role": "subject", "quote": quote, "ref": "named", "identity": "known", "known": known});
             check(role_schema(), &mut role, role_path(), false, &mut None)
                 .unwrap_or_else(|refusal| panic!("{quote} {known}: refused {refusal:?}"));
             assert_eq!(role["known"], known, "{quote}");
         }
         for garbled in [json!(1), json!(["e1"]), json!({"id": "e1"})] {
-            let mut role =
-                json!({"role": "subject", "quote": quote, "ref": "named", "known": garbled});
+            let mut role = json!({"role": "subject", "quote": quote, "ref": "named", "identity": "known", "known": garbled});
             check(role_schema(), &mut role, role_path(), false, &mut None)
                 .unwrap_or_else(|refusal| panic!("{quote} {garbled}: refused {refusal:?}"));
             assert!(role.get("known").is_none(), "{quote} {garbled}: {role}");
@@ -341,30 +339,34 @@ fn a_role_citing_a_known_entity_keeps_its_citation_and_a_garbled_one_is_dropped(
 }
 
 #[test]
-fn a_role_stating_number_and_definiteness_keeps_them_and_a_garbled_or_absent_one_is_dropped() {
-    // Court record definite subject and clinical indefinite object.
-    for (quote, number, definite) in [
-        ("The defendant", json!("one"), json!(true)),
-        ("a nurse", json!("one"), json!(false)),
-        ("some engineers", json!("several"), Value::Null),
-        ("the ward", Value::Null, Value::Null),
+fn a_role_declaring_identity_and_members_keeps_them_and_a_garbled_or_absent_one_is_dropped() {
+    // Court record, clinical note, ops handover and retail chat.
+    for (quote, identity, members) in [
+        ("The defendant", json!("particular"), Value::Null),
+        ("a nurse", json!("generic"), Value::Null),
+        ("both replicas", json!("members"), json!(["e1", "e2"])),
+        ("Mara", json!("known"), Value::Null),
     ] {
         let mut role = json!({
             "role": "subject", "quote": quote, "ref": "described",
-            "number": number, "definite": definite,
+            "identity": identity, "members": members,
         });
         check(role_schema(), &mut role, role_path(), false, &mut None)
             .unwrap_or_else(|refusal| panic!("{quote}: refused {refusal:?}"));
-        assert_eq!(role["number"], number, "{quote}");
-        assert_eq!(role["definite"], definite, "{quote}");
+        assert_eq!(role["identity"], identity, "{quote}");
+        assert_eq!(role["members"], members, "{quote}");
     }
-    // Ops log and retail chat: an unknown number or a non-boolean
-    // definiteness is dropped, never refusing the role.
+    // An identity outside the four kinds, or members that are no list of
+    // keys, is dropped and never refuses the role.
     for (quote, garbled, dropped) in [
-        ("the backup generator", json!({"number": "two"}), "number"),
-        ("the backup generator", json!({"number": 2}), "number"),
-        ("customers", json!({"definite": "no"}), "definite"),
-        ("customers", json!({"definite": ["true"]}), "definite"),
+        (
+            "the backup generator",
+            json!({"identity": "plural"}),
+            "identity",
+        ),
+        ("the backup generator", json!({"identity": 2}), "identity"),
+        ("customers", json!({"members": "e1"}), "members"),
+        ("customers", json!({"members": [1]}), "members"),
     ] {
         let mut role = json!({"role": "object", "quote": quote, "ref": "described"});
         let (key, value) = garbled.as_object().unwrap().iter().next().unwrap();
@@ -374,9 +376,4 @@ fn a_role_stating_number_and_definiteness_keeps_them_and_a_garbled_or_absent_one
         assert!(role.get(dropped).is_none(), "{quote} {garbled}: {role}");
         assert_eq!(role["quote"], quote);
     }
-    // A role omitting both, as earlier fixtures do, still validates.
-    let mut role = json!({"role": "subject", "quote": "Leah", "ref": "named"});
-    check(role_schema(), &mut role, role_path(), false, &mut None)
-        .expect("a role without number or definiteness validates");
-    assert!(role.get("number").is_none() && role.get("definite").is_none());
 }

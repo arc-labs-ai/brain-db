@@ -24,16 +24,16 @@ fn an_address_the_composer_names_as_a_place_stays_a_place_never_an_amount() {
     let named = fact_with_roles(
         "Ana moved to 12 Harbor Road",
         json!([
-            {"role": "subject", "quote": "Ana", "name": "Ana", "kind": "person", "ref": "named",
+            {"role": "subject", "quote": "Ana", "name": "Ana", "kind": "person", "ref": "named", "identity": "known",
                 "class": null, "holder": null},
             {"role": "destination", "quote": "12 Harbor Road", "name": "12 Harbor Road",
-                "kind": "place", "ref": "named", "class": null, "holder": null}
+                "kind": "place", "ref": "named", "identity": "known", "class": null, "holder": null}
         ]),
     );
     let described = fact_with_roles(
         "Ana moved to 12 Harbor Road",
         json!([
-            {"role": "destination", "quote": "12 Harbor Road", "ref": "described",
+            {"role": "destination", "quote": "12 Harbor Road", "ref": "described", "identity": "generic",
                 "class": null, "holder": null}
         ]),
     );
@@ -122,7 +122,7 @@ fn a_boolean_role_is_a_typed_flag_and_yes_text_stays_text() {
     let flagged = fact_with_roles("Yes", json!([{"role": "on_call", "flag": true}]));
     let worded = fact_with_roles(
         "Yes",
-        json!([{"role": "on_call", "quote": "Yes", "ref": "described", "class": null, "holder": null}]),
+        json!([{"role": "on_call", "quote": "Yes", "ref": "described", "identity": "generic", "class": null, "holder": null}]),
     );
     let output = fixture(text, json!({"assertions": [flagged, worded]}));
     assert!(rejections(&output).is_empty(), "{:?}", rejections(&output));
@@ -153,8 +153,8 @@ fn a_role_label_is_its_own_key_and_never_a_synonym_of_a_schema_role() {
     let mut row = fact_with_roles(
         "Ana flew from Lisbon to Oslo",
         json!([
-            {"role": "from", "quote": "Lisbon", "ref": "described", "class": null, "holder": null},
-            {"role": "to", "quote": "Oslo", "ref": "described", "class": null, "holder": null}
+            {"role": "from", "quote": "Lisbon", "ref": "described", "identity": "generic", "class": null, "holder": null},
+            {"role": "to", "quote": "Oslo", "ref": "described", "identity": "generic", "class": null, "holder": null}
         ]),
     );
     row["circumstances"] = json!([{"kind": "place", "quote": "flew"}]);

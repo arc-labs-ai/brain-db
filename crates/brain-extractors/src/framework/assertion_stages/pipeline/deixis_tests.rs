@@ -307,7 +307,7 @@ fn second_person_words_are_the_single_other_participant_and_every_spelling_of_th
 }
 
 #[test]
-fn second_person_words_among_several_participants_stay_unresolved_as_the_roles_own_words() {
+fn second_person_words_among_several_participants_refuse_their_fact_and_are_counted() {
     let text = "You won the race";
     let source = chat(text, "Velk", &["Jivara", "Li"]);
     let grounded = ground(
@@ -317,27 +317,22 @@ fn second_person_words_among_several_participants_stay_unresolved_as_the_roles_o
             text,
             json!([
                 {"role": "subject", "quote": "You", "ref": "addressee"},
-                {"role": "object", "quote": "the race", "ref": "described"}
+                {"role": "object", "quote": "the race", "ref": "described", "identity": "generic"}
             ]),
         )],
         &["You"],
     );
-    assert_eq!(
-        grounded.facts[0].as_ref().unwrap(),
-        &[
-            Held::Literal("You".into()),
-            Held::Literal("the race".into())
-        ]
-    );
+    assert_eq!(grounded.facts[0], None);
+    assert_eq!(grounded.rejected, [ComposeReason::InvalidReference]);
     assert_eq!(grounded.unresolved, 1);
 }
 
 #[test]
-fn a_reader_is_the_declared_audience_group_and_otherwise_an_open_subject_never_a_person() {
+fn a_reader_is_the_declared_audience_group_and_otherwise_refuses_its_fact() {
     let text = "You must reset the valve before startup";
     let roles = json!([
         {"role": "subject", "quote": "You", "ref": "reader"},
-        {"role": "object", "quote": "the valve", "ref": "described"}
+        {"role": "object", "quote": "the valve", "ref": "described", "identity": "generic"}
     ]);
     let manual = |group: Option<&str>| {
         source(
@@ -366,18 +361,13 @@ fn a_reader_is_the_declared_audience_group_and_otherwise_an_open_subject_never_a
         ]
     );
     let open = ground(text, &manual(None), vec![fact(text, roles)], &["You"]);
-    assert_eq!(
-        open.facts[0].as_ref().unwrap(),
-        &[
-            Held::Literal("You".into()),
-            Held::Literal("the valve".into())
-        ]
-    );
+    assert_eq!(open.facts[0], None);
+    assert_eq!(open.rejected, [ComposeReason::InvalidReference]);
     assert_eq!(open.unresolved, 1);
 }
 
 #[test]
-fn a_speaker_group_is_the_declared_organization_and_otherwise_unresolved() {
+fn a_speaker_group_is_the_declared_organization_and_otherwise_the_speaker_it_includes() {
     let text = "We require badges in the lab";
     let roles = json!([{"role": "subject", "quote": "We", "ref": "speaker_group"}]);
     let policy = |organization: Option<&str>| {
@@ -403,16 +393,16 @@ fn a_speaker_group_is_the_declared_organization_and_otherwise_unresolved() {
         declared.facts[0].as_ref().unwrap(),
         &[Held::Agent(CandidateSourceRole::Organization)]
     );
-    let unknown = ground(text, &policy(None), vec![fact(text, roles)], &["We"]);
+    let undeclared = ground(text, &policy(None), vec![fact(text, roles)], &["We"]);
     assert_eq!(
-        unknown.facts[0].as_ref().unwrap(),
-        &[Held::Literal("We".into())]
+        undeclared.facts[0].as_ref().unwrap(),
+        &[Held::Agent(CandidateSourceRole::Creator)]
     );
-    assert_eq!(unknown.unresolved, 1);
+    assert_eq!(undeclared.unresolved, 0);
 }
 
 #[test]
-fn a_story_narrator_is_not_its_author_but_a_document_narrator_is() {
+fn a_story_narrator_is_not_its_author_and_refuses_its_fact_but_a_document_narrator_is() {
     let text = "I walked home through the snow";
     let roles = json!([{"role": "subject", "quote": "I", "ref": "narrator"}]);
     let written = |kind| {
@@ -433,10 +423,8 @@ fn a_story_narrator_is_not_its_author_but_a_document_narrator_is() {
         vec![fact(text, roles.clone())],
         &["I"],
     );
-    assert_eq!(
-        story.facts[0].as_ref().unwrap(),
-        &[Held::Literal("I".into())]
-    );
+    assert_eq!(story.facts[0], None);
+    assert_eq!(story.rejected, [ComposeReason::InvalidReference]);
     assert_eq!(story.unresolved, 1);
     let memoir = ground(
         text,
@@ -485,7 +473,7 @@ fn forwarded_content_carries_its_own_speaker() {
 }
 
 #[test]
-fn an_anonymous_first_person_claim_keeps_no_invented_subject() {
+fn an_anonymous_first_person_claim_is_refused_never_given_an_invented_subject() {
     let text = "I paid the rent";
     let anonymous = source(text, None, &[], Vec::new(), UtteranceParts::default());
     let grounded = ground(
@@ -495,15 +483,13 @@ fn an_anonymous_first_person_claim_keeps_no_invented_subject() {
             text,
             json!([
                 {"role": "subject", "quote": "I", "ref": "speaker"},
-                {"role": "object", "quote": "the rent", "ref": "described"}
+                {"role": "object", "quote": "the rent", "ref": "described", "identity": "generic"}
             ]),
         )],
         &["I"],
     );
-    assert_eq!(
-        grounded.facts[0].as_ref().unwrap(),
-        &[Held::Literal("I".into()), Held::Literal("the rent".into())]
-    );
+    assert_eq!(grounded.facts[0], None);
+    assert_eq!(grounded.rejected, [ComposeReason::InvalidReference]);
     assert_eq!(grounded.unresolved, 1);
 }
 
@@ -523,7 +509,7 @@ fn a_speech_act_is_not_a_fact_and_its_second_person_words_never_become_an_entity
         "I finished my manuscript",
         json!([
             {"role": "subject", "quote": "I", "ref": "speaker"},
-            {"role": "object", "quote": "my manuscript", "ref": "described"}
+            {"role": "object", "quote": "my manuscript", "ref": "described", "identity": "generic"}
         ]),
     );
     let grounded = ground(text, &source, vec![thanks, finish], &["you", "Velk", "I"]);
@@ -558,7 +544,7 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
             "actual",
             json!([
                 {"role": "subject", "quote": "I", "ref": "speaker"},
-                {"role": "object", "quote": "the cooking show", "ref": "described"}
+                {"role": "object", "quote": "the cooking show", "ref": "described", "identity": "generic"}
             ]),
         ),
         // An attribute, a job title.
@@ -568,7 +554,7 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
             "actual",
             json!([
                 {"role": "subject", "quote": "I", "ref": "speaker"},
-                {"role": "job title", "quote": "a nurse", "ref": "described"}
+                {"role": "job title", "quote": "a nurse", "ref": "described", "identity": "generic"}
             ]),
         ),
         // A plan.
@@ -578,7 +564,7 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
             "intended",
             json!([
                 {"role": "subject", "quote": "I", "ref": "speaker"},
-                {"role": "destination", "quote": "Kyoto", "ref": "named"}
+                {"role": "destination", "quote": "Kyoto", "name": "Kyoto", "kind": "place", "ref": "named", "identity": "known"}
             ]),
         ),
         // A holding.
@@ -589,7 +575,7 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
                 "actual",
                 json!([
                     {"role": "subject", "quote": "I", "ref": "speaker"},
-                    {"role": "object", "quote": "a dog", "ref": "described"}
+                    {"role": "object", "quote": "a dog", "ref": "described", "identity": "generic"}
                 ]),
             );
             held["holding"] = json!(true);
@@ -602,7 +588,7 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
             "actual",
             json!([
                 {"role": "subject", "quote": "You", "ref": "addressee"},
-                {"role": "object", "quote": "the tournament", "ref": "described"}
+                {"role": "object", "quote": "the tournament", "ref": "described", "identity": "generic"}
             ]),
         ),
         // The speaker's act on the addressee's possession.
@@ -612,7 +598,7 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
             "actual",
             json!([
                 {"role": "subject", "quote": "I", "ref": "speaker"},
-                {"role": "object", "quote": "your cat", "ref": "described",
+                {"role": "object", "quote": "your cat", "ref": "described", "identity": "generic",
                     "holder": {"quote": "your", "ref": "addressee", "name": null}}
             ]),
         ),
@@ -647,8 +633,8 @@ fn a_named_label_binds_the_named_referent() {
         vec![fact(
             text,
             json!([
-                {"role": "subject", "quote": "Velk", "ref": "named"},
-                {"role": "destination", "quote": "Lyon", "ref": "named"}
+                {"role": "subject", "quote": "Velk", "name": "Velk", "kind": "person", "ref": "named", "identity": "known"},
+                {"role": "destination", "quote": "Lyon", "name": "Lyon", "kind": "place", "ref": "named", "identity": "known"}
             ]),
         )],
         &["Velk", "Lyon"],
@@ -682,23 +668,17 @@ fn labelled_twice(first: &str, second: &str) -> Grounded {
 }
 
 #[test]
-fn words_labelled_as_two_different_utterance_agents_in_one_memory_resolve_to_neither_and_are_counted(
+fn words_labelled_as_two_different_utterance_agents_in_one_memory_refuse_both_facts_and_are_counted(
 ) {
     let conflicting = labelled_twice("speaker", "addressee");
-    assert!(
-        conflicting.rejected.is_empty(),
-        "{:?}",
-        conflicting.rejected
+    assert_eq!(
+        conflicting.rejected,
+        [
+            ComposeReason::InvalidReference,
+            ComposeReason::InvalidReference
+        ]
     );
-    for roles in &conflicting.facts {
-        let roles = roles.as_ref().unwrap();
-        assert!(
-            roles
-                .iter()
-                .all(|held| !matches!(held, Held::Agent(_) | Held::Referent(_))),
-            "{roles:?}"
-        );
-    }
+    assert!(conflicting.facts.iter().all(Option::is_none));
     assert_eq!(conflicting.unresolved, 2);
 
     let consistent = labelled_twice("speaker", "speaker");
@@ -723,12 +703,12 @@ fn a_possessive_labelled_as_two_different_utterance_agents_holds_nothing() {
             vec![
                 fact(
                     "Your order shipped",
-                    json!([{"role": "subject", "quote": "Your order", "ref": "described",
+                    json!([{"role": "subject", "quote": "Your order", "ref": "described", "identity": "generic",
                         "holder": {"quote": "Your", "ref": first}}]),
                 ),
                 fact(
                     "Your refund arrives Friday",
-                    json!([{"role": "subject", "quote": "Your refund", "ref": "described",
+                    json!([{"role": "subject", "quote": "Your refund", "ref": "described", "identity": "generic",
                         "holder": {"quote": "Your", "ref": second}}]),
                 ),
             ],

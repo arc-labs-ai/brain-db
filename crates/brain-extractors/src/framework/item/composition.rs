@@ -1,5 +1,6 @@
 mod deixis;
 mod links;
+mod placement;
 mod predication;
 mod schema_validation;
 
@@ -21,8 +22,8 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, CitationOrigin,
-    Determination, KnownProperties, Modality, Polarity, PredicateResolution, PropertyValues,
-    Recurrence, SourceContext, StateProperty, StructuralSlot, STATED_TIME_VALUE,
+    KnownEntity, KnownProperties, Modality, Polarity, PredicateResolution, PropertyValues,
+    Recurrence, RoleIdentity, SourceContext, StateProperty, StructuralSlot, STATED_TIME_VALUE,
 };
 use brain_core::time::Span;
 use brain_core::{stands_as_words, stands_as_words_by};
@@ -30,6 +31,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use deixis::{Reference, Resolution};
+use placement::{Member, Placement, PlacementContext, RoleClaim, Unplaced, WireIdentity};
 
 use super::{
     fact_quantity::TypedQuantity,
@@ -665,35 +667,19 @@ struct Role {
     /// The key of the known entity that is the role's referent.
     #[serde(default)]
     known: Option<Box<str>>,
-    /// How many individuals the role's referent is.
+    /// The identity the composer declares for the role's referent.
     #[serde(default)]
-    number: Option<WireNumber>,
-    /// Whether the role's words refer to a particular individual.
+    identity: Option<WireIdentity>,
+    /// The members of a plural referent: offered entity keys, or the agents
+    /// `speaker` and `addressee`.
     #[serde(default)]
-    definite: Option<bool>,
+    members: Option<Vec<Box<str>>>,
     /// The plainest generic noun for what the role's referent is.
     #[serde(default)]
     class: Option<Box<str>>,
     /// The composer's typed reading of an amount the role quotes.
     #[serde(default)]
     quantity: Option<TypedQuantity>,
-}
-
-/// How many individuals a role's referent is, as the composer states it.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum WireNumber {
-    One,
-    Several,
-}
-
-impl WireNumber {
-    const fn number(self) -> brain_core::nodes::ReferentNumber {
-        match self {
-            Self::One => brain_core::nodes::ReferentNumber::One,
-            Self::Several => brain_core::nodes::ReferentNumber::Several,
-        }
-    }
 }
 
 /// A role's possessor as the composer marks it: its words, what they refer
@@ -1097,8 +1083,8 @@ impl Fact {
                 reference,
                 holder,
                 known,
-                number,
-                definite,
+                identity,
+                members,
                 class,
                 quantity,
             },
@@ -1112,91 +1098,130 @@ impl Fact {
                 .map(|role| role.structural_slot());
             let slot = role_slot(&role, declared_slot);
             let role_path = path.field(Roles)?.item(index)?;
-            let mut unresolved = false;
-            if let Some(reference) = reference.filter(|reference| reference.is_deictic()) {
-                let words = match &surface {
-                    Surface::Quote(quote) => {
-                        quoted_span(evidence.text, evidence.locator, &evidence.scopes, quote)
-                    }
-                    Surface::Value(_) | Surface::Flag(_) => None,
-                };
-                deictic.extend(words);
-                let resolution = match &surface {
-                    Surface::Quote(quote) if evidence.conflicts.contains(quote) => {
-                        Resolution::Unresolved
-                    }
-                    _ => reference.resolve(input.source(), span),
-                };
-                match resolution {
-                    Resolution::Agent(agent) => {
-                        references.push(reference.record(words, Some(agent)));
-                        let value = CandidateSlot::Entity(deixis::agent_entity(agent));
-                        let field = bind_role(role, value, &mut occupied, slot);
-                        if is_circumstance(field.slot()) {
-                            circumstances.push(field);
+            let words = match &surface {
+                Surface::Quote(quote) => {
+                    quoted_span(evidence.text, evidence.locator, &evidence.scopes, quote)
+                }
+                Surface::Value(_) | Surface::Flag(_) => None,
+            };
+            let name = name
+                .map(|name| name.trim().into())
+                .filter(|name: &Box<str>| !name.is_empty());
+            let placed = match reference {
+                None => None,
+                Some(reference) => {
+                    let spelled = match &surface {
+                        Surface::Quote(words) | Surface::Value(words) => words.as_ref(),
+                        Surface::Flag(_) => "",
+                    };
+                    let claim = RoleClaim {
+                        reference,
+                        identity,
+                        quoted: matches!(surface, Surface::Quote(_)),
+                        name: name.as_deref(),
+                        known: known.as_deref(),
+                        members: members.as_deref().unwrap_or_default(),
+                        conflicting: matches!(&surface, Surface::Quote(quote) if evidence.conflicts.contains(quote)),
+                    };
+                    let context = PlacementContext {
+                        source: input.source(),
+                        known: input.known_entities(),
+                        fact: span,
+                        names_antecedent: &|name| names_antecedent(input, span, spelled, name),
+                    };
+                    let placement = placement::place(&claim, &context).and_then(|placement| {
+                        // A known member is cited by the role's own words.
+                        let unquoted_member = matches!(&placement, Placement::Members(members)
+                            if words.is_none()
+                                && members.iter().any(|member| matches!(member, Member::Known(_))));
+                        if unquoted_member {
+                            Err(Unplaced::NoMembers)
                         } else {
-                            roles.push(field);
+                            Ok(placement)
                         }
-                        continue;
-                    }
-                    Resolution::Unresolved | Resolution::Mentioned => {
-                        evidence
-                            .diagnostics
-                            .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
-                        // Quoted words stay the role's unresolved literal.
-                        if words.is_none() {
-                            continue;
+                    });
+                    match placement {
+                        Ok(placement) => Some((reference, placement)),
+                        Err(_) => {
+                            // An unplaced role is asked about once more and
+                            // refuses its fact: it is never stored as its
+                            // words and never dropped on its own.
+                            evidence
+                                .diagnostics
+                                .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
+                            input.record_unresolved(UnresolvedReference::new(span, &role, spelled));
+                            if known.is_some() {
+                                known_entity_citation(KnownEntityCitation::Dropped);
+                            }
+                            deictic.extend(words);
+                            return Err(role_path.refuse(ComposeReason::InvalidReference));
                         }
-                        unresolved = true;
                     }
                 }
-            }
-            let cited = known
-                .as_deref()
-                .and_then(|key| input.known_entities().cited(key));
-            if known.is_some() && cited.is_none() {
-                // A key that names no offered entity cites nothing.
+            };
+            if known.is_some() && !matches!(placed, Some((_, Placement::Known(_)))) {
+                // A key the placement does not use cites nothing.
                 known_entity_citation(KnownEntityCitation::Dropped);
             }
-            if reference == Some(Reference::ProForm) {
-                let words = match &surface {
-                    Surface::Quote(words) | Surface::Value(words) => words.as_ref(),
-                    Surface::Flag(_) => continue,
-                };
-                // A cited known entity resolves only quoted words: it files
-                // the words' referent, and a value has no words to file.
-                let resolved = (cited.is_some() && matches!(surface, Surface::Quote(_)))
-                    || name
-                        .as_deref()
-                        .is_some_and(|name| names_antecedent(input, span, words, name));
-                if !resolved {
-                    evidence
-                        .diagnostics
-                        .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
-                    let reference = UnresolvedReference::new(span, &role, words);
-                    if slot == StructuralSlot::Subject {
-                        input.record_unresolved_refusing(reference);
-                    } else {
-                        input.record_unresolved(reference);
+            let identity = placed.as_ref().map(|(_, placement)| placement.identity());
+            let label = placed.as_ref().map(|(reference, _)| *reference);
+            let cited = match placed {
+                Some((reference, Placement::Agent(agent))) => {
+                    deictic.extend(words);
+                    references.push(reference.record(words, Some(agent), RoleIdentity::Known));
+                    push_field(
+                        bind_role(
+                            role,
+                            CandidateSlot::Entity(deixis::agent_entity(agent)),
+                            &mut occupied,
+                            slot,
+                        ),
+                        &mut roles,
+                        &mut circumstances,
+                    );
+                    continue;
+                }
+                Some((reference, Placement::Members(members))) => {
+                    if reference.is_deictic() {
+                        deictic.extend(words);
                     }
-                    // The words are never a referent of their own, and never
-                    // the role's value: the role is dropped, and a fact whose
-                    // subject they were states nothing about anyone.
-                    if let Surface::Quote(quote) = &surface {
-                        deictic.extend(quoted_span(
-                            evidence.text,
-                            evidence.locator,
-                            &evidence.scopes,
-                            quote,
-                        ));
-                    }
-                    if slot == StructuralSlot::Subject {
-                        return Err(role_path.refuse(ComposeReason::InvalidReference));
+                    for member in members {
+                        let value = match member {
+                            Member::Agent(agent) => {
+                                references.push(reference.record(
+                                    words,
+                                    Some(agent),
+                                    RoleIdentity::Members,
+                                ));
+                                CandidateSlot::Entity(deixis::agent_entity(agent))
+                            }
+                            Member::Known(entity) => {
+                                let Some(quote) = words else {
+                                    continue;
+                                };
+                                references.push(reference.record(
+                                    Some(quote),
+                                    None,
+                                    RoleIdentity::Members,
+                                ));
+                                CandidateSlot::Entity(known_mention(
+                                    input, quote, entity, role_path,
+                                )?)
+                            }
+                        };
+                        push_field(
+                            bind_role(role.clone(), value, &mut occupied, slot),
+                            &mut roles,
+                            &mut circumstances,
+                        );
                     }
                     continue;
                 }
-            }
-            let name = name.filter(|_| !unresolved);
+                Some((_, Placement::Known(entity))) => Some(entity),
+                Some((_, Placement::Named(_) | Placement::Generic)) | None => None,
+            };
+            // A generic mention names no individual.
+            let name = name.filter(|_| identity != Some(RoleIdentity::Generic));
             let grounded = match &surface {
                 Surface::Value(value) if holds_referent(slot) => {
                     ground_participant_value(input, span, value, quoted_roles.contains(&role))
@@ -1251,7 +1276,7 @@ impl Fact {
                         citation: CandidateCitation::Quote(CitationRef::Text(_)),
                         ..
                     },
-                ) if !unresolved => {
+                ) => {
                     known_entity_citation(KnownEntityCitation::Filed);
                     Some(entity)
                 }
@@ -1307,29 +1332,20 @@ impl Fact {
                     });
                 }
             }
-            if let Some(reference) = reference.filter(|_| referent) {
-                let words = match value.citation() {
-                    Some(CitationRef::Text(words)) => Some(words),
-                    _ => None,
-                };
-                // A deictic label resolved to no agent keeps its words but
-                // states no determination of a referent.
-                let determination = if reference.is_deictic() {
-                    Determination::UNSTATED
-                } else {
-                    Determination {
-                        number: number.map(WireNumber::number),
-                        definite,
-                    }
-                };
-                references.push(reference.record(words, None).determined(determination));
+            if let (Some(reference), Some(identity)) = (label, identity) {
+                if referent {
+                    let words = match value.citation() {
+                        Some(CitationRef::Text(words)) => Some(words),
+                        _ => None,
+                    };
+                    references.push(reference.record(words, None, identity));
+                }
             }
-            let field = bind_role(role, value, &mut occupied, slot);
-            if is_circumstance(field.slot()) {
-                circumstances.push(field);
-            } else {
-                roles.push(field);
-            }
+            push_field(
+                bind_role(role, value, &mut occupied, slot),
+                &mut roles,
+                &mut circumstances,
+            );
         }
         let mut quantities = bound_circumstances
             .iter()
@@ -1915,6 +1931,35 @@ fn bind_role(
         }
         slot => CandidateRole::Slot { slot, value },
     }
+}
+
+/// Files `field` among the fact's circumstances or its roles by its slot.
+fn push_field(
+    field: CandidateRole,
+    roles: &mut Vec<CandidateRole>,
+    circumstances: &mut Vec<CandidateRole>,
+) {
+    if is_circumstance(field.slot()) {
+        circumstances.push(field);
+    } else {
+        roles.push(field);
+    }
+}
+
+/// The offered entity `entity` as the referent cited by the words at `quote`:
+/// its canonical name, with the referent label of its kind.
+fn known_mention(
+    input: ComposeInput<'_>,
+    quote: Span,
+    entity: &KnownEntity,
+    path: FactFieldPath,
+) -> Result<CandidateEntity, ComposeRefusal> {
+    let mut named =
+        CandidateEntity::named(quote, entity.name(), None).map_err(|reason| path.refuse(reason))?;
+    if let CandidateEntityRef::Named(mention) = &mut named.reference {
+        mention.label = referent_label(input, entity.kind());
+    }
+    Ok(named)
 }
 
 /// Whether a filler in `slot` is a circumstance of the fact rather than a role.

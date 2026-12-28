@@ -7,8 +7,8 @@ fn resolved(text: &str, quote: &str, pro_forms: [(&str, &str); 2]) -> Vec<String
         text,
         quote,
         json!([
-            {"role": "subject", "quote": subject, "name": subject_name, "kind": "person", "ref": "pro_form"},
-            {"role": "object", "quote": object, "name": object_name, "kind": "thing", "ref": "pro_form"}
+            {"role": "subject", "quote": subject, "name": subject_name, "kind": "person", "ref": "pro_form", "identity": "known"},
+            {"role": "object", "quote": object, "name": object_name, "kind": "thing", "ref": "pro_form", "identity": "known"}
         ]),
         &[],
     );
@@ -63,8 +63,8 @@ fn a_spaced_script_binds_whole_names_and_never_a_name_inside_a_longer_word() {
         english,
         "She tolerates it well",
         json!([
-            {"role": "subject", "quote": "She", "name": "Neria", "kind": "person", "ref": "pro_form"},
-            {"role": "object", "quote": "it", "name": "metformin", "kind": "thing", "ref": "pro_form"}
+            {"role": "subject", "quote": "She", "name": "Neria", "kind": "person", "ref": "pro_form", "identity": "known"},
+            {"role": "object", "quote": "it", "name": "metformin", "kind": "thing", "ref": "pro_form", "identity": "known"}
         ]),
         &[],
     );

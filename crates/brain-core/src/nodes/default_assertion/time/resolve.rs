@@ -8,8 +8,11 @@ use crate::time::{
     CivilDateTime, RecurrenceRule, Span, SpanError, TimePoint, TimePrecision, ZoneOffset,
 };
 
-use super::{AnchorOffset, AnchorRelation, AssertionTime, TimeAnchor, TimeExplanationRef, Zone};
-use crate::nodes::ReferenceBasis;
+use super::{
+    AnchorOffset, AnchorRelation, AssertionTime, TimeAnchor, TimeBasis, TimeExplanation,
+    TimeExplanationRef, Zone,
+};
+use crate::nodes::{ReferenceBasis, ReferenceTime};
 
 const SECOND: i128 = 1_000_000_000;
 const MINUTE: i128 = 60 * SECOND;
@@ -166,7 +169,60 @@ impl AssertionTime {
             anchor,
             explanation: None,
             rule: None,
+            basis: TimeBasis::Stated,
         })
+    }
+
+    /// The memory's own time standing in for a fact that states no time: the
+    /// calendar day of `reference` (a civil time's own date, an instant's UTC
+    /// date), cited nowhere, explained against the reference's clock.
+    ///
+    /// - Clinical note "Patient reports dizziness", said at 2026-04-02T09:00 →
+    ///   `value=2026-04-02, precision=day, basis=memory_time`.
+    pub fn memory_time(reference: &ReferenceTime) -> Result<Self, AssertionTimeError> {
+        let (year, month, day) = match reference.at().value() {
+            TimePoint::Civil(at) => at.date(),
+            TimePoint::Instant(nanos) => civil_from_nanos(nanos)
+                .ok_or(AssertionTimeError::Value)?
+                .date(),
+        };
+        let mut time = Self::new(
+            None,
+            None,
+            Some(format!("{year:04}-{month:02}-{day:02}").into()),
+            TimePrecision::Day,
+            Zone::Floating,
+            false,
+            None,
+        )?;
+        time.explanation = Some(TimeExplanation {
+            precision: "day".into(), // protocol-token: compose time precision marker
+            anchor: None,
+            reference: Some(reference.basis()),
+        });
+        time.basis = TimeBasis::MemoryTime;
+        Ok(time)
+    }
+
+    /// Whether the fact states no time of its own: no words for it, no
+    /// value, no repetition and no relation to another fact's time. Time
+    /// words that resolve to no value are still the fact's stated time.
+    #[must_use]
+    pub fn states_no_time(&self) -> bool {
+        self.text.is_none() && self.value.is_none() && self.rule.is_none() && self.anchor.is_none()
+    }
+
+    /// Which of the two times this is.
+    #[must_use]
+    pub const fn basis(&self) -> TimeBasis {
+        self.basis
+    }
+
+    /// This time with `basis` recorded, as a stored time is read back.
+    #[must_use]
+    pub const fn with_basis(mut self, basis: TimeBasis) -> Self {
+        self.basis = basis;
+        self
     }
 
     /// The time repeating by `rule`. Refuses a value naming one calendar date

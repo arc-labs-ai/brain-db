@@ -835,7 +835,8 @@ mod row {
         Fallback, IdentityRule, Link, LinkKind, Modality, Polarity, PredicateResolution,
         PropertyValues, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef,
         QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis,
-        ReferenceLabel, ReferenceResolution, Role, RoleReference, StateProperty, TimeAnchor, Zone,
+        ReferenceLabel, ReferenceResolution, Role, RoleReference, StateProperty, TimeAnchor,
+        TimeBasis, Zone,
     };
     use brain_core::time::{
         CivilDateTime, RecurrenceRule, TimePoint, TimePrecision, ZoneOffset, MAX_RULE_BYTES,
@@ -1227,7 +1228,11 @@ mod row {
                 }
             })
         })?;
-        out.optional(time.rule(), |out, rule| out.text(&rule.to_string()))
+        out.optional(time.rule(), |out, rule| out.text(&rule.to_string()))?;
+        out.byte(match time.basis() {
+            TimeBasis::Stated => 0,
+            TimeBasis::MemoryTime => 1,
+        })
     }
 
     fn write_zone(out: &mut Writer, zone: &Zone) -> CodecResult<()> {
@@ -1288,7 +1293,7 @@ mod row {
             .position(|label| *label == reference.label())
             .unwrap_or_default();
         let resolution = match reference.resolution() {
-            ReferenceResolution::Unresolved => 0,
+            ReferenceResolution::Generic => 0,
             ReferenceResolution::Composer => 1,
             ReferenceResolution::Declared(agent) => {
                 2 + DeclaredAgent::ALL
@@ -1318,7 +1323,7 @@ mod row {
         let span_form = SPAN_FORMS[packed % SPAN_FORMS.len()];
         let packed = packed / SPAN_FORMS.len();
         let resolution = match packed % RESOLUTIONS {
-            0 => ReferenceResolution::Unresolved,
+            0 => ReferenceResolution::Generic,
             1 => ReferenceResolution::Composer,
             agent if agent < 2 + DeclaredAgent::ALL.len() => {
                 ReferenceResolution::Declared(DeclaredAgent::ALL[agent - 2])
@@ -1611,6 +1616,11 @@ mod row {
                 Some(rule) => time.with_rule(rule)?,
                 None => time,
             };
+            let time = time.with_basis(match self.bytes.u8()? {
+                0 => TimeBasis::Stated,
+                1 => TimeBasis::MemoryTime,
+                _ => return Err(AssertionSetCodecError::InvalidField("time basis")),
+            });
             if time.approximate() != approximate {
                 return Err(AssertionSetCodecError::InvalidField("time approximation"));
             }
@@ -1748,6 +1758,73 @@ mod row {
     }
 
     #[cfg(test)]
+    mod time_tests {
+        use super::*;
+        use brain_core::nodes::{IngestedAt, ReferenceTime};
+
+        fn round_trip(time: &AssertionTime) -> AssertionTime {
+            let mut out = Writer {
+                bytes: Vec::new(),
+                max: 256,
+            };
+            write_time(&mut out, time).unwrap();
+            let mut input = Decoder {
+                bytes: Reader::new(&out.bytes),
+                memory_text: "",
+            };
+            input.time().unwrap()
+        }
+
+        #[test]
+        fn a_stored_time_keeps_whether_it_is_stated_or_its_memorys() {
+            // A dated clinical note and an untimed deploy log line.
+            let stated = AssertionTime::new(
+                None,
+                None,
+                Some("2034-03-02".into()),
+                TimePrecision::Day,
+                Zone::Floating,
+                false,
+                None,
+            )
+            .unwrap();
+            let reference =
+                ReferenceTime::of_memory(None, IngestedAt::from_commit_clock(1_700_000_000));
+            let memory = AssertionTime::memory_time(&reference).unwrap();
+            assert_eq!(stated.basis(), TimeBasis::Stated);
+            assert_eq!(memory.basis(), TimeBasis::MemoryTime);
+            for time in [stated, memory] {
+                assert_eq!(round_trip(&time), time);
+            }
+        }
+
+        #[test]
+        fn an_unknown_time_basis_is_refused() {
+            let time = AssertionTime::new(
+                None,
+                None,
+                Some("2034-05-11".into()),
+                TimePrecision::Day,
+                Zone::Floating,
+                false,
+                None,
+            )
+            .unwrap();
+            let mut out = Writer {
+                bytes: Vec::new(),
+                max: 256,
+            };
+            write_time(&mut out, &time).unwrap();
+            *out.bytes.last_mut().unwrap() = 2;
+            let mut input = Decoder {
+                bytes: Reader::new(&out.bytes),
+                memory_text: "",
+            };
+            assert!(input.time().is_err());
+        }
+    }
+
+    #[cfg(test)]
     mod reference_tests {
         use super::*;
 
@@ -1769,13 +1846,10 @@ mod row {
         fn a_stored_role_keeps_its_cited_span_label_and_resolution_basis() {
             let cited = Span::new(4, 6).unwrap();
             let other = Span::new(10, 12).unwrap();
-            let resolutions = [
-                ReferenceResolution::Unresolved,
-                ReferenceResolution::Composer,
-            ]
-            .into_iter()
-            .chain(DeclaredAgent::ALL.map(ReferenceResolution::Declared))
-            .chain(IdentityRule::ALL.map(ReferenceResolution::Identity));
+            let resolutions = [ReferenceResolution::Generic, ReferenceResolution::Composer]
+                .into_iter()
+                .chain(DeclaredAgent::ALL.map(ReferenceResolution::Declared))
+                .chain(IdentityRule::ALL.map(ReferenceResolution::Identity));
             let mut heads = std::collections::BTreeSet::new();
             for resolution in resolutions {
                 for label in ReferenceLabel::ALL {

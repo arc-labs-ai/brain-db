@@ -39,7 +39,7 @@ fields! {
     ValueTime => "value_time", Ref => "ref", SpeechAct => "speech_act", Rule => "rule",
     Holder => "holder", Holding => "holding", Class => "class", Text => "text",
     Quantity => "quantity", Flag => "flag", Approximate => "approximate",
-    Number => "number", Definite => "definite",
+    Identity => "identity", Members => "members",
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -108,10 +108,10 @@ impl FactFieldPath {
 
     pub fn new(fact: u32, segments: &[FactPathSegment]) -> Result<Self, InvalidFactFieldPath> {
         use FactField::{
-            Anchor, Approximate, BaseForm, Basis, Circumstances, Class, Definite, Definition, Flag,
-            Holder, Holding, Id, Kind, Known, Links, Modality, Name, Number, Polarity, Precision,
-            Predicate, Property, Quantity, Quote, Recurrence, Ref, Relation, RelayedBy, Role,
-            Roles, Rule, Source, SpeechAct, Symmetric, Target, Text, Time, Value, ValueTime,
+            Anchor, Approximate, BaseForm, Basis, Circumstances, Class, Definition, Flag, Holder,
+            Holding, Id, Identity, Kind, Known, Links, Members, Modality, Name, Polarity,
+            Precision, Predicate, Property, Quantity, Quote, Recurrence, Ref, Relation, RelayedBy,
+            Role, Roles, Rule, Source, SpeechAct, Symmetric, Target, Text, Time, Value, ValueTime,
             Values, Who,
         };
         use FactPathSegment::{Field, Index};
@@ -161,8 +161,8 @@ impl FactFieldPath {
                             | Quantity
                             | Flag
                             | Known
-                            | Number
-                            | Definite
+                            | Identity
+                            | Members
                     )
                 ]
                 | [
@@ -294,17 +294,17 @@ mod tests {
     }
 
     #[test]
-    fn number_and_definiteness_have_paths_only_on_roles() {
-        for text in ["facts[0].roles[1].number", "facts[3].roles[0].definite"] {
+    fn identity_and_members_have_paths_only_on_roles() {
+        for text in ["facts[0].roles[1].identity", "facts[3].roles[0].members"] {
             let path: FactFieldPath = text.parse().unwrap();
             assert_eq!(path.to_string(), text);
         }
         for text in [
-            "facts[0].number",
-            "facts[0].definite",
-            "facts[0].circumstances[0].number",
-            "facts[0].property.number",
-            "facts[0].roles[0].holder.definite",
+            "facts[0].identity",
+            "facts[0].members",
+            "facts[0].circumstances[0].identity",
+            "facts[0].property.identity",
+            "facts[0].roles[0].holder.members",
         ] {
             assert_eq!(text.parse::<FactFieldPath>(), Err(InvalidFactFieldPath));
         }
@@ -314,7 +314,7 @@ mod tests {
     fn a_role_field_is_told_apart_from_the_same_field_of_a_predicate_or_property() {
         let path = |text: &str| text.parse::<FactFieldPath>().unwrap();
         assert!(path("facts[0].roles[1].known").is_role_field(FactField::Known));
-        assert!(path("facts[2].roles[0].number").is_role_field(FactField::Number));
+        assert!(path("facts[2].roles[0].identity").is_role_field(FactField::Identity));
         assert!(!path("facts[0].roles[1].known").is_role_field(FactField::Name));
         assert!(!path("facts[0].predicate.known").is_role_field(FactField::Known));
         assert!(!path("facts[0].property.known").is_role_field(FactField::Known));

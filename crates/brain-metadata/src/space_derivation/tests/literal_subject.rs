@@ -1,14 +1,15 @@
-//! A fact whose subject is words no entity is bound to files a statement
-//! about those words: stored, in the space's lexical and vector text, and
-//! returned as the memory's evidence, but never a claim's support. When a
-//! later memory binds the same described words to an entity, the statement
-//! becomes that entity's claim.
+//! A fact whose subject is words the composer declares generic files a
+//! statement about those words: stored, in the space's lexical and vector
+//! text, and returned as the memory's evidence, but never a claim's support.
+//! When a later memory binds the same described words to an entity, the
+//! statement becomes that entity's claim. Words declared to name an
+//! individual that bind no entity are never stored: their fact is refused.
 
 use super::liveness::{vocabulary, FixtureExtraction};
 use super::own_account::{cites, statements};
 use super::*;
 use crate::attribution::{memory_evidence, BoundSubject};
-use brain_core::nodes::{AssertionKind, ReferenceLabel};
+use brain_core::nodes::{AssertionKind, ReferenceLabel, RoleIdentity};
 
 fn statements_citing(db: &crate::MetadataDb, memory: MemoryId) -> Vec<Statement> {
     statements(db)
@@ -17,7 +18,8 @@ fn statements_citing(db: &crate::MetadataDb, memory: MemoryId) -> Vec<Statement>
         .collect()
 }
 
-/// Publishes "The patient's daughter called the ward." with nobody named.
+/// Publishes "The patient's daughter called the ward." with nobody named and
+/// the subject declared generic.
 fn daughter_called(db: &crate::MetadataDb, memory: MemoryId) -> SpaceDerivationApplied {
     let vocabulary = vocabulary(db);
     let text = "The patient's daughter called the ward.";
@@ -28,7 +30,11 @@ fn daughter_called(db: &crate::MetadataDb, memory: MemoryId) -> SpaceDerivationA
         "called",
         &["The patient's daughter", "the ward"],
     );
-    input.labelled("The patient's daughter", ReferenceLabel::Described);
+    input.labelled_as(
+        "The patient's daughter",
+        ReferenceLabel::Described,
+        RoleIdentity::Generic,
+    );
     commit(db, &input.prepare(db, memory, AT), 10).unwrap()
 }
 
@@ -136,31 +142,43 @@ fn a_later_memory_naming_the_daughter_promotes_the_statement_to_her_entity() {
 }
 
 #[test]
-fn a_pro_form_subject_stays_literal_when_its_words_are_later_bound() {
-    let (_dir, db, first) = fixture();
-    let vocabulary = vocabulary(&db);
-    let text = "He called the ward.";
-    let mut input = FixtureExtraction::new(&vocabulary, text, &[]);
-    input.ingested_at(AT);
-    input.candidate(AssertionKind::Event, "called", &["He", "the ward"]);
-    input.labelled("He", ReferenceLabel::ProForm);
-    input.publish(&db, first, 10);
-
-    let second = memory(2);
-    seed_memory(&db, second, Some(SUBJECT));
-    let vocabulary = super::liveness::vocabulary(&db);
-    let text = "He, Tomas Berg, signed the consent form.";
-    let mut input = FixtureExtraction::new(&vocabulary, text, &[("He", "individual")])
-        .with_resolved_subject("Tomas Berg");
-    input.ingested_at(AT + 1);
-    input.candidate(AssertionKind::Event, "signed", &["He", "the consent form"]);
-    input.publish(&db, second, 11);
-
-    let [called] = statements_citing(&db, first).try_into().unwrap();
-    assert!(
-        matches!(called.subject, SubjectRef::Literal(_)),
-        "a pro-form names a different referent in each context"
-    );
+fn a_subject_declared_an_individual_that_binds_no_entity_refuses_its_fact_in_each_domain() {
+    // Ward note, ops handover and court record: a pro-form, a description and
+    // a name, each declared to be an individual no entity is bound to.
+    for (text, words, label, identity) in [
+        (
+            "He called the ward.",
+            "He",
+            ReferenceLabel::ProForm,
+            RoleIdentity::Known,
+        ),
+        (
+            "The on-call engineer paged the vendor.",
+            "The on-call engineer",
+            ReferenceLabel::Described,
+            RoleIdentity::Particular,
+        ),
+        (
+            "Ruiz filed the appeal.",
+            "Ruiz",
+            ReferenceLabel::Named,
+            RoleIdentity::Known,
+        ),
+    ] {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let mut input = FixtureExtraction::new(&vocabulary, text, &[]);
+        input.ingested_at(AT);
+        let rest = text[words.len()..].trim_end_matches('.').trim();
+        let (verb, object) = rest.split_once(' ').unwrap();
+        input.candidate(AssertionKind::Event, verb, &[words, object]);
+        input.labelled_as(words, label, identity);
+        input.publish(&db, first, 10);
+        assert!(
+            statements_citing(&db, first).is_empty(),
+            "{text}: the unplaced subject's words are never stored"
+        );
+    }
 }
 
 mod property {
@@ -201,7 +219,7 @@ mod property {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
-        /// Any unbound subject's words file one statement about those words:
+        /// Any generic subject's words file one statement about those words:
         /// not refused as unbound, named by its words in the lexical and the
         /// embedding text, the memory's evidence, and never a claim's
         /// support. A later memory binding the same words, however spelled,
@@ -222,7 +240,7 @@ mod property {
             input.ingested_at(AT);
             input.candidate(AssertionKind::Event, "called", &[subject.as_str(), "the ward"]);
             if let Some(label) = label {
-                input.labelled(&subject, label);
+                input.labelled_as(&subject, label, RoleIdentity::Generic);
             }
             let applied = commit(&db, &input.prepare(&db, first, AT), 10).unwrap();
             let SpaceDerivationOutcome::Applied(receipt) = *applied.outcome() else {

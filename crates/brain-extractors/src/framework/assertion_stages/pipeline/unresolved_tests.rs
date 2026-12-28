@@ -9,7 +9,6 @@ use std::future::pending;
 use brain_core::nodes::assertion_derivation::{
     DetectionLabel, DetectionLabelGroup, DetectionLabelId, SchemaViewLimits,
 };
-use brain_core::nodes::StructuralSlot;
 use futures_lite::future::block_on;
 use serde_json::{json, Value};
 
@@ -198,7 +197,8 @@ const CASES: [Case; 2] = [
 
 impl Case {
     fn reply(&self, name: Option<&str>) -> Value {
-        let mut role = json!({"role": self.role, "quote": self.words, "ref": "pro_form"});
+        let mut role =
+            json!({"role": self.role, "quote": self.words, "ref": "pro_form", "identity": "known"});
         if let Some(name) = name {
             role["name"] = json!(name);
             role["kind"] = json!(self.kind);
@@ -206,7 +206,7 @@ impl Case {
         let mut roles: Vec<Value> = self
             .named
             .map(|(name, kind)| {
-                json!({"role": "subject", "quote": name, "name": name, "kind": kind, "ref": "named"})
+                json!({"role": "subject", "quote": name, "name": name, "kind": kind, "ref": "named", "identity": "known"})
             })
             .into_iter()
             .collect();
@@ -245,7 +245,7 @@ fn an_unresolved_pro_form_is_asked_for_once_and_the_answer_names_its_referent_in
 }
 
 #[test]
-fn a_pro_form_still_unresolved_after_its_one_reask_is_dropped_and_never_stored_in_each_domain() {
+fn a_pro_form_still_unplaced_after_its_one_reask_refuses_its_fact_in_each_domain() {
     for case in &CASES {
         // The second answer names the pro-form by its own words.
         let composer = ReaskedComposer {
@@ -261,23 +261,12 @@ fn a_pro_form_still_unresolved_after_its_one_reask_is_dropped_and_never_stored_i
             case.text
         );
         assert!(!stores_words(&output, case.words), "{}", case.text);
-        if case.role == "subject" {
-            assert!(
-                decoded(&output).is_empty(),
-                "{}: a fact whose subject is unresolved is dropped",
-                case.text
-            );
-        } else {
-            let facts = decoded(&output);
-            assert_eq!(facts.len(), 1, "{}: the fact is kept", case.text);
-            assert!(
-                !facts[0]
-                    .fields()
-                    .any(|field| field.slot() == StructuralSlot::Object),
-                "{}: the unresolved role is dropped",
-                case.text
-            );
-        }
+        assert!(
+            decoded(&output).is_empty(),
+            "{}: a fact with an unplaced {} is refused, whatever the role",
+            case.text,
+            case.role
+        );
     }
 }
 

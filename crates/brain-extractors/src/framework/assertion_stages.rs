@@ -370,20 +370,12 @@ impl<'a> ComposeInput<'a> {
         self.unresolved
     }
 
-    /// Records a role this composition leaves unresolved and drops, so a
-    /// first composition is composed once more asking for its referent; an
-    /// input without a record records nothing.
+    /// Records a role this composition cannot place, whose fact it refuses,
+    /// so a first composition is composed once more asking for its referent;
+    /// an input without a record records nothing.
     pub fn record_unresolved(&self, reference: UnresolvedReference) {
         if let Some(record) = self.unresolved_record {
             record.record(reference);
-        }
-    }
-
-    /// Records an unresolved role that refuses its whole fact, because it is
-    /// the fact's subject; otherwise exactly as [`Self::record_unresolved`].
-    pub fn record_unresolved_refusing(&self, reference: UnresolvedReference) {
-        if let Some(record) = self.unresolved_record {
-            record.record_refusing(reference);
         }
     }
 

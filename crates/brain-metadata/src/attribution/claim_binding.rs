@@ -663,7 +663,8 @@ pub enum SubjectBasis {
     /// The composer named or resolved the referent: model-derived. `None`
     /// when the subject's role carries no reference label.
     Composer(Option<ReferenceLabel>),
-    /// No reference resolved the subject's words.
+    /// The subject's words bind no individual: the composer declared them
+    /// generic.
     Unresolved,
     /// No assertion of the memory records how the subject was decided.
     Unrecorded,
@@ -681,7 +682,7 @@ impl SubjectBasis {
                 ReferenceResolution::Composer | ReferenceResolution::Identity(_) => {
                     Self::Composer(Some(reference.label()))
                 }
-                ReferenceResolution::Unresolved => Self::Unresolved,
+                ReferenceResolution::Generic => Self::Unresolved,
             },
         }
     }

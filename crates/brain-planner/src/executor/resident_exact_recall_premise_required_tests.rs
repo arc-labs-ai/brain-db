@@ -158,7 +158,7 @@ fn premise_support_requires_the_same_subject_relation_and_role() {
     let unresolved = RoleReference::new(
         Some(actor_span),
         ReferenceLabel::ProForm,
-        ReferenceResolution::Unresolved,
+        ReferenceResolution::Generic,
     )
     .unwrap();
     let actor = filler(subject, actor_span, None);

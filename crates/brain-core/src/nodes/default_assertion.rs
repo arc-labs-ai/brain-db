@@ -31,14 +31,14 @@ pub use time::{is_time_value, names_calendar_point, weekday_from_reference, year
 pub use time::{
     AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeAnchor, AssertionTimeAxis,
     AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, ProjectedAssertionTime,
-    TimeAnchor, TimeExplanationRef, YearSide, Zone,
+    TimeAnchor, TimeBasis, TimeExplanationRef, YearSide, Zone,
 };
 pub use validate::AssertionError;
 pub use value::{
-    Alias, Citation, CitedValue, DeclaredAgent, Determination, Entity, EntityType,
-    EntityTypeResolution, IdentityRule, Predicate, Quantity, QuantityBound, QuantityOf,
-    QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, ReferenceLabel,
-    ReferenceResolution, ReferentNumber, RoleReference, Value, ValueError,
+    Alias, Citation, CitedValue, DeclaredAgent, Entity, EntityType, EntityTypeResolution,
+    IdentityRule, Predicate, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef,
+    QuantitySpans, QuantityUnit, QuantityValue, ReferenceLabel, ReferenceResolution, RoleIdentity,
+    RoleReference, Value, ValueError,
 };
 
 /// A source-cited fact whose intrinsic shape and citations have been checked.

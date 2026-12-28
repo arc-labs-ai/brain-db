@@ -12,8 +12,8 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
-    AudienceMember, Determination, KnownProperties, PrecedingTurns, ReferenceLabel, ReferentNumber,
-    SourceContext, SourceContextParts,
+    AudienceMember, KnownProperties, PrecedingTurns, ReferenceLabel, RoleIdentity, SourceContext,
+    SourceContextParts,
 };
 use brain_core::time::Span;
 use brain_core::MemoryId;
@@ -184,7 +184,7 @@ fn pro_form_facts(case: &ProForm, name: Option<&str>) -> Vec<Value> {
             case.first,
             json!({"base_form": "be", "definition": "exist", "text": null, "symmetric": false}),
             json!([{"role": "subject", "quote": case.name.split(' ').next().unwrap(),
-                    "name": case.name, "kind": "person", "ref": "named"}]),
+                    "name": case.name, "kind": "person", "ref": "named", "identity": "known"}]),
         ),
         fact(
             case.quote,
@@ -199,9 +199,12 @@ fn pro_form_facts(case: &ProForm, name: Option<&str>) -> Vec<Value> {
 fn pro_form_role(words: &str, name: Option<&str>) -> Value {
     match name {
         Some(name) => {
-            json!([{"role": "subject", "quote": words, "name": name, "kind": "person", "ref": "pro_form"}])
+            json!([{"role": "subject", "quote": words, "name": name, "kind": "person",
+                    "ref": "pro_form", "identity": "known"}])
         }
-        None => json!([{"role": "subject", "quote": words, "ref": "pro_form"}]),
+        None => {
+            json!([{"role": "subject", "quote": words, "ref": "pro_form", "identity": "known"}])
+        }
     }
 }
 
@@ -216,7 +219,7 @@ fn a_pro_form_keeps_its_words_and_label_in_every_domain_and_language() {
                 span: Some(words),
                 label: ReferenceLabel::ProForm,
                 agent: None,
-                determination: Determination::UNSTATED,
+                identity: RoleIdentity::Known,
             }],
             "{}",
             case.domain
@@ -303,7 +306,7 @@ fn a_predicate_keeps_the_words_its_quote_writes() {
 }
 
 #[test]
-fn a_deictic_role_records_the_declared_agent_or_keeps_its_words_unresolved() {
+fn a_deictic_role_records_the_declared_agent_or_refuses_its_fact() {
     let text = "I told you the valve failed";
     let roles = json!([
         {"role": "subject", "quote": "I", "ref": "speaker"},
@@ -324,76 +327,73 @@ fn a_deictic_role_records_the_declared_agent_or_keeps_its_words_unresolved() {
                 span: Some(span(text, "I")),
                 label: ReferenceLabel::Speaker,
                 agent: Some(CandidateSourceRole::Creator),
-                determination: Determination::UNSTATED,
+                identity: RoleIdentity::Known,
             },
             CandidateReference {
                 span: Some(span(text, "you")),
                 label: ReferenceLabel::Addressee,
                 agent: Some(CandidateSourceRole::Audience),
-                determination: Determination::UNSTATED,
+                identity: RoleIdentity::Known,
             },
         ]
     );
 
-    // No audience is declared: "you" stays its words, labelled and unresolved.
-    let undeclared = compose(text, "Velk", &[], vec![fact(text, tell, roles)]);
-    assert!(undeclared.parts().roles.iter().any(|role| matches!(
-        role.value(),
-        CandidateSlot::Literal { text, .. } if text.as_ref() == "you"
-    )));
-    assert!(records(&undeclared).contains(&CandidateReference {
-        span: Some(span(text, "you")),
-        label: ReferenceLabel::Addressee,
-        agent: None,
-        determination: Determination::UNSTATED,
-    }));
+    // No audience is declared: "you" names no one, so the fact is refused
+    // and its words are never stored.
+    let rows = compose_rows(text, "Velk", &[], vec![fact(text, tell, roles)]);
+    let CandidateOutcome::Rejected(refusal) = &rows[0].outcome else {
+        panic!("an unplaced listener refuses its fact: {rows:?}");
+    };
+    assert_eq!(
+        refusal.reason(),
+        brain_core::nodes::assertion_derivation::ComposeReason::InvalidReference
+    );
+    assert_eq!(refusal.path().to_string(), "facts[0].roles[1]");
 }
 
 #[test]
-fn a_role_keeps_the_number_and_definiteness_the_composer_states_in_each_domain() {
-    let one = Some(ReferentNumber::One);
-    let several = Some(ReferentNumber::Several);
-    for (domain, text, words, role, determination) in [
+fn a_role_keeps_the_identity_the_composer_declares_in_each_domain() {
+    for (domain, text, words, role, label, identity, entity) in [
         (
             "clinical",
             "a nurse checked the drip",
             "a nurse",
-            json!({"role": "subject", "quote": "a nurse", "ref": "described",
-                   "number": "one", "definite": false}),
-            Determination {
-                number: one,
-                definite: Some(false),
-            },
+            json!({"role": "subject", "quote": "a nurse", "name": "nurse", "kind": "person",
+                   "ref": "described", "identity": "generic"}),
+            ReferenceLabel::Described,
+            RoleIdentity::Generic,
+            None,
         ),
         (
             "legal",
             "The defendant appealed",
             "The defendant",
             json!({"role": "subject", "quote": "The defendant", "name": "defendant",
-                   "kind": "person", "ref": "described", "number": "one", "definite": true}),
-            Determination {
-                number: one,
-                definite: Some(true),
-            },
+                   "kind": "person", "ref": "described", "identity": "particular"}),
+            ReferenceLabel::Described,
+            RoleIdentity::Particular,
+            Some("defendant"),
         ),
         (
             "ops",
-            "some engineers restarted the cluster",
-            "some engineers",
-            json!({"role": "subject", "quote": "some engineers", "ref": "described",
-                   "number": "several", "definite": null}),
-            Determination {
-                number: several,
-                definite: None,
-            },
+            "the replica database failed over",
+            "the replica database",
+            json!({"role": "subject", "quote": "the replica database",
+                   "name": "replica database", "kind": "thing", "ref": "described",
+                   "identity": "particular"}),
+            ReferenceLabel::Described,
+            RoleIdentity::Particular,
+            Some("replica database"),
         ),
         (
             "retail",
             "Mara restocked the shelf",
             "Mara",
             json!({"role": "subject", "quote": "Mara", "name": "Mara", "kind": "person",
-                   "ref": "named"}),
-            Determination::UNSTATED,
+                   "ref": "named", "identity": "known"}),
+            ReferenceLabel::Named,
+            RoleIdentity::Known,
+            Some("Mara"),
         ),
     ] {
         let candidate = compose(
@@ -411,22 +411,29 @@ fn a_role_keeps_the_number_and_definiteness_the_composer_states_in_each_domain()
             records(&candidate),
             [CandidateReference {
                 span: Some(span(text, words)),
-                label: if domain == "retail" {
-                    ReferenceLabel::Named
-                } else {
-                    ReferenceLabel::Described
-                },
+                label,
                 agent: None,
-                determination,
+                identity,
             }],
             "{domain}"
         );
+        // A generic mention names no individual, whatever name it carries.
+        let subject = candidate.parts().roles[0].value();
+        match (entity, subject) {
+            (Some(name), CandidateSlot::Entity(entity)) => {
+                assert_eq!(entity.resolved_name(), Some(name), "{domain}");
+            }
+            (None, CandidateSlot::Literal { text, .. }) => {
+                assert_eq!(text.as_ref(), words, "{domain}");
+            }
+            (expected, subject) => panic!("{domain}: {expected:?} but {subject:?}"),
+        }
     }
 }
 
 #[test]
-fn a_deictic_role_states_no_determination_whatever_the_composer_marks() {
-    // Chat and ops handover: the speaker's own words describe no referent.
+fn a_deictic_role_is_known_whatever_identity_the_composer_marks() {
+    // Chat and ops handover: the speaker's own words name the speaker.
     for text in ["I moved the meeting", "I paged the on-call"] {
         let candidate = compose(
             text,
@@ -437,15 +444,76 @@ fn a_deictic_role_states_no_determination_whatever_the_composer_marks() {
                 json!({"base_form": "act", "definition": "fixture sense", "text": null,
                        "symmetric": false}),
                 json!([{"role": "subject", "quote": "I", "ref": "speaker",
-                        "number": "one", "definite": true}]),
+                        "identity": "generic"}]),
             )],
         );
         assert!(
             records(&candidate)
                 .iter()
-                .all(|record| record.determination == Determination::UNSTATED),
+                .all(|record| record.identity == RoleIdentity::Known),
             "{text}: {:?}",
             records(&candidate)
+        );
+    }
+}
+
+#[test]
+fn a_group_the_speaker_speaks_for_is_stored_as_its_members_in_each_domain() {
+    // Chat to a listener the group includes; clinical handover by a ward
+    // nurse whose group names no other member.
+    for (text, words, members, agents) in [
+        (
+            "we hiked the ridge",
+            "we",
+            json!(["addressee"]),
+            vec![CandidateSourceRole::Creator, CandidateSourceRole::Audience],
+        ),
+        (
+            "We discharged the patient",
+            "We",
+            json!(null),
+            vec![CandidateSourceRole::Creator],
+        ),
+    ] {
+        let candidate = compose(
+            text,
+            "Velk",
+            &["Jivara"],
+            vec![fact(
+                text,
+                json!({"base_form": "act", "definition": "fixture sense", "text": null,
+                       "symmetric": false}),
+                json!([{"role": "subject", "quote": words, "ref": "speaker_group",
+                        "members": members}]),
+            )],
+        );
+        let subjects: Vec<_> = candidate
+            .parts()
+            .roles
+            .iter()
+            .filter_map(|role| match role.value() {
+                CandidateSlot::Entity(entity) => match entity.reference {
+                    CandidateEntityRef::Source(agent) => Some(agent),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(subjects, agents, "{text}");
+        assert!(
+            records(&candidate)
+                .iter()
+                .all(|record| record.identity == RoleIdentity::Members
+                    && record.label == ReferenceLabel::SpeakerGroup),
+            "{text}: {:?}",
+            records(&candidate)
+        );
+        assert!(
+            !candidate.parts().roles.iter().any(|role| matches!(
+                role.value(),
+                CandidateSlot::Literal { text, .. } if text.as_ref() == words
+            )),
+            "{text}: the group's words are never stored as a value"
         );
     }
 }

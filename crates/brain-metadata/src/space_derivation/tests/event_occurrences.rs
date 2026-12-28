@@ -219,6 +219,117 @@ fn witnesses(db: &crate::MetadataDb, id: MemoryId) -> Vec<(EventId, PredicateId,
         .collect()
 }
 
+/// A fact's time is the time its words state, else its memory's day, and the
+/// stored time says which of the two it is.
+#[test]
+fn a_fact_stating_no_time_is_dated_by_its_memorys_day_and_a_stated_time_keeps_its_own_in_each_domain(
+) {
+    use crate::space_assertion::SpaceAssertionTable;
+    use crate::tables::memory_payload::TextReader;
+    use brain_core::nodes::TimeBasis;
+
+    // A clinical note and a deploy log, each told untimed and dated.
+    for (subject, verb, object, stated) in [
+        ("Mara Lind", "starts", "warfarin", None),
+        (
+            "Mara Lind",
+            "starts",
+            "warfarin",
+            Some(("on 2034-03-02", "2034-03-02")),
+        ),
+        ("Kestrel", "deploys", "build-7", None),
+        (
+            "Kestrel",
+            "deploys",
+            "build-7",
+            Some(("on 2034-05-11", "2034-05-11")),
+        ),
+    ] {
+        let (_dir, db, _) = fixture();
+        let memory = turn(&db, 2, 4, 1);
+        let text = match stated {
+            Some((quote, _)) => format!("{subject} {verb} {object} {quote}."),
+            None => format!("{subject} {verb} {object}."),
+        };
+        let vocab = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&vocab, &text, &[(subject, "person"), (object, "thing")]);
+        input.ingested_at(AT + MINUTE);
+        let span = stated.map(|(quote, _)| citation(&text, quote));
+        let proposed = AssertionTime::new(
+            stated.map(|(quote, _)| quote.into()),
+            span,
+            stated.map(|(_, value)| value.into()),
+            if stated.is_some() {
+                TimePrecision::Day
+            } else {
+                TimePrecision::Unknown
+            },
+            Zone::Offset(ZoneOffset::UTC),
+            false,
+            None,
+        )
+        .unwrap();
+        let roles = vec![
+            input.slot_role(StructuralSlot::Subject, subject),
+            input.slot_role(StructuralSlot::Object, object),
+        ];
+        let time = CandidateRole::Slot {
+            slot: StructuralSlot::Time,
+            value: CandidateSlot::Time(Box::new(
+                ProposedTime::new(
+                    proposed,
+                    ProposedTimeUse::Standalone,
+                    span.map(CitationRef::Text),
+                )
+                .unwrap(),
+            )),
+        };
+        input.push(AssertionKind::Event, verb, roles, vec![time], None);
+        input.publish(&db, memory, 10);
+
+        let read = db.read_txn().unwrap();
+        let keys = keys();
+        let texts = TextReader::open(&read, Some(&keys), scope()).unwrap();
+        let assertions = SpaceAssertionTable::for_generation(identity(), NAMESPACE, &keys);
+        let memories = read.open_table(MEMORIES_TABLE).unwrap();
+        let source = memories.get(memory.to_be_bytes()).unwrap().unwrap().value();
+        let body = texts.get_string_of_row(&source).unwrap().unwrap();
+        let page = event_postings(
+            &read,
+            &EventLookup::Source(memory),
+            EventProjection::Event,
+            None,
+            EventPostingStart::First,
+            2,
+        )
+        .unwrap();
+        let [posting] = page.postings.as_slice() else {
+            panic!("{text}: one event: {:?}", page.postings);
+        };
+        let packed = posting.assertion_time().unwrap();
+        let id = packed.assertion_id(memory).unwrap();
+        let (assertion, _, _) = assertions
+            .read_for_occurrence(&read, &source, id, &body)
+            .unwrap()
+            .unwrap();
+        let time = assertion.time().expect("every stored fact has a time");
+        match stated {
+            Some((quote, value)) => {
+                assert_eq!(time.basis(), TimeBasis::Stated, "{text}");
+                assert_eq!(time.value(), Some(value), "{text}");
+                assert_eq!(time.text(), Some(quote), "{text}");
+            }
+            None => {
+                assert_eq!(time.basis(), TimeBasis::MemoryTime, "{text}");
+                assert!(time.value().is_some(), "{text}: dated by its memory");
+                assert_eq!(time.precision(), TimePrecision::Day, "{text}");
+                assert_eq!(time.text(), None, "{text}: no words of its own");
+            }
+        }
+    }
+}
+
 #[test]
 fn event_publication_preserves_the_supported_time_interval() {
     use crate::space_assertion::SpaceAssertionTable;

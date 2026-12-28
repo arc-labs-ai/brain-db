@@ -17,15 +17,15 @@ mod tests;
 const UNLABELLED_WHEN_ABSENT: [&str; 3] = ["ref", "speech_act", "approximate"];
 
 /// What the composer may add to a fact or a role beyond its claim: a role's
-/// holder and class, its referent's number and definiteness, whether the
-/// fact states a holding, the predicate's own words, and the known relation
-/// or property the fact cites. A hint that is absent, or that does not fit
-/// its schema, is dropped and the fact decodes as one without it — a fact
-/// citing nothing keeps its own relation and property, and a role with no
-/// number or definiteness keeps its unstated determination; a hint never
-/// refuses its fact.
+/// holder and class, its referent's declared identity and members, whether
+/// the fact states a holding, the predicate's own words, and the known
+/// relation or property the fact cites. A hint that is absent, or that does
+/// not fit its schema, is dropped and the fact decodes as one without it — a
+/// fact citing nothing keeps its own relation and property; a referring role
+/// left with no identity is unplaced by the placement gate, which refuses its
+/// fact.
 pub const HINTS: [&str; 7] = [
-    "holder", "class", "holding", "text", "known", "number", "definite",
+    "holder", "class", "holding", "text", "known", "identity", "members",
 ];
 
 /// Labels checked whole against their schema, whose inner fields have no fact

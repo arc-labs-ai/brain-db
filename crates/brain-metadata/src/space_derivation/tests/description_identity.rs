@@ -1,7 +1,7 @@
-//! A description names an entity by what the composer's labels say about its
-//! words. A bare role or kind with no holder ("friend", "customer") is no
-//! particular person and stays its cited words; a held or singled-out
-//! description ("Dr. Patel's nurse", "the defendant") and a proper name each
+//! A description names an entity by the identity the composer declares for
+//! its role. A generic description ("a friend", "some engineers") is no
+//! particular person and stays its cited words; a particular description
+//! ("Dr. Patel's nurse", "the defendant") and a known proper name each
 //! create one. Descriptions differing only by case or grammatical number
 //! ("the turtle", "the Turtles") resolve to one entity of their kind, while a
 //! distinguishing word ("the second draft") and a proper name ("Jones") keep
@@ -17,28 +17,26 @@ use brain_core::nodes::assertion_derivation::{
     CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateRole, CandidateSlot,
     CitationRef,
 };
-use brain_core::nodes::{
-    AssertionKind, Determination, ReferenceLabel, ReferentNumber, StructuralSlot,
-};
+use brain_core::nodes::{AssertionKind, ReferenceLabel, RoleIdentity, StructuralSlot};
 use brain_core::{EntityId, Statement, StatementObject, StatementValue};
 use redb::ReadableTable;
 
 /// A role's words naming a referent: the quote, the composer's name for it,
-/// the referent label of its kind, the composer's reference label and its
-/// determination of the referent.
+/// the referent label of its kind, the composer's reference label and the
+/// identity it declares.
 #[derive(Clone, Copy)]
 struct Words {
     quote: &'static str,
     name: &'static str,
     kind: &'static str,
     label: ReferenceLabel,
-    determination: Determination,
+    identity: RoleIdentity,
 }
 
 impl Words {
-    const fn determined(self, number: Option<ReferentNumber>, definite: Option<bool>) -> Self {
+    const fn generic(self) -> Self {
         Self {
-            determination: Determination { number, definite },
+            identity: RoleIdentity::Generic,
             ..self
         }
     }
@@ -64,7 +62,7 @@ const fn described(quote: &'static str, name: &'static str, kind: &'static str) 
         name,
         kind,
         label: ReferenceLabel::Described,
-        determination: Determination::UNSTATED,
+        identity: RoleIdentity::Particular,
     }
 }
 
@@ -74,7 +72,7 @@ const fn named(quote: &'static str, kind: &'static str) -> Words {
         name: quote,
         kind,
         label: ReferenceLabel::Named,
-        determination: Determination::UNSTATED,
+        identity: RoleIdentity::Known,
     }
 }
 
@@ -142,7 +140,7 @@ fn publish(db: &crate::MetadataDb, memory_id: MemoryId, lsn: u64, told: &Told) {
         Vec::new(),
         None,
     );
-    input.labelled_as(words.quote, words.label, words.determination);
+    input.labelled_as(words.quote, words.label, words.identity);
     if let Some((quote, name, kind)) = told.held {
         input.held_by(words.quote, quote, name, kind);
         input.labelled(quote, ReferenceLabel::Named);
@@ -215,24 +213,24 @@ fn subject_of(db: &crate::MetadataDb, memory_id: MemoryId) -> SubjectRef {
 }
 
 #[test]
-fn a_bare_description_of_a_person_stays_its_words_in_each_domain() {
+fn a_generic_description_of_a_person_stays_its_words_in_each_domain() {
     for told in [
         told(
             "friend recommended the novel.",
             "recommended",
-            described("friend", "friend", "person"),
+            described("friend", "friend", "person").generic(),
             "the novel",
         ),
         told(
             "customer returned the blender.",
             "returned",
-            described("customer", "customer", "person"),
+            described("customer", "customer", "person").generic(),
             "the blender",
         ),
         told(
             "woman reported dizziness.",
             "reported",
-            described("woman", "woman", "person"),
+            described("woman", "woman", "person").generic(),
             "dizziness",
         ),
     ] {
@@ -240,7 +238,7 @@ fn a_bare_description_of_a_person_stays_its_words_in_each_domain() {
         publish(&db, first, 10, &told);
         assert!(
             of_kind(&db, "person").is_empty(),
-            "{}: no person entity for a bare description",
+            "{}: no person entity for a generic description",
             told.text
         );
         let subjects = subjects_of(&db, first);
@@ -256,7 +254,7 @@ fn a_bare_description_of_a_person_stays_its_words_in_each_domain() {
 }
 
 #[test]
-fn a_held_singled_out_or_named_person_is_an_entity_in_each_domain() {
+fn a_particular_or_known_person_is_an_entity_in_each_domain() {
     let held = Told {
         held: Some(("Dr. Patel", "Dr. Patel", "person")),
         ..told(
@@ -272,13 +270,24 @@ fn a_held_singled_out_or_named_person_is_an_entity_in_each_domain() {
         described("The defendant", "defendant", "person"),
         "the ruling",
     );
+    let on_call = told(
+        "The on-call engineer paged the vendor.",
+        "paged",
+        described("The on-call engineer", "on-call engineer", "person"),
+        "the vendor",
+    );
     let proper = told(
         "Sam recommended the novel.",
         "recommended",
         named("Sam", "person"),
         "the novel",
     );
-    for (told, name) in [(held, "nurse"), (singled_out, "defendant"), (proper, "Sam")] {
+    for (told, name) in [
+        (held, "nurse"),
+        (singled_out, "defendant"),
+        (on_call, "on-call engineer"),
+        (proper, "Sam"),
+    ] {
         let (_dir, db, first) = fixture();
         publish(&db, first, 10, &told);
         assert!(
@@ -298,7 +307,7 @@ fn a_held_singled_out_or_named_person_is_an_entity_in_each_domain() {
 }
 
 #[test]
-fn a_bare_description_of_a_thing_still_names_an_entity_in_each_domain() {
+fn a_particular_description_of_a_thing_names_an_entity_in_each_domain() {
     for told in [
         told(
             "turtle ate the lettuce.",
@@ -488,17 +497,14 @@ fn a_distinguishing_word_keeps_descriptions_apart_in_each_domain() {
     }
 }
 
-const ONE: Option<ReferentNumber> = Some(ReferentNumber::One);
-const SEVERAL: Option<ReferentNumber> = Some(ReferentNumber::Several);
-
 #[test]
-fn several_or_indefinite_descriptions_of_people_stay_their_words_in_each_domain() {
+fn generic_descriptions_of_people_stay_their_words_even_when_held_in_each_domain() {
     let colleagues = Told {
         held: Some(("my", "Ana", "person")),
         ..told(
             "my colleagues loved the offsite.",
             "loved",
-            described("my colleagues", "colleagues", "person").determined(SEVERAL, Some(true)),
+            described("my colleagues", "colleagues", "person").generic(),
             "the offsite",
         )
     };
@@ -506,19 +512,19 @@ fn several_or_indefinite_descriptions_of_people_stay_their_words_in_each_domain(
         told(
             "a nurse checked the drip.",
             "checked",
-            described("a nurse", "nurse", "person").determined(ONE, Some(false)),
+            described("a nurse", "nurse", "person").generic(),
             "the drip",
         ),
         told(
             "some engineers restarted the cluster.",
             "restarted",
-            described("some engineers", "engineers", "person").determined(SEVERAL, None),
+            described("some engineers", "engineers", "person").generic(),
             "the cluster",
         ),
         told(
             "a customer returned the blender.",
             "returned",
-            described("a customer", "customer", "person").determined(ONE, Some(false)),
+            described("a customer", "customer", "person").generic(),
             "the blender",
         ),
         colleagues,
@@ -567,88 +573,4 @@ fn several_or_indefinite_descriptions_of_people_stay_their_words_in_each_domain(
             );
         }
     }
-}
-
-#[test]
-fn one_definite_or_held_person_description_is_an_entity_in_each_domain() {
-    let held = Told {
-        held: Some(("Dr. Patel", "Dr. Patel", "person")),
-        ..told(
-            "Dr. Patel's nurse called the pharmacy.",
-            "called",
-            described("Dr. Patel's nurse", "nurse", "person").determined(ONE, Some(true)),
-            "the pharmacy",
-        )
-    };
-    // The quote is the name alone, yet the composer marks one definite
-    // individual: the court's defendant and the shift's on-call engineer.
-    let defendant = told(
-        "defendant appealed the ruling.",
-        "appealed",
-        described("defendant", "defendant", "person").determined(ONE, Some(true)),
-        "the ruling",
-    );
-    let on_call = told(
-        "The on-call engineer paged the vendor.",
-        "paged",
-        described("The on-call engineer", "on-call engineer", "person").determined(ONE, Some(true)),
-        "the vendor",
-    );
-    let proper = told(
-        "Sam recommended the novel.",
-        "recommended",
-        named("Sam", "person").determined(SEVERAL, Some(false)),
-        "the novel",
-    );
-    for told in [held, defendant, on_call, proper] {
-        let (_dir, db, first) = fixture();
-        publish(&db, first, 10, &told);
-        assert!(
-            of_kind(&db, "person")
-                .iter()
-                .any(|person| person == told.subject.name),
-            "{}: {} is a person entity: {:?}",
-            told.text,
-            told.subject.name,
-            entities(&db)
-        );
-        assert!(
-            subjects_of(&db, first)
-                .iter()
-                .any(|subject| matches!(subject, SubjectRef::Entity(_))),
-            "{}",
-            told.text
-        );
-    }
-}
-
-#[test]
-fn an_unstated_determination_keeps_the_word_comparison_in_each_domain() {
-    // Chat "friend" stays its words; court "The defendant" is an entity.
-    let (_dir, db, first) = fixture();
-    publish(
-        &db,
-        first,
-        10,
-        &told(
-            "friend recommended the novel.",
-            "recommended",
-            described("friend", "friend", "person"),
-            "the novel",
-        ),
-    );
-    assert!(of_kind(&db, "person").is_empty(), "{:?}", entities(&db));
-    let (_dir, db, first) = fixture();
-    publish(
-        &db,
-        first,
-        10,
-        &told(
-            "The defendant appealed the ruling.",
-            "appealed",
-            described("The defendant", "defendant", "person"),
-            "the ruling",
-        ),
-    );
-    assert_eq!(of_kind(&db, "person"), ["defendant"]);
 }

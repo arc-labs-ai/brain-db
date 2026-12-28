@@ -322,8 +322,8 @@ impl From<&Circumstance> for AssertionFillerView {
 ///
 /// - Chat "I moved" by Velk →
 ///   `{"span":{..},"label":"speaker","resolution":{"basis":"declared","agent":"creator"}}`.
-/// - Chat "he called", nothing names him →
-///   `{"span":{..},"label":"pro_form","resolution":{"basis":"unresolved"}}`.
+/// - Retail chat "customers love it" →
+///   `{"span":{..},"label":"described","resolution":{"basis":"generic"}}`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleReferenceView {
@@ -356,8 +356,9 @@ pub enum ReferenceResolutionView {
     /// An identity rule bound the words to an entity the composer named
     /// otherwise; splitting the words off finds every role it decided.
     Identity { rule: IdentityRuleView },
-    /// No referent is bound; the filler is the cited words.
-    Unresolved,
+    /// No individual is meant; the filler is the cited words, a kind or
+    /// generic mention.
+    Generic,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -407,7 +408,7 @@ impl From<&RoleReference> for RoleReferenceView {
                     IdentityRule::ShortForm => IdentityRuleView::ShortForm,
                 },
             },
-            ReferenceResolution::Unresolved => ReferenceResolutionView::Unresolved,
+            ReferenceResolution::Generic => ReferenceResolutionView::Generic,
         };
         Self {
             span: reference.span(),
