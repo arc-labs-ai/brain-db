@@ -35,10 +35,14 @@
 //!
 //!    With admitted members the answer groups are the member claims, scored
 //!    by topic; otherwise each admitted lane candidate is its own group,
-//!    scored by its weighted fused score. No group is `none`. One group, or a top group
+//!    scored by its weighted fused score with each lane vote ranked at the
+//!    best rank its lane gave that raw score: candidates a lane scored alike
+//!    share their place in it, so only weighing or another lane can set one
+//!    of them apart, never its position in the tie. No group is `none`. One group, or a top group
 //!    above the floor of the other groups' scores while those scores have a
 //!    measurable spread, is `single`. Anything else is `multi`: other groups
-//!    without a measurable spread separate none of the groups.
+//!    without a measurable spread separate none of the groups, and a next
+//!    group scoring exactly as the top one does is not separated from it.
 //! 2. **Bound.** The page holds only what the shape admits. `single` holds
 //!    the answering group's evidence: the bound fact's memories, the claim's
 //!    memories, or the one memory; when the bound intent's proof already
@@ -279,20 +283,23 @@ struct Group {
 }
 
 /// Shapes and bounds `ranks`, the recall's weighted candidates in weighted
-/// order, from `membership`, the `(holder, earlier)` cell `history` weighing
-/// placed, and what the plan bound.
+/// order fused with smoothing `rrf_k`, from `membership`, the
+/// `(holder, earlier)` cell `history` weighing placed, and what the plan
+/// bound.
 #[must_use]
 pub fn shape(
     ranks: Vec<FusedItem>,
     membership: Option<&Membership>,
     history: &[(MemoryId, MemoryId)],
     bound: BoundAnswer,
+    rrf_k: u32,
 ) -> ShapedPage {
+    let tie_ranks = tie_ranks(&ranks);
     let lane: Vec<(MemoryId, f32)> = ranks
         .iter()
         .filter(|item| !item.contributing.is_empty())
         .filter_map(|item| match item.id {
-            RankedItemId::Memory(id) => Some((id, item.fused_score as f32)),
+            RankedItemId::Memory(id) => Some((id, untied_score(item, &tie_ranks, rrf_k))),
             _ => None,
         })
         .collect();
@@ -449,6 +456,44 @@ fn with_history(memories: Vec<MemoryId>, history: &[(MemoryId, MemoryId)]) -> Ve
     out
 }
 
+/// The best rank each lane gave each raw score it voted, keyed by lane and
+/// the score's bits.
+fn tie_ranks(ranks: &[FusedItem]) -> HashMap<(Retriever, u32), u32> {
+    let mut best: HashMap<(Retriever, u32), u32> = HashMap::new();
+    for vote in ranks.iter().flat_map(|item| &item.contributing) {
+        if vote.raw_score.is_finite() {
+            let rank = best
+                .entry((vote.retriever, vote.raw_score.to_bits()))
+                .or_insert(vote.rank);
+            *rank = (*rank).min(vote.rank);
+        }
+    }
+    best
+}
+
+/// `item`'s weighted fused score with each lane vote's reciprocal rank taken
+/// at the best rank its lane gave the vote's raw score (`tie_ranks`), so
+/// candidates a lane scored alike keep only what weighing and the other
+/// lanes made of them.
+fn untied_score(item: &FusedItem, tie_ranks: &HashMap<(Retriever, u32), u32>, rrf_k: u32) -> f32 {
+    let reciprocal = |rank: u32| 1.0 / (f64::from(rrf_k) + f64::from(rank));
+    let (placed, shared) = item
+        .contributing
+        .iter()
+        .fold((0.0, 0.0), |(placed, shared), vote| {
+            let tied = tie_ranks
+                .get(&(vote.retriever, vote.raw_score.to_bits()))
+                .copied()
+                .unwrap_or(vote.rank);
+            (placed + reciprocal(vote.rank), shared + reciprocal(tied))
+        });
+    if placed > 0.0 {
+        (item.fused_score * shared / placed) as f32
+    } else {
+        item.fused_score as f32
+    }
+}
+
 /// The memories some retrieval lane of `ranks` sets apart as relevant, those
 /// a lane admits only because it could not judge them, and each lane's
 /// judgement.
@@ -550,6 +595,7 @@ fn evidence_shape(groups: &[Group]) -> RecallShape {
     match groups {
         [] => RecallShape::None,
         [_] => RecallShape::Single,
+        [top, next, ..] if top.score.is_some() && top.score == next.score => RecallShape::Multi,
         [top, rest @ ..] => {
             let scores: Option<Vec<f32>> = rest.iter().map(|group| group.score).collect();
             match (top.score, scores.and_then(TopicFloor::of)) {

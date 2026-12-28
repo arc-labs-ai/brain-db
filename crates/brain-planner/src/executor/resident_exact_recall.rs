@@ -4339,7 +4339,7 @@ impl ResidentSpaceUse {
                         })
                         .take(COVERAGE_POOL)
                         .collect();
-                    let shaped = shape::shape(ranks, membership.as_ref(), &history, bound);
+                    let shaped = shape::shape(ranks, membership.as_ref(), &history, bound, pipeline.rrf_k);
                     if let Some(membership) = &membership {
                         members = membership.listings(|claim| shaped.lists(claim));
                     }

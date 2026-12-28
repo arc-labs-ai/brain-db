@@ -17,6 +17,7 @@ use super::{
 };
 use crate::plan::recall::{RecallSlots, SpelledRelation};
 use crate::query::RowPredicateSummary;
+use crate::retrieval::fusion::DEFAULT_K;
 
 const JIVARA: u8 = 1;
 const VELK: u8 = 2;
@@ -2714,7 +2715,7 @@ fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_mem
         let elements = role(&[holder], &[thing], Some(relation));
         let memories = [next_memory(), next_memory()];
         let evidence = [(memories[0], top), (memories[1], generic)];
-        let shaped = shape(one_standing_out(&memories), None, &[], single);
+        let shaped = shape(one_standing_out(&memories), None, &[], single, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(shaped.admitted()[..2], memories);
 
@@ -2782,7 +2783,13 @@ fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
         let elements = role(&[holder], &[thing], Some(relation));
         let memories = [next_memory(), next_memory()];
         let evidence = [(memories[0], affirmed), (memories[1], denial)];
-        let shaped = shape(standing_out(&memories), None, &[], BoundAnswer::Unbound);
+        let shaped = shape(
+            standing_out(&memories),
+            None,
+            &[],
+            BoundAnswer::Unbound,
+            DEFAULT_K,
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(shaped.admitted(), memories);
 
