@@ -553,3 +553,71 @@ mod extraction {
         assert_eq!(evidence(&md, turn()).extraction(), ExtractionState::Settled);
     }
 }
+
+/// A completed receipt whose compose stage refused each fact of `refusals`.
+fn refusing_receipt(
+    refusals: Vec<brain_core::nodes::assertion_derivation::ComposeRefusal>,
+) -> brain_core::nodes::assertion_derivation::DerivationReceipt {
+    use brain_core::nodes::assertion_derivation::{
+        AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, ComposeDisposition,
+        ComposeReceiptRow, ComposeRows, DerivationReceipt, StageState,
+    };
+    let (composed, admitted): (Vec<_>, Vec<_>) = refusals
+        .into_iter()
+        .zip(1..)
+        .map(|(refusal, ordinal)| {
+            let admitted = AdmitReceiptRow {
+                ordinal,
+                disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    refusal.reason(),
+                )),
+            };
+            let composed = ComposeReceiptRow {
+                ordinal,
+                outcome: ComposeDisposition::Refused(refusal),
+            };
+            (composed, admitted)
+        })
+        .unzip();
+    DerivationReceipt::new(
+        StageState::NotRun,
+        StageState::Completed(ComposeRows::new(vec![], vec![], composed).unwrap()),
+        StageState::Completed(AdmitRows::new(admitted, vec![], vec![]).unwrap()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_fact_refused_for_its_subject_is_an_unresolved_fact_of_its_relation_only() {
+    use brain_core::nodes::assertion_derivation::{ComposeReason, ComposeRefusal, RefusedFact};
+    let refused = |relation: &str, subject: &str| {
+        ComposeRefusal::new(
+            ComposeReason::InvalidReference,
+            "facts[0].roles[0]".parse().unwrap(),
+        )
+        .withholding(RefusedFact::new(relation, subject).unwrap())
+    };
+    // Clinical note "She started metformin" and ticket "You reset the
+    // router", neither subject resolved; a quote that was not found keeps no
+    // fact.
+    let receipt = refusing_receipt(vec![
+        refused("start", "She"),
+        ComposeRefusal::new(
+            ComposeReason::QuoteNotFound,
+            "facts[1].quote".parse().unwrap(),
+        ),
+        refused("reset", "You"),
+    ]);
+    let facts: Vec<_> = super::refused_facts(&receipt).collect();
+    assert_eq!(
+        facts,
+        [
+            super::UnresolvedFact::refused(super::UnresolvedRelation::Open("start".into())),
+            super::UnresolvedFact::refused(super::UnresolvedRelation::Open("reset".into())),
+        ]
+    );
+    assert!(facts
+        .iter()
+        .all(|fact| fact.is_refused() && fact.object().is_none() && !fact.denied()));
+    assert_eq!(super::refused_facts(&refusing_receipt(vec![])).count(), 0);
+}

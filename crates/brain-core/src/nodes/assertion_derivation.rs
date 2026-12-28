@@ -28,7 +28,8 @@ pub use candidates::{
     NamedMention, NounPhraseArguments, ProposedTime, SpanId, VerifiedCitation,
 };
 pub use field_path::{
-    ComposeRefusal, FactField, FactFieldPath, FactPathSegment, InvalidFactFieldPath,
+    ComposeRefusal, FactField, FactFieldPath, FactPathSegment, InvalidFactFieldPath, RefusedFact,
+    MAX_REFUSED_WORDS,
 };
 pub use nesting::{nested_ordinals, ContentHolder, PropositionLink};
 pub use time_path::ProposedTimeUse;
@@ -836,7 +837,7 @@ pub type DetectReceipt = StageState<DetectFindings, DetectFailure>;
 pub type ComposeReceipt = StageState<ComposeRows, ComposeFailure>;
 pub type AdmitReceipt = StageState<AdmitRows, AdmitFailure>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ComposeDisposition {
     Decoded,
     Rejected(ComposeReason),
@@ -844,7 +845,7 @@ pub enum ComposeDisposition {
 }
 
 impl ComposeDisposition {
-    pub const fn refusal(self) -> Option<ComposeRefusal> {
+    pub const fn refusal(&self) -> Option<&ComposeRefusal> {
         match self {
             Self::Refused(refusal) => Some(refusal),
             _ => None,
@@ -852,7 +853,7 @@ impl ComposeDisposition {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposeReceiptRow {
     pub ordinal: u32,
     pub outcome: ComposeDisposition,
@@ -1043,7 +1044,7 @@ impl AdmitRows {
             return Err(DerivationError::CandidateCount);
         }
         for (composed, admitted) in compose.outcomes.iter().zip(&self.outcomes) {
-            let disposition_matches = match (composed.outcome, admitted.disposition) {
+            let disposition_matches = match (&composed.outcome, admitted.disposition) {
                 (
                     ComposeDisposition::Refused(expected),
                     AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(actual)),

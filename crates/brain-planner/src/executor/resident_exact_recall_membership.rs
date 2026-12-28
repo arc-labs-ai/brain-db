@@ -479,11 +479,6 @@ impl Membership {
         }
     }
 
-    #[must_use]
-    pub fn members(&self) -> &[HeldClaim] {
-        &self.members
-    }
-
     /// Every member claim with why it is a member, in member order.
     pub fn admitted(&self) -> impl Iterator<Item = (&HeldClaim, MembershipAdmission)> + '_ {
         self.members.iter().zip(self.admissions.iter().copied())

@@ -252,11 +252,50 @@ impl<'de> Deserialize<'de> for FactFieldPath {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+/// The longest relation label or subject words a refusal record keeps, in
+/// bytes.
+pub const MAX_REFUSED_WORDS: usize = 255;
+
+/// The fact a refusal withheld, as its words: the relation's base form and
+/// the cited words of the subject no reference resolved. It names no one:
+/// it shows only that the memory said something of that relation about a
+/// subject nobody is known to be.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefusedFact {
+    relation: Box<str>,
+    subject: Box<str>,
+}
+
+impl RefusedFact {
+    /// The record of a fact of `relation` about `subject`; `None` when either
+    /// is blank or longer than [`MAX_REFUSED_WORDS`].
+    pub fn new(relation: &str, subject: &str) -> Option<Self> {
+        let relation = relation.trim();
+        let subject = subject.trim();
+        let kept = |words: &str| !words.is_empty() && words.len() <= MAX_REFUSED_WORDS;
+        (kept(relation) && kept(subject)).then(|| Self {
+            relation: relation.into(),
+            subject: subject.into(),
+        })
+    }
+
+    /// The base form of the refused fact's relation.
+    pub fn relation(&self) -> &str {
+        &self.relation
+    }
+
+    /// The words the refused fact's subject was cited by.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
 #[error("{reason} at {path}")]
 pub struct ComposeRefusal {
     reason: ComposeReason,
     path: FactFieldPath,
+    fact: Option<RefusedFact>,
 }
 
 impl ComposeRefusal {
@@ -265,7 +304,18 @@ impl ComposeRefusal {
             ComposeReason::MalformedTimeAt(_) => ComposeReason::MalformedTime,
             reason => reason,
         };
-        Self { reason, path }
+        Self {
+            reason,
+            path,
+            fact: None,
+        }
+    }
+
+    /// This refusal recording the fact it withheld.
+    #[must_use]
+    pub fn withholding(mut self, fact: RefusedFact) -> Self {
+        self.fact = Some(fact);
+        self
     }
 
     pub const fn reason(&self) -> ComposeReason {
@@ -274,6 +324,11 @@ impl ComposeRefusal {
 
     pub const fn path(&self) -> FactFieldPath {
         self.path
+    }
+
+    /// The fact this refusal withheld, when its subject was refused.
+    pub const fn fact(&self) -> Option<&RefusedFact> {
+        self.fact.as_ref()
     }
 }
 

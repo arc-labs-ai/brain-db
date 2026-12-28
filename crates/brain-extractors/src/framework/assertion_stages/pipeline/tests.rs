@@ -496,7 +496,7 @@ fn windows_share_context_and_reject_a_quote_outside_the_unit() {
     assert_eq!(calls[0].2, calls[1].2);
     assert_eq!(calls[1].0.unwrap().slice(TEXT).unwrap(), "Lee departed.");
     assert!(matches!(
-        output.as_slice()[1].outcome,
+        &output.as_slice()[1].outcome,
         CandidateOutcome::Rejected(refusal) if refusal.reason() == ComposeReason::QuoteNotFound
     ));
 }

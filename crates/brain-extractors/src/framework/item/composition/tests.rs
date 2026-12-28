@@ -245,7 +245,7 @@ fn rejections(output: &ComposedAssertions) -> Vec<ComposeReason> {
     output
         .as_slice()
         .iter()
-        .filter_map(|row| match row.outcome {
+        .filter_map(|row| match &row.outcome {
             CandidateOutcome::Rejected(refusal) => Some(refusal.reason()),
             CandidateOutcome::Decoded(_) => None,
         })
@@ -348,7 +348,7 @@ fn malformed_ordered_relays_are_refused_at_the_source_field() {
         ComposeReason::InvalidSource,
         ComposeReason::InvalidSchema,
     ]) {
-        let CandidateOutcome::Rejected(refusal) = row.outcome else {
+        let CandidateOutcome::Rejected(refusal) = &row.outcome else {
             panic!("{row:?}")
         };
         assert_eq!(refusal.reason(), reason);
@@ -569,7 +569,7 @@ fn a_measurement_without_a_stated_unit_keeps_its_quote() {
 }
 
 fn assert_refusal(output: &ComposedAssertions, index: usize, reason: ComposeReason, path: &str) {
-    let CandidateOutcome::Rejected(refusal) = output.as_slice()[index].outcome else {
+    let CandidateOutcome::Rejected(refusal) = &output.as_slice()[index].outcome else {
         panic!("expected a candidate refusal")
     };
     assert_eq!(refusal.reason(), reason);

@@ -1276,7 +1276,7 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
                     .iter()
                     .map(|row| ComposeReceiptRowView {
                         ordinal: row.ordinal,
-                        outcome: row.outcome,
+                        outcome: row.outcome.clone(),
                         time_path: None,
                     })
                     .collect(),

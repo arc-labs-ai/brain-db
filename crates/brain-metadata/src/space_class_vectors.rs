@@ -70,8 +70,8 @@ impl ClassVector {
     fn encode(model: [u8; 16], vector: &[f32; VECTOR_DIM]) -> Box<[u8; CLASS_VECTOR_ROW_LEN]> {
         let mut row = Box::new([0u8; CLASS_VECTOR_ROW_LEN]);
         row[..16].copy_from_slice(&model);
-        for (lane, bytes) in vector.iter().zip(row[16..].chunks_exact_mut(4)) {
-            bytes.copy_from_slice(&lane.to_le_bytes());
+        for (lane, bytes) in vector.iter().zip(row[16..].as_chunks_mut::<4>().0) {
+            *bytes = lane.to_le_bytes();
         }
         row
     }
@@ -80,8 +80,8 @@ impl ClassVector {
         let mut model = [0u8; 16];
         model.copy_from_slice(&row[..16]);
         let mut vector = Box::new([0f32; VECTOR_DIM]);
-        for (lane, bytes) in vector.iter_mut().zip(row[16..].chunks_exact(4)) {
-            *lane = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        for (lane, bytes) in vector.iter_mut().zip(row[16..].as_chunks::<4>().0) {
+            *lane = f32::from_le_bytes(*bytes);
         }
         Self { model, vector }
     }

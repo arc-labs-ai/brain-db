@@ -81,6 +81,12 @@
 //!   nothing naming her) is never evidence. When the memories read hold
 //!   such a fact bearing on the premise and nothing bound decides it, the
 //!   premise is unknown, not without evidence.
+//! - A fact the write gate refused for its subject stays on its memory's
+//!   receipt by its relation and its subject's words alone. It bears on a
+//!   premise whose relation the cue binds to it, whatever things the
+//!   premise names, so with nothing bound deciding the premise it is
+//!   unknown, never without evidence. A cue that binds no relation of the
+//!   refusal finds nothing in it.
 //! - "No evidence" needs memories whose extraction ended: when a memory read
 //!   ranking above every settled one is pending, failed or unreadable, or no
 //!   memory read is settled, the premise is unknown.
@@ -568,14 +574,24 @@ impl Claim {
 }
 
 /// A fact of a memory whose subject no reference resolved: the relation it
-/// states when the premise can name it, and the entity it is about.
+/// states when the premise can name it, and what it is about.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Unresolved {
     /// The fact's declared predicate; `None` for an open one.
     predicate: Option<PredicateId>,
     /// Whether the cue spells the fact's open predicate.
     spelled: bool,
-    object: Option<EntityId>,
+    about: UnresolvedAbout,
+}
+
+/// What an unresolved fact is about.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnresolvedAbout {
+    /// A stored fact: the entity its object names, when it names one.
+    Stored(Option<EntityId>),
+    /// A fact the write gate refused for its subject: only its relation is
+    /// on record, so it bears on any premise of that relation.
+    Refused,
 }
 
 /// One memory's evidence: how completely its claims were read, the live
@@ -628,17 +644,24 @@ impl Evidence {
         let unresolved = held
             .unresolved()
             .iter()
-            .map(|fact| match fact.relation() {
-                UnresolvedRelation::Declared(predicate) => Unresolved {
-                    predicate: Some(*predicate),
-                    spelled: false,
-                    object: fact.object(),
-                },
-                UnresolvedRelation::Open(name) => Unresolved {
-                    predicate: None,
-                    spelled: lexicon.spells(name),
-                    object: fact.object(),
-                },
+            .map(|fact| {
+                let about = if fact.is_refused() {
+                    UnresolvedAbout::Refused
+                } else {
+                    UnresolvedAbout::Stored(fact.object())
+                };
+                match fact.relation() {
+                    UnresolvedRelation::Declared(predicate) => Unresolved {
+                        predicate: Some(*predicate),
+                        spelled: false,
+                        about,
+                    },
+                    UnresolvedRelation::Open(name) => Unresolved {
+                        predicate: None,
+                        spelled: lexicon.spells(name),
+                        about,
+                    },
+                }
             })
             .collect();
         Self {
@@ -1111,13 +1134,30 @@ impl Elements {
 
     /// Whether the unresolved fact `fact` is of the asked relation, when the
     /// cue asks one: its declared predicate is one the relation names, or
-    /// the cue spells its open predicate.
+    /// the cue spells its open predicate. A refused fact is of the asked
+    /// relation only when the cue binds its relation that way.
     fn of_unresolved_relation(&self, fact: &Unresolved) -> bool {
-        self.relation.is_empty()
-            || fact.spelled
+        let binds = fact.spelled
             || fact
                 .predicate
-                .is_some_and(|predicate| self.relation.contains(&predicate))
+                .is_some_and(|predicate| self.relation.contains(&predicate));
+        match fact.about {
+            UnresolvedAbout::Stored(_) => self.relation.is_empty() || binds,
+            UnresolvedAbout::Refused => binds,
+        }
+    }
+
+    /// Whether the unresolved fact `fact` bears on a premise about the named
+    /// entities `named`: of the asked relation, and about one of them unless
+    /// it is refused, when what it is about is not on record.
+    fn bears_unresolved_on(&self, fact: &Unresolved, named: &[EntityId]) -> bool {
+        self.of_unresolved_relation(fact)
+            && match fact.about {
+                UnresolvedAbout::Stored(object) => {
+                    object.is_some_and(|object| named.contains(&object))
+                }
+                UnresolvedAbout::Refused => true,
+            }
     }
 }
 
@@ -1191,11 +1231,11 @@ impl HeldPremise<'_> {
     /// Whether the unresolved fact `fact` bears on the premise: of the asked
     /// relation, and about one of its things when it has any.
     fn bears_unresolved(&self, fact: &Unresolved) -> bool {
-        self.elements.of_unresolved_relation(fact)
-            && (self.things.is_empty()
-                || fact
-                    .object
-                    .is_some_and(|object| self.things.contains(&object)))
+        if self.things.is_empty() {
+            self.elements.of_unresolved_relation(fact)
+        } else {
+            self.elements.bears_unresolved_on(fact, self.things)
+        }
     }
 
     /// Whether `claim` is a thing's own claim of the asked relation: the
@@ -1489,8 +1529,7 @@ impl PremiseCheck {
             Placement::Presupposed(named) => {
                 for (count, evidence) in unresolved.iter_mut().zip(evidence) {
                     *count = bearing_count(&evidence.unresolved, |fact| {
-                        elements.of_unresolved_relation(fact)
-                            && fact.object.is_some_and(|object| named.contains(&object))
+                        elements.bears_unresolved_on(fact, named)
                     });
                 }
                 Self::judge_presupposed(named, elements, evidence)

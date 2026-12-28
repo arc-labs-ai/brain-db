@@ -10,6 +10,7 @@
 //! A memory's evidence also says whether its extraction has settled, because
 //! "no claim binds the subject" is evidence only once extraction has ended.
 
+use brain_core::nodes::assertion_derivation::{DerivationReceipt, StageState};
 use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::statement::{Statement, StatementObject, StatementValue, SubjectRef};
 use brain_core::nodes::{
@@ -711,8 +712,20 @@ pub enum UnresolvedRelation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnresolvedFact {
     relation: UnresolvedRelation,
-    object: Option<EntityId>,
-    denied: bool,
+    record: UnresolvedRecord,
+}
+
+/// How a memory keeps a fact whose subject no reference resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnresolvedRecord {
+    /// A stored assertion, with the entity its object names and its polarity.
+    Stored {
+        object: Option<EntityId>,
+        denied: bool,
+    },
+    /// A refusal on the memory's receipt: the write gate refused the fact for
+    /// its subject and kept only its relation and the subject's words.
+    Refused,
 }
 
 impl UnresolvedFact {
@@ -720,8 +733,17 @@ impl UnresolvedFact {
     pub const fn new(relation: UnresolvedRelation, object: Option<EntityId>, denied: bool) -> Self {
         Self {
             relation,
-            object,
-            denied,
+            record: UnresolvedRecord::Stored { object, denied },
+        }
+    }
+
+    /// A fact of `relation` the write gate refused for its subject: whom it
+    /// concerns and what it is about are unknown.
+    #[must_use]
+    pub const fn refused(relation: UnresolvedRelation) -> Self {
+        Self {
+            relation,
+            record: UnresolvedRecord::Refused,
         }
     }
 
@@ -730,15 +752,26 @@ impl UnresolvedFact {
         &self.relation
     }
 
-    /// The entity the fact's object names, when it names one.
+    /// The entity the fact's object names, when it names one; `None` for a
+    /// refused fact, whose object is not on record.
     #[must_use]
     pub const fn object(&self) -> Option<EntityId> {
-        self.object
+        match self.record {
+            UnresolvedRecord::Stored { object, .. } => object,
+            UnresolvedRecord::Refused => None,
+        }
     }
 
     #[must_use]
     pub const fn denied(&self) -> bool {
-        self.denied
+        matches!(self.record, UnresolvedRecord::Stored { denied: true, .. })
+    }
+
+    /// Whether the write gate refused the fact, so only its relation is on
+    /// record.
+    #[must_use]
+    pub const fn is_refused(&self) -> bool {
+        matches!(self.record, UnresolvedRecord::Refused)
     }
 
     /// The unresolved fact `assertion` states, when it is an actual, unnested
@@ -799,6 +832,8 @@ impl SubjectReferences {
 /// - Chat "I adopted a dog" by Alice → `[(adopt, declared(creator))]`.
 /// - Chat "she adopted the dog", nothing naming her → no basis, one
 ///   unresolved fact `adopt · dog`.
+/// - Note "She started metformin", refused because nothing names her → one
+///   refused unresolved fact `start`, about nothing on record.
 ///
 /// # Errors
 ///
@@ -845,12 +880,28 @@ pub fn subject_references(
             }
         }
     }
-    let unresolved = rows
+    let mut unresolved: Vec<UnresolvedFact> = rows
         .rows()
         .filter(|row| !projecting.contains(&row.id().ordinal()))
         .filter_map(|row| UnresolvedFact::of(row.assertion()))
         .collect();
+    unresolved.extend(refused_facts(rows.receipt()));
     Ok(SubjectReferences::new(bases, unresolved))
+}
+
+/// The facts `receipt`'s compose stage refused for their subjects, each by
+/// the relation it kept, at most one per composed fact.
+fn refused_facts(receipt: &DerivationReceipt) -> impl Iterator<Item = UnresolvedFact> + '_ {
+    let outcomes = match receipt.compose() {
+        StageState::Completed(compose) => compose.outcomes(),
+        StageState::NotRun | StageState::Failed(_) => &[],
+    };
+    outcomes.iter().filter_map(|row| {
+        let fact = row.outcome.refusal()?.fact()?;
+        Some(UnresolvedFact::refused(UnresolvedRelation::Open(
+            fact.relation().into(),
+        )))
+    })
 }
 
 #[cfg(test)]

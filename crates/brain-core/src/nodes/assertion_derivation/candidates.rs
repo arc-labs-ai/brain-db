@@ -1508,10 +1508,10 @@ pub struct ComposedCandidate {
 
 impl ComposedCandidate {
     #[must_use]
-    pub const fn receipt_row(&self) -> ComposeReceiptRow {
-        let outcome = match self.outcome {
+    pub fn receipt_row(&self) -> ComposeReceiptRow {
+        let outcome = match &self.outcome {
             CandidateOutcome::Decoded(_) => ComposeDisposition::Decoded,
-            CandidateOutcome::Rejected(reason) => ComposeDisposition::Refused(reason),
+            CandidateOutcome::Rejected(refusal) => ComposeDisposition::Refused(refusal.clone()),
         };
         ComposeReceiptRow {
             ordinal: self.ordinal,
@@ -1694,7 +1694,7 @@ impl ComposedAssertions {
                     if let Some((_, refusal)) =
                         refused.iter().find(|(ordinal, _)| *ordinal == row.ordinal)
                     {
-                        receipt.outcome = ComposeDisposition::Refused(*refusal);
+                        receipt.outcome = ComposeDisposition::Refused(refusal.clone());
                     }
                     receipt
                 })

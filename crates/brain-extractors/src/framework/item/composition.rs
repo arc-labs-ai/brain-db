@@ -16,8 +16,8 @@ use brain_core::nodes::assertion_derivation::{
     CandidateHolder, CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole,
     CandidateSlot, CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
     ComposedAssertions, ComposedCandidate, ContrastQuestions, EntityClass, FactField,
-    FactFieldPath, FactLinkKind, LabelGroupKind, ProposedTime, ProposedTimeUse, RoleMultiplicity,
-    RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
+    FactFieldPath, FactLinkKind, LabelGroupKind, ProposedTime, ProposedTimeUse, RefusedFact,
+    RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
@@ -1156,7 +1156,21 @@ impl Fact {
                                 known_entity_citation(KnownEntityCitation::Dropped);
                             }
                             deictic.extend(words);
-                            return Err(role_path.refuse(ComposeReason::InvalidReference));
+                            // A refused actual fact keeps its relation and its
+                            // subject's words on the memory's receipt.
+                            let refusal = role_path.refuse(ComposeReason::InvalidReference);
+                            let withheld = predicate
+                                .as_ref()
+                                .filter(|_| {
+                                    slot == StructuralSlot::Subject && modality == Modality::Actual
+                                })
+                                .and_then(|predicate| {
+                                    RefusedFact::new(predicate.sense.base_form(), spelled)
+                                });
+                            return Err(match withheld {
+                                Some(fact) => refusal.withholding(fact),
+                                None => refusal,
+                            });
                         }
                     }
                 }

@@ -109,8 +109,8 @@ fn population(
 
 fn member_slots(membership: &Membership, holder: EntityId) -> Vec<u8> {
     membership
-        .members()
-        .iter()
+        .admitted()
+        .map(|(claim, _)| claim)
         .filter(|claim| claim.holder == holder)
         .map(|claim| claim.statement.to_bytes()[1])
         .collect()
@@ -235,8 +235,8 @@ fn claims_of_a_bound_entity_on_an_unrelated_topic_are_excluded() {
         16 + 30
     );
     assert!(membership
-        .members()
-        .iter()
+        .admitted()
+        .map(|(claim, _)| claim)
         .all(|claim| claim.predicate == PredicateId::from(FILED)
             || claim.predicate == PredicateId::from(RECALLED)));
     let floors = membership.account().floors();
@@ -286,7 +286,7 @@ fn without_a_bound_entity_or_a_member_membership_admits_nothing() {
             truncated: false,
         };
         let flat = Membership::judge(&MembershipCue::default(), vec![flat]);
-        assert!(flat.members().is_empty());
+        assert!(flat.admitted().next().is_none());
         assert_eq!(flat.admit(&mut ranks), 0);
         assert_eq!(ids(&ranks), before);
     }
@@ -402,8 +402,8 @@ fn a_claim_joining_two_bound_entities_is_one_member() {
     let membership = Membership::judge(&MembershipCue::default(), vec![clinical, legal]);
 
     let statements: Vec<StatementId> = membership
-        .members()
-        .iter()
+        .admitted()
+        .map(|(claim, _)| claim)
         .map(|claim| claim.statement)
         .collect();
     assert_eq!(statements.len(), 3);
@@ -428,7 +428,7 @@ fn an_empty_space_has_no_members_and_admits_no_memory() {
                 truncated: false,
             }],
         );
-        assert!(membership.members().is_empty());
+        assert!(membership.admitted().next().is_none());
         assert!(membership.memories().is_empty());
         assert!(membership.listings(|_| true).is_empty());
         assert_eq!(membership.account().candidates(), 0);
@@ -503,9 +503,8 @@ fn a_recommendation_cue_admits_recommended_claims_and_excludes_actual_ones() {
     assert_eq!(member_slots(&membership, STORE), vec![0, 1, 2, 3]);
     assert_eq!(member_slots(&membership, PATIENT), vec![0, 1, 2]);
     assert!(membership
-        .members()
-        .iter()
-        .all(|claim| claim.modality == ClaimModality::Recommended));
+        .admitted()
+        .all(|(claim, _)| claim.modality == ClaimModality::Recommended));
     let account = membership.account();
     assert_eq!(account.modalities(), &[ClaimModality::Recommended]);
     assert_eq!(account.modality_labels(), "recommended");
@@ -683,7 +682,7 @@ fn a_modality_cue_admits_what_the_bound_entity_stated_about_others() {
     // each only stated and the actual claims each holds are not.
     assert_eq!(member_slots(&membership, CLINICIAN), vec![2, 3, 4]);
     assert_eq!(member_slots(&membership, ASSOCIATE), vec![1, 2]);
-    assert!(membership.members().iter().all(|claim| {
+    assert!(membership.admitted().all(|(claim, _)| {
         claim.standing == ClaimStanding::Stated && claim.stated_by == Some(claim.holder)
     }));
     let account = membership.account();
@@ -729,7 +728,7 @@ fn a_cue_naming_no_modality_never_admits_a_claim_the_entity_only_stated() {
             truncated: false,
         }],
     );
-    assert!(empty.members().is_empty());
+    assert!(empty.admitted().next().is_none());
     assert_eq!(empty.account().excluded(MembershipExclusion::StatedOnly), 0);
 }
 

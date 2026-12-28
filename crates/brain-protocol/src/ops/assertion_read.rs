@@ -817,7 +817,7 @@ pub struct DetectedSpanView {
     pub score: f32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComposeReceiptRowView {
     pub ordinal: u32,

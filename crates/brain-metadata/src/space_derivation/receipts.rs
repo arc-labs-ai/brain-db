@@ -24,7 +24,7 @@ pub fn complete_admission(
 ) -> Result<DerivationReceipt, DerivationError> {
     let compose = composed.receipt_rows_refusing(findings, refused)?;
     outcomes.extend(compose.outcomes().iter().filter_map(|row| {
-        let ComposeDisposition::Refused(refusal) = row.outcome else {
+        let ComposeDisposition::Refused(refusal) = &row.outcome else {
             return None;
         };
         Some(AdmitReceiptRow {
@@ -121,7 +121,7 @@ pub fn project_receipt<P: ReceiptProjection>(
             outcomes: projection.rows(ComposeOutcomes, rows.outcomes(), |row| {
                 ComposeReceiptRowView {
                     ordinal: row.ordinal,
-                    outcome: row.outcome,
+                    outcome: row.outcome.clone(),
                     time_path: None,
                 }
             })?,

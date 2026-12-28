@@ -106,7 +106,7 @@ fn a_noun_phrase_refused_in_the_followup_window_drops_alone_and_the_memory_commi
             .iter()
             .find(|row| row.ordinal == followup)
             .unwrap();
-        let ComposeDisposition::Refused(refusal) = refused.outcome else {
+        let ComposeDisposition::Refused(refusal) = &refused.outcome else {
             panic!("{}: {refused:?}", domain.event);
         };
         assert_eq!(

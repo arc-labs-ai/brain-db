@@ -987,7 +987,10 @@ fn assert_receipt_projection(projection: &AssertionInspectView, set: &AssertionS
         assert_eq!(has_next, returned < total);
     }
     for (row, stored) in compose.rows().iter().zip(stored_compose.outcomes()) {
-        assert_eq!((row.ordinal, row.outcome), (stored.ordinal, stored.outcome));
+        assert_eq!(
+            (row.ordinal, &row.outcome),
+            (stored.ordinal, &stored.outcome)
+        );
     }
     for (row, stored) in admit.rows().iter().zip(stored_admit.outcomes()) {
         assert_eq!(

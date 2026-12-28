@@ -825,7 +825,7 @@ fn a_summary_never_denies_the_earlier_value_of_a_change_its_sources_affirm() {
             .find(|row| row.ordinal == denial)
             .unwrap();
         let brain_core::nodes::assertion_derivation::ComposeDisposition::Refused(refusal) =
-            refused.outcome
+            &refused.outcome
         else {
             panic!("{}: {refused:?}", domain.property);
         };

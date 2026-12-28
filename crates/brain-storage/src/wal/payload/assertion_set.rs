@@ -4,8 +4,8 @@ use brain_core::nodes::assertion_derivation::{
     ComposeFailure, ComposeReason, ComposeReceiptRow, ComposeRefusal, ComposeRows,
     ComposeWindowFailure, DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt,
     DetectFailure, DetectFindings, DetectReceipt, DetectedSpan, DetectionLabelId, DowngradeReason,
-    FactFieldPath, SchemaGenerationId, SlotDowngrade, SpanId, StageState, MAX_COMPOSE_WINDOWS,
-    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    FactFieldPath, RefusedFact, SchemaGenerationId, SlotDowngrade, SpanId, StageState,
+    MAX_COMPOSE_WINDOWS, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
     Assertion, AssertionError, AssertionTimeError, SourceContextError, StructuralSlot, Value,
@@ -84,6 +84,8 @@ pub enum AssertionSetCodecError {
     Text(#[from] std::str::Utf8Error),
     #[error("invalid {0} in assertion row")]
     InvalidField(&'static str),
+    #[error("refused fact words are blank, too long or not UTF-8")]
+    RefusedFact,
 }
 
 type CodecResult<T> = Result<T, AssertionSetCodecError>;
@@ -392,12 +394,13 @@ fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
     out.count(compose.outcomes().len())?;
     for row in compose.outcomes() {
         out.put(&row.ordinal.to_le_bytes())?;
-        match row.outcome {
+        match &row.outcome {
             ComposeDisposition::Decoded => out.byte(0)?,
             ComposeDisposition::Refused(refusal) => {
                 out.byte(1)?;
                 write_compose_reason(out, refusal.reason())?;
                 write_fact_path(out, refusal.path())?;
+                write_refused_fact(out, refusal.fact())?;
             }
             ComposeDisposition::Rejected(_) => return Err(AssertionSetCodecError::FactPath),
         }
@@ -409,6 +412,43 @@ fn write_fact_path(out: &mut Writer, path: FactFieldPath) -> CodecResult<()> {
     let rendered = path.to_string();
     out.byte(u8::try_from(rendered.len()).expect("bounded fact path"))?;
     out.put(rendered.as_bytes())
+}
+
+/// A refusal's withheld fact: tag 0 when it records none, else tag 1, then
+/// the relation and the subject words, each a length byte and UTF-8.
+fn write_refused_fact(out: &mut Writer, fact: Option<&RefusedFact>) -> CodecResult<()> {
+    let Some(fact) = fact else {
+        return out.byte(0);
+    };
+    out.byte(1)?;
+    for words in [fact.relation(), fact.subject()] {
+        out.byte(u8::try_from(words.len()).map_err(|_| AssertionSetCodecError::RefusedFact)?)?;
+        out.put(words.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_refused_fact(reader: &mut Reader<'_>) -> CodecResult<Option<RefusedFact>> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => {
+            let relation = read_refused_words(reader)?;
+            let subject = read_refused_words(reader)?;
+            RefusedFact::new(relation, subject)
+                .filter(|fact| fact.relation() == relation && fact.subject() == subject)
+                .map(Some)
+                .ok_or(AssertionSetCodecError::RefusedFact)
+        }
+        tag => Err(AssertionSetCodecError::Tag {
+            section: "refused fact",
+            tag,
+        }),
+    }
+}
+
+fn read_refused_words<'a>(reader: &mut Reader<'a>) -> CodecResult<&'a str> {
+    let length = reader.u8()? as usize;
+    std::str::from_utf8(reader.take(length)?).map_err(|_| AssertionSetCodecError::RefusedFact)
 }
 
 fn read_fact_path(reader: &mut Reader<'_>) -> CodecResult<Option<FactFieldPath>> {
@@ -567,10 +607,16 @@ fn decode_compose(
         let ordinal = r.u32_le()?;
         let outcome = match r.u8()? {
             0 => ComposeDisposition::Decoded,
-            1 => ComposeDisposition::Refused(ComposeRefusal::new(
-                read_compose_reason(r)?,
-                read_fact_path(r)?.ok_or(AssertionSetCodecError::FactPath)?,
-            )),
+            1 => {
+                let refusal = ComposeRefusal::new(
+                    read_compose_reason(r)?,
+                    read_fact_path(r)?.ok_or(AssertionSetCodecError::FactPath)?,
+                );
+                ComposeDisposition::Refused(match read_refused_fact(r)? {
+                    Some(fact) => refusal.withholding(fact),
+                    None => refusal,
+                })
+            }
             tag => {
                 return Err(AssertionSetCodecError::Tag {
                     section: "compose disposition",
@@ -1984,7 +2030,7 @@ mod tests {
             vec![],
             vec![ComposeReceiptRow {
                 ordinal: 1,
-                outcome: ComposeDisposition::Refused(refusal),
+                outcome: ComposeDisposition::Refused(refusal.clone()),
             }],
         )
         .unwrap();
@@ -2043,5 +2089,108 @@ mod tests {
         let bytes = encode_assertion_set_rows(&rows, limits).unwrap();
         let decoded = decode_assertion_set_rows(&bytes, limits, "Ana arrived").unwrap();
         assert_eq!(decoded, rows);
+    }
+
+    /// The stored set of one memory whose only fact was refused by `refusal`.
+    fn refused_set(refusal: ComposeRefusal) -> AssertionSetRows {
+        let memory = brain_core::MemoryId::pack(1, 1, 1);
+        let key = DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap();
+        let reason = refusal.reason();
+        let compose = ComposeRows::new(
+            vec![],
+            vec![],
+            vec![ComposeReceiptRow {
+                ordinal: 1,
+                outcome: ComposeDisposition::Refused(refusal),
+            }],
+        )
+        .unwrap();
+        let admitted = AdmitRows::new(
+            vec![AdmitReceiptRow {
+                ordinal: 1,
+                disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    reason,
+                )),
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let receipt = DerivationReceipt::new(
+            StageState::NotRun,
+            StageState::Completed(compose),
+            StageState::Completed(admitted),
+        )
+        .unwrap();
+        AssertionSetRows::new(
+            key,
+            1,
+            SchemaGenerationId::from_bytes([2; 32]),
+            vec![],
+            receipt,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_refused_subjects_relation_and_words_survive_the_wal() {
+        let limits = AssertionSetCodecLimits {
+            max_assertions: 1,
+            max_receipt_rows: 8,
+            max_bytes: 4096,
+        };
+        for (text, relation, subject) in [
+            ("She started metformin last week.", "start", "She"),
+            ("You should reset the router.", "reset", "You"),
+            ("Ella firmó el contrato.", "firmar", "Ella"),
+        ] {
+            let refusal = ComposeRefusal::new(
+                ComposeReason::InvalidReference,
+                "facts[0].roles[0]".parse().unwrap(),
+            )
+            .withholding(RefusedFact::new(relation, subject).unwrap());
+            let rows = refused_set(refusal);
+            let bytes = encode_assertion_set_rows(&rows, limits).unwrap();
+            let decoded = decode_assertion_set_rows(&bytes, limits, text).unwrap();
+            assert_eq!(decoded, rows);
+            let StageState::Completed(compose) = decoded.receipt().compose() else {
+                panic!("the compose stage is kept: {decoded:?}");
+            };
+            let ComposeDisposition::Refused(kept) = &compose.outcomes()[0].outcome else {
+                panic!("the refusal is kept: {decoded:?}");
+            };
+            let fact = kept.fact().expect("the withheld fact is kept");
+            assert_eq!((fact.relation(), fact.subject()), (relation, subject));
+        }
+        let bare = refused_set(ComposeRefusal::new(
+            ComposeReason::QuoteNotFound,
+            "facts[0].quote".parse().unwrap(),
+        ));
+        let bytes = encode_assertion_set_rows(&bare, limits).unwrap();
+        assert_eq!(
+            decode_assertion_set_rows(&bytes, limits, "Ana arrived").unwrap(),
+            bare
+        );
+    }
+
+    #[test]
+    fn a_refused_fact_with_an_unknown_tag_or_blank_words_is_refused() {
+        assert!(read_refused_fact(&mut Reader::new(&[0])).unwrap().is_none());
+        assert!(matches!(
+            read_refused_fact(&mut Reader::new(&[2])),
+            Err(AssertionSetCodecError::Tag {
+                section: "refused fact",
+                tag: 2
+            })
+        ));
+        assert!(read_refused_fact(&mut Reader::new(&[1, 0, 3, b'S', b'h', b'e'])).is_err());
+        assert!(read_refused_fact(&mut Reader::new(&[1, 1, 0xff, 1, b'x'])).is_err());
+        assert!(read_refused_fact(&mut Reader::new(&[1, 2, b' ', b'a', 1, b'x'])).is_err());
+        let fact = read_refused_fact(&mut Reader::new(&[
+            1, 5, b's', b't', b'a', b'r', b't', 3, b'S', b'h', b'e',
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!((fact.relation(), fact.subject()), ("start", "She"));
     }
 }

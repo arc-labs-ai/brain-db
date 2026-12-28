@@ -13,7 +13,7 @@ use brain_protocol::ops::memory::{
 use super::{
     unreached, Claim, Contradiction, Elements, Evidence, Extraction, Kinds, Placement, Possession,
     PremiseCheck, PremiseClaim, PremiseCue, PremiseLexicon, PremiseMemory, PremiseState, ReadFault,
-    Rivals, Tie, Unknown, Unresolved, Value,
+    Rivals, Tie, Unknown, Unresolved, UnresolvedAbout, Value,
 };
 use crate::plan::recall::{RecallSlots, SpelledRelation};
 use crate::query::RowPredicateSummary;
@@ -1558,8 +1558,119 @@ fn unresolved(predicate: u32, object: u8) -> Unresolved {
     Unresolved {
         predicate: Some(PredicateId::from(predicate)),
         spelled: false,
-        object: Some(entity(object)),
+        about: UnresolvedAbout::Stored(Some(entity(object))),
     }
+}
+
+/// A space that records nothing but the open predicates the cue spells.
+struct Spelling(&'static [&'static str]);
+
+impl PremiseLexicon for Spelling {
+    fn spelled(&self, _: PredicateId) -> Option<SpelledRelation> {
+        None
+    }
+
+    fn files_property(&self, _: PredicateId) -> bool {
+        false
+    }
+
+    fn spells(&self, name: &str) -> bool {
+        self.0.contains(&name)
+    }
+
+    fn one_subject_per_object(&self, _: PredicateId) -> bool {
+        false
+    }
+
+    fn kind(&self, _: EntityId) -> Option<String> {
+        None
+    }
+
+    fn claims_about(&self, _: EntityId, _: usize) -> Vec<Claim> {
+        Vec::new()
+    }
+
+    fn holdings(&self, _: EntityId, _: usize) -> Vec<HoldingClaim> {
+        Vec::new()
+    }
+}
+
+/// A settled memory holding no claim whose receipt records a refused fact of
+/// each open relation in `refused`, read under a cue spelling `spells`.
+fn refusing(refused: &[&str], spells: &'static [&'static str]) -> Evidence {
+    let held = MemoryEvidence::new(next_memory(), ExtractionState::Settled, Vec::new())
+        .with_references(SubjectReferences::new(
+            Vec::new(),
+            refused
+                .iter()
+                .map(|relation| {
+                    UnresolvedFact::refused(UnresolvedRelation::Open((*relation).into()))
+                })
+                .collect(),
+        ));
+    Evidence::read(Ok(held), &Spelling(spells))
+}
+
+#[test]
+fn a_refused_fact_of_the_asked_relation_leaves_the_premise_unknown() {
+    // Clinical note: "When did Neria Lopez start metformin?" over "She
+    // started metformin", refused because nothing names her.
+    let clinical = judged(
+        &cue(&[NERIA, METFORMIN]),
+        &role(&[NERIA], &[METFORMIN], Some(START)),
+        &[refusing(&["start"], &["start"])],
+    );
+    assert_eq!(clinical.state(), PremiseState::Unknown(Unknown::Unresolved));
+    assert!(clinical.found().is_empty() && clinical.claims().is_empty());
+    assert_eq!(
+        PremiseWire::from(&clinical).unknown,
+        Some(PremiseUnknownWire::Unresolved)
+    );
+    // Support ticket: "Did payments-api leak connections?" over "You leaked
+    // the connections", no declared audience resolving "you".
+    let support = judged(
+        &cue(&[PAYMENTS_API, CONNECTIONS]),
+        &role(&[PAYMENTS_API], &[CONNECTIONS], Some(LEAK)),
+        &[memory(Vec::new()), refusing(&["leak"], &["leak"])],
+    );
+    assert_eq!(support.state(), PremiseState::Unknown(Unknown::Unresolved));
+    // A bound claim still decides beside a refusal.
+    let bound = judged(
+        &cue(&[NERIA, METFORMIN]),
+        &role(&[NERIA], &[METFORMIN], Some(START)),
+        &[
+            memory(vec![about(NERIA, START, METFORMIN)]),
+            refusing(&["start"], &["start"]),
+        ],
+    );
+    assert_eq!(bound.state(), PremiseState::Supported);
+}
+
+#[test]
+fn a_refused_fact_of_another_relation_or_nothing_refused_is_no_evidence() {
+    // Clinical note: "When did Neria Lopez start metformin?" over "She
+    // raised the dose", refused; the cue binds no relation of it.
+    let other = judged(
+        &cue(&[NERIA, METFORMIN]),
+        &role(&[NERIA], &[METFORMIN], Some(START)),
+        &[refusing(&["raise"], &["start"])],
+    );
+    assert_eq!(other.state(), PremiseState::NoEvidence);
+    // Support ticket: nothing refused, nothing bound.
+    let nothing = judged(
+        &cue(&[PAYMENTS_API, CONNECTIONS]),
+        &role(&[PAYMENTS_API], &[CONNECTIONS], Some(LEAK)),
+        &[refusing(&[], &["leak"])],
+    );
+    assert_eq!(nothing.state(), PremiseState::NoEvidence);
+    // A cue binding no relation of the refusal is no evidence, even when it
+    // asks no relation at all.
+    let unasked = judged(
+        &cue(&[NERIA, METFORMIN]),
+        &role(&[NERIA], &[METFORMIN], None),
+        &[refusing(&["start"], &[])],
+    );
+    assert_ne!(unasked.state(), PremiseState::Unknown(Unknown::Unresolved));
 }
 
 #[test]

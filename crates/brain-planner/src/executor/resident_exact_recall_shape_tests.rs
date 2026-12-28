@@ -157,7 +157,7 @@ fn a_cue_whose_entity_holds_one_matching_claim_returns_only_that_claims_evidence
         let mut claims = vec![answer];
         claims.extend(off_topic(holder, other, 1));
         let membership = judged(holder, claims);
-        assert_eq!(membership.members().len(), 1);
+        assert_eq!(membership.admitted().count(), 1);
 
         // The lanes rank the off-topic claims' memories and the rest of the
         // conversation; the answer's memories are below every candidate.
@@ -191,7 +191,7 @@ fn a_cue_about_a_set_returns_every_member_above_the_floor_and_nothing_below_it()
         claims.extend(off_topic(holder, other, 6));
         claims.extend(off_topic(holder, other, 18));
         let membership = judged(holder, claims);
-        assert_eq!(membership.members().len(), 6);
+        assert_eq!(membership.admitted().count(), 6);
 
         let lane: Vec<MemoryId> = (6..30).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
@@ -223,7 +223,7 @@ fn a_cue_about_a_set_returns_every_member_above_the_floor_and_nothing_below_it()
 fn a_cue_about_an_entity_holding_nothing_on_the_topic_returns_an_empty_page() {
     for (holder, other) in [(PATIENT, ATTENDED), (STORE, STOCKED)] {
         let membership = judged(holder, off_topic(holder, other, 0));
-        assert!(membership.members().is_empty());
+        assert!(membership.admitted().next().is_none());
 
         let lane: Vec<MemoryId> = (0..12).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
@@ -283,7 +283,7 @@ fn a_small_entitys_claim_is_admitted_only_when_its_memory_stands_out_in_the_lane
             claim(holder, 2, other, 0.1),
         ];
         let membership = judged(holder, claims);
-        assert_eq!(membership.members().len(), 3);
+        assert_eq!(membership.admitted().count(), 3);
 
         let quiet = with_members(ordinary_lane(&[memory(holder, 1)]), &membership);
         let shaped = shape(quiet, Some(&membership), &[], BoundAnswer::Unbound);
