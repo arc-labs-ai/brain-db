@@ -271,6 +271,51 @@ pub enum SpaceDerivationPortError {
     /// was read or written, and the same call is refused until one is.
     #[error("space derivation needs a credential: {0}")]
     NoCredential(String),
+    /// One step of an extractor run did not finish before its deadline or
+    /// before shutdown; it was abandoned and the work it carried stays queued.
+    #[error("space derivation {step} {stop}")]
+    StepStopped { step: SpaceStep, stop: StepStop },
+}
+
+/// A step of an extractor run that awaits the owner or the shard's
+/// blocking pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceStep {
+    ListSpaces,
+    Load,
+    LoadTracked,
+    Commit,
+    CommitStale,
+    ApplyAudit,
+}
+
+impl std::fmt::Display for SpaceStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ListSpaces => "space listing",
+            Self::Load => "queue load",
+            Self::LoadTracked => "tracked queue load",
+            Self::Commit => "commit",
+            Self::CommitStale => "stale commit",
+            Self::ApplyAudit => "apply audit",
+        })
+    }
+}
+
+/// Why a step stopped before it answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepStop {
+    Deadline { bound_ms: u64 },
+    Shutdown,
+}
+
+impl std::fmt::Display for StepStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline { bound_ms } => write!(f, "passed its {bound_ms} ms deadline"),
+            Self::Shutdown => f.write_str("stopped at shutdown"),
+        }
+    }
 }
 
 /// What the owner did with one member of a derivation batch.

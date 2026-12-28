@@ -75,7 +75,7 @@ use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use super::{
     ActiveDerivationInput, CommitGate, DerivationMemberOutcome, SpaceDerivationCommitted,
     SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
-    SpaceDerivationStages, SpaceDerivationTarget,
+    SpaceDerivationStages, SpaceDerivationTarget, SpaceStep,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmitFailure, ComposeFailure, ComposeLimits, ComposedAssertions, DerivationError,
@@ -160,6 +160,7 @@ mod offer_check;
 mod space_metrics;
 mod space_permits;
 mod space_wants;
+mod step_bound;
 
 use brain_core::commit_counts::HeldBack;
 use brain_core::conflict_key::ConflictKeys;
@@ -172,6 +173,7 @@ use offer_check::{
 };
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
 use space_wants::SpaceWants;
+use step_bound::{BoundedPort, StepBound};
 
 type MetadataStore = brain_planner::SharedMetadataDb;
 
@@ -1334,6 +1336,7 @@ impl SpacePhaseReport {
             }
             SpaceDerivationPortError::Refused(_)
             | SpaceDerivationPortError::Unavailable(_)
+            | SpaceDerivationPortError::StepStopped { .. }
             | SpaceDerivationPortError::MissingContributor { .. } => {
                 warn!(
                     target: "brain_workers::extractor",
@@ -1488,6 +1491,11 @@ async fn run_space_phase(
     horizon: CycleDeadline,
     now: impl Fn() -> u64,
 ) -> SpacePhaseReport {
+    let bounded = BoundedPort::new(
+        port,
+        StepBound::new(ctx, worker.space_stage_timeouts.step()),
+    );
+    let port: &dyn SpaceDerivationPort = &bounded;
     let phase_started = Instant::now();
     let timing = StageCycle::new();
     let mut report = SpacePhaseReport::default();
@@ -1672,6 +1680,7 @@ fn note_space_error(
         }
         error @ (SpaceDerivationPortError::Refused(_)
         | SpaceDerivationPortError::Unavailable(_)
+        | SpaceDerivationPortError::StepStopped { .. }
         | SpaceDerivationPortError::MissingContributor { .. }) => {
             let delay_ms = worker.space_backoff.lock().fault(target, now);
             if delay_ms == FAULT_BACKOFF_BASE_MS {
@@ -1843,6 +1852,9 @@ struct SpaceCycle<'a, F> {
     requeued: RefCell<Vec<SpaceDerivationTarget>>,
     /// Disconnected at the horizon, which every preparation in flight hears.
     horizon_passed: (RefCell<Option<flume::Sender<()>>>, flume::Receiver<()>),
+    /// Disconnected once the scheduling loop hears shutdown, which every
+    /// lane's commit stream and the feed hear.
+    stopped: (RefCell<Option<flume::Sender<()>>>, flume::Receiver<()>),
     /// Rows loaded into lanes, or on their way, and not yet settled.
     loaded: Cell<usize>,
     loaded_peak: Cell<usize>,
@@ -1870,6 +1882,7 @@ enum SpaceWake {
     FeedEnded,
     Settled(SpaceSettled),
     Horizon,
+    Shutdown,
 }
 
 /// What an open lane may take when it is served.
@@ -1892,6 +1905,8 @@ enum FeedWake {
     Hint,
     /// A worker interval passed since the run last listed pending spaces.
     Listing,
+    /// The scheduling loop heard shutdown.
+    Stopped,
 }
 
 /// A lane whose commit stream ended, its report, and whether it advanced.
@@ -1941,6 +1956,7 @@ impl<'a, F> SpaceCycle<'a, F> {
         permits: SpacePermits,
     ) -> Self {
         let (passed, passing) = flume::bounded(1);
+        let (stop, stopping) = flume::bounded(1);
         Self {
             worker,
             ctx,
@@ -1954,6 +1970,7 @@ impl<'a, F> SpaceCycle<'a, F> {
             parked: RefCell::default(),
             requeued: RefCell::default(),
             horizon_passed: (RefCell::new(Some(passed)), passing),
+            stopped: (RefCell::new(Some(stop)), stopping),
             loaded: Cell::new(0),
             loaded_peak: Cell::new(0),
             loaded_bytes: Cell::new(0),
@@ -2000,6 +2017,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let mut omitted = omitted;
         let interval = self.worker.config.interval;
         let mut listed = Instant::now();
+        let mut running = true;
         loop {
             self.take_requeued(&mut wants);
             if !self
@@ -2028,7 +2046,18 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 sleep(interval.saturating_sub(listed.elapsed())).await;
                 FeedWake::Listing
             })
+            .or(async {
+                if !running {
+                    std::future::pending::<()>().await;
+                }
+                let _ = self.stopped.1.recv_async().await;
+                FeedWake::Stopped
+            })
             .await;
+            if wake == FeedWake::Stopped {
+                running = false;
+                continue;
+            }
             if wake == FeedWake::Room {
                 for (target, lane) in self.lanes.borrow().iter() {
                     if lane.truncated.get() {
@@ -2311,6 +2340,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let mut orders = HashMap::new();
         let mut feeding = true;
         let mut horizon_open = true;
+        let mut running = true;
         while feeding || !tasks.is_empty() || !settlements.is_empty() {
             let wake = async {
                 if tasks.next().await.is_none() {
@@ -2344,15 +2374,26 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 sleep(self.horizon.remaining()).await;
                 SpaceWake::Horizon
             })
+            .or(async {
+                if !running {
+                    std::future::pending::<()>().await;
+                }
+                self.ctx.wait_for_shutdown().await;
+                SpaceWake::Shutdown
+            })
             .await;
             match wake {
                 SpaceWake::Progress => {}
                 SpaceWake::FeedEnded => feeding = false,
                 SpaceWake::Horizon => {
                     horizon_open = false;
-                    self.permits.close_admission();
-                    drop(self.horizon_passed.0.borrow_mut().take());
-                    let _ = self.room.0.try_send(());
+                    self.close_at_horizon();
+                }
+                SpaceWake::Shutdown => {
+                    running = false;
+                    horizon_open = false;
+                    self.close_at_horizon();
+                    drop(self.stopped.0.borrow_mut().take());
                 }
                 SpaceWake::Settled((lane, settled, advanced)) => {
                     self.lanes.borrow_mut().remove(&lane.target);
@@ -2418,6 +2459,14 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             glommio::executor().yield_if_needed().await;
         }
         report
+    }
+
+    /// Admission closes and every preparation not yet running its own
+    /// deadline is cancelled, its memory left queued.
+    fn close_at_horizon(&self) {
+        self.permits.close_admission();
+        drop(self.horizon_passed.0.borrow_mut().take());
+        let _ = self.room.0.try_send(());
     }
 
     /// Ends the commit stream of every open lane with nothing launched left
@@ -2849,6 +2898,10 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 } else {
                     LaneEvent::Finished(running.next().await.map(Box::new))
                 }
+            })
+            .or(async {
+                let _ = self.stopped.1.recv_async().await;
+                LaneEvent::Stopped
             });
             let next = if let Some(pending) = refreshing.as_mut() {
                 match futures_util::future::select(pending.running.as_mut(), std::pin::pin!(next))
@@ -2884,6 +2937,10 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 }
                 LaneEvent::Finished(Some(result)) => finished.push(*result),
                 LaneEvent::Finished(None) => continue,
+                LaneEvent::Stopped => {
+                    settled = Ok(SpaceProgress::Blocked);
+                    break;
+                }
             }
             while let Some(Some(result)) = futures_util::FutureExt::now_or_never(running.next()) {
                 finished.push(result);
@@ -3032,6 +3089,12 @@ impl SpaceStageTimeouts {
     fn run_horizon(self) -> Duration {
         self.compose.saturating_mul(2)
     }
+
+    /// Every step of a run that awaits the owner or the blocking pool is
+    /// held to one composition request bound.
+    fn step(self) -> Duration {
+        self.compose
+    }
 }
 
 async fn load_apply_attempts(
@@ -3115,9 +3178,13 @@ async fn derive_space_member(
 
     let scope = ApplyAttemptScope::new(target.namespace(), target.space(), input.attempt());
     let max = worker.retry_policy.max_apply_attempts_per_memory;
+    let audit = StepBound::new(ctx, worker.space_stage_timeouts.step());
     if kind == SpaceAttemptKind::Initial {
         let key = ApplyAttemptKey::new(target.namespace(), target.space(), input.memory_id());
-        match load_apply_attempts(ctx, key).await {
+        match audit
+            .run(SpaceStep::ApplyAudit, load_apply_attempts(ctx, key))
+            .await
+        {
             Ok(Some(row)) => {
                 let mut retries = worker.space_retries.lock();
                 if row.matches(scope) {
@@ -3262,11 +3329,14 @@ async fn derive_space_member(
                 Err(error) => return SpaceVerdict::Fault(error),
             };
             let now = now();
-            let (receipt, attempts, abandon) =
-                match persist_apply_failure(ctx, scope, receipt, now, max, terminal).await {
-                    Ok(saved) => saved,
-                    Err(error) => return SpaceVerdict::Fault(error),
-                };
+            let persisted = audit.run(
+                SpaceStep::ApplyAudit,
+                persist_apply_failure(ctx, scope, receipt, now, max, terminal),
+            );
+            let (receipt, attempts, abandon) = match persisted.await {
+                Ok(saved) => saved,
+                Err(error) => return SpaceVerdict::Fault(error),
+            };
             let mut retries = worker.space_retries.lock();
             if !abandon {
                 retries.pace(target, input, now, attempts);
@@ -3412,6 +3482,7 @@ fn receipt_refusal(error: DerivationError) -> SpaceDerivationPortError {
 enum LaneEvent<'s> {
     Launched(Option<SpaceReceiver<'s>>),
     Finished(Option<Box<(Rc<ActiveDerivationInput>, SpaceTaskResult<'s>)>>),
+    Stopped,
 }
 
 /// One round's members, what they commit behind, and where the round hands
@@ -4033,7 +4104,9 @@ async fn commit_space_round<'a>(
                 }
                 if matches!(
                     error,
-                    SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_)
+                    SpaceDerivationPortError::Refused(_)
+                        | SpaceDerivationPortError::Unavailable(_)
+                        | SpaceDerivationPortError::StepStopped { .. }
                 ) {
                     let now = now();
                     let max = worker.retry_policy.max_apply_attempts_per_memory;
@@ -18218,6 +18291,249 @@ define kind audit_entry {
                 now,
             )
             .await
+        }
+
+        /// A composer that answers every memory except the stalled ones: a
+        /// stalled memory's provider either never answers or stops after the
+        /// first bytes of its reply.
+        struct StallingComposer {
+            stalled: String,
+            first_bytes_then_stall: bool,
+        }
+
+        impl ComposePort for StallingComposer {
+            fn compose<'a>(
+                &'a self,
+                input: ComposeInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+            {
+                Box::pin(async move {
+                    if input.memory_text() == self.stalled {
+                        if self.first_bytes_then_stall {
+                            if let Some(diagnostics) = input.provider_diagnostics() {
+                                diagnostics.start_timing();
+                                diagnostics.observe_body_bytes(64);
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                    input.complete(1, vec![fixture_rejected_row()])
+                })
+            }
+        }
+
+        fn stalled_provider_env(
+            stalled: &str,
+            first_bytes_then_stall: bool,
+            compose: Duration,
+        ) -> Env {
+            let mut env = setup(None);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 1;
+            env.worker.space_stage_timeouts.compose = compose;
+            env.worker.space_composer = Some(Rc::new(StallingComposer {
+                stalled: stalled.to_owned(),
+                first_bytes_then_stall,
+            }));
+            env
+        }
+
+        /// The stalled memory settles failed with a composition deadline, the
+        /// other memory commits its facts, and the run ends within a few
+        /// composition bounds.
+        fn assert_stall_fails_only_its_memory(
+            first_bytes_then_stall: bool,
+            stalled_text: &str,
+            next_text: &str,
+        ) {
+            let compose = Duration::from_millis(200);
+            let stalled = input_with_text(1, stalled_text.to_owned());
+            let next = input_with_text(2, next_text.to_owned());
+            let (stalled_id, next_id) = (stalled.memory_id(), next.memory_id());
+            let env = stalled_provider_env(stalled_text, first_bytes_then_stall, compose);
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![stalled, next])]);
+            let started = Instant::now();
+            let report = glommio::LocalExecutor::default().run(run_phase(&env, &port, || 0));
+            assert!(
+                started.elapsed() < compose * 10,
+                "the run waited {:?} on a provider that never finished",
+                started.elapsed()
+            );
+            assert_eq!(report.settled, 2);
+            let commits = port.commits();
+            assert!(commits.contains(&(next_id, None, 2)));
+            assert!(commits.contains(&(
+                stalled_id,
+                Some("assertion composition failed".to_owned()),
+                0
+            )));
+            let receipts = port.failure_receipts.borrow();
+            let (_, receipt) = receipts
+                .iter()
+                .find(|(id, _)| *id == stalled_id)
+                .expect("the stalled memory carries a failure receipt");
+            assert_eq!(
+                receipt.compose(),
+                &StageState::Failed(ComposeFailure::Deadline)
+            );
+            assert!(port.queued(target()).is_empty());
+        }
+
+        #[test]
+        fn a_provider_that_never_answers_fails_its_memory_by_the_deadline_and_the_next_memory_extracts(
+        ) {
+            assert_stall_fails_only_its_memory(
+                false,
+                "Dr. Rao prescribed metformin to Maria after her A1C came back at 7.9",
+                "Acme Bank wired 40,000 EUR to Globex on the third of March",
+            );
+        }
+
+        #[test]
+        fn a_reply_that_stalls_mid_stream_fails_its_memory_by_the_deadline_and_the_next_memory_extracts(
+        ) {
+            assert_stall_fails_only_its_memory(
+                true,
+                "The court in Lyon ruled that the lease between Dupont and Martin was void",
+                "Priya booked a flight from Pune to Oslo for the twelfth of June",
+            );
+        }
+
+        /// The fake owner, except that its commits never answer while
+        /// `stalled` is set.
+        struct StalledCommits {
+            owner: Rc<FakePort>,
+            stalled: Cell<bool>,
+        }
+
+        impl SpaceDerivationPort for StalledCommits {
+            fn pending_spaces<'a>(
+                &'a self,
+                limit: NonZeroUsize,
+                cursor: &'a mut Option<(NamespaceId, Option<SpaceId>)>,
+            ) -> PortFuture<'a, Vec<SpaceDerivationTarget>> {
+                self.owner.pending_spaces(limit, cursor)
+            }
+
+            fn load(
+                &self,
+                target: SpaceDerivationTarget,
+                limit: NonZeroUsize,
+            ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
+                self.owner.load(target, limit)
+            }
+
+            fn load_tracked(
+                &self,
+                target: SpaceDerivationTarget,
+                ids: Vec<MemoryId>,
+            ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
+                self.owner.load_tracked(target, ids)
+            }
+
+            fn commit_batch(
+                &self,
+                target: SpaceDerivationTarget,
+                members: Vec<SpaceDerivationMember>,
+                gate: CommitGate,
+            ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+                if self.stalled.get() {
+                    return Box::pin(std::future::pending());
+                }
+                self.owner.commit_batch(target, members, gate)
+            }
+
+            fn commit_stale(
+                &self,
+                target: SpaceDerivationTarget,
+                ids: Vec<MemoryId>,
+            ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+                self.owner.commit_stale(target, ids)
+            }
+        }
+
+        fn stalled_commit_env(texts: &[&str]) -> (Env, StalledCommits) {
+            let mut env = setup(None);
+            env.worker.space_stage_timeouts.compose = Duration::from_millis(200);
+            let inputs = texts
+                .iter()
+                .zip(1..)
+                .map(|(text, slot)| input_with_text(slot, (*text).to_owned()))
+                .collect();
+            let owner = FakePort::new(env.running.clone(), vec![(target(), inputs)]);
+            let port = StalledCommits {
+                owner,
+                stalled: Cell::new(true),
+            };
+            (env, port)
+        }
+
+        async fn run_phase_on(
+            env: &Env,
+            port: &dyn SpaceDerivationPort,
+            horizon: Duration,
+            now: u64,
+        ) -> SpacePhaseReport {
+            run_space_phase(
+                &env.worker,
+                &env.ctx,
+                port,
+                CycleDeadline::new(Instant::now(), horizon),
+                move || now,
+            )
+            .await
+        }
+
+        #[test]
+        fn an_owner_commit_that_never_answers_ends_the_run_by_its_step_deadline_and_the_memories_commit_next_run(
+        ) {
+            let (env, port) = stalled_commit_env(&[
+                "Nurse Kim logged a fever of 39.2 for the patient in bed 4",
+                "The warehouse in Rotterdam shipped 300 pallets of steel to Bilbao",
+            ]);
+            glommio::LocalExecutor::default().run(async {
+                let started = Instant::now();
+                let stalled = run_phase_on(&env, &port, Duration::from_secs(30), 0).await;
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the run waited {:?} on an owner that never answered",
+                    started.elapsed()
+                );
+                assert_eq!(stalled.settled, 0);
+                assert_eq!(port.owner.queued(target()).len(), 2);
+
+                port.stalled.set(false);
+                let an_hour_later = 3_600_000_000_000;
+                let resumed =
+                    run_phase_on(&env, &port, Duration::from_secs(30), an_hour_later).await;
+                assert_eq!(resumed.settled, 2);
+                assert!(port.owner.queued(target()).is_empty());
+            });
+        }
+
+        #[test]
+        fn shutdown_during_a_stalled_owner_commit_ends_the_run_at_once() {
+            let (mut env, port) = stalled_commit_env(&[
+                "The pharmacist in Kyoto refilled the insulin order for Mr. Sato",
+                "Northwind invoiced Contoso 12,500 USD for the March audit",
+            ]);
+            env.worker.space_stage_timeouts.compose = Duration::from_secs(600);
+            let shutdown = Arc::clone(&env.ctx.shutdown);
+            glommio::LocalExecutor::default().run(async {
+                let started = Instant::now();
+                let run = run_phase_on(&env, &port, Duration::from_secs(1200), 0);
+                let stop = async {
+                    glommio::timer::sleep(Duration::from_millis(300)).await;
+                    shutdown.store(true, Ordering::Relaxed);
+                };
+                let (report, ()) = futures_util::future::join(run, stop).await;
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "the run outlived shutdown by {:?}",
+                    started.elapsed()
+                );
+                assert_eq!(report.settled, 0);
+                assert_eq!(port.owner.queued(target()).len(), 2);
+            });
         }
 
         #[test]

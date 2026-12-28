@@ -56,7 +56,7 @@ pub use residency::{
 pub use space_derivation::{
     ActiveDerivationInput, CommitGate, DerivationMemberOutcome, PortFuture, QuestionEmbeddings,
     SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort,
-    SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
+    SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget, SpaceStep, StepStop,
 };
 
 /// A row's owning tenant scope: `(namespace_id, space_id_bytes)`.
