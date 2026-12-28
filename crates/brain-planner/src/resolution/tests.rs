@@ -648,7 +648,10 @@ mod index {
     use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
     use brain_metadata::{
         statement_list_accessed, DeclScope, ListIndex, MetadataDb, RowScope, StatementListFilter,
+        StatementWriteTransaction,
     };
+    use brain_storage::wal::Lsn;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::TempDir;
 
     use crate::resolution::cell::read_cell;
@@ -684,6 +687,22 @@ mod index {
         .expect("entity_put");
         wtxn.commit().expect("commit");
         id
+    }
+
+    /// WAL positions handed to fixture publications. Every store sees a
+    /// strictly increasing subsequence, which is all a publication requires.
+    static NEXT_LSN: AtomicU64 = AtomicU64::new(1);
+
+    /// Apply one statement write and publish its row images at `at`, as an
+    /// applied WAL member is. A read sees only published claims, so a claim
+    /// written without this is not in any cell.
+    fn publish(db: &MetadataDb, at: u64, apply: impl FnOnce(&StatementWriteTransaction)) {
+        let wtxn = db.statement_write_txn().expect("wtxn");
+        wtxn.with_statement_versions(apply);
+        let lsn = Lsn(NEXT_LSN.fetch_add(1, Ordering::Relaxed));
+        wtxn.stage_statement_publication(scope(), lsn, 0, at, Some(&fixture_entity_keys()))
+            .expect("publish");
+        wtxn.commit().expect("commit");
     }
 
     fn put_predicate(db: &MetadataDb, name: &str) -> PredicateId {
@@ -746,9 +765,9 @@ mod index {
         // not a supersession — which the contest test below depends on.
         s.valid_from_unix_nanos = Some(at);
         s.valid_to_unix_nanos = valid_to;
-        let wtxn = db.statement_write_txn().expect("wtxn");
-        statement_create(&wtxn, scope(), SessionId::NONE, &s, at).expect("create");
-        wtxn.commit().expect("commit");
+        publish(db, at, |wtxn| {
+            statement_create(wtxn, scope(), SessionId::NONE, &s, at).expect("create");
+        });
         id
     }
 
@@ -924,9 +943,9 @@ mod index {
 
         let id = write_attribute(&store, subject, retracted, "penicillin", NOW);
         {
-            let wtxn = store.statement_write_txn().expect("wtxn");
-            statement_retract(&wtxn, id, TombstoneReason::Retract, NOW + 1).expect("retract");
-            wtxn.commit().expect("commit");
+            publish(&store, NOW + 1, |wtxn| {
+                statement_retract(wtxn, id, TombstoneReason::Retract, NOW + 1).expect("retract");
+            });
         }
 
         let rtxn = store.read_txn().expect("rtxn");
@@ -1045,9 +1064,9 @@ mod index {
             NOW,
             1,
         );
-        let wtxn = db.statement_write_txn().expect("wtxn");
-        statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).expect("create");
-        wtxn.commit().expect("commit");
+        publish(db, NOW, |wtxn| {
+            statement_create(wtxn, scope(), SessionId::NONE, &s, NOW).expect("create");
+        });
     }
 }
 
