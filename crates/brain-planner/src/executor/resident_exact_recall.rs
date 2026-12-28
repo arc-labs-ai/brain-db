@@ -4324,13 +4324,12 @@ impl ResidentSpaceUse {
                         let covered: HashSet<_> = required.hits.iter().map(|hit| hit.ranking.id).collect();
                         ranks.retain(|rank| !covered.contains(&rank.id));
                     }
-                    let bound = match pipeline.work.map(|work| work.rows().outcome()) {
-                        Some(BindingOutcome::Bound(intent)) => shape::BoundAnswer::Intent {
-                            cardinality: intent.answer_requirements().cardinality(),
-                            answered: required.is_some_and(|required| !required.hits.is_empty()),
-                        },
-                        _ => shape::BoundAnswer::Unbound,
-                    };
+                    let bound = pipeline.work.map_or(shape::BoundAnswer::Open, |work| {
+                        shape::BoundAnswer::new(
+                            work.evidence_need(),
+                            required.is_some_and(|required| !required.hits.is_empty()),
+                        )
+                    });
                     let pool: Vec<MemoryId> = ranks
                         .iter()
                         .filter_map(|item| match item.id {

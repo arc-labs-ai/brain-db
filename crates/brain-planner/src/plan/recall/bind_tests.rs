@@ -1635,3 +1635,47 @@ fn required_answer_plans_preserve_declared_roles_and_alternatives() {
         assert_eq!(requirements.branches()[0].values()[0].kind(), kind);
     }
 }
+
+#[test]
+fn evidence_need_follows_the_facts_the_intent_combines_not_the_answer_values_cardinality() {
+    use crate::plan::recall::{bind_cell_intent, EvidenceNeed};
+    // A patient's attending physician, a service's owner, a firm's counsel:
+    // one attribute of one bound entity.
+    for (holder, other, predicate) in [
+        (entity(1), entity(2), "clinic:attended_by"),
+        (entity(3), entity(4), "ops:owned_by"),
+        (entity(5), entity(6), "legal:counsel"),
+    ] {
+        let lookup = bind_cell_intent(
+            scope(),
+            &ClaimCell::new(holder.to_bytes(), predicate).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            EvidenceNeed::of(Some(&lookup), &[holder], false),
+            EvidenceNeed::Lookup
+        );
+        // The cue binds a second entity the lookup does not: the time
+        // between two events, a comparison of two entities.
+        assert_eq!(
+            EvidenceNeed::of(Some(&lookup), &[holder, other], false),
+            EvidenceNeed::Combined
+        );
+        // A state as of a time or over a period.
+        assert_eq!(
+            EvidenceNeed::of(Some(&lookup), &[holder], true),
+            EvidenceNeed::Combined
+        );
+        // No intent: the operands still say whether facts combine.
+        assert_eq!(
+            EvidenceNeed::of(None, &[holder, other], false),
+            EvidenceNeed::Combined
+        );
+        assert_eq!(
+            EvidenceNeed::of(None, &[holder], true),
+            EvidenceNeed::Combined
+        );
+        assert_eq!(EvidenceNeed::of(None, &[holder], false), EvidenceNeed::Open);
+        assert_eq!(EvidenceNeed::of(None, &[], false), EvidenceNeed::Open);
+    }
+}

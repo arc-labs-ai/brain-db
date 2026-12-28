@@ -3,15 +3,17 @@
 //! Every cue recall decides how much memory belongs to its question before
 //! the caller's page size is applied:
 //!
-//! 1. **Shape.** The answer is `single`, `multi` or `none`. A bound intent
-//!    of a set or aggregate answer is `multi`. A bound intent of a single or
-//!    existence answer is `single` only when a bound fact answers it: its
-//!    proof already placed the answer's evidence, or a member claim's
-//!    relation is one the cue binds (the cue binds the entity and the
-//!    relation, and the claim holds the entity in a role under that
-//!    relation). Without a bound fact the cardinality constrains only the
-//!    answer value, never the evidence, and the evidence decides the shape
-//!    exactly as for a cue binding no intent, from the admitted set:
+//! 1. **Shape.** The answer is `single`, `multi` or `none`. Evidence
+//!    cardinality follows the facts the planner's typed intent needs
+//!    ([`EvidenceNeed`]), never the cardinality of the answer value. An
+//!    answer that combines facts (the cue binds several entities, or the
+//!    intent is a set, an aggregate, a path, or a state bounded in time) is
+//!    `multi`: evidence for every operand, however many of them one memory
+//!    mentions. A lookup of one attribute of one bound entity is `single`
+//!    only on a bound fact: a member claim holding the entity in a role
+//!    under the relation the cue binds, or the intent's proof, which placed
+//!    exactly such a claim. Otherwise the evidence decides the shape, from
+//!    the admitted set:
 //!    - each retrieval lane is judged on its own raw scores (cosine, term
 //!      score, walk score), which measure how well a candidate matches,
 //!      where a fused score only records rank. Walking down a lane's scores,
@@ -76,7 +78,7 @@ use brain_core::{MemoryId, StatementId};
 use brain_index::RankedItemId;
 
 use super::membership::{HeldClaim, Membership, MembershipAdmission, TopicFloor};
-use crate::plan::recall::AnswerCardinality;
+use crate::plan::recall::EvidenceNeed;
 use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::Retriever;
 
@@ -100,19 +102,12 @@ impl RecallShape {
             Self::None => "none",
         }
     }
-
-    fn of_cardinality(cardinality: AnswerCardinality) -> Self {
-        match cardinality {
-            AnswerCardinality::Single | AnswerCardinality::Exists => Self::Single,
-            AnswerCardinality::Set | AnswerCardinality::Aggregate => Self::Multi,
-        }
-    }
 }
 
 /// What decided a recall's shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeBasis {
-    /// The bound intent's answer cardinality.
+    /// The facts the typed intent needs.
     Intent,
     /// The admitted set.
     Evidence,
@@ -128,17 +123,30 @@ impl ShapeBasis {
     }
 }
 
-/// What the plan bound about the cue's answer.
+/// What the plan's typed intent requires of the cue's evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundAnswer {
-    /// The plan bound no intent.
-    Unbound,
-    /// The plan bound an intent of `cardinality`; `answered` when its proof
-    /// already placed the answer's evidence ahead of the ranked page.
-    Intent {
-        cardinality: AnswerCardinality,
-        answered: bool,
-    },
+    /// Nothing typed decides how much evidence answers the cue.
+    Open,
+    /// The answer combines several facts: never one memory.
+    Combined,
+    /// A lookup of one attribute of one bound entity; `answered` when the
+    /// intent's proof already placed the claim that answers it ahead of the
+    /// ranked page.
+    Lookup { answered: bool },
+}
+
+impl BoundAnswer {
+    /// The plan's `need`, `answered` when the bound intent's proof placed
+    /// its answer's evidence.
+    #[must_use]
+    pub const fn new(need: EvidenceNeed, answered: bool) -> Self {
+        match need {
+            EvidenceNeed::Open => Self::Open,
+            EvidenceNeed::Combined => Self::Combined,
+            EvidenceNeed::Lookup => Self::Lookup { answered },
+        }
+    }
 }
 
 /// What one recall's shape decided, for its trace and metrics.
@@ -366,18 +374,12 @@ pub fn shape(
 
     let bound_fact = groups.iter().position(|group| group.bound);
     let (shape, basis, answering) = match bound {
-        BoundAnswer::Intent { cardinality, .. }
-            if RecallShape::of_cardinality(cardinality) == RecallShape::Multi =>
-        {
-            (RecallShape::Multi, ShapeBasis::Intent, None)
-        }
-        BoundAnswer::Intent { answered: true, .. } => {
-            (RecallShape::Single, ShapeBasis::Intent, None)
-        }
-        BoundAnswer::Intent { .. } if bound_fact.is_some() => {
+        BoundAnswer::Combined => (RecallShape::Multi, ShapeBasis::Intent, None),
+        BoundAnswer::Lookup { answered: true } => (RecallShape::Single, ShapeBasis::Intent, None),
+        BoundAnswer::Lookup { .. } if bound_fact.is_some() => {
             (RecallShape::Single, ShapeBasis::Intent, bound_fact)
         }
-        BoundAnswer::Intent { .. } | BoundAnswer::Unbound => {
+        BoundAnswer::Lookup { .. } | BoundAnswer::Open => {
             (evidence_shape(&groups), ShapeBasis::Evidence, Some(0))
         }
     };

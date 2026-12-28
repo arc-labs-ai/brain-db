@@ -8,7 +8,6 @@ use super::super::membership::{
     ClaimStanding, HeldClaim, HeldPopulation, Membership, MembershipCue,
 };
 use super::{shape, BoundAnswer, RecallShape, ShapeBasis, ShapedPage};
-use crate::plan::recall::AnswerCardinality;
 use crate::retrieval::fusion::{FusedItem, RetrieverContribution, DEFAULT_K};
 use crate::retrieval::router::Retriever;
 
@@ -167,13 +166,7 @@ fn a_cue_whose_entity_holds_one_matching_claim_returns_only_that_claims_evidence
         // conversation; the answer's memories are below every candidate.
         let lane: Vec<MemoryId> = (1..13).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(
-            ranks,
-            Some(&membership),
-            &[],
-            BoundAnswer::Unbound,
-            DEFAULT_K,
-        );
+        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
 
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(shaped.account().basis(), ShapeBasis::Evidence);
@@ -205,13 +198,7 @@ fn a_cue_about_a_set_returns_every_member_above_the_floor_and_nothing_below_it()
 
         let lane: Vec<MemoryId> = (6..30).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(
-            ranks,
-            Some(&membership),
-            &[],
-            BoundAnswer::Unbound,
-            DEFAULT_K,
-        );
+        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
 
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         let members: Vec<MemoryId> = (0..6).map(|slot| memory(holder, slot)).collect();
@@ -243,13 +230,7 @@ fn a_cue_about_an_entity_holding_nothing_on_the_topic_returns_an_empty_page() {
 
         let lane: Vec<MemoryId> = (0..12).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(
-            ranks,
-            Some(&membership),
-            &[],
-            BoundAnswer::Unbound,
-            DEFAULT_K,
-        );
+        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
 
         assert_eq!(shaped.account().shape(), RecallShape::None);
         for top_k in TOP_KS {
@@ -261,7 +242,7 @@ fn a_cue_about_an_entity_holding_nothing_on_the_topic_returns_an_empty_page() {
 #[test]
 fn a_cue_binding_nothing_and_matching_nothing_returns_an_empty_page() {
     for lane in [ordinary_lane(&[]), Vec::new()] {
-        let shaped = shape(lane, None, &[], BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(lane, None, &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::None);
         assert!(page(&shaped).is_empty());
         assert_eq!(shaped.account().member_groups(), 0);
@@ -281,7 +262,7 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
             item.fused_score -= 0.02;
             item
         }));
-        let shaped = shape(ranks.clone(), None, &[], BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(ranks.clone(), None, &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), relevant);
         assert_eq!(shaped.account().lane_admitted(), 3);
@@ -290,7 +271,7 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
         // so no spread: weighing setting one above them separates none.
         ranks[1].fused_score = 0.035;
         ranks[2].fused_score = 0.034;
-        let shaped = shape(ranks, None, &[], BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), relevant);
 
@@ -309,7 +290,7 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
                 item
             })
             .collect();
-        let shaped = shape(ranks, None, &[], BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().lane_admitted(), 10);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [answers[0]]);
@@ -325,7 +306,7 @@ fn a_lane_without_a_measurable_spread_returns_every_candidate() {
             lane_item(held[1], 0.089),
             lane_item(held[2], 0.050),
         ];
-        let shaped = shape(ranks, None, &[], BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), held);
         assert_eq!(shaped.account().lane_admitted(), 3);
@@ -348,25 +329,13 @@ fn an_unseparated_entitys_claim_is_admitted_only_when_its_memory_stands_out_in_t
         assert_eq!(membership.admitted().count(), 3);
 
         let quiet = with_members(ordinary_lane(&[memory(holder, 1)]), &membership);
-        let shaped = shape(
-            quiet,
-            Some(&membership),
-            &[],
-            BoundAnswer::Unbound,
-            DEFAULT_K,
-        );
+        let shaped = shape(quiet, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::None);
 
         let mut loud = vec![lane_item(memory(holder, 0), 0.09)];
         loud.extend(ordinary_lane(&[memory(holder, 1)]));
         let loud = with_members(loud, &membership);
-        let shaped = shape(
-            loud,
-            Some(&membership),
-            &[],
-            BoundAnswer::Unbound,
-            DEFAULT_K,
-        );
+        let shaped = shape(loud, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [memory(holder, 0)]);
         assert_eq!(shaped.account().member_groups(), 1);
@@ -399,7 +368,7 @@ fn top_k_never_increases_the_page() {
                 ranks,
                 Some(&membership),
                 &[],
-                BoundAnswer::Unbound,
+                BoundAnswer::Open,
                 DEFAULT_K,
             ));
         }
@@ -414,13 +383,10 @@ fn top_k_never_increases_the_page() {
     }
 }
 
-const SINGLE: BoundAnswer = BoundAnswer::Intent {
-    cardinality: AnswerCardinality::Single,
-    answered: false,
-};
+const SINGLE: BoundAnswer = BoundAnswer::Lookup { answered: false };
 
 #[test]
-fn a_set_intent_is_multi_and_a_single_intent_is_single_only_on_a_bound_fact() {
+fn combined_facts_are_multi_and_a_lookup_is_single_only_on_a_bound_fact() {
     for (holder, topical, other) in [(SERVICE, SUFFERED, DEPLOYED), (FIRM, FILED, HIRED)] {
         let mut claims = vec![claim(holder, 0, topical, 0.74)];
         claims.extend(off_topic(holder, other, 1));
@@ -432,34 +398,35 @@ fn a_set_intent_is_multi_and_a_single_intent_is_single_only_on_a_bound_fact() {
         );
         let ranks = |membership: &Membership| with_members(ordinary_lane(&[]), membership);
 
+        // Even the claim the cue binds is not the whole answer when the
+        // answer combines facts.
         let set = shape(
-            ranks(&unbound),
-            Some(&unbound),
+            ranks(&bound),
+            Some(&bound),
             &[],
-            BoundAnswer::Intent {
-                cardinality: AnswerCardinality::Set,
-                answered: false,
-            },
+            BoundAnswer::Combined,
             DEFAULT_K,
         );
         assert_eq!(set.account().shape(), RecallShape::Multi);
         assert_eq!(set.account().basis(), ShapeBasis::Intent);
         assert_eq!(page(&set), [memory(holder, 0)]);
 
-        // The cue binds the relation the claim holds the entity under.
-        let exists = shape(
+        // A lookup whose claim holds the entity under the relation the cue
+        // binds.
+        let lookup = shape(ranks(&bound), Some(&bound), &[], SINGLE, DEFAULT_K);
+        assert_eq!(lookup.account().shape(), RecallShape::Single);
+        assert_eq!(lookup.account().basis(), ShapeBasis::Intent);
+        assert_eq!(page(&lookup), [memory(holder, 0)]);
+
+        // Nothing typed: the bound claim is evidence like any other.
+        let open = shape(
             ranks(&bound),
             Some(&bound),
             &[],
-            BoundAnswer::Intent {
-                cardinality: AnswerCardinality::Exists,
-                answered: false,
-            },
+            BoundAnswer::Open,
             DEFAULT_K,
         );
-        assert_eq!(exists.account().shape(), RecallShape::Single);
-        assert_eq!(exists.account().basis(), ShapeBasis::Intent);
-        assert_eq!(page(&exists), [memory(holder, 0)]);
+        assert_eq!(open.account().basis(), ShapeBasis::Evidence);
 
         // No relation bound: the evidence decides, never the cardinality.
         let unproved = shape(ranks(&unbound), Some(&unbound), &[], SINGLE, DEFAULT_K);
@@ -471,10 +438,7 @@ fn a_set_intent_is_multi_and_a_single_intent_is_single_only_on_a_bound_fact() {
             ranks(&unbound),
             Some(&unbound),
             &[],
-            BoundAnswer::Intent {
-                cardinality: AnswerCardinality::Single,
-                answered: true,
-            },
+            BoundAnswer::Lookup { answered: true },
             DEFAULT_K,
         );
         assert_eq!(proved.account().shape(), RecallShape::Single);
@@ -563,13 +527,7 @@ fn the_shape_account_carries_the_shape_counts_floor_and_cut() {
         let membership = judged(holder, claims);
         let lane: Vec<MemoryId> = (6..18).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(
-            ranks,
-            Some(&membership),
-            &[],
-            BoundAnswer::Unbound,
-            DEFAULT_K,
-        );
+        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
 
         let mut account = shaped.account().clone();
         assert_eq!(account.shape().as_str(), "multi");
@@ -598,19 +556,13 @@ fn an_admitted_memory_brings_the_earlier_claims_of_its_cell_right_behind_it() {
         ranks.extend(ordinary_lane(&[earlier]));
         let history = [(current, earlier)];
 
-        let shaped = shape(
-            ranks.clone(),
-            None,
-            &history,
-            BoundAnswer::Unbound,
-            DEFAULT_K,
-        );
+        let shaped = shape(ranks.clone(), None, &history, BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [current, earlier]);
 
         // History of a memory the shape does not admit stays off the page.
         let unrelated = [(background(5), earlier)];
-        let shaped = shape(ranks, None, &unrelated, BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(ranks, None, &unrelated, BoundAnswer::Open, DEFAULT_K);
         assert_eq!(page(&shaped), [current]);
     }
 }
@@ -641,7 +593,7 @@ fn candidates_a_lane_scores_alike_are_not_separated_by_their_place_in_the_tie() 
                 })
                 .collect()
         };
-        let shaped = shape(lane(&|_| 1.0), None, &[], BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(lane(&|_| 1.0), None, &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), tied);
         for top_k in TOP_KS {
@@ -651,8 +603,112 @@ fn candidates_a_lane_scores_alike_are_not_separated_by_their_place_in_the_tie() 
         // Weighing that sets the first far above the rest, which it spreads,
         // still answers singly.
         let weighed = |at: usize| if at == 0 { 3.0 } else { 1.0 - at as f64 * 0.02 };
-        let shaped = shape(lane(&weighed), None, &[], BoundAnswer::Unbound, DEFAULT_K);
+        let shaped = shape(lane(&weighed), None, &[], BoundAnswer::Open, DEFAULT_K);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [tied[0]]);
+    }
+}
+
+#[test]
+fn an_answer_combining_facts_gathers_every_operands_evidence_even_when_one_memory_mentions_them_all(
+) {
+    // Clinical: the months between two patients' admissions; infrastructure:
+    // the days between two services' incidents; legal: the years between two
+    // firms' filings. Each entity's event is a claim under the relation the
+    // cue binds, and one memory mentions both entities, far above the rest.
+    for (first, second, relation, other) in [
+        (
+            EntityId::from_bytes([11; 16]),
+            EntityId::from_bytes([12; 16]),
+            ATTENDED,
+            PRESCRIBED,
+        ),
+        (
+            EntityId::from_bytes([13; 16]),
+            EntityId::from_bytes([14; 16]),
+            SUFFERED,
+            DEPLOYED,
+        ),
+        (
+            EntityId::from_bytes([15; 16]),
+            EntityId::from_bytes([16; 16]),
+            FILED,
+            HIRED,
+        ),
+    ] {
+        let population = |holder: EntityId| {
+            let mut claims = vec![claim(holder, 0, relation, 0.74)];
+            claims.extend(off_topic(holder, other, 1));
+            HeldPopulation {
+                entity: holder,
+                claims,
+                truncated: false,
+            }
+        };
+        let membership = Membership::judge(
+            &MembershipCue::new(vec![PredicateId::from(relation)], None),
+            vec![population(first), population(second)],
+        );
+        let mentions_both = background(1);
+        let mut ranks = vec![lane_item(mentions_both, 0.090)];
+        ranks.extend(ordinary_lane(&[]));
+        let ranks = with_members(ranks, &membership);
+        let events = [memory(first, 0), memory(second, 0)];
+
+        // Read as a lookup, one bound claim would answer it alone.
+        let lookup = shape(ranks.clone(), Some(&membership), &[], SINGLE, DEFAULT_K);
+        assert_eq!(lookup.account().shape(), RecallShape::Single);
+        assert_eq!(page(&lookup).len(), 1);
+
+        let combined = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Combined,
+            DEFAULT_K,
+        );
+        assert_eq!(combined.account().shape(), RecallShape::Multi);
+        assert_eq!(combined.account().basis(), ShapeBasis::Intent);
+        let held = page(&combined);
+        for evidence in events.into_iter().chain([mentions_both]) {
+            assert!(held.contains(&evidence), "{evidence:?} in {held:?}");
+        }
+    }
+}
+
+#[test]
+fn a_count_as_of_a_time_returns_every_member_up_to_it() {
+    // A patient's medications, a service's incidents, a store's recalls as
+    // of a date: every member claim the space holds for the entity, never
+    // the one that matches the cue best.
+    for (holder, topical, other) in [
+        (PATIENT, PRESCRIBED, ATTENDED),
+        (SERVICE, SUFFERED, DEPLOYED),
+        (STORE, RECALLED, STOCKED),
+    ] {
+        let mut claims = vec![
+            claim(holder, 0, topical, 0.74),
+            claim(holder, 1, topical, 0.73),
+            claim(holder, 2, topical, 0.72),
+        ];
+        claims.extend(off_topic(holder, other, 3));
+        let membership = judged_under(
+            &MembershipCue::new(vec![PredicateId::from(topical)], None),
+            holder,
+            claims,
+        );
+        let ranks = with_members(ordinary_lane(&[]), &membership);
+        let shaped = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Combined,
+            DEFAULT_K,
+        );
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        let held = page(&shaped);
+        for slot in 0..3 {
+            assert!(held.contains(&memory(holder, slot)), "{slot} in {held:?}");
+        }
     }
 }

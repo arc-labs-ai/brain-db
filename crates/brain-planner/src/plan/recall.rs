@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use brain_core::MemoryId;
+use brain_core::{EntityId, MemoryId};
 
 use crate::query::{BoundQuery, RowPlanError};
 
@@ -14,6 +14,7 @@ use super::common::{FilterRule, FilterStage, ShardId, SortKey};
 
 mod aggregate;
 mod bind;
+mod evidence_need;
 mod modality;
 mod said_at_window;
 mod slots;
@@ -28,6 +29,7 @@ pub use bind::{
     RequiredProjection, RoleBinding, SourceRequirement, WitnessMultiplicity, ASSERTION_RELATIONS,
     EVENT_COUNT, MEMBER_TOTAL, PATH_LITERAL_CLAIMS,
 };
+pub use evidence_need::EvidenceNeed;
 pub use modality::{bindable_label, claim_modality_label, ModalitySlot, CLAIM_MODALITIES};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
@@ -186,7 +188,30 @@ impl RankedRecallWork {
         self.rows
     }
 
+    /// How much evidence the cue's answer needs: from the bound intent, the
+    /// entities the cue's own words bind, and whether the cue bounds event
+    /// time.
     #[must_use]
+    pub fn evidence_need(&self) -> EvidenceNeed {
+        let intent = match self.rows.outcome() {
+            BindingOutcome::Bound(intent) => Some(&**intent),
+            _ => None,
+        };
+        let operands: Vec<EntityId> = self
+            .slots
+            .subjects()
+            .iter()
+            .filter(|operand| operand.tokens().is_some())
+            .filter_map(|operand| operand.entity().resolved().copied())
+            .collect();
+        let timed = self
+            .slots
+            .time()
+            .resolved()
+            .is_some_and(|time| time.event_from_unix_nanos.is_some());
+        EvidenceNeed::of(intent, &operands, timed)
+    }
+
     pub fn slots(&self) -> &RecallSlots {
         &self.slots
     }

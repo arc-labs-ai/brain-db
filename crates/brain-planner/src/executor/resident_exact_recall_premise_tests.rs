@@ -2666,10 +2666,7 @@ fn read_in(memories: &[MemoryId], evidence: &[(MemoryId, ReadEvidence)]) -> Vec<
 #[test]
 fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_memory_off_it() {
     use super::super::shape::{shape, BoundAnswer, RecallShape};
-    let single = BoundAnswer::Intent {
-        cardinality: crate::plan::recall::AnswerCardinality::Single,
-        answered: false,
-    };
+    let single = BoundAnswer::Lookup { answered: false };
     // Clinical note: "When did Neria start metformin?" over a visit note
     // and "Someone started metformin". Infrastructure: "When did
     // payments-api leak connections?" over a deploy note and "it leaked
@@ -2787,7 +2784,7 @@ fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
             standing_out(&memories),
             None,
             &[],
-            BoundAnswer::Unbound,
+            BoundAnswer::Open,
             DEFAULT_K,
         );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
