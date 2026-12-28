@@ -3350,11 +3350,24 @@ pub mod tests {
                     .unwrap();
                 }
             }
-            seed(
-                &txn,
-                brain_metadata::RowScope::new(namespace, scope.space()),
-                scope,
-            );
+            let row_scope = brain_metadata::RowScope::new(namespace, scope.space());
+            seed(&txn, row_scope, scope);
+            // Reads select each memory through its published version image.
+            {
+                use brain_metadata::tables::memory::MemoryVersion;
+                use redb::ReadableTable;
+                let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut writer = brain_metadata::VersionWriter::open(&txn, row_scope).unwrap();
+                for entry in rows.iter().unwrap() {
+                    let row = entry.unwrap().1.value();
+                    MemoryVersion::publish(
+                        &mut writer,
+                        brain_metadata::RecordStamp::new(1, 1, 0),
+                        &row,
+                    )
+                    .unwrap();
+                }
+            }
             txn.commit().unwrap();
         }
         let pin = PublishedSpaceRecords::pin(&paths, active, snapshot).unwrap();
@@ -3701,7 +3714,9 @@ pub mod tests {
         let (event, _) = EventRecall::prepare(&request).unwrap().unwrap();
         let plan = event.operator.bind(event_scope(), None).unwrap();
         assert!(matches!(plan.operator(), RowOperator::Project(_)));
-        let join = &plan.inputs()[0];
+        let reduced = &plan.inputs()[0];
+        assert!(matches!(reduced.operator(), RowOperator::Distinct(_)));
+        let join = &reduced.inputs()[0];
         assert!(matches!(join.operator(), RowOperator::Join { .. }));
         for distinct in join.inputs() {
             assert!(matches!(distinct.operator(), RowOperator::Distinct(_)));
@@ -5207,7 +5222,26 @@ pub mod tests {
             &PlannerConfig::default(),
         )
         .unwrap();
-        assert_eq!(explained.estimated_cost_ms, needle.estimated_cost_ms());
+        // A served RECALL holds the generation's read keys and binds the cue's
+        // slots, as EXPLAIN always does.
+        let served = passage_recall("needle");
+        let served = RecallPlanningInput {
+            request: &served.request,
+            claim: served.claim.as_ref(),
+            config: &PlannerConfig::default(),
+            slots: Some((
+                ReadInstant::at_unix_nanos(crate::clock::now_unix_nanos()),
+                None,
+            )),
+        }
+        .lower(
+            SemanticInput::Absent,
+            permit.identity(),
+            deadline.expires_at(),
+            resident_recall_stats(&permit, "needle").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explained.estimated_cost_ms, served.estimated_cost_ms());
         assert_explained_lexical_estimate(&explained.plan_text, 10);
     }
 
