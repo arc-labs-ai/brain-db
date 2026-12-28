@@ -2619,11 +2619,11 @@ fn verdict(check: &PremiseCheck) -> (PremiseState, Vec<EntityId>, Vec<MemoryId>,
     )
 }
 
+/// Builds the evidence a memory holds, stamped with that memory's id.
+type ReadEvidence = fn(MemoryId) -> Evidence;
+
 /// `evidence` in the order of `memories`, each memory once.
-fn read_in(
-    memories: &[MemoryId],
-    evidence: &[(MemoryId, fn(MemoryId) -> Evidence)],
-) -> Vec<Evidence> {
+fn read_in(memories: &[MemoryId], evidence: &[(MemoryId, ReadEvidence)]) -> Vec<Evidence> {
     memories
         .iter()
         .filter_map(|memory| {
@@ -2646,13 +2646,7 @@ fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_mem
     // and "Someone started metformin". Infrastructure: "When did
     // payments-api leak connections?" over a deploy note and "it leaked
     // connections", nothing naming it.
-    let cases: [(
-        u8,
-        u8,
-        u32,
-        fn(MemoryId) -> Evidence,
-        fn(MemoryId) -> Evidence,
-    ); 2] = [
+    let cases: [(u8, u8, u32, ReadEvidence, ReadEvidence); 2] = [
         (
             NERIA,
             METFORMIN,
@@ -2728,13 +2722,7 @@ fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
     // and "Alice never adopted the dog". Clinical: "Did Neria start
     // metformin?" over "Neria started metformin" and "Neria never started
     // metformin".
-    let cases: [(
-        u8,
-        u8,
-        u32,
-        fn(MemoryId) -> Evidence,
-        fn(MemoryId) -> Evidence,
-    ); 2] = [
+    let cases: [(u8, u8, u32, ReadEvidence, ReadEvidence); 2] = [
         (
             ALICE,
             DOG,

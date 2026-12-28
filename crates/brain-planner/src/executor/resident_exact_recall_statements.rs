@@ -2033,7 +2033,7 @@ impl CheckedRecallEdge {
     }
 
     /// No entity for a terminal literal stated by the forward claim.
-    pub const fn to_entity(&self) -> Option<EntityId> {
+    pub const fn to_entity(self) -> Option<EntityId> {
         self.to_entity
     }
 

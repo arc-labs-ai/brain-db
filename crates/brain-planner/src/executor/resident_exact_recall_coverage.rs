@@ -63,15 +63,20 @@ struct FactEvents {
     time: AssertionTimes,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 enum AssertionTimes {
     #[default]
     Missing,
-    Agreed(
-        PromotedAssertion,
-        (AssertionTimeBounds, TimePrecision, bool),
-    ),
+    Agreed(Box<AgreedTime>),
     Conflicting,
+}
+
+/// A verified assertion and the event time it proves; two assertions agree
+/// when their `time` is equal.
+#[derive(Clone)]
+struct AgreedTime {
+    assertion: PromotedAssertion,
+    time: (AssertionTimeBounds, TimePrecision, bool),
 }
 
 impl AssertionTimes {
@@ -81,18 +86,22 @@ impl AssertionTimes {
             .event_time()
             .map_err(records_error)?
             .map_or(Self::Missing, |time| {
-                Self::Agreed(assertion, (time.bounds, time.precision, time.approximate))
+                Self::Agreed(Box::new(AgreedTime {
+                    assertion,
+                    time: (time.bounds, time.precision, time.approximate),
+                }))
             }))
     }
 
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Missing, time) | (time, Self::Missing) => time,
-            (Self::Agreed(left, a), Self::Agreed(right, b)) if a == b => {
-                if (left.id(), left.time().as_bytes()) <= (right.id(), right.time().as_bytes()) {
-                    self
+            (Self::Agreed(left), Self::Agreed(right)) if left.time == right.time => {
+                let (l, r) = (left.assertion, right.assertion);
+                if (l.id(), l.time().as_bytes()) <= (r.id(), r.time().as_bytes()) {
+                    Self::Agreed(left)
                 } else {
-                    other
+                    Self::Agreed(right)
                 }
             }
             _ => Self::Conflicting,
@@ -101,7 +110,7 @@ impl AssertionTimes {
 
     fn agreed(self) -> Option<PromotedAssertion> {
         match self {
-            Self::Agreed(assertion, _) => Some(assertion),
+            Self::Agreed(agreed) => Some(agreed.assertion),
             Self::Missing | Self::Conflicting => None,
         }
     }
@@ -761,12 +770,14 @@ impl Candidate {
     }
 
     fn into_hit(self, fit: Fit) -> CoverageHit {
-        let fitted = &self.facts[..fit.coverage.total()];
-        let assertion = fitted
-            .iter()
-            .map(|fact| fact.events.time)
-            .fold(AssertionTimes::Missing, AssertionTimes::merge)
-            .agreed();
+        let fitted = fit.coverage.total();
+        let mut facts = Vec::with_capacity(fitted);
+        let mut times = AssertionTimes::Missing;
+        for fact in self.facts.into_iter().take(fitted) {
+            times = times.merge(fact.events.time);
+            facts.push(fact.rendered);
+        }
+        let assertion = times.agreed();
         let [before, after] = self.neighbours;
         let [keep_before, keep_after] = fit.neighbours;
         let mut anchor_bytes = fit.anchor_bytes;
@@ -792,13 +803,8 @@ impl Candidate {
             speaker: self.speaker,
             assertion,
             exchange,
-            facts: self
-                .facts
-                .into_iter()
-                .take(fit.coverage.total())
-                .map(|fact| fact.rendered)
-                .collect(),
-            statement_supported: fit.coverage.total() != 0,
+            facts,
+            statement_supported: fitted != 0,
         }
     }
 }
@@ -1367,7 +1373,7 @@ mod tests {
             verified(time_posting(5, TimePrecision::Year, false, interval)),
         ];
 
-        let delivered = answer_time([agreeing, original], 4).unwrap();
+        let delivered = answer_time([agreeing, original.clone()], 4).unwrap();
         assert_eq!(delivered.id(), first.id());
         let time = delivered.time().event_time().unwrap().unwrap();
         assert_eq!(time.bounds, interval);
@@ -1375,10 +1381,13 @@ mod tests {
         assert!(time.approximate);
         assert_eq!(time.span, Some(Span::new(0, 4).unwrap()));
         for other in conflicting {
-            assert!(answer_time([original, other], 4).is_none());
-            assert_eq!(answer_time([original, other], 2).unwrap().id(), first.id());
+            assert!(answer_time([original.clone(), other.clone()], 4).is_none());
+            assert_eq!(
+                answer_time([original.clone(), other], 2).unwrap().id(),
+                first.id()
+            );
         }
-        assert!(answer_time([AssertionTimes::Missing, original], 2).is_none());
+        assert!(answer_time([AssertionTimes::Missing, original.clone()], 2).is_none());
         assert_eq!(
             answer_time([AssertionTimes::Missing, original], 4)
                 .unwrap()
