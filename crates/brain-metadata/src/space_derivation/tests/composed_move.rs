@@ -18,6 +18,7 @@ use brain_core::nodes::assertion::Polarity as EdgePolarity;
 use brain_core::nodes::assertion_derivation::{
     CandidateRole, CandidateSlot, CitationRef, ProposedTime, ProposedTimeUse,
 };
+use brain_core::nodes::relation::GenericRelationSlot;
 use brain_core::nodes::{AssertionKind, AssertionTime, Polarity, StructuralSlot, Zone};
 use brain_core::time::{TimePrecision, ZoneOffset};
 use brain_core::truth::{Currency, Polarity as ClaimPolarity};
@@ -193,7 +194,9 @@ fn relations(db: &crate::MetadataDb) -> Vec<brain_core::Relation> {
         .collect()
 }
 
-/// The edges that state `of`'s value of its predicate with `polarity`.
+/// The edges that state `object` as the value of `of`'s subject with
+/// `polarity`: from the subject to `object` in the object role, each under
+/// the sense its own fact used.
 fn stating_edges(
     db: &crate::MetadataDb,
     of: &Statement,
@@ -206,11 +209,23 @@ fn stating_edges(
             relation.from_entity == subject_entity(of)
                 && relation.to_entity == object
                 && relation.polarity == polarity
-                && relation
-                    .open_label
-                    .as_ref()
-                    .is_some_and(|label| label.predicate == Some(of.predicate))
+                && relation.open_label.as_ref().is_some_and(|label| {
+                    label.predicate.is_some()
+                        && label
+                            .role
+                            .as_ref()
+                            .is_some_and(|role| role.slot() == GenericRelationSlot::Object)
+                })
         })
+        .collect()
+}
+
+/// The edges of `of` itself: those stating its value that its memory
+/// projected.
+fn own_edges(db: &crate::MetadataDb, of: &Statement) -> Vec<brain_core::Relation> {
+    stating_edges(db, of, entity_of(of), EdgePolarity::Affirmed)
+        .into_iter()
+        .filter(|edge| edge.evidence.contains(&memory(1)))
         .collect()
 }
 
@@ -284,13 +299,16 @@ fn the_edge_stating_a_value_a_later_memory_ended_ends_with_it() {
         assert_moved(&db, &earlier);
 
         let berlin = entity_of(&earlier);
-        let affirmed = stating_edges(&db, &earlier, berlin, EdgePolarity::Affirmed);
-        let [lived] = affirmed.as_slice() else {
-            panic!("{facts:?}: one Berlin edge: {affirmed:#?}");
+        let own = own_edges(&db, &earlier);
+        let [_lived] = own.as_slice() else {
+            panic!("{facts:?}: one Berlin edge of the earlier claim: {own:#?}");
         };
+        let affirmed = stating_edges(&db, &earlier, berlin, EdgePolarity::Affirmed);
         assert!(
-            lived.valid_to_unix_nanos.is_some_and(|to| to <= MOVE_SAID),
-            "{facts:?}: the Berlin edge ended at the move: {lived:#?}"
+            affirmed
+                .iter()
+                .all(|edge| edge.valid_to_unix_nanos.is_some_and(|to| to <= MOVE_SAID)),
+            "{facts:?}: every Berlin edge ended at the move: {affirmed:#?}"
         );
         let amsterdam = cell(&db, &earlier)
             .into_iter()
@@ -340,9 +358,9 @@ fn an_edge_ended_with_its_value_holds_again_when_a_later_memory_affirms_the_valu
         .all(|s| s.currency != Currency::Contested));
 }
 
-/// The one Berlin edge affirmed and whether it is still open.
+/// The earlier claim's one Berlin edge and whether it is still open.
 fn berlin_edge_open(db: &crate::MetadataDb, earlier: &Statement) -> bool {
-    let edges = stating_edges(db, earlier, entity_of(earlier), EdgePolarity::Affirmed);
+    let edges = own_edges(db, earlier);
     let [edge] = edges.as_slice() else {
         panic!("one affirmed Berlin edge: {edges:#?}");
     };

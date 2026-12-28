@@ -104,6 +104,7 @@ mod batch;
 mod committed;
 mod conflict_keys;
 mod documents;
+mod edge_ends;
 mod hype;
 mod hype_graph;
 mod known_properties;

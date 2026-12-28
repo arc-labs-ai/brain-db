@@ -1704,34 +1704,36 @@ fn current_relations_keyed(
     Ok(found)
 }
 
-/// Sets where the window of each current relation of `relation_type` from
-/// `from` to `to` whose row `states` accepts ends: at `end`, or open when
-/// `end` is `None`. A relation whose window starts at or after `end` keeps
-/// its window, since it never held before that end. Returns how many
-/// relations changed.
+/// Sets where the window of relation `id` ends: at `end`, or open when `end`
+/// is `None`. Only a current relation of `scope` whose row `states` accepts
+/// changes; one whose window starts at or after `end` keeps its window,
+/// since it never held before that end. Returns whether the row changed.
 pub fn relation_set_window_end(
     wtxn: &WriteTransaction,
     scope: RowScope,
-    relation_type: RelationTypeId,
-    (from, to): (EntityId, EntityId),
+    id: RelationId,
     end: Option<u64>,
     states: impl Fn(&RelationMetadata) -> bool,
-) -> Result<usize, RelationOpError> {
-    let mut changed = 0;
-    for (id, mut meta) in current_relations_keyed(wtxn, scope, relation_type, from, to)? {
-        let starts_before_end = match (end, meta.valid_from_unix_nanos) {
-            (Some(end), Some(from)) => from < end,
-            _ => true,
-        };
-        if !states(&meta) || meta.valid_to_unix_nanos == end || !starts_before_end {
-            continue;
-        }
-        meta.valid_to_unix_nanos = end;
-        wtxn.open_table(RELATION_METADATA_TABLE)?
-            .put_graph_row(wtxn, &id.to_bytes(), &meta)?;
-        changed += 1;
+) -> Result<bool, RelationOpError> {
+    let mut table = wtxn.open_table(RELATION_METADATA_TABLE)?;
+    let Some(mut meta) = table.get(&id.to_bytes())?.map(|row| row.value()) else {
+        return Ok(false);
+    };
+    let starts_before_end = match (end, meta.valid_from_unix_nanos) {
+        (Some(end), Some(from)) => from < end,
+        _ => true,
+    };
+    if meta.scope() != scope
+        || !meta.is_current()
+        || !states(&meta)
+        || meta.valid_to_unix_nanos == end
+        || !starts_before_end
+    {
+        return Ok(false);
     }
-    Ok(changed)
+    meta.valid_to_unix_nanos = end;
+    table.put_graph_row(wtxn, &id.to_bytes(), &meta)?;
+    Ok(true)
 }
 
 fn has_same_qualification(row: &RelationMetadata, relation: &Relation) -> bool {

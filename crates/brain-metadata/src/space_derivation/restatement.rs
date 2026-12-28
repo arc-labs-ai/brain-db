@@ -30,7 +30,7 @@ use std::collections::HashSet;
 
 use brain_core::{
     EdgeKind, EdgeKindRef, EntityId, EntityTypeId, MemoryId, MemoryKind, NodeRef, Relation,
-    Statement, StatementId, StatementObject, StatementValue,
+    RelationId, Statement, StatementId, StatementObject, StatementValue,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -189,14 +189,19 @@ impl SourceClaims {
             .map(|source| source.statement.id)
     }
 
-    /// Whether `relation` restates a current source relation.
-    pub fn restates(&self, relation: &Relation) -> bool {
-        self.relations.iter().any(|source| {
-            source.relation_type == relation.relation_type
-                && source.polarity == relation.polarity
-                && source.modality == relation.modality
-                && joins(source, relation.from_entity, relation.to_entity)
-        })
+    /// The current source relation `relation` restates: the same type and
+    /// qualification between the same endpoints. `None` when it restates
+    /// none.
+    pub fn restated_relation(&self, relation: &Relation) -> Option<RelationId> {
+        self.relations
+            .iter()
+            .find(|source| {
+                source.relation_type == relation.relation_type
+                    && source.polarity == relation.polarity
+                    && source.modality == relation.modality
+                    && joins(source, relation.from_entity, relation.to_entity)
+            })
+            .map(|source| source.id)
     }
 }
 

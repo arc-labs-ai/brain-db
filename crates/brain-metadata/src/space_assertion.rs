@@ -461,6 +461,37 @@ impl AssertionProjection {
         Ok(origins)
     }
 
+    /// The relations each assertion that projected this projected beside
+    /// it, each once. Bounded by the assertion sets of those assertions'
+    /// memories.
+    pub fn relations_beside(
+        self,
+        txn: &WriteTransaction,
+    ) -> Result<Vec<RelationId>, AssertionTableError> {
+        let mut origins = self.origins(txn)?;
+        origins.sort_unstable_by_key(|(source, assertion)| (*source, assertion.ordinal()));
+        let by_source = txn.open_multimap_table(TIMES_BY_SOURCE)?;
+        let mut relations = Vec::new();
+        for (index, (source, _)) in origins.iter().enumerate() {
+            if index > 0 && origins[index - 1].0 == *source {
+                continue;
+            }
+            let ordinals: Vec<u32> = origins
+                .iter()
+                .filter(|(other, _)| other == source)
+                .map(|(_, assertion)| assertion.ordinal())
+                .collect();
+            for entry in by_source.get(source.to_be_bytes())? {
+                let (kind, id, ordinal) = entry?.value();
+                let relation = RelationId::from_bytes(id);
+                if kind == 3 && ordinals.contains(&ordinal) && !relations.contains(&relation) {
+                    relations.push(relation);
+                }
+            }
+        }
+        Ok(relations)
+    }
+
     /// The assertions of each of `sources`, in that order, that projected
     /// this, at most `limit` in all. A store that never projected anything
     /// has none.

@@ -8,7 +8,7 @@ use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::tables::edge::{origin, range_bounds, EdgeData, EdgeKey, EdgeOpError, EDGES_TABLE};
-use crate::tables::relation::RELATION_METADATA_TABLE;
+use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 
 type Prefix = (u32, [u8; 16], u8, u128);
@@ -129,6 +129,21 @@ impl RelatedAnchor {
         hasher.update(b"brain:related-relation-pair");
         hasher.update(&from);
         hasher.update(&relation_type.to_be_bytes());
+        hasher.update(&to);
+        let digest = hasher.finalize();
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest.as_bytes()[..16]);
+        Self::RelationPair(u128::from_be_bytes(id))
+    }
+
+    /// The anchor of every relation an assertion projected from `from` to
+    /// `to`: memories relating the same two entities share it, whatever
+    /// sense each memory's relation carries.
+    #[must_use]
+    pub fn entity_pair(from: [u8; 16], to: [u8; 16]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"brain:related-entity-pair");
+        hasher.update(&from);
         hasher.update(&to);
         let digest = hasher.finalize();
         let mut id = [0; 16];
@@ -391,6 +406,24 @@ pub fn refresh_relation_pair_membership(
     let Some((from, to)) = row.entity_endpoints() else {
         return Ok(());
     };
+    // A relation an assertion projected names its pair under the words of
+    // its own sense: memories relating the same two entities in different
+    // words share one group, whatever sense each relation carries.
+    if row
+        .open_label()
+        .is_some_and(|label| label.source_role.is_some())
+    {
+        drop(sidecar);
+        let strength = projected_pair_strength(txn, scope, memory, (from, to))?;
+        set_related_membership(
+            txn,
+            scope,
+            RelatedAnchor::entity_pair(from.to_bytes(), to.to_bytes()),
+            memory,
+            strength,
+        )?;
+        return Ok(());
+    }
     let relation_type = brain_core::RelationTypeId::from(row.relation_type_id);
     let (anchor, target) = (NodeRef::Entity(from), NodeRef::Entity(to));
     let (low, high) = range_bounds(anchor, Some(EdgeKindRef::Typed(relation_type)));
@@ -423,6 +456,42 @@ pub fn refresh_relation_pair_membership(
         strength,
     )?;
     Ok(())
+}
+
+/// The strongest confidence, in thousandths, among the current relations
+/// `memory` evidences that an assertion projected from `from` to `to`; `None`
+/// when it evidences none. Reads only the memory's own relations.
+fn projected_pair_strength(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    (from, to): (brain_core::EntityId, brain_core::EntityId),
+) -> Result<Option<u32>, RelatedPairError> {
+    let (ns, space, witness) = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory.to_be_bytes(),
+    );
+    let evidence = txn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
+    let sidecar = txn.open_table(RELATION_METADATA_TABLE)?;
+    let mut strength = None;
+    for entry in evidence.range((ns, space, witness, [0; 16])..=(ns, space, witness, [0xFF; 16]))? {
+        let (key, _) = entry?;
+        let Some(candidate) = sidecar.get(&key.value().3)?.map(|row| row.value()) else {
+            continue;
+        };
+        if scope.owns(candidate.namespace_id, candidate.space_id_bytes)
+            && candidate.is_current()
+            && candidate.entity_endpoints() == Some((from, to))
+            && candidate
+                .open_label()
+                .is_some_and(|label| label.source_role.is_some())
+        {
+            let confidence = (candidate.confidence * 1_000.0).round() as u32;
+            strength = strength.max(Some(confidence));
+        }
+    }
+    Ok(strength)
 }
 
 #[derive(Debug, thiserror::Error)]

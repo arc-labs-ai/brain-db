@@ -55,6 +55,7 @@ use super::assertion_projection::{
     decode_assertion_effects, value_is_cited_time, ClassEffect, MentionEffect, ProjectedPredicate,
     ProjectedRelation, ReplayAssertionEffects,
 };
+use super::edge_ends::EdgeEnds;
 use super::{
     assertion_projection, citation_text_error, documents, entity_name, hype, live_entity_in,
     memory_links, open_source_text, record_relation_supersession, relation_request, restatement,
@@ -361,6 +362,7 @@ pub fn apply_prepared_assertion_set(
     // A memory's affirmations are applied before its denials, so a denial
     // meets the cell as the memory's own account leaves it: never a value the
     // same memory replaces in another of its facts.
+    let mut edge_ends = EdgeEnds::default();
     let mut refused = [0_u32; ClaimRefusal::ALL.len()];
     let short_form_spans: Vec<(EntityId, brain_core::time::Span)> = effects
         .assertions
@@ -616,6 +618,7 @@ pub fn apply_prepared_assertion_set(
                 &mut rows.history,
                 &mut rows.supersessions,
             )?;
+            edge_ends.record(stored, &ending);
             fact_ids.push(stored);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
@@ -844,6 +847,7 @@ pub fn apply_prepared_assertion_set(
                 &mut rows.history,
                 &mut rows.supersessions,
             )?;
+            edge_ends.record(stored, &ending);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
             rows.counts.statements += 1;
@@ -960,6 +964,7 @@ pub fn apply_prepared_assertion_set(
                 &mut rows.history,
                 &mut rows.supersessions,
             )?;
+            edge_ends.record(stored, &ending);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
             rows.counts.statements += 1;
@@ -1031,28 +1036,41 @@ pub fn apply_prepared_assertion_set(
             .ok_or(OwnerRefusal::EffectsMismatch)?;
             relation.open_label = Some(label);
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) = validity.edge_window();
-            if source_claims
-                .as_ref()
-                .is_some_and(|claims| !claims.restates(&relation))
-            {
-                continue;
-            }
+            // A derived memory's relation joins the source relation it
+            // restates as one more contributor, holding over its validity.
+            let restated = match &source_claims {
+                None => None,
+                Some(claims) => match claims.restated_relation(&relation) {
+                    Some(source) => Some(source),
+                    None => continue,
+                },
+            };
             let attribution = match derivation.subject {
                 Some(subject) => RelationAttribution::Subject { subject, keys },
                 None => RelationAttribution::Unattributed,
             };
             let requested = relation_request(txn, &relation)?;
-            let (relation, predecessor) = relation_create_ordered(
-                txn,
-                scope,
-                &attribution,
-                derivation.session,
-                &relation,
-                RelationOrder::Origin {
-                    claim: origin.claim(edge_ordinal),
-                    at_unix_nanos: at,
-                },
-            )?;
+            let (relation, predecessor) = match restated {
+                Some(source) => {
+                    if let Some(subject) = derivation.subject {
+                        crate::entity::lifecycle::relation_attribute_to_subject(
+                            txn, scope, source, subject,
+                        )?;
+                    }
+                    (source, None)
+                }
+                None => relation_create_ordered(
+                    txn,
+                    scope,
+                    &attribution,
+                    derivation.session,
+                    &relation,
+                    RelationOrder::Origin {
+                        claim: origin.claim(edge_ordinal),
+                        at_unix_nanos: at,
+                    },
+                )?,
+            };
             edge_ordinal = edge_ordinal.saturating_add(1);
             rows.objects
                 .extend(requested.committed(relation, predecessor.as_ref()));
@@ -1105,6 +1123,9 @@ pub fn apply_prepared_assertion_set(
         AssertionProjection::Document(document.id()).record(txn, memory, posting_time, at)?;
         rows.search_documents.push(document);
     }
+    // Every edge of a claim this memory filed or ended holds as long as the
+    // cell holds the claim's value.
+    edge_ends.apply(txn, scope)?;
     for mention in &effects.participants {
         write_mention(&mut rows, mention, false)?;
     }
