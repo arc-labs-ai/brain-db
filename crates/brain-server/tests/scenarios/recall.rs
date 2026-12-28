@@ -748,9 +748,10 @@ fn budget(amount: &str, day: &'static str) -> (Memory, Composition) {
 }
 
 /// Two memories one speaker said on one day with the same claim take one
-/// slot of a ten-hit page; the nine distinct memories fill the rest.
+/// slot of a ten-hit page, and the other crates, which do not answer, never
+/// pad the page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restated_memory_takes_one_slot_and_the_next_distinct_memory_fills_the_other() {
+async fn a_restated_memory_takes_one_slot_and_other_crates_never_pad_the_page() {
     let mut lab = Lab::boot(Setup::default()).await;
     calibrated(&mut lab).await;
     let distinct = write_each(&mut lab, &crates(9)).await;
@@ -771,11 +772,11 @@ async fn a_restated_memory_takes_one_slot_and_the_next_distinct_memory_fills_the
     );
     for id in &distinct {
         assert!(
-            ids.contains(id),
-            "distinct memory {id} is on the page: {ids:?}"
+            !ids.contains(id),
+            "crate {id}, which does not answer, is not on the page: {ids:?}"
         );
     }
-    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.len(), 1, "{ids:?}");
     lab.stop().await;
 }
 
@@ -1161,11 +1162,11 @@ fn genre() -> (Memory, Composition) {
 
 /// Four memories name the cue's words and the answer names none of them, so
 /// rank fusion puts the answer below a page of two. The answered-question
-/// lane ranks it first at a cosine the space's question scale judges
-/// answering, so it takes the page's last place and the broad lanes' head
-/// keeps the first.
+/// lane's score sets it apart from the lane's other candidates, so the shape
+/// admits it and it is on the page; the page never grows past what the
+/// shape admits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_answer_the_question_lane_ranks_first_keeps_a_place_below_broad_lane_hits() {
+async fn an_answer_only_the_answered_question_lane_ranks_is_admitted_to_the_page() {
     const PAGE: u32 = 2;
     let mut lab = Lab::boot(Setup::default()).await;
     let mut steps: Vec<_> = DRAFTS.into_iter().map(draft).collect();
@@ -1182,15 +1183,11 @@ async fn an_answer_the_question_lane_ranks_first_keeps_a_place_below_broad_lane_
         "the answered-question lane ranks the answer: {:?}",
         recalled.lanes_of(answer)
     );
-    assert_eq!(recalled.ids().len(), PAGE as usize, "{:?}", recalled.ids());
-    recalled.assert_within(answer, PAGE as usize);
     assert!(
-        recalled
-            .ids()
-            .iter()
-            .any(|id| ids[..DRAFTS.len()].contains(id)),
-        "the broad lanes' head keeps its place: {:?}",
+        recalled.ids().len() <= PAGE as usize,
+        "{:?}",
         recalled.ids()
     );
+    recalled.assert_within(answer, PAGE as usize);
     lab.stop().await;
 }

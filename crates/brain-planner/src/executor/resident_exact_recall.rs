@@ -119,8 +119,6 @@ mod premise;
 mod relevance;
 #[path = "resident_exact_recall_required.rs"]
 mod required;
-#[path = "resident_exact_recall_reservation.rs"]
-mod reservation;
 pub use required::RequiredCoverage;
 #[path = "resident_exact_recall_proof.rs"]
 mod proof;
@@ -134,6 +132,8 @@ mod restatement;
 mod reverse;
 #[path = "resident_exact_recall_said_at.rs"]
 mod said_at;
+#[path = "resident_exact_recall_shape.rs"]
+pub mod shape;
 #[path = "resident_exact_recall_statements.rs"]
 pub mod statements;
 #[path = "resident_exact_recall_succession.rs"]
@@ -2102,9 +2102,16 @@ pub struct ExactRecallMetrics {
     occurrence: brain_protocol::ops::memory::RecallTraceOccurrence,
     diagnostics: RecallTraceDiagnostics,
     membership: Option<membership::MembershipAccount>,
+    shape: Option<shape::ShapeAccount>,
 }
 
 impl ExactRecallMetrics {
+    /// What the recall's shape decided, bounded and capped; `None` when it
+    /// ranked no candidates.
+    pub fn shape(&self) -> Option<&shape::ShapeAccount> {
+        self.shape.as_ref()
+    }
+
     /// What the recall's membership read and decided; `None` when it ran no
     /// membership.
     pub fn membership(&self) -> Option<&membership::MembershipAccount> {
@@ -3785,7 +3792,7 @@ impl ResidentSpaceUse {
                     let mut seen_support = HashSet::new();
                     let mut statement_trace = StatementTracePairs::default();
                     let mut question_cosines: HashMap<MemoryId, f32> = HashMap::new();
-                    let mut reservation = reservation::PageReservation::default();
+                    let mut walk_memories: Vec<MemoryId> = Vec::new();
                     let statement_start = metrics.is_some().then(Instant::now);
                     let statement_view =
                         StatementMatchRead::new(self, read, (inputs, &weighted_cue), slots, accepts);
@@ -3845,10 +3852,6 @@ impl ResidentSpaceUse {
                                 .extend(support.into_iter().take(available));
                         }
                         if lane.tag() == statements::HYPE_LANE {
-                            reservation = reservation::PageReservation::of_question_lane(
-                                &matches.ranked,
-                                semantic_relevance.question_scale(),
-                            );
                             for item in &matches.ranked {
                                 if let RankedItemId::Memory(id) = item.id {
                                     let best = question_cosines.entry(id).or_insert(item.score);
@@ -4036,8 +4039,7 @@ impl ResidentSpaceUse {
                         .filter(|_| slots.needs_path_evidence())
                         .and_then(WalkReport::answer)
                     {
-                        reservation = reservation.with_walk(answer.reserved_memories());
-                        reservation.admit_walk(&mut ranks);
+                        walk_memories = answer.reserved_memories();
                     }
                     let membership = match (admitted, inputs.vector) {
                         (Some(recall), Some(query)) => {
@@ -4203,7 +4205,6 @@ impl ResidentSpaceUse {
                     let candidates = ranks.len() as u64;
                     let mut weighing = BoundedWeighing::new(limit).ordered_through(COVERAGE_POOL);
                     weighing.weigh_candidates(&mut reads, ranks)?;
-                    weighing.weigh_held(&mut reads, reservation.memories())?;
                     if let Some(membership) = &membership {
                         weighing.weigh_held(&mut reads, membership.memories().iter().copied())?;
                     }
@@ -4236,30 +4237,37 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let (mut ranks, weights, drops) = weighing.finish(&mut reads)?;
+                    let (mut ranks, weights, drops, history) = weighing.finish(&mut reads)?;
                     if let Some(required) = required {
                         let covered: HashSet<_> = required.hits.iter().map(|hit| hit.ranking.id).collect();
                         ranks.retain(|rank| !covered.contains(&rank.id));
                     }
-                    let mut led = 0;
+                    let bound = match pipeline.work.map(|work| work.rows().outcome()) {
+                        Some(BindingOutcome::Bound(intent)) => shape::BoundAnswer::Intent {
+                            cardinality: intent.answer_requirements().cardinality(),
+                            answered: required.is_some_and(|required| !required.hits.is_empty()),
+                        },
+                        _ => shape::BoundAnswer::Unbound,
+                    };
+                    let shaped = shape::shape(ranks, membership.as_ref(), &history, bound);
                     if let Some(membership) = &membership {
-                        led = membership.place(&mut ranks);
-                        members = membership.listings();
+                        members = membership.listings(|claim| shaped.lists(claim));
                     }
                     if let (Some(metrics), Some(membership)) = (&mut metrics, &membership) {
                         metrics.membership = Some(membership.account().clone());
                     }
-                    reservation.place_after(&mut ranks, led, limit);
-                    let on_page = ranks
+                    let mut shape_account = shaped.account().clone();
+                    let on_page = shaped
+                        .ranks()
                         .iter()
                         .take(limit)
                         .filter(|item| {
-                            reservation
-                                .walk()
+                            walk_memories
                                 .iter()
                                 .any(|memory| item.id == RankedItemId::Memory(*memory))
                         })
                         .count();
+                    let ranks = shaped.into_ranks();
                     walk_outcome = walked.take().map(|report| RecalledWalk::new(report, on_page));
                     if let Some(metrics) = &mut metrics {
                         metrics.weighing = WeighingAccount::of(candidates, &drops);
@@ -4348,6 +4356,35 @@ impl ResidentSpaceUse {
                             observation(rows, limit_inputs, 0, 0, elapsed),
                         );
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
+                    }
+                    shape_account.cap(selection.hits().len());
+                    tracing::debug!(
+                        shape = shape_account.shape().as_str(),
+                        basis = shape_account.basis().as_str(),
+                        lane_candidates = shape_account.lane_candidates(),
+                        lane_admitted = shape_account.lane_admitted(),
+                        lanes = shape_account.lanes().len() as u64,
+                        semantic_floor = shape_account
+                            .relevance_floor(Retriever::Semantic)
+                            .map(f64::from),
+                        lexical_floor = shape_account
+                            .relevance_floor(Retriever::Lexical)
+                            .map(f64::from),
+                        statement_floor = shape_account
+                            .relevance_floor(Retriever::Statement)
+                            .map(f64::from),
+                        graph_floor = shape_account
+                            .relevance_floor(Retriever::Graph)
+                            .map(f64::from),
+                        member_groups = shape_account.member_groups(),
+                        admitted = shape_account.admitted(),
+                        capped = shape_account.capped(),
+                        page = selection.hits().len() as u64,
+                        limit = limit as u64,
+                        "recall shape"
+                    );
+                    if let Some(metrics) = &mut metrics {
+                        metrics.shape = Some(shape_account);
                     }
                     let trace_text_allowance =
                         selection.remaining_expansion().min(pipeline.hydration.bytes());

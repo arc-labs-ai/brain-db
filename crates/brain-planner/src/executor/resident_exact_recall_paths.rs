@@ -337,7 +337,6 @@ impl WalkReport {
 
 #[cfg(test)]
 mod tests {
-    use super::super::reservation::PageReservation;
     use super::*;
     use crate::query::{attach_reach, Reach};
     use crate::retrieval::fusion::FusedItem;
@@ -393,12 +392,11 @@ mod tests {
                 assert_eq!(proof, statement);
             },
         );
+        assert!(ranks
+            .iter()
+            .any(|item| item.id == RankedItemId::Memory(evidence)));
         let answer = report.answer().unwrap();
-        let reserved = PageReservation::default().with_walk(answer.reserved_memories());
-        reserved.admit_walk(&mut ranks);
-        reserved.place(&mut ranks, 2);
-        assert_eq!(ranks[0].id, RankedItemId::Memory(passage));
-        assert_eq!(ranks[1].id, RankedItemId::Memory(evidence));
+        assert_eq!(answer.reserved_memories(), [evidence]);
         assert_eq!(answer.edges()[0].evidence(), [evidence]);
     }
 }

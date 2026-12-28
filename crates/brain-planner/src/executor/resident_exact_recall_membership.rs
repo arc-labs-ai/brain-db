@@ -33,15 +33,10 @@
 //! of a cue that names no modality, and is never listed among the entity's
 //! holdings.
 //!
-//! The page gives its first places to member memories, in the recall's
-//! weighted order, up to the page size; walk answers and the weighted order
-//! fill only the places members leave. An answering question head keeps a
-//! place at the page's end even against members, displacing the lowest
-//! member, one per head, while at least one member keeps its place; a page
-//! never shrinks. Ranking never removes a member: every member memory is
-//! weighed whatever its fused score. The members the reader can see as
-//! affirmed claims are listed in full through the recall's sets, on the
-//! page or not.
+//! Membership decides which claims are members; the recall's shape
+//! ([`super::shape`]) decides which members and which memories the page
+//! holds. Ranking never removes a member: every member memory is weighed
+//! whatever its fused score.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -211,9 +206,15 @@ impl MembershipCue {
     }
 }
 
-/// The topic score a claim must exceed to be a member of its entity.
+/// The robust-outlier floor of a score population: a score above it is not
+/// one of the population's ordinary scores. Membership judges a claim's
+/// topic score against its entity's floor; the recall's shape judges a
+/// candidate's relevance against the rest of its candidates' floor.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TopicFloor(f32);
+pub struct TopicFloor {
+    floor: f32,
+    deviation: f32,
+}
 
 impl TopicFloor {
     /// The median of `scores` plus [`MEMBERSHIP_OUTLIER_Z`] times their
@@ -225,18 +226,28 @@ impl TopicFloor {
         let median = median_of(&mut scores)?;
         let mut deviations: Vec<f32> = scores.iter().map(|s| (s - median).abs()).collect();
         let deviation = median_of(&mut deviations)?;
-        Some(Self(
-            median + MEMBERSHIP_OUTLIER_Z * MAD_NORMAL_SCALE * deviation,
-        ))
+        Some(Self {
+            floor: median + MEMBERSHIP_OUTLIER_Z * MAD_NORMAL_SCALE * deviation,
+            deviation,
+        })
     }
 
     #[must_use]
     pub const fn value(self) -> f32 {
-        self.0
+        self.floor
     }
 
-    fn admits(self, topic: f32) -> bool {
-        topic > self.0
+    /// Whether the population has a measurable spread: a nonzero median
+    /// absolute deviation. A population without one separates no score.
+    #[must_use]
+    pub fn spread(self) -> bool {
+        self.deviation > 0.0
+    }
+
+    /// Whether `score` lies above the floor.
+    #[must_use]
+    pub fn admits(self, score: f32) -> bool {
+        score > self.floor
     }
 }
 
@@ -390,10 +401,12 @@ impl MembershipAccount {
     }
 }
 
-/// The member claims of one recall, in read order, and their memories.
+/// The member claims of one recall, in read order, each with why it is a
+/// member, and their memories.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Membership {
     members: Vec<HeldClaim>,
+    admissions: Vec<MembershipAdmission>,
     memories: Vec<MemoryId>,
     account: MembershipAccount,
 }
@@ -410,6 +423,7 @@ impl Membership {
             ..MembershipAccount::default()
         };
         let mut members: Vec<HeldClaim> = Vec::new();
+        let mut admissions = Vec::new();
         let mut admitted = HashSet::new();
         for population in populations {
             account.entities.push(population.entity);
@@ -442,8 +456,11 @@ impl Membership {
             for (claim, role) in population.claims.into_iter().zip(roles) {
                 let judgement = judge_claim(cue, role, small, floor, &claim);
                 account.judged(judgement);
-                if judgement.is_ok() && admitted.insert(claim.statement) {
-                    members.push(claim);
+                if let Ok(admission) = judgement {
+                    if admitted.insert(claim.statement) {
+                        members.push(claim);
+                        admissions.push(admission);
+                    }
                 }
             }
         }
@@ -456,6 +473,7 @@ impl Membership {
             .collect();
         Self {
             members,
+            admissions,
             memories,
             account,
         }
@@ -464,6 +482,11 @@ impl Membership {
     #[must_use]
     pub fn members(&self) -> &[HeldClaim] {
         &self.members
+    }
+
+    /// Every member claim with why it is a member, in member order.
+    pub fn admitted(&self) -> impl Iterator<Item = (&HeldClaim, MembershipAdmission)> + '_ {
+        self.members.iter().zip(self.admissions.iter().copied())
     }
 
     /// Every member memory, once each, in member order.
@@ -511,35 +534,18 @@ impl Membership {
         count
     }
 
-    /// Moves every member memory ahead of every other candidate, each group
-    /// keeping its order in `ranks`. Returns how many candidates lead: the
-    /// member memories `ranks` holds.
-    pub fn place(&self, ranks: &mut Vec<FusedItem>) -> usize {
-        if self.memories.is_empty() {
-            return 0;
-        }
-        let members: HashSet<MemoryId> = self.memories.iter().copied().collect();
-        let (mut head, tail): (Vec<FusedItem>, Vec<FusedItem>) = ranks
-            .drain(..)
-            .partition(|item| matches!(item.id, RankedItemId::Memory(id) if members.contains(&id)));
-        let led = head.len();
-        head.extend(tail);
-        *ranks = head;
-        led
-    }
-
-    /// Each bound entity's affirmed members, one per distinct (role,
-    /// relation, value) with every claim stating it grouped, at most
-    /// [`MEMBERSHIP_LISTED_MEMBERS`] each. A listing is truncated when its
-    /// entity's read stopped short.
+    /// Each bound entity's affirmed members that `listed` keeps, one per
+    /// distinct (role, relation, value) with every claim stating it grouped,
+    /// at most [`MEMBERSHIP_LISTED_MEMBERS`] each. A listing is truncated
+    /// when its entity's read stopped short.
     #[must_use]
-    pub fn listings(&self) -> Vec<MemberListing> {
+    pub fn listings(&self, listed: impl Fn(&HeldClaim) -> bool) -> Vec<MemberListing> {
         let mut holders: Vec<(EntityId, Vec<ListedMember>)> = Vec::new();
         let mut index: HashMap<(EntityId, bool, PredicateId, Vec<u8>), usize> = HashMap::new();
         for claim in self
             .members
             .iter()
-            .filter(|claim| !claim.denied && claim.standing == ClaimStanding::Held)
+            .filter(|claim| !claim.denied && claim.standing == ClaimStanding::Held && listed(claim))
         {
             let at = match holders
                 .iter()

@@ -4,8 +4,6 @@ use brain_core::{
 use brain_index::{RankedItem, RankedItemId};
 use brain_metadata::sets::{DatedCitation, MemberRole};
 
-use super::super::relevance::CosineScale;
-use super::super::reservation::PageReservation;
 use super::{
     bound_entities, reaches_of, ClaimStanding, HeldClaim, HeldPopulation, Membership,
     MembershipAdmission, MembershipCue, MembershipExclusion, Reach, TopicFloor,
@@ -14,8 +12,6 @@ use super::{
 use crate::plan::recall::{ModalitySlot, RecallSlots};
 use crate::query::RowPredicateSummary;
 use crate::retrieval::fusion::{fuse_recall_rrf, FusedItem, DEFAULT_K};
-
-const PAGE: usize = 5;
 
 // Clinical: a patient whose medications are the cue's topic and whose
 // appointments and billing claims are not.
@@ -205,32 +201,7 @@ fn a_list_question_admits_every_on_topic_claim_even_past_the_page() {
     let added = membership.admit(&mut ranks);
     assert_eq!(added, 21 - 6);
     assert_eq!(ranks.len(), before + added, "admission removes nothing");
-    membership.place(&mut ranks);
-
-    let order = ids(&ranks);
-    let members: Vec<MemoryId> = membership.memories().to_vec();
-    assert_eq!(members.len(), 21);
-    assert!(
-        order[..members.len()]
-            .iter()
-            .all(|memory| members.contains(memory)),
-        "every member precedes every other candidate: {order:?}"
-    );
-    assert!(order[..PAGE].iter().all(|memory| members.contains(memory)));
-    // Members the lanes ranked keep their ranked order ahead of the rest.
-    assert_eq!(
-        order[..6],
-        [
-            memory(PATIENT, 3),
-            memory(SERVICE, 1),
-            memory(PATIENT, 9),
-            memory(SERVICE, 8),
-            memory(PATIENT, 0),
-            memory(SERVICE, 4),
-        ]
-    );
-
-    let listings = membership.listings();
+    let listings = membership.listings(|_| true);
     assert_eq!(listings.len(), 2);
     assert_eq!(listings[0].holder(), PATIENT);
     assert_eq!(listings[0].members().len(), 12);
@@ -294,7 +265,7 @@ fn an_entity_with_fewer_claims_than_the_minimum_admits_every_claim() {
 }
 
 #[test]
-fn without_a_bound_entity_or_a_member_the_page_keeps_its_ranking() {
+fn without_a_bound_entity_or_a_member_membership_admits_nothing() {
     assert!(bound_entities(&RecallSlots::unbound(RowPredicateSummary::Unfiltered)).is_empty());
 
     for holder in [FIRM, STORE] {
@@ -304,7 +275,6 @@ fn without_a_bound_entity_or_a_member_the_page_keeps_its_ranking() {
 
         let none = Membership::judge(&MembershipCue::default(), Vec::new());
         assert_eq!(none.admit(&mut ranks), 0);
-        none.place(&mut ranks);
         assert_eq!(ids(&ranks), before);
 
         // Every claim scores alike, so none lies above its entity's median.
@@ -318,42 +288,7 @@ fn without_a_bound_entity_or_a_member_the_page_keeps_its_ranking() {
         let flat = Membership::judge(&MembershipCue::default(), vec![flat]);
         assert!(flat.members().is_empty());
         assert_eq!(flat.admit(&mut ranks), 0);
-        flat.place(&mut ranks);
         assert_eq!(ids(&ranks), before);
-    }
-}
-
-#[test]
-fn members_fewer_than_the_page_are_followed_by_the_ranking() {
-    for (holder, topical, other) in [
-        (PATIENT, PRESCRIBED, ATTENDED),
-        (SERVICE, SUFFERED, DEPLOYED),
-    ] {
-        let membership = Membership::judge(
-            &MembershipCue::default(),
-            vec![population(holder, (topical, 2), (other, 18))],
-        );
-        assert_eq!(member_slots(&membership, holder), vec![0, 1]);
-
-        // The lanes rank every claim's memory, the two members at 6 and 14.
-        let mut lane_memories: Vec<MemoryId> = (2..20).map(|slot| memory(holder, slot)).collect();
-        lane_memories.insert(6, memory(holder, 0));
-        lane_memories.insert(14, memory(holder, 1));
-        let mut ranks = ranked(&lane_memories);
-        let before = ids(&ranks);
-
-        assert_eq!(membership.admit(&mut ranks), 0);
-        membership.place(&mut ranks);
-        let after = ids(&ranks);
-
-        assert_eq!(after.len(), before.len(), "the page never shrinks");
-        assert_eq!(after[..2], [memory(holder, 0), memory(holder, 1)]);
-        let rest: Vec<MemoryId> = before
-            .iter()
-            .copied()
-            .filter(|id| *id != memory(holder, 0) && *id != memory(holder, 1))
-            .collect();
-        assert_eq!(after[2..], rest[..], "the ranking fills the page in order");
     }
 }
 
@@ -412,7 +347,7 @@ fn a_denied_member_places_its_memory_but_is_never_listed_as_affirmed() {
 
         assert_eq!(member_slots(&membership, holder), vec![0, 1, 2]);
         assert!(membership.memories().contains(&memory(holder, 1)));
-        let listings = membership.listings();
+        let listings = membership.listings(|_| true);
         assert_eq!(listings.len(), 1);
         assert_eq!(listings[0].members().len(), 2);
         assert!(listings[0]
@@ -483,7 +418,7 @@ fn a_claim_joining_two_bound_entities_is_one_member() {
 }
 
 #[test]
-fn an_empty_space_has_no_members_and_changes_no_page() {
+fn an_empty_space_has_no_members_and_admits_no_memory() {
     for entity in [PATIENT, SERVICE] {
         let membership = Membership::judge(
             &MembershipCue::default(),
@@ -495,13 +430,12 @@ fn an_empty_space_has_no_members_and_changes_no_page() {
         );
         assert!(membership.members().is_empty());
         assert!(membership.memories().is_empty());
-        assert!(membership.listings().is_empty());
+        assert!(membership.listings(|_| true).is_empty());
         assert_eq!(membership.account().candidates(), 0);
         assert_eq!(membership.account().entities(), &[entity]);
 
         let mut ranks = Vec::new();
         assert_eq!(membership.admit(&mut ranks), 0);
-        membership.place(&mut ranks);
         assert!(ranks.is_empty());
     }
 }
@@ -515,7 +449,7 @@ fn a_truncated_read_marks_its_listing_truncated() {
     let membership = Membership::judge(&MembershipCue::default(), vec![clinical, infra]);
 
     assert_eq!(membership.account().truncated(), &[PATIENT]);
-    let listings = membership.listings();
+    let listings = membership.listings(|_| true);
     assert!(listings[0].truncated());
     assert!(!listings[1].truncated());
 }
@@ -652,167 +586,6 @@ fn a_named_modality_excludes_other_modalities_in_a_small_entity_and_respects_the
 }
 
 #[test]
-fn members_filling_the_page_hold_every_place_against_walk_answers() {
-    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (FIRM, FILED, HIRED)] {
-        let membership = Membership::judge(
-            &MembershipCue::default(),
-            vec![population(holder, (topical, 6), (other, 18))],
-        );
-        assert_eq!(
-            member_slots(&membership, holder),
-            (0..6).collect::<Vec<_>>()
-        );
-
-        // The lanes rank the six members among eighteen other memories.
-        let mut lane_memories: Vec<MemoryId> = (6..24).map(|slot| memory(holder, slot)).collect();
-        for (slot, at) in [(0, 3), (1, 8), (2, 10), (3, 13), (4, 15), (5, 17)] {
-            lane_memories.insert(at, memory(holder, slot));
-        }
-        let walk = memory(holder, 23);
-        let reservation = PageReservation::default().with_walk(vec![walk]);
-
-        // Placed alone, the walk answer would take the lowest page place.
-        let mut alone = ranked(&lane_memories);
-        let led = membership.place(&mut alone);
-        assert_eq!(led, 6);
-        let mut unguarded = alone.clone();
-        reservation.place(&mut unguarded, PAGE);
-        assert!(ids(&unguarded)[..PAGE].contains(&walk));
-
-        let placed = reservation.place_after(&mut alone, led, PAGE);
-        assert!(placed.is_empty());
-        let page = ids(&alone);
-        assert_eq!(
-            page[..PAGE],
-            (0..5).map(|slot| memory(holder, slot)).collect::<Vec<_>>()[..],
-            "the page is exactly the top members"
-        );
-        assert_eq!(page.len(), lane_memories.len(), "the page never shrinks");
-    }
-}
-
-/// Question pairs that answer sit near 0.8; pairs that do not, near 0.2.
-fn question_scale() -> CosineScale {
-    CosineScale::new(
-        vec![0.78, 0.80, 0.82, 0.79, 0.81, 0.83],
-        vec![0.18, 0.20, 0.22, 0.19, 0.21, 0.17, 0.23],
-    )
-    .expect("both populations hold a cosine")
-}
-
-/// The answered-question lane ranking `memories` first to last, each at an
-/// answering cosine.
-fn answering_heads(memories: &[MemoryId]) -> Vec<RankedItem> {
-    memories
-        .iter()
-        .enumerate()
-        .map(|(at, &memory)| RankedItem {
-            id: RankedItemId::Memory(memory),
-            rank: at as u32 + 1,
-            score: 0.82,
-            snippet: None,
-        })
-        .collect()
-}
-
-#[test]
-fn an_answering_question_head_keeps_the_last_page_place_against_members_filling_it() {
-    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (FIRM, FILED, HIRED)] {
-        let membership = Membership::judge(
-            &MembershipCue::default(),
-            vec![population(holder, (topical, 6), (other, 18))],
-        );
-        let mut lane_memories: Vec<MemoryId> = (6..24).map(|slot| memory(holder, slot)).collect();
-        for (slot, at) in [(0, 3), (1, 8), (2, 10), (3, 13), (4, 15), (5, 17)] {
-            lane_memories.insert(at, memory(holder, slot));
-        }
-        let (head, walk) = (memory(holder, 22), memory(holder, 23));
-        let reservation =
-            PageReservation::of_question_lane(&answering_heads(&[head]), Some(&question_scale()))
-                .with_walk(vec![walk]);
-        let mut ranks = ranked(&lane_memories);
-        let led = membership.place(&mut ranks);
-        assert_eq!(led, 6);
-
-        assert_eq!(reservation.place_after(&mut ranks, led, PAGE), vec![head]);
-        let page = ids(&ranks);
-        let mut expected: Vec<MemoryId> = (0..4).map(|slot| memory(holder, slot)).collect();
-        expected.push(head);
-        assert_eq!(
-            page[..PAGE],
-            expected[..],
-            "members lead, the head ends the page, the walk answer gets no place"
-        );
-        assert_eq!(
-            page[PAGE],
-            memory(holder, 4),
-            "the displaced member is next"
-        );
-        assert_eq!(page.len(), lane_memories.len(), "the page never shrinks");
-
-        // As many heads as the page leave the first member its place.
-        let heads: Vec<MemoryId> = (18..24).map(|slot| memory(holder, slot)).collect();
-        let reservation =
-            PageReservation::of_question_lane(&answering_heads(&heads), Some(&question_scale()));
-        let mut ranks = ranked(&lane_memories);
-        let led = membership.place(&mut ranks);
-        let placed = reservation.place_after(&mut ranks, led, PAGE);
-        assert_eq!(placed, heads[..PAGE - 1]);
-        assert_eq!(
-            ids(&ranks)[0],
-            memory(holder, 0),
-            "one member keeps its place"
-        );
-    }
-}
-
-#[test]
-fn members_fewer_than_the_page_leave_the_remaining_places_to_walk_answers() {
-    for (holder, topical, other) in [(SERVICE, SUFFERED, DEPLOYED), (STORE, RECALLED, STOCKED)] {
-        let membership = Membership::judge(
-            &MembershipCue::default(),
-            vec![population(holder, (topical, 2), (other, 18))],
-        );
-        assert_eq!(member_slots(&membership, holder), vec![0, 1]);
-
-        let mut lane_memories: Vec<MemoryId> = (2..20).map(|slot| memory(holder, slot)).collect();
-        lane_memories.insert(6, memory(holder, 0));
-        lane_memories.insert(14, memory(holder, 1));
-        let walk = memory(holder, 19);
-        let reservation = PageReservation::default().with_walk(vec![walk]);
-        let mut ranks = ranked(&lane_memories);
-
-        let led = membership.place(&mut ranks);
-        assert_eq!(led, 2);
-        assert_eq!(reservation.place_after(&mut ranks, led, PAGE), vec![walk]);
-
-        let page = ids(&ranks);
-        assert_eq!(
-            page[..PAGE],
-            [
-                memory(holder, 0),
-                memory(holder, 1),
-                memory(holder, 2),
-                memory(holder, 3),
-                walk,
-            ],
-            "members first, the ranking next, the walk answer at the page's end"
-        );
-        assert_eq!(page[PAGE], memory(holder, 4), "the displaced hit is next");
-        assert_eq!(page.len(), lane_memories.len());
-
-        // Without members the reservation places as before.
-        let mut plain = ranked(&lane_memories);
-        let before = ids(&plain);
-        assert_eq!(reservation.place_after(&mut plain, 0, PAGE), vec![walk]);
-        let mut today = ranked(&lane_memories);
-        reservation.place(&mut today, PAGE);
-        assert_eq!(ids(&plain), ids(&today));
-        assert_ne!(ids(&plain), before);
-    }
-}
-
-#[test]
 fn a_cue_saying_actually_binds_no_modality_and_leaves_membership_unchanged() {
     for (holder, predicate, cue) in [
         (PATIENT, PRESCRIBED, "What did the patient actually take?"),
@@ -923,7 +696,7 @@ fn a_modality_cue_admits_what_the_bound_entity_stated_about_others() {
     // Their memories lead the page, but a stated claim is not one of the
     // advisor's holdings, so no listing carries it.
     assert_eq!(membership.memories().len(), 5);
-    assert!(membership.listings().is_empty());
+    assert!(membership.listings(|_| true).is_empty());
 }
 
 #[test]
@@ -941,8 +714,8 @@ fn a_cue_naming_no_modality_never_admits_a_claim_the_entity_only_stated() {
         let account = membership.account();
         assert_eq!(account.admitted(MembershipAdmission::SmallEntity), 2);
         assert_eq!(account.excluded(MembershipExclusion::StatedOnly), 3);
-        assert_eq!(membership.listings().len(), 1);
-        assert_eq!(membership.listings()[0].members().len(), 2);
+        assert_eq!(membership.listings(|_| true).len(), 1);
+        assert_eq!(membership.listings(|_| true)[0].members().len(), 2);
     }
 
     // An empty population stays empty under a modality cue.
@@ -1022,7 +795,7 @@ fn a_claim_naming_the_bound_entity_only_at_its_object_end_is_a_member_only_when_
             0
         );
         assert_eq!(bound.account().admitted(MembershipAdmission::SlotBound), 1);
-        assert!(bound.listings()[0]
+        assert!(bound.listings(|_| true)[0]
             .members()
             .iter()
             .any(|member| member.role == MemberRole::Subject

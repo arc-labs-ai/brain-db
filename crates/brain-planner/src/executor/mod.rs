@@ -86,7 +86,10 @@ pub use resident_space_records::{
     TermSummaryInstall, TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath,
     WalkReport, WalkStop, WeighingAccount,
 };
-pub use resident_space_records::{MembershipAccount, MembershipAdmission, MembershipExclusion};
+pub use resident_space_records::{
+    LaneFloor, MembershipAccount, MembershipAdmission, MembershipExclusion, RecallShape,
+    ShapeAccount, ShapeBasis,
+};
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, with_vector_snapshot_on,
     AnnBuildStart, AnnBuildStep, AnnGraph, AnnStepRead, EntityHits, HypeAdmission, HypeHit,

@@ -198,7 +198,9 @@ impl BoundedWeighing {
     /// succession reorders (a successor, its predecessor, a matched claim's
     /// holder or a memory in its history), or a source of a weighed summary,
     /// is weighed whatever its score. Returns them with each weighed hit's
-    /// weight and every candidate weighing removed.
+    /// weight, every candidate weighing removed, and the `(holder, earlier)`
+    /// history pairs it placed.
+    #[allow(clippy::type_complexity)]
     pub fn finish(
         mut self,
         reads: &mut impl CandidateReads,
@@ -206,6 +208,7 @@ impl BoundedWeighing {
         Vec<FusedItem>,
         HashMap<MemoryId, RecallWeight>,
         WeighingDrops,
+        Vec<(MemoryId, MemoryId)>,
     )> {
         let successions = reads.successions(&self.candidates(), self.limit)?;
         let positions = self.positions();
@@ -261,6 +264,7 @@ impl BoundedWeighing {
                 under_salience,
                 trailing_summaries,
             },
+            successions.history().to_vec(),
         ))
     }
 

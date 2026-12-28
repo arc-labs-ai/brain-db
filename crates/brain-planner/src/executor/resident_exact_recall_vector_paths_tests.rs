@@ -648,10 +648,7 @@ fn a_selective_entity_filter_streams_distinct_members_and_returns_the_scan_answe
     let scan_work = scan.vector_outcome().unwrap();
     let indexed = hits(indexed);
     assert_eq!(indexed, hits(scan));
-    assert_eq!(
-        indexed.iter().map(|hit| hit.0).collect::<Vec<_>>(),
-        expected
-    );
+    assert_bounded_prefix(&indexed, &expected);
     assert_eq!(
         indexed_work.regime,
         VectorRegime::OverMatches { matches: members }
@@ -662,6 +659,17 @@ fn a_selective_entity_filter_streams_distinct_members_and_returns_the_scan_answe
     assert_eq!(scan_work.regime, VectorRegime::ScanFiltered);
     assert_eq!(scan_work.rows_visited(), memories.len() as u64);
     assert!(scan_work.complete());
+}
+
+/// The recall's page is its shape's bound: the most relevant of the
+/// eligible memories, never one the filter refuses.
+fn assert_bounded_prefix(page: &[(MemoryId, f64, Option<f32>)], eligible: &[MemoryId]) {
+    assert!(!page.is_empty(), "a relevant memory stands out");
+    assert!(page.len() <= eligible.len());
+    assert!(page
+        .iter()
+        .zip(eligible)
+        .all(|(hit, memory)| hit.0 == *memory));
 }
 
 #[test]
@@ -687,10 +695,7 @@ fn a_selective_kind_filter_plans_over_matches_and_returns_the_scan_answer() {
     assert_eq!(scanned.rows_visited(), memories.len() as u64);
     assert!(scanned.complete());
     let matched = hits(matched);
-    assert_eq!(
-        matched.iter().map(|hit| hit.0).collect::<Vec<_>>(),
-        admitted
-    );
+    assert_bounded_prefix(&matched, &admitted);
     assert_eq!(matched, hits(scan));
 }
 
@@ -789,10 +794,7 @@ fn an_over_matches_plan_scans_when_its_facet_becomes_unindexed() {
     assert_eq!(outcome.regime, VectorRegime::ScanFiltered);
     assert_eq!(outcome.rows_visited(), memories.len() as u64);
     assert!(outcome.complete());
-    assert_eq!(
-        hits(output).iter().map(|hit| hit.0).collect::<Vec<_>>(),
-        admitted
-    );
+    assert_bounded_prefix(&hits(output), &admitted);
 }
 
 #[test]

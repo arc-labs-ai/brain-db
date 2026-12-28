@@ -247,7 +247,7 @@ fn bounded(
         ranks.extend(graph_ranks(graph, lowest));
     }
     weighing.weigh_candidates(snapshot, ranks).unwrap();
-    let (ranks, weights, _) = weighing.finish(snapshot).unwrap();
+    let (ranks, weights, _, _) = weighing.finish(snapshot).unwrap();
     (page(&ranks, limit), seeds, weights)
 }
 
@@ -300,7 +300,7 @@ fn weighing_reports_every_candidate_it_removes() {
         )
         .unwrap();
     assert_eq!(weighing.len(), 4);
-    let (ranks, _, drops) = weighing.finish(&mut snapshot).unwrap();
+    let (ranks, _, drops, _) = weighing.finish(&mut snapshot).unwrap();
     assert_eq!(
         page(&ranks, 10)
             .into_iter()
@@ -581,7 +581,7 @@ fn ordered_through(
         .map(|(id, score)| fused(*id, *score))
         .collect();
     weighing.weigh_candidates(snapshot, ranks).unwrap();
-    let (ranks, weights, _) = weighing.finish(snapshot).unwrap();
+    let (ranks, weights, _, _) = weighing.finish(snapshot).unwrap();
     (page(&ranks, depth), weights)
 }
 
@@ -716,6 +716,6 @@ fn a_memory_placed_by_rule_is_weighed_whatever_its_score() {
     weighing.weigh_candidates(&mut snapshot, ranks).unwrap();
     assert!(!snapshot.weighs.contains(&reserved));
     weighing.weigh_held(&mut snapshot, [reserved]).unwrap();
-    let (_, weights, _) = weighing.finish(&mut snapshot).unwrap();
+    let (_, weights, _, _) = weighing.finish(&mut snapshot).unwrap();
     assert_eq!(Some(weights[&reserved]), snapshot.full_weight(reserved));
 }

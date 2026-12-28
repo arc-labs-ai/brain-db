@@ -6,6 +6,7 @@ mod exact_recall;
 #[cfg(feature = "proof-test-observer")]
 pub use exact_recall::install_required_cue_proof_observer;
 pub use exact_recall::membership::{MembershipAccount, MembershipAdmission, MembershipExclusion};
+pub use exact_recall::shape::{LaneFloor, RecallShape, ShapeAccount, ShapeBasis};
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,

@@ -512,8 +512,10 @@ pub enum WantWire {
     /// cue that cannot be filtered, with the paged `SET` form offered.
     Scalar = 2,
     /// Bounded memories: the honest shape for a cue that is not
-    /// claim-shaped, and the only shape with a bound. Available on request,
-    /// and what an omitted `want` resolves to.
+    /// claim-shaped. The engine bounds them to what the cue's answer admits
+    /// (one answer, several, or none) and `top_k` then caps them; `top_k`
+    /// never adds a memory. Available on request, and what an omitted
+    /// `want` resolves to.
     Passages = 3,
 }
 
@@ -2220,9 +2222,11 @@ pub enum AnswerShapeWire {
     /// `evidence_complete` false, and never "there is no such fact".
     Empty = 4,
     /// Bounded memories: the cue is not claim-shaped, or the caller asked
-    /// for the corpus. The only shape with a bound, and what an omitted
-    /// `want` resolves to. An empty `PASSAGES` is a question the engine
-    /// could not locate, which is a different answer from `EMPTY`.
+    /// for the corpus. The engine first decides whether one memory group,
+    /// several or none answer the cue and holds only those; `top_k` then
+    /// caps the page and never adds a memory. What an omitted `want`
+    /// resolves to. An empty `PASSAGES` is a question the engine could not
+    /// locate, which is a different answer from `EMPTY`.
     Passages = 5,
 }
 
