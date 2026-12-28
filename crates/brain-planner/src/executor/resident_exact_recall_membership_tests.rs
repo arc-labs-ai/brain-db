@@ -7,8 +7,9 @@ use brain_metadata::sets::{DatedCitation, MemberRole};
 use super::super::relevance::CosineScale;
 use super::super::reservation::PageReservation;
 use super::{
-    bound_entities, ClaimStanding, HeldClaim, HeldPopulation, Membership, MembershipAdmission,
-    MembershipCue, MembershipExclusion, Reach, TopicFloor, MEMBERSHIP_MIN_CLAIMS,
+    bound_entities, reaches_of, ClaimStanding, HeldClaim, HeldPopulation, Membership,
+    MembershipAdmission, MembershipCue, MembershipExclusion, Reach, TopicFloor,
+    MEMBERSHIP_MIN_CLAIMS,
 };
 use crate::plan::recall::{ModalitySlot, RecallSlots};
 use crate::query::RowPredicateSummary;
@@ -970,12 +971,163 @@ fn membership_reads_what_an_entity_stated_through_the_stating_index() {
             }
         );
         assert_eq!(
-            Reach::End(brain_metadata::query_access::ClaimEnd::Object).key(entity),
+            Reach::Object(PredicateId::from(ADVISED_DOSE)).key(entity),
             brain_metadata::query_access::IndexKey::Endpoint {
                 end: brain_metadata::query_access::ClaimEnd::Object,
                 entity,
-                predicate: None,
+                predicate: Some(PredicateId::from(ADVISED_DOSE)),
             }
         );
     }
+}
+
+/// A claim about another entity that names `holder` only at its object end.
+fn mentioning(holder: EntityId, slot: u8, predicate: u32, topic: Option<f32>) -> HeldClaim {
+    HeldClaim {
+        role: MemberRole::Subject,
+        ..claim(holder, slot, predicate, topic)
+    }
+}
+
+#[test]
+fn a_claim_naming_the_bound_entity_only_at_its_object_end_is_a_member_only_when_the_cue_binds_its_relation(
+) {
+    // Clinical: another clinician referred the patient; retail: a supplier
+    // shipped to the store. Each claim scores far above the entity's floor.
+    for (holder, topical, other, about) in [
+        (PATIENT, PRESCRIBED, ATTENDED, FILED),
+        (STORE, RECALLED, STOCKED, HIRED),
+    ] {
+        let populations = || {
+            let mut held = population(holder, (topical, 2), (other, 12));
+            held.claims.push(mentioning(holder, 40, about, Some(0.99)));
+            vec![held]
+        };
+
+        let unbound = Membership::judge(&MembershipCue::default(), populations());
+        assert_eq!(member_slots(&unbound, holder), vec![0, 1]);
+        assert_eq!(
+            unbound.account().excluded(MembershipExclusion::MentionOnly),
+            1
+        );
+        assert!(!unbound.memories().contains(&memory(holder, 40)));
+
+        let bound = Membership::judge(
+            &MembershipCue::new(vec![PredicateId::from(about)], None),
+            populations(),
+        );
+        assert_eq!(member_slots(&bound, holder), vec![0, 1, 40]);
+        assert_eq!(
+            bound.account().excluded(MembershipExclusion::MentionOnly),
+            0
+        );
+        assert_eq!(bound.account().admitted(MembershipAdmission::SlotBound), 1);
+        assert!(bound.listings()[0]
+            .members()
+            .iter()
+            .any(|member| member.role == MemberRole::Subject
+                && member.predicate == PredicateId::from(about)));
+    }
+}
+
+#[test]
+fn a_claim_the_bound_entity_is_the_subject_of_stays_a_member_among_claims_that_only_mention_it() {
+    // Infrastructure and legal: twenty on-topic claims about other parties
+    // name the entity at their object end. Its own claims set its floor, so
+    // its on-topic claims stay members and none of the mentions is one.
+    for (holder, topical, other, about) in [
+        (SERVICE, SUFFERED, DEPLOYED, STOCKED),
+        (FIRM, FILED, HIRED, PRESCRIBED),
+    ] {
+        let mut held = population(holder, (topical, 2), (other, 10));
+        held.claims
+            .extend((60..80).map(|slot| mentioning(holder, slot, about, Some(0.9))));
+
+        let membership = Membership::judge(&MembershipCue::default(), vec![held]);
+
+        assert_eq!(member_slots(&membership, holder), vec![0, 1]);
+        let account = membership.account();
+        assert_eq!(account.admitted(MembershipAdmission::AboveFloor), 2);
+        assert_eq!(account.excluded(MembershipExclusion::MentionOnly), 20);
+        assert_eq!(account.excluded(MembershipExclusion::BelowFloor), 10);
+        assert_eq!(account.candidates(), 32);
+        assert!(account.floors()[0].is_some_and(|floor| floor < 0.68));
+    }
+}
+
+#[test]
+fn a_small_entity_admits_the_claims_it_holds_but_not_those_that_only_mention_it() {
+    // A patient and a store hold three claims each and are named by more
+    // claims about others than the minimum: the held claims alone decide
+    // that the entity is small.
+    for (holder, topical, about) in [(PATIENT, PRESCRIBED, ATTENDED), (STORE, STOCKED, RECALLED)] {
+        let mut claims: Vec<HeldClaim> = (0..3)
+            .map(|slot| claim(holder, slot, topical, Some(0.2)))
+            .collect();
+        claims.extend((10..20).map(|slot| mentioning(holder, slot, about, Some(0.9))));
+        let population = HeldPopulation {
+            entity: holder,
+            claims,
+            truncated: false,
+        };
+
+        let membership = Membership::judge(&MembershipCue::default(), vec![population]);
+
+        assert_eq!(member_slots(&membership, holder), vec![0, 1, 2]);
+        let account = membership.account();
+        assert_eq!(account.admitted(MembershipAdmission::SmallEntity), 3);
+        assert_eq!(account.excluded(MembershipExclusion::MentionOnly), 10);
+        assert_eq!(account.floors(), &[None]);
+        assert_eq!(
+            membership.memories(),
+            &[memory(holder, 0), memory(holder, 1), memory(holder, 2)]
+        );
+    }
+}
+
+#[test]
+fn a_stated_claim_is_a_member_only_under_a_named_modality_even_when_its_relation_is_bound() {
+    for (holder, predicate) in [(CLINICIAN, ADVISED_DOSE), (ASSOCIATE, SUGGESTED_PRODUCT)] {
+        let populations = || vec![advisor_population(holder, predicate, 2, 2)];
+        let relation = vec![PredicateId::from(predicate)];
+
+        let plain = Membership::judge(&MembershipCue::new(relation.clone(), None), populations());
+        assert_eq!(member_slots(&plain, holder), vec![0, 1]);
+        assert_eq!(plain.account().excluded(MembershipExclusion::StatedOnly), 3);
+
+        let modal = Membership::judge(
+            &MembershipCue::new(Vec::new(), None)
+                .with_modality(ModalitySlot::bound(&[ClaimModality::Recommended])),
+            populations(),
+        );
+        assert_eq!(member_slots(&modal, holder), vec![2, 3]);
+        assert_eq!(
+            modal.account().admitted(MembershipAdmission::ModalityBound),
+            2
+        );
+        assert_eq!(modal.account().excluded(MembershipExclusion::StatedOnly), 0);
+    }
+}
+
+#[test]
+fn the_object_end_is_read_only_under_each_relation_the_cue_binds() {
+    assert_eq!(reaches_of(&MembershipCue::default()), vec![Reach::Subject]);
+    assert_eq!(
+        reaches_of(&MembershipCue::new(
+            vec![PredicateId::from(FILED), PredicateId::from(DEPLOYED)],
+            None
+        )),
+        vec![
+            Reach::Subject,
+            Reach::Object(PredicateId::from(FILED)),
+            Reach::Object(PredicateId::from(DEPLOYED)),
+        ]
+    );
+    assert_eq!(
+        reaches_of(
+            &MembershipCue::default()
+                .with_modality(ModalitySlot::bound(&[ClaimModality::Recommended]))
+        ),
+        vec![Reach::Subject, Reach::Stated]
+    );
 }

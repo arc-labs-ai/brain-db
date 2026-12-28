@@ -4060,6 +4060,8 @@ impl ResidentSpaceUse {
                                 account.admitted(membership::MembershipAdmission::ModalityBound),
                             excluded_other_modality =
                                 account.excluded(membership::MembershipExclusion::OtherModality),
+                            excluded_mention_only =
+                                account.excluded(membership::MembershipExclusion::MentionOnly),
                             "recall membership"
                         );
                     }

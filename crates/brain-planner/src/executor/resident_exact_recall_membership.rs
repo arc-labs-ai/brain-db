@@ -2,22 +2,30 @@
 //! selects, as one operator of the recall plan (membership → order → page).
 //!
 //! When the cue binds at least one entity and the recall has a query vector,
-//! membership reads every current claim holding a bound entity at either end,
-//! at most [`MEMBERSHIP_CLAIMS_PER_END`] per end. Each claim's topic score is
+//! membership reads every current claim a bound entity holds a role in, at
+//! most [`MEMBERSHIP_CLAIMS_PER_END`] per reach. An entity holds a role in a
+//! claim it is the subject of. It holds a role at a claim's object end only
+//! when the cue's relation slot binds the claim's relation ("who did X give
+//! the gift to"), so the object end is read only under each bound relation;
+//! a claim that only names the entity at its object end is excluded as
+//! [`MembershipExclusion::MentionOnly`], never admitted for the mention.
+//! Each claim's topic score is
 //! the larger of the cue's cosine to the claim's statement vector and its
 //! best cosine to a class of the claim's other end. A claim is a member when
 //! its score lies above its entity's floor, the median of that entity's
 //! scores plus [`MEMBERSHIP_OUTLIER_Z`] scaled median absolute deviations
 //! (the robust-outlier convention: a score that far above the median is not
 //! one of the entity's ordinary claims), or when its relation is one the
-//! cue's relation slot binds. An entity holding fewer than
-//! [`MEMBERSHIP_MIN_CLAIMS`] claims has no measurable spread, so each of its
-//! claims is a member. The cue's event-time lower bound excludes members
+//! cue's relation slot binds. An entity holding a role in fewer than
+//! [`MEMBERSHIP_MIN_CLAIMS`] claims has no measurable spread, so each claim
+//! it holds a role in is a member; the floor and this count are taken over
+//! those claims only. The cue's event-time lower bound excludes members
 //! dated before it, slot-bound and small-entity members included.
 //!
 //! When the cue names a stored claim modality, membership is exactly the
-//! claims of a named modality and the claims whose relation the relation
-//! slot binds; every other claim is excluded for its modality, whatever its
+//! claims of a named modality the entity holds a role in and the claims
+//! whose relation the relation slot binds; every other claim is excluded
+//! for its modality, whatever its
 //! topic score or its entity's size. Such a cue also reads the claims each
 //! bound entity stated, at most [`MEMBERSHIP_CLAIMS_PER_END`] of them, so
 //! "what did X recommend" finds X's recommendations about others although X
@@ -96,6 +104,17 @@ pub enum ClaimStanding {
     Held,
     /// The entity stated the claim and stands at neither end.
     Stated,
+}
+
+/// The role a bound entity holds in a claim read for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimRole {
+    /// The entity is the claim's subject: the party the claim is about.
+    Subject,
+    /// The entity is the claim's object, under a relation the cue binds.
+    BoundObject,
+    /// The entity stated the claim, and the cue names a modality.
+    Stating,
 }
 
 /// One current claim holding a bound entity at one end, or stated by it, as
@@ -254,6 +273,9 @@ pub enum MembershipExclusion {
     OtherModality,
     /// The entity only stated the claim and the cue names no modality.
     StatedOnly,
+    /// The entity stands only at the claim's object end, under a relation
+    /// the cue does not bind.
+    MentionOnly,
 }
 
 /// What one recall's membership read and decided, for its trace.
@@ -274,6 +296,7 @@ pub struct MembershipAccount {
     outside_time: u64,
     other_modality: u64,
     stated_only: u64,
+    mention_only: u64,
 }
 
 impl MembershipAccount {
@@ -302,7 +325,8 @@ impl MembershipAccount {
     }
 
     /// Each entity's topic floor, in entity order; `None` for an entity
-    /// below [`MEMBERSHIP_MIN_CLAIMS`] or with no scored claim.
+    /// holding a role in fewer than [`MEMBERSHIP_MIN_CLAIMS`] claims or in no
+    /// scored claim.
     #[must_use]
     pub fn floors(&self) -> &[Option<f32>] {
         &self.floors
@@ -345,6 +369,7 @@ impl MembershipAccount {
             MembershipExclusion::OutsideTime => self.outside_time,
             MembershipExclusion::OtherModality => self.other_modality,
             MembershipExclusion::StatedOnly => self.stated_only,
+            MembershipExclusion::MentionOnly => self.mention_only,
         }
     }
 
@@ -359,6 +384,7 @@ impl MembershipAccount {
             Err(MembershipExclusion::OutsideTime) => &mut self.outside_time,
             Err(MembershipExclusion::OtherModality) => &mut self.other_modality,
             Err(MembershipExclusion::StatedOnly) => &mut self.stated_only,
+            Err(MembershipExclusion::MentionOnly) => &mut self.mention_only,
         };
         *tally = tally.saturating_add(1);
     }
@@ -374,7 +400,9 @@ pub struct Membership {
 
 impl Membership {
     /// Judges every claim of each population under `cue`. A claim holding
-    /// two bound entities is a member once when either admits it.
+    /// two bound entities is a member once when either admits it. An
+    /// entity's size and topic floor count only the claims it holds a role
+    /// in.
     #[must_use]
     pub fn judge(cue: &MembershipCue, populations: Vec<HeldPopulation>) -> Self {
         let mut account = MembershipAccount {
@@ -391,15 +419,28 @@ impl Membership {
             account.candidates = account
                 .candidates
                 .saturating_add(population.claims.len() as u64);
-            let small = population.claims.len() < MEMBERSHIP_MIN_CLAIMS;
+            let roles: Vec<Result<ClaimRole, MembershipExclusion>> = population
+                .claims
+                .iter()
+                .map(|claim| role_of(cue, claim))
+                .collect();
+            let held = || {
+                population
+                    .claims
+                    .iter()
+                    .zip(&roles)
+                    .filter(|(_, role)| role.is_ok())
+                    .map(|(claim, _)| claim)
+            };
+            let small = held().count() < MEMBERSHIP_MIN_CLAIMS;
             let floor = if small {
                 None
             } else {
-                TopicFloor::of(population.claims.iter().filter_map(|claim| claim.topic))
+                TopicFloor::of(held().filter_map(|claim| claim.topic))
             };
             account.floors.push(floor.map(TopicFloor::value));
-            for claim in population.claims {
-                let judgement = judge_claim(cue, small, floor, &claim);
+            for (claim, role) in population.claims.into_iter().zip(roles) {
+                let judgement = judge_claim(cue, role, small, floor, &claim);
                 account.judged(judgement);
                 if judgement.is_ok() && admitted.insert(claim.statement) {
                     members.push(claim);
@@ -559,8 +600,24 @@ impl Membership {
     }
 }
 
+/// The role `claim`'s bound entity holds in it under `cue`, read from the
+/// claim's structure: the subject end always, the object end only under a
+/// relation the cue binds, the stating party only under a named modality.
+fn role_of(cue: &MembershipCue, claim: &HeldClaim) -> Result<ClaimRole, MembershipExclusion> {
+    match (claim.standing, claim.role) {
+        (ClaimStanding::Stated, _) if cue.modality.is_bound() => Ok(ClaimRole::Stating),
+        (ClaimStanding::Stated, _) => Err(MembershipExclusion::StatedOnly),
+        (ClaimStanding::Held, MemberRole::Object) => Ok(ClaimRole::Subject),
+        (ClaimStanding::Held, MemberRole::Subject) if cue.binds(claim.predicate) => {
+            Ok(ClaimRole::BoundObject)
+        }
+        (ClaimStanding::Held, MemberRole::Subject) => Err(MembershipExclusion::MentionOnly),
+    }
+}
+
 fn judge_claim(
     cue: &MembershipCue,
+    role: Result<ClaimRole, MembershipExclusion>,
     small: bool,
     floor: Option<TopicFloor>,
     claim: &HeldClaim,
@@ -568,9 +625,7 @@ fn judge_claim(
     if !cue.in_window(claim.event_at_unix_nanos) {
         return Err(MembershipExclusion::OutsideTime);
     }
-    if claim.standing == ClaimStanding::Stated && !cue.modality.is_bound() {
-        return Err(MembershipExclusion::StatedOnly);
-    }
+    role?;
     if cue.modality.is_bound() {
         if cue.binds(claim.predicate) {
             return Ok(MembershipAdmission::SlotBound);
@@ -654,29 +709,37 @@ pub fn read(
         return Ok(None);
     };
     let cue = MembershipCue::of(slots);
-    let reaches: &[Reach] = if cue.modality.is_bound() {
-        &[
-            Reach::End(ClaimEnd::Subject),
-            Reach::End(ClaimEnd::Object),
-            Reach::Stated,
-        ]
-    } else {
-        &[Reach::End(ClaimEnd::Subject), Reach::End(ClaimEnd::Object)]
-    };
+    let reaches = reaches_of(&cue);
     let mut populations = Vec::with_capacity(entities.len());
     for entity in entities {
-        let mut population = read_population(recall, entity, reaches)?;
+        let mut population = read_population(recall, entity, &reaches)?;
         topics.score(&mut population.claims)?;
         populations.push(population);
     }
     Ok(Some(Membership::judge(&cue, populations)))
 }
 
+/// The reaches that find every claim a bound entity can hold a role in
+/// under `cue`: its subject end; its object end under each relation the cue
+/// binds, and not at all when it binds none; and the claims it stated when
+/// the cue names a modality.
+fn reaches_of(cue: &MembershipCue) -> Vec<Reach> {
+    let mut reaches = vec![Reach::Subject];
+    reaches.extend(cue.relation.iter().map(|&relation| Reach::Object(relation)));
+    if cue.modality.is_bound() {
+        reaches.push(Reach::Stated);
+    }
+    reaches
+}
+
 /// One index membership reads a bound entity's claims through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reach {
-    /// The claims holding the entity at this end.
-    End(ClaimEnd),
+    /// The claims the entity is the subject of.
+    Subject,
+    /// The claims holding the entity at their object end under this
+    /// relation.
+    Object(PredicateId),
     /// The claims the entity stated.
     Stated,
 }
@@ -684,10 +747,15 @@ enum Reach {
 impl Reach {
     fn key(self, entity: EntityId) -> IndexKey {
         match self {
-            Self::End(end) => IndexKey::Endpoint {
-                end,
+            Self::Subject => IndexKey::Endpoint {
+                end: ClaimEnd::Subject,
                 entity,
                 predicate: None,
+            },
+            Self::Object(relation) => IndexKey::Endpoint {
+                end: ClaimEnd::Object,
+                entity,
+                predicate: Some(relation),
             },
             Self::Stated => IndexKey::StatedBy {
                 entity,
@@ -739,12 +807,12 @@ fn read_population(
                 continue;
             }
             let (role, value, standing) = match reach {
-                Reach::End(ClaimEnd::Subject) => (
+                Reach::Subject => (
                     MemberRole::Object,
                     statement.object.clone(),
                     ClaimStanding::Held,
                 ),
-                Reach::End(ClaimEnd::Object) => match statement.subject.as_entity() {
+                Reach::Object(_) => match statement.subject.as_entity() {
                     Some(subject) => (
                         MemberRole::Subject,
                         StatementObject::Entity(subject),
