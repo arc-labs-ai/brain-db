@@ -204,8 +204,9 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
     /// The row and text of the admitted memory `id` as the recall's
     /// question-level judgements read it, whether or not the page holds it:
     /// the text a page hit of it carries (empty when the recall returns no
-    /// text), charged to no page budget. `None` when the read may not show
-    /// it.
+    /// text), charged to this read's own text allowance, never to a page's.
+    /// `None` when the read may not show it, or when its text no longer fits
+    /// the allowance, in which case its payload is never opened.
     pub fn judged<K, F>(
         &mut self,
         id: MemoryId,
@@ -228,6 +229,13 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             .as_ref()
             .and_then(|overlay| overlay.pending(id))
             .map(|(_, text)| text.to_owned());
+        let size = pending
+            .as_ref()
+            .map_or(u64::from(row.text_size), |text| text.len() as u64);
+        let Some(left) = self.expansion_bytes.checked_sub(size) else {
+            return Ok(None);
+        };
+        self.expansion_bytes = left;
         let text = match pending {
             Some(text) => text,
             None => {
