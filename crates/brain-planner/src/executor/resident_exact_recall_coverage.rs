@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::nodes::{assertion_derivation::AssertionId, statement::EvidenceSpan};
 use brain_core::nodes::{AssertionTimeBound, AssertionTimeBounds, EpisodeId, EventId};
+use brain_core::time::TimePrecision;
 use brain_core::SessionId;
 use brain_metadata::{
     event_postings, EventLookup, EventPostingStart, EventProjection, SpaceAssertionTable,
@@ -53,7 +54,57 @@ struct ProjectedFact {
     id: StatementId,
     rendered: MatchedStatement,
     time: Option<AssertionTimeBounds>,
-    events: Vec<(EventId, Option<EpisodeId>)>,
+    events: FactEvents,
+}
+
+#[derive(Default)]
+struct FactEvents {
+    keys: Vec<(EventId, Option<EpisodeId>)>,
+    time: AssertionTimes,
+}
+
+#[derive(Clone, Copy, Default)]
+enum AssertionTimes {
+    #[default]
+    Missing,
+    Agreed(
+        PromotedAssertion,
+        (AssertionTimeBounds, TimePrecision, bool),
+    ),
+    Conflicting,
+}
+
+impl AssertionTimes {
+    fn verified(assertion: PromotedAssertion) -> RecallResult<Self> {
+        Ok(assertion
+            .time()
+            .event_time()
+            .map_err(records_error)?
+            .map_or(Self::Missing, |time| {
+                Self::Agreed(assertion, (time.bounds, time.precision, time.approximate))
+            }))
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Missing, time) | (time, Self::Missing) => time,
+            (Self::Agreed(left, a), Self::Agreed(right, b)) if a == b => {
+                if (left.id(), left.time().as_bytes()) <= (right.id(), right.time().as_bytes()) {
+                    self
+                } else {
+                    other
+                }
+            }
+            _ => Self::Conflicting,
+        }
+    }
+
+    fn agreed(self) -> Option<PromotedAssertion> {
+        match self {
+            Self::Agreed(assertion, _) => Some(assertion),
+            Self::Missing | Self::Conflicting => None,
+        }
+    }
 }
 
 struct CoveragePayload {
@@ -68,7 +119,7 @@ impl ProjectedFact {
     }
 
     fn keys(&self) -> impl Iterator<Item = EvidenceKey> + '_ {
-        std::iter::once(EvidenceKey::Fact(self.id)).chain(self.events.iter().flat_map(
+        std::iter::once(EvidenceKey::Fact(self.id)).chain(self.events.keys.iter().flat_map(
             |&(event, episode)| {
                 std::iter::once(EvidenceKey::Event(event)).chain(episode.map(EvidenceKey::Episode))
             },
@@ -502,9 +553,9 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         text: &str,
         fact: StatementId,
         proof: Option<(AssertionId, EvidenceSpan)>,
-    ) -> RecallResult<Vec<(EventId, Option<EpisodeId>)>> {
+    ) -> RecallResult<FactEvents> {
         if text.is_empty() || self.event_probes < 2 {
-            return Ok(Vec::new());
+            return Ok(FactEvents::default());
         }
         self.read.context.check()?;
         let txn = self.read.snapshot.txn;
@@ -518,7 +569,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         )
         .map_err(records_error)?;
         self.event_probes -= page.visited;
-        let mut events = Vec::new();
+        let mut events = FactEvents::default();
         let mut matching = page
             .postings
             .into_iter()
@@ -542,14 +593,20 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             });
         for posting in matching {
             self.read.context.check()?;
-            if let Some((assertion, _)) = proof {
+            let promotion = if let Some((assertion, _)) = proof {
                 let Some(time) = posting.assertion_time() else {
                     continue;
                 };
                 if time.assertion_id(row.memory_id()).map_err(records_error)? != assertion {
                     continue;
                 }
-            }
+                Some(PromotedAssertion {
+                    id: assertion,
+                    time,
+                })
+            } else {
+                None
+            };
             if self
                 .evidence
                 .event_path(&posting, row, text, None, at, None, || {
@@ -561,7 +618,10 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 })?
                 .is_ok()
             {
-                events.push((posting.event_id(), posting.episode()));
+                events.keys.push((posting.event_id(), posting.episode()));
+                if let Some(promotion) = promotion {
+                    events.time = events.time.merge(AssertionTimes::verified(promotion)?);
+                }
             }
         }
         Ok(events)
@@ -701,6 +761,12 @@ impl Candidate {
     }
 
     fn into_hit(self, fit: Fit) -> CoverageHit {
+        let fitted = &self.facts[..fit.coverage.total()];
+        let assertion = fitted
+            .iter()
+            .map(|fact| fact.events.time)
+            .fold(AssertionTimes::Missing, AssertionTimes::merge)
+            .agreed();
         let [before, after] = self.neighbours;
         let [keep_before, keep_after] = fit.neighbours;
         let mut anchor_bytes = fit.anchor_bytes;
@@ -724,6 +790,7 @@ impl Candidate {
             row: self.row,
             text: self.text,
             speaker: self.speaker,
+            assertion,
             exchange,
             facts: self
                 .facts
@@ -741,6 +808,7 @@ pub struct CoverageHit {
     row: MemoryMetadata,
     text: String,
     speaker: Option<String>,
+    assertion: Option<PromotedAssertion>,
     exchange: Vec<ExchangeMember>,
     facts: Vec<MatchedStatement>,
     statement_supported: bool,
@@ -758,7 +826,7 @@ impl CoverageHit {
     pub fn hydrate(self, edges: Option<MemoryEdgePage>, weight: RecallWeight) -> ResidentMemoryHit {
         ResidentMemoryHit {
             row_source: HitRowSource::Committed,
-            assertion: None,
+            assertion: self.assertion,
             created_at: None,
             row: self.row,
             text: self.text,
@@ -1087,5 +1155,396 @@ fn note_hydration(
             tokens_used: bytes,
             witnesses: None,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use brain_core::nodes::assertion_derivation::{
+        AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionSetRows, ComposeDisposition,
+        ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey, DerivationReceipt,
+        SchemaGenerationId, StageState,
+    };
+    use brain_core::nodes::{
+        Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime, Circumstance,
+        Citation, CitedValue, EventContribution, EventIdentity, EventRecord, EventSourceKey,
+        EventTime, EventTimes, Fallback, Modality, Polarity, PredicateResolution, Recurrence,
+        UnresolvedEventTimeReason, Value, Zone,
+    };
+    use brain_core::time::{Span, TimePoint};
+    use brain_core::{
+        EvidenceEntry, EvidenceRef, ExtractorId, SourceGroup, Statement, StatementKind,
+        StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_metadata::tables::statement::{metadata_from_statement, StatementVersion};
+    use brain_metadata::{EventPosting, RecordStamp, VersionWriter};
+
+    use crate::executor::resident_space_vectors::fixture::{
+        id, keys, space, Generation, Memory, AT, MODEL, NAMESPACE,
+    };
+
+    use super::*;
+
+    const SOURCE_TEXT: &str = "2023";
+
+    fn time_posting(
+        ordinal: u32,
+        precision: TimePrecision,
+        approximate: bool,
+        bounds: AssertionTimeBounds,
+    ) -> PromotedAssertion {
+        let rows = timed_assertion_rows(ordinal, precision, approximate);
+        let row = rows.rows().next().unwrap();
+        PromotedAssertion {
+            id: row.id(),
+            time: EventPostingTime::new(row, Some(bounds)).unwrap(),
+        }
+    }
+
+    fn timed_assertion_rows(
+        ordinal: u32,
+        precision: TimePrecision,
+        approximate: bool,
+    ) -> AssertionSetRows {
+        let key = DerivationKey::new(id(1), DerivationGeneration::new(1).unwrap()).unwrap();
+        let assertion_id = key.assertion_id(ordinal);
+        let schema = SchemaGenerationId::from_bytes([1; 32]);
+        let text = SOURCE_TEXT;
+        let span = Span::new(0, 4).unwrap();
+        let time = AssertionTime::new(
+            Some(text.into()),
+            Some(span),
+            Some(text.into()),
+            precision,
+            Zone::Floating,
+            approximate,
+            None,
+        )
+        .unwrap();
+        let predicate = AssertionPredicate::new(
+            "record".into(),
+            "write a record".into(),
+            None,
+            None,
+            "en".into(),
+            PredicateResolution::Open,
+            text,
+        )
+        .unwrap();
+        let assertion = Assertion::new(
+            AssertionParts {
+                id: ordinal,
+                text: text.into(),
+                span,
+                kind: AssertionKind::Event,
+                predicate: Some(predicate),
+                roles: Vec::new(),
+                circumstances: vec![Circumstance::Time(CitedValue {
+                    value: Value::Time(Box::new(time)),
+                    citation: Citation::Span(span),
+                    schema_role: None,
+                    reference: None,
+                })],
+                polarity: Polarity::Positive,
+                modality: Modality::Actual,
+                recurrence: Recurrence::Single,
+                property: None,
+                attribution: Vec::new(),
+                links: Vec::new(),
+                nested: false,
+                schema_generation: schema,
+                fallback: Fallback::Open,
+            },
+            text,
+        )
+        .unwrap();
+        let compose = ComposeRows::new(
+            Vec::new(),
+            Vec::new(),
+            vec![ComposeReceiptRow {
+                ordinal,
+                outcome: ComposeDisposition::Decoded,
+            }],
+        )
+        .unwrap();
+        let admit = AdmitRows::new(
+            vec![AdmitReceiptRow {
+                ordinal,
+                disposition: AdmissionDisposition::Admitted(assertion_id),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let receipt = DerivationReceipt::new(
+            StageState::NotRun,
+            StageState::Completed(compose),
+            StageState::Completed(admit),
+        )
+        .unwrap();
+        AssertionSetRows::new(key, 1, schema, vec![assertion], receipt).unwrap()
+    }
+
+    fn answer_time(
+        times: impl IntoIterator<Item = AssertionTimes>,
+        fit_bytes: u64,
+    ) -> Option<PromotedAssertion> {
+        let events = times.into_iter().map(|time| FactEvents {
+            keys: Vec::new(),
+            time,
+        });
+        selected_hit(events, fit_bytes).assertion
+    }
+
+    fn selected_hit(events: impl IntoIterator<Item = FactEvents>, fit_bytes: u64) -> CoverageHit {
+        let memory = id(1);
+        let row = MemoryMetadata::new_active(
+            memory,
+            NAMESPACE,
+            space(),
+            SessionId::NONE,
+            1,
+            1,
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            MODEL,
+            0.0,
+            0,
+            0,
+        );
+        let facts = events
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, events)| {
+                let statement = StatementId::from([ordinal as u8 + 1; 16]);
+                ProjectedFact {
+                    id: statement,
+                    rendered: MatchedStatement {
+                        statement,
+                        text: "x".into(),
+                        subject: "y".into(),
+                        event_at_unix_nanos: None,
+                        polarity: Polarity::Positive,
+                    },
+                    time: None,
+                    events,
+                }
+            })
+            .collect();
+        let candidate = Candidate {
+            ranking: FusedItem {
+                id: RankedItemId::Memory(memory),
+                fused_score: 1.0,
+                contributing: Vec::new(),
+                rerank_score: None,
+            },
+            row,
+            text: String::new(),
+            speaker: None,
+            said_at: None,
+            anchor_len: 0,
+            neighbours: [None, None],
+            context_only: [false; 2],
+            facts,
+        };
+        let fit = candidate.fit(fit_bytes).unwrap();
+        candidate.into_hit(fit)
+    }
+
+    #[test]
+    fn coverage_delivers_assertion_time() {
+        let bound = |nanos| AssertionTimeBound::Known(TimePoint::Instant(nanos));
+        let interval = AssertionTimeBounds::new(bound(10), bound(20)).unwrap();
+        let shifted = AssertionTimeBounds::new(bound(10), bound(30)).unwrap();
+        let first = time_posting(1, TimePrecision::Year, true, interval);
+        let verified = |posting| AssertionTimes::verified(posting).unwrap();
+        let original = verified(first);
+        let agreeing = verified(time_posting(2, TimePrecision::Year, true, interval));
+        let conflicting = [
+            verified(time_posting(3, TimePrecision::Year, true, shifted)),
+            verified(time_posting(4, TimePrecision::Month, true, interval)),
+            verified(time_posting(5, TimePrecision::Year, false, interval)),
+        ];
+
+        let delivered = answer_time([agreeing, original], 4).unwrap();
+        assert_eq!(delivered.id(), first.id());
+        let time = delivered.time().event_time().unwrap().unwrap();
+        assert_eq!(time.bounds, interval);
+        assert_eq!(time.precision, TimePrecision::Year);
+        assert!(time.approximate);
+        assert_eq!(time.span, Some(Span::new(0, 4).unwrap()));
+        for other in conflicting {
+            assert!(answer_time([original, other], 4).is_none());
+            assert_eq!(answer_time([original, other], 2).unwrap().id(), first.id());
+        }
+        assert!(answer_time([AssertionTimes::Missing, original], 2).is_none());
+        assert_eq!(
+            answer_time([AssertionTimes::Missing, original], 4)
+                .unwrap()
+                .id(),
+            first.id()
+        );
+    }
+
+    #[test]
+    fn coverage_delivers_assertion_time_only_from_admitted_postings() {
+        let bound = |nanos| AssertionTimeBound::Known(TimePoint::Instant(nanos));
+        let bounds = AssertionTimeBounds::new(bound(10), bound(20)).unwrap();
+        let rows = timed_assertion_rows(1, TimePrecision::Year, true);
+        let assertion = rows.rows().next().unwrap();
+        let source = id(1);
+        let witness = EvidenceSpan::whole(source, SOURCE_TEXT).unwrap();
+        let (space, _files) = Generation::resident(
+            &[Memory::new(1, [0.0; brain_core::VECTOR_DIM])],
+            SOURCE_TEXT,
+        );
+        let identity = space.identity();
+        let scope = RowScope::new(NAMESPACE, identity.space());
+        let keys = keys();
+        let writer = space.try_write(identity).unwrap();
+        let txn = writer.resident().records.db.statement_write_txn().unwrap();
+        let fact = Statement::new_root(
+            StatementId::from([7; 16]),
+            StatementKind::Event,
+            SubjectRef::Entity(EntityId::from_bytes([3; 16])),
+            PredicateId::from(11),
+            StatementObject::Value(StatementValue::Text(SOURCE_TEXT.into())),
+            brain_core::Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            1.0,
+            EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                source,
+                SourceGroup::from_group_id(1),
+                1.0,
+                AT,
+                ExtractorId::from(0),
+            )]),
+            ExtractorId::from(0),
+            AT,
+            1,
+        );
+        brain_metadata::statement::write_statement_rows(&txn, scope, SessionId::NONE, &fact)
+            .unwrap();
+        let mut metadata = metadata_from_statement(&fact, scope);
+        metadata.extend_canonical_citations(&[witness]);
+        {
+            let mut versions = VersionWriter::open(&txn, scope).unwrap();
+            StatementVersion::publish(
+                &txn,
+                &mut versions,
+                RecordStamp::new(AT + 1, 10, 0),
+                metadata,
+                &keys,
+            )
+            .unwrap();
+        }
+        let event = EventRecord::new(
+            EventIdentity::Canonical(EventId::from_bytes([8; 16])),
+            None,
+            fact.predicate,
+            EventTimes::new(
+                EventTime::Unresolved {
+                    reason: UnresolvedEventTimeReason::Absent,
+                },
+                None,
+                AT + 2,
+            ),
+            Vec::new(),
+            vec![EventContribution::new(
+                EventSourceKey::new(witness, 1, 1),
+                SourceGroup::from_group_id(1),
+                fact.id,
+            )],
+        )
+        .unwrap();
+        EventPosting::publish_assertion(
+            &txn,
+            scope,
+            &event,
+            assertion,
+            EventPostingTime::new(assertion, Some(bounds)).unwrap(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        drop(writer);
+
+        let handle = space.try_read(identity).unwrap();
+        let resident = &handle.resident;
+        let deadline =
+            QueryDeadline::new(Instant::now() + Duration::from_secs(10), Default::default());
+        let context = ExecutionContext::new(
+            QueryScope::from_authorized(identity),
+            resident,
+            deadline.clone(),
+            exact_recall_budget(),
+        )
+        .unwrap();
+        let event_at = |permitted: bool, at, proof| {
+            let accepts = |_: &MemoryMetadata| permitted;
+            let mut inputs = ExactRecallInputs::new(SOURCE_TEXT, None, 0.0);
+            inputs.inventory_keys = Some(&keys);
+            inputs.read_at_unix_nanos = at;
+            context
+                .with_snapshot(|snapshot| {
+                    let table = snapshot.txn.open_table(MEMORIES_TABLE).unwrap();
+                    let row = table.get(source.to_be_bytes()).unwrap().unwrap().value();
+                    let admitted = resident
+                        .admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?
+                        .unwrap();
+                    let read = RecallRead {
+                        context: &context,
+                        snapshot,
+                        table: &table,
+                        memories: admitted.scoped().memories(),
+                        admitted: Some(&admitted),
+                        overlay: None,
+                        restorable_tombstones: false,
+                    };
+                    let weigher = RecallWeigher::open(snapshot.txn, scope, &inputs)?;
+                    CoverageRead::new(resident, read, &inputs, &accepts, &weigher, &HashMap::new())
+                        .fact_events(&row, SOURCE_TEXT, fact.id, proof)
+                })
+                .unwrap()
+        };
+        let proof = Some((assertion.id(), witness));
+        assert!(event_at(false, AT + 2, proof).time.agreed().is_none());
+        assert!(event_at(true, AT + 1, proof).time.agreed().is_none());
+        assert!(event_at(true, AT + 2, None).time.agreed().is_none());
+        let wrong_witness = EvidenceSpan::new(source, SOURCE_TEXT, 0, 3).unwrap();
+        assert!(
+            event_at(true, AT + 2, Some((assertion.id(), wrong_witness)))
+                .time
+                .agreed()
+                .is_none()
+        );
+
+        let admitted = event_at(true, AT + 2, proof);
+        assert_eq!(admitted.keys.len(), 1);
+        let weight = RecallWeight {
+            salience_now: 1.0,
+            usage: SpaceMemoryUsage::default(),
+            withdrawn: 0.0,
+            contested: false,
+        };
+        let mut hit = selected_hit([admitted], 2).hydrate(None, weight);
+        let occurrence = time_posting(2, TimePrecision::Month, false, bounds);
+        for (promotion, expected) in [(None, assertion.id()), (Some(occurrence), occurrence.id())] {
+            hit.publish_assertion(promotion);
+            let published = hit.assertion().unwrap();
+            assert_eq!(published.id(), expected);
+            assert_eq!(
+                published.time().event_time().unwrap().unwrap().bounds,
+                bounds
+            );
+            let [anchor] = hit.exchange.as_slice() else {
+                panic!("expected one matched exchange member");
+            };
+            assert!(anchor.matched());
+            assert_eq!(anchor.memory_id(), source);
+            assert_eq!(anchor.assertion().unwrap().id(), published.id());
+            assert_eq!(anchor.assertion().unwrap().time(), published.time());
+        }
     }
 }

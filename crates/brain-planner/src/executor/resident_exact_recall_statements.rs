@@ -9,12 +9,18 @@ use crate::executor::claim_text::{
 };
 use crate::executor::resident_exact_recall_sets::admitted_quotes;
 use crate::executor::{member_sets, recall_sets, MemberListing, RecallSets, ResidentRecallRead};
-use brain_metadata::StepFar;
+use brain_metadata::{StepEnd, StepFar};
 use brain_protocol::ops::memory::OccurrenceQuote;
 
 use super::paths::WalkReport;
 use crate::executor::{RecallTraceSink, TraceRow};
-use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
+use crate::plan::recall::{
+    AnswerRole, RecallSlots, RequiredProjection, StatementBucket, StatementKindBudgets,
+    StatementWork,
+};
+use crate::query::{
+    AnswerAtom, AnswerDisposition, CompleteAnswer, IdentityType, Scalar, ScalarType, Witness,
+};
 use brain_core::nodes::PropertyValues;
 use brain_core::PredicateId;
 use brain_core::{
@@ -23,7 +29,7 @@ use brain_core::{
         AssertionTimeBounds, Fallback,
     },
     time::TimePoint,
-    StatementId,
+    StatementId, StatementObject, StatementValue,
 };
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
 use brain_index::{
@@ -920,6 +926,25 @@ impl EvidenceAllowance {
     }
 }
 
+struct FactCitationScan<V> {
+    first: Option<V>,
+    refusal: VoteRefusal,
+}
+
+impl<V> FactCitationScan<V> {
+    fn charge_lookup(&mut self, allowance: &mut EvidenceAllowance) -> bool {
+        let admitted = allowance.charge_lookup();
+        if !admitted {
+            self.refusal = VoteRefusal::WorkLimit;
+        }
+        admitted
+    }
+
+    fn finish(self) -> Result<V, VoteRefusal> {
+        self.first.ok_or(self.refusal)
+    }
+}
+
 struct BucketRun {
     pending: VecDeque<PendingCandidate>,
     promoted: HashSet<(usize, MemoryId)>,
@@ -1425,12 +1450,14 @@ where
             Ok(fact) => fact,
             Err(reason) => return Ok(Err(reason)),
         };
-        let mut refusal = VoteRefusal::MissingEvidence;
-        let mut first = None;
+        let mut scan = FactCitationScan {
+            first: None,
+            refusal: VoteRefusal::MissingEvidence,
+        };
         let mut cited = HashSet::new();
         for citation in fact.citations() {
             if !allowance.charge_citation() {
-                refusal = VoteRefusal::WorkLimit;
+                scan.refusal = VoteRefusal::WorkLimit;
                 break;
             }
             if cited.contains(&citation.memory_id()) {
@@ -1439,19 +1466,19 @@ where
             let source = match view.evidence.source(citation.memory_id())? {
                 Ok(source) => source,
                 Err(reason) => {
-                    refusal = reason;
+                    scan.refusal = reason;
                     continue;
                 }
             };
             let text = match view.evidence.text(&source, keys)? {
                 Ok(text) => text,
                 Err(reason) => {
-                    refusal = reason;
+                    scan.refusal = reason;
                     continue;
                 }
             };
-            if !allowance.charge_lookup() {
-                return Ok(Err(VoteRefusal::WorkLimit));
+            if !scan.charge_lookup(allowance) {
+                break;
             }
             let subject_keys = keys.for_subject(view.read.context, source.subject())?;
             let assertion: Option<AssertionProjectionRow> = view
@@ -1460,11 +1487,11 @@ where
                 .map_err(index_error)?;
             let claim = if let Some((_, assertion, bounds)) = &assertion {
                 if let Err(reason) = check_projection(assertion, *bounds, view.event_from()) {
-                    refusal = reason;
+                    scan.refusal = reason;
                     continue;
                 }
                 let Some(claim) = CitedClaim::new(assertion, source.memory_id(), &text) else {
-                    refusal = VoteRefusal::MissingEvidence;
+                    scan.refusal = VoteRefusal::MissingEvidence;
                     continue;
                 };
                 if (citation.start(), citation.end())
@@ -1475,12 +1502,12 @@ where
                 claim.text()
             } else {
                 if view.event_from().is_some() {
-                    refusal = VoteRefusal::OutsideTime;
+                    scan.refusal = VoteRefusal::OutsideTime;
                     continue;
                 }
                 let Some(quote) = text.get(citation.start() as usize..citation.end() as usize)
                 else {
-                    refusal = VoteRefusal::MissingEvidence;
+                    scan.refusal = VoteRefusal::MissingEvidence;
                     continue;
                 };
                 quote
@@ -1494,16 +1521,16 @@ where
                     let memory = path.witness().memory_id();
                     cited.insert(memory);
                     support(memory, id);
-                    first.get_or_insert(PassageVote::Structured(path));
+                    scan.first.get_or_insert(PassageVote::Structured(path));
                 }
                 Ok(PassageVote::RelevanceOnly(memory)) => {
                     support(memory, id);
                     return Ok(Ok(PassageVote::RelevanceOnly(memory)));
                 }
-                Err(reason) => refusal = reason,
+                Err(reason) => scan.refusal = reason,
             }
         }
-        return Ok(first.ok_or(refusal));
+        return Ok(scan.finish());
     };
     let source = match view.evidence.source(hit.source)? {
         Ok(source) => source,
@@ -1888,8 +1915,135 @@ pub struct RecallEvidence {
     claims: HashMap<StatementId, StatedClaim>,
     sets: RecallSets,
     walk: Option<RecalledWalk>,
+    checked_path: Option<CheckedRecallPath>,
     labels: ClaimLabels,
     omitted: EvidenceOmissions,
+}
+
+/// A complete, typed recall path whose claims and sources were delivered.
+#[derive(Debug)]
+pub struct CheckedRecallPath {
+    edges: Vec<CheckedRecallEdge>,
+}
+
+impl CheckedRecallPath {
+    #[must_use]
+    pub fn edges(&self) -> &[CheckedRecallEdge] {
+        &self.edges
+    }
+
+    fn from_answer(
+        disposition: ResidentProofDisposition<'_>,
+        evidence: &RecallEvidence,
+    ) -> Option<Self> {
+        let ResidentProofDisposition::Answer(AnswerDisposition::Complete(
+            CompleteAnswer::Single([answer]),
+            certified,
+        )) = disposition
+        else {
+            return None;
+        };
+        if certified.intent().projection() != RequiredProjection::Path {
+            return None;
+        }
+        let proof = certified.proofs().first()?;
+        let derivation = proof.derivation();
+        if !derivation.reductions().is_empty() {
+            return None;
+        }
+        let edges = derivation.occurrences().iter().filter_map(|occurrence| {
+            let roles = occurrence.roles();
+            let witnesses = || {
+                occurrence
+                    .witnesses()
+                    .iter()
+                    .map(|witness| witness.coordinate())
+            };
+            if Self::is_qualifier(roles, witnesses()) {
+                return None;
+            }
+            Some(evidence.checked_edge(roles, witnesses()))
+        });
+        Self::from_edges(edges, answer, evidence)
+    }
+
+    /// Class membership contributes entity witnesses and no declared edge roles.
+    fn is_qualifier(
+        roles: &[(AnswerRole, Scalar)],
+        mut witnesses: impl Iterator<Item = Witness>,
+    ) -> bool {
+        roles
+            .iter()
+            .all(|(role, _)| matches!(role, AnswerRole::Field(_)))
+            && witnesses
+                .next()
+                .is_some_and(|witness| witness.row().kind == IdentityType::Entity)
+            && witnesses.all(|witness| witness.row().kind == IdentityType::Entity)
+    }
+
+    fn from_edges(
+        edges: impl IntoIterator<Item = Option<CheckedRecallEdge>>,
+        answer: &AnswerAtom,
+        evidence: &RecallEvidence,
+    ) -> Option<Self> {
+        let mut path = Vec::<CheckedRecallEdge>::new();
+        for edge in edges {
+            let edge = edge?;
+            if path.len() == brain_protocol::MAX_PATH_EDGES
+                || path
+                    .last()
+                    .is_some_and(|prior| prior.to_entity != Some(edge.from))
+            {
+                return None;
+            }
+            path.push(edge);
+        }
+        let terminal = path.last()?;
+        let matches = match (terminal.to_entity, answer) {
+            (Some(to), AnswerAtom::Scalar(Scalar::Identity(IdentityType::Entity, entity))) => {
+                to.to_bytes() == *entity
+            }
+            (Some(to), AnswerAtom::Object(StatementObject::Entity(entity))) => to == *entity,
+            (None, AnswerAtom::Object(value)) => evidence
+                .claim(terminal.statement)
+                .is_some_and(|claim| &claim.value == value),
+            _ => false,
+        };
+        matches.then_some(Self { edges: path })
+    }
+}
+
+/// A checked path occurrence, oriented by its bound entry and exit roles.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedRecallEdge {
+    statement: StatementId,
+    from: EntityId,
+    to_entity: Option<EntityId>,
+    end: StepEnd,
+    memory: MemoryId,
+}
+
+impl CheckedRecallEdge {
+    pub const fn statement(&self) -> StatementId {
+        self.statement
+    }
+
+    pub const fn from(&self) -> EntityId {
+        self.from
+    }
+
+    /// No entity for a terminal literal stated by the forward claim.
+    pub const fn to_entity(&self) -> Option<EntityId> {
+        self.to_entity
+    }
+
+    pub const fn end(&self) -> StepEnd {
+        self.end
+    }
+
+    pub const fn memory(&self) -> MemoryId {
+        self.memory
+    }
 }
 
 /// A recall's graph walk with what its paths state: each edge's claim in
@@ -1942,6 +2096,101 @@ pub struct EvidenceOmissions {
 }
 
 impl RecallEvidence {
+    #[must_use]
+    pub fn checked_path(&self) -> Option<&CheckedRecallPath> {
+        self.checked_path.as_ref()
+    }
+
+    /// Withhold certification when the selected proof relies on a contested claim.
+    /// Call before merging optional discovery claims.
+    pub fn withhold_contested_proof(&mut self) -> bool {
+        let contested = self
+            .claims
+            .values()
+            .any(|claim| claim.currency == MemberCurrency::Contested);
+        if contested {
+            self.checked_path = None;
+        }
+        contested
+    }
+
+    fn checked_edge(
+        &self,
+        roles: &[(AnswerRole, Scalar)],
+        witnesses: impl IntoIterator<Item = Witness>,
+    ) -> Option<CheckedRecallEdge> {
+        let role = |wanted| {
+            roles
+                .iter()
+                .find_map(|(role, value)| (*role == wanted).then_some(value))
+        };
+        let entity = |role: &Scalar| match role {
+            Scalar::Identity(IdentityType::Entity, id) => Some(Some(EntityId::from_bytes(*id))),
+            Scalar::Null(ScalarType::Identity(IdentityType::Entity)) => Some(None),
+            _ => None,
+        };
+        let from = entity(role(AnswerRole::Entry)?)??;
+        let to_entity = entity(role(AnswerRole::Exit)?)?;
+        let subject = entity(role(AnswerRole::Subject)?)??;
+        let object = entity(role(AnswerRole::Object)?)?;
+        let Scalar::Unsigned(predicate) = role(AnswerRole::Predicate)? else {
+            return None;
+        };
+        let predicate = PredicateId::from(u32::try_from(*predicate).ok()?);
+        let end = if from == subject && to_entity == object {
+            StepEnd::Subject
+        } else if Some(from) == object && to_entity == Some(subject) {
+            StepEnd::Object
+        } else {
+            return None;
+        };
+        self.labels.relation(predicate)?;
+        self.labels.entity(from)?;
+        if let Some(to) = to_entity {
+            self.labels.entity(to)?;
+        }
+        let mut best = None;
+        for witness in witnesses {
+            if witness.row().kind != IdentityType::Claim {
+                continue;
+            }
+            let Some(source) = witness.source() else {
+                continue;
+            };
+            let memory = MemoryId::from_be_bytes(source.id);
+            let statement = StatementId::from_bytes(witness.row().id);
+            let Some(claim) = self.claim(statement) else {
+                continue;
+            };
+            let object_matches = match (&claim.value, object) {
+                (StatementObject::Entity(value), Some(object)) => *value == object,
+                (StatementObject::Value(StatementValue::Blob(_)), None) => false,
+                (StatementObject::Value(_), None) => true,
+                _ => false,
+            };
+            if claim.holder == Some(subject)
+                && claim.predicate == predicate
+                && object_matches
+                && claim.sources.contains(&memory)
+                && best
+                    .as_ref()
+                    .is_none_or(|(prior, _)| witness.compare_at_pin(*prior).is_lt())
+            {
+                best = Some((
+                    witness,
+                    CheckedRecallEdge {
+                        statement,
+                        from,
+                        to_entity,
+                        end,
+                        memory,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, edge)| edge)
+    }
+
     /// Describe each hit's matched statements, execute the aggregate `work`
     /// planned, list the recall's `members` and describe the paths of
     /// `walk`, over `read`. A walk whose claims a fault left unreadable is
@@ -2043,7 +2292,7 @@ impl RecallEvidence {
     pub fn required(
         read: &ResidentRecallRead<'_>,
         hits: &mut [super::ResidentMemoryHit],
-        witnesses: impl IntoIterator<Item = crate::query::Witness>,
+        proof: &ResidentProofRead<'_, '_, '_, ()>,
     ) -> RecallResult<Self> {
         let mut reader = EvidenceReader::open(read)?;
         let mut evidence = Self::default();
@@ -2052,6 +2301,12 @@ impl RecallEvidence {
             .enumerate()
             .map(|(at, hit)| (hit.row.memory_id(), at))
             .collect();
+        let witnesses = proof
+            .page_proofs()
+            .flat_map(|proof| proof.coordinates().iter().copied())
+            .filter(|witness| {
+                witness.row().kind == IdentityType::Claim && witness.source().is_some()
+            });
         for witness in witnesses {
             let source = witness
                 .source()
@@ -2136,6 +2391,7 @@ impl RecallEvidence {
                 .or_insert(claim);
         }
         evidence.labels = reader.labels;
+        evidence.checked_path = CheckedRecallPath::from_answer(proof.disposition(), &evidence);
         Ok(evidence)
     }
 
@@ -2526,6 +2782,208 @@ mod tests {
     use super::*;
     use crate::retrieval::fusion::{fuse_recall_rrf, FusedItem, DEFAULT_K};
 
+    #[test]
+    fn checked_recall_path_requires_delivered_claims_and_the_selected_terminal() {
+        use crate::query::{QueryScope, RelationOccurrence, Var, VersionedRow};
+
+        let space = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(1),
+        )
+        .unwrap();
+        let scope = QueryScope::from_authorized(space);
+        let row = |kind, id| VersionedRow {
+            scope,
+            kind,
+            id,
+            recorded_from: brain_metadata::RecordStamp::new(1, 1, 0),
+        };
+        let anchor = EntityId::from_bytes([1; 16]);
+        let middle = EntityId::from_bytes([2; 16]);
+        let first = StatementId::from_bytes([3; 16]);
+        let second = StatementId::from_bytes([4; 16]);
+        let first_source = MemoryId::pack(1, 7, 1);
+        let second_source = MemoryId::pack(1, 8, 1);
+        let predicate = PredicateId::from(5);
+        let value = StatementObject::Value(StatementValue::Integer(17));
+        let witness = |statement: StatementId, memory: MemoryId| {
+            Witness::reference(
+                RelationOccurrence(1),
+                row(IdentityType::Claim, statement.to_bytes()),
+                row(IdentityType::Memory, memory.to_be_bytes()),
+            )
+            .unwrap()
+        };
+        let claim = |statement, value, source| StatedClaim {
+            statement,
+            holder: Some(middle),
+            predicate,
+            value,
+            kind: brain_core::StatementKind::Fact,
+            polarity: brain_core::Polarity::Affirmed,
+            modality: brain_core::ClaimModality::Actual,
+            stated_by: None,
+            event_at_unix_nanos: None,
+            assertion_times: Vec::new(),
+            currency: MemberCurrency::Current,
+            source_count: 1,
+            sources: vec![source],
+        };
+        let mut evidence = RecallEvidence::default();
+        evidence
+            .labels
+            .entities
+            .insert(anchor, EntityLabel::default());
+        evidence
+            .labels
+            .entities
+            .insert(middle, EntityLabel::default());
+        evidence.labels.relations.insert(
+            predicate,
+            RelationLabel {
+                label: "r".into(),
+                class: RelationClass::Declared,
+            },
+        );
+        evidence.claims.insert(
+            first,
+            claim(first, StatementObject::Entity(anchor), first_source),
+        );
+        evidence
+            .claims
+            .insert(second, claim(second, value.clone(), second_source));
+        let entity = |id: EntityId| Scalar::Identity(IdentityType::Entity, id.to_bytes());
+        let null = Scalar::Null(ScalarType::Identity(IdentityType::Entity));
+        let predicate_value = Scalar::Unsigned(u64::from(predicate.raw()));
+        let reverse = [
+            (AnswerRole::Entry, entity(anchor)),
+            (AnswerRole::Exit, entity(middle)),
+            (AnswerRole::Subject, entity(middle)),
+            (AnswerRole::Object, entity(anchor)),
+            (AnswerRole::Predicate, predicate_value.clone()),
+        ];
+        let literal = [
+            (AnswerRole::Entry, entity(middle)),
+            (AnswerRole::Exit, null.clone()),
+            (AnswerRole::Subject, entity(middle)),
+            (AnswerRole::Object, null),
+            (AnswerRole::Predicate, predicate_value),
+        ];
+
+        let qualifier = [(AnswerRole::Field(Var(9)), entity(middle))];
+        let membership = Witness::stored(
+            RelationOccurrence(3),
+            row(IdentityType::Entity, middle.to_bytes()),
+        );
+        assert!(CheckedRecallPath::is_qualifier(
+            &qualifier,
+            [membership].into_iter()
+        ));
+        assert!(!CheckedRecallPath::is_qualifier(
+            &qualifier,
+            [witness(first, first_source)].into_iter()
+        ));
+        assert!(!CheckedRecallPath::is_qualifier(
+            &qualifier,
+            std::iter::empty()
+        ));
+
+        let first_edge = evidence
+            .checked_edge(&reverse, [witness(first, first_source)])
+            .unwrap();
+        let last_edge = evidence
+            .checked_edge(&literal, [witness(second, second_source)])
+            .unwrap();
+        let answer = AnswerAtom::Object(value);
+        let path =
+            CheckedRecallPath::from_edges([Some(first_edge), Some(last_edge)], &answer, &evidence)
+                .unwrap();
+        let [first_edge, last_edge] = path.edges() else {
+            panic!("expected two checked edges");
+        };
+        assert_eq!(first_edge.end(), StepEnd::Object);
+        assert_eq!(first_edge.from(), anchor);
+        assert_eq!(first_edge.to_entity(), Some(middle));
+        assert_eq!(first_edge.memory(), first_source);
+        assert_eq!(last_edge.end(), StepEnd::Subject);
+        assert_eq!(last_edge.to_entity(), None);
+        assert_eq!(last_edge.memory(), second_source);
+        assert!(evidence
+            .checked_edge(&literal, [witness(second, first_source)])
+            .is_none());
+        assert!(
+            CheckedRecallPath::from_edges([Some(*first_edge), None], &answer, &evidence).is_none()
+        );
+        assert!(CheckedRecallPath::from_edges(
+            [Some(*last_edge), Some(*first_edge)],
+            &answer,
+            &evidence
+        )
+        .is_none());
+        let wrong = AnswerAtom::Object(StatementObject::Value(StatementValue::Integer(18)));
+        assert!(CheckedRecallPath::from_edges(
+            [Some(*first_edge), Some(*last_edge)],
+            &wrong,
+            &evidence
+        )
+        .is_none());
+        assert!(CheckedRecallPath::from_answer(
+            ResidentProofDisposition::Answer(AnswerDisposition::Ambiguous(
+                crate::query::AnswerAmbiguity::Values
+            ),),
+            &evidence,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn checked_answer_projection_preserves_disputed_evidence_without_certification() {
+        let entity = EntityId::from_bytes([1; 16]);
+        let member = EntityId::from_bytes([2; 16]);
+        let statement = StatementId::from_bytes([3; 16]);
+        let source = MemoryId::pack(1, 4, 1);
+        let mut evidence = RecallEvidence {
+            checked_path: Some(CheckedRecallPath {
+                edges: vec![CheckedRecallEdge {
+                    statement,
+                    from: entity,
+                    to_entity: Some(member),
+                    end: StepEnd::Subject,
+                    memory: source,
+                }],
+            }),
+            ..RecallEvidence::default()
+        };
+        let mut claim = StatedClaim {
+            statement,
+            holder: Some(entity),
+            predicate: PredicateId::from(5),
+            value: StatementObject::Entity(member),
+            kind: brain_core::StatementKind::Fact,
+            polarity: brain_core::Polarity::Affirmed,
+            modality: brain_core::ClaimModality::Actual,
+            stated_by: None,
+            event_at_unix_nanos: None,
+            assertion_times: Vec::new(),
+            currency: MemberCurrency::Current,
+            source_count: 1,
+            sources: vec![source],
+        };
+        evidence.claims.insert(statement, claim.clone());
+        assert!(!evidence.withhold_contested_proof());
+        assert!(evidence.checked_path().is_some());
+
+        claim.currency = MemberCurrency::Contested;
+        evidence.claims.insert(statement, claim);
+        assert!(evidence.withhold_contested_proof());
+        assert!(evidence.checked_path().is_none());
+        assert_eq!(
+            evidence.claim(statement).unwrap().currency,
+            MemberCurrency::Contested
+        );
+    }
+
     fn at_rank(memory: u64, rank: u32) -> RankedItem {
         RankedItem {
             id: RankedItemId::Memory(MemoryId::pack(1, memory, 1)),
@@ -2744,6 +3202,37 @@ mod tests {
         }
         assert!(!facts.charge_citation());
         assert_eq!(facts.first_stop, Some(StatementExhaustion::EvidenceLookups));
+    }
+
+    #[test]
+    fn citation_budget_keeps_admitted_vote() {
+        let memory = MemoryId::pack(1, 2, 1);
+        let witness = EvidenceSpan::new(memory, "abc", 0, 3).unwrap();
+        for (lookups, expected) in [(2, Ok(witness)), (1, Err(VoteRefusal::WorkLimit))] {
+            let mut allowance = EvidenceAllowance {
+                lookups,
+                citations: 2,
+                first_stop: None,
+            };
+            let mut scan = FactCitationScan {
+                first: None,
+                refusal: VoteRefusal::MissingEvidence,
+            };
+            assert!(allowance.charge_lookup());
+            assert!(allowance.charge_citation());
+            if scan.charge_lookup(&mut allowance) {
+                scan.first = Some(witness);
+                assert!(allowance.charge_citation());
+                assert!(!scan.charge_lookup(&mut allowance));
+            }
+
+            assert_eq!(scan.finish(), expected);
+            assert_eq!(
+                allowance.first_stop,
+                Some(StatementExhaustion::EvidenceLookups)
+            );
+            assert_eq!(allowance.lookups, 0);
+        }
     }
 
     /// Lexical question documents match any shared word, so the lexical lane

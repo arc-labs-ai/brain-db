@@ -172,7 +172,7 @@ struct RecallRequest {
     trace: bool,                             // opt-in structured RecallTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
     scope: RecallScope,                      // Space (default); Namespace is refused
-    want: Option<WantWire>,                  // requested claim shape
+    want: Option<WantWire>,                  // requested claim shape or checked relationship projection
     resolved_cell: Option<ResolvedCell>,    // exact subject and predicate for claim lookup
     claims_cursor: Vec<u8>,                 // continuation for a paged cell answer
     event_operator: Option<EventOperatorWire>, // explicit event mode; omitted by default
@@ -181,7 +181,7 @@ struct RecallRequest {
 enum RecallScope { Space, Namespace }
 ```
 
-Omitting `event_operator` selects passage recall or the declared cell path. Passage recall uses lexical and semantic (ANN) lanes by default and applies graph expansion when `include_graph` is set. A `txn_id` overlays that transaction's buffered writes on the pinned generation snapshot.
+Omitting `event_operator` selects passage recall, a declared cell, or a checked relationship projection. Passage recall uses lexical and structured lanes, with bounded graph expansion when `include_graph` is set. A `txn_id` overlays that transaction's buffered writes on the pinned generation snapshot.
 
 A nonblank `subject_name` seeds subject statement ranking. With a blank hint, the server may detect known subject names in the cue. Subject ranking needs a cue. A hint without a cue is accepted and does not change the answer. Inferred slots guide evidence ranking. Cell lookup and event execution require their respective explicit request fields.
 
@@ -201,13 +201,19 @@ Fields:
 - `include_edges` — if true, each result carries its memory edges. Default false.
 - `include_graph` defaults to true. It enables bounded one-hop graph scoring from the top fused candidates.
 - `resolved_cell` — optional caller-declared `(subject, predicate)` address for claim lookup. The server does not infer the cell from `cue_text` or `subject_name`.
-- `want` and `claims_cursor` — select and page the declared cell's claim answer; claim rows are returned in the response's `claims`, with `cell` and shape fields describing the addressed answer.
+- `want` — selects a declared-cell claim shape, passage recall, or an [opt-in checked relationship projection](#32-checked-relationship-projections). Omission selects passage recall.
+- `claims_cursor` — pages the declared cell's `Set` answer. The response carries claim rows in `claims` and echoes their address in `cell`.
 - `event_operator` — selects the explicit exact-space [event query](#31-explicit-event-operators). Its operands, projection and page size govern that query independently of passage ranking and `max_results`.
 - `txn_id` — when set, lane reads include that transaction's buffered writes over the pinned generation snapshot.
 - `include_text` — if true, each result carries the memory's stored UTF-8 text, at the cost of one batched read against the per-shard `texts` table. When unset, hit and exchange-member text are empty strings.
 - `trace` — opt-in structured observability. When true the **final** response frame carries a populated `trace: RecallTrace` (retriever lanes, filter-chain survivor counts, fusion scores, rerank outcome, total wall-time). Zero-cost when false. Distinct from the debug-only `QUERY_TRACE` op, which returns rendered text.
 
-RECALL does **not** accept a pre-computed cue vector, and has no `include_vectors`: the server embeds `cue_text` itself, and results never carry raw vectors. The raw-vector ingress path is `ENCODE_VECTOR_DIRECT` (§2).
+RECALL executes locally without external model or embedding calls. It can add
+the semantic lane by reusing a query vector from the server's cue cache for the
+effective namespace and space, current credential epoch and matching vector
+space. A cache miss or unavailable cache leaves lexical and structured
+discovery. RECALL takes cue text and returns no raw vectors. Use
+`ENCODE_VECTOR_DIRECT` (§2) to ingest precomputed vectors.
 
 #### 3.1 Explicit event operators
 
@@ -258,6 +264,30 @@ request-mismatched cursors also yield `InvalidArgument`. Revoked authorization
 or destroyed key custody yields `PermissionDenied`. Errors use the native
 terminal `ERROR` frame, with no passage fallback. See
 [native error handling](07_error_handling.md).
+
+#### 3.2 Checked relationship projections
+
+The numeric `want` values `Checked = 4`, `CheckedList = 5` and
+`CheckedCount = 6` select a checked relationship read. The cue must ground
+against the space's inventory to a relationship or chain with bound operand
+roles. The planner preserves the grounded terminal class and event-time
+constraints. Known entity or predicate ambiguity can prevent a checked
+answer. Use `Checked` for a value or a grounded existence result,
+`CheckedList` for distinct typed endpoints and `CheckedCount` for their
+exact distinct count after execution exhausts the admitted population.
+
+The native decoder accepts numeric `want` values 0 through 6. Other numeric
+selectors fail payload decoding with `MalformedPayload`.
+
+These wants use the same authorization and exact-space snapshot as recall.
+They cannot be combined with `resolved_cell`, a nonempty `claims_cursor`
+or `event_operator`. An explicit checked proof reserves its required source
+memories before ranked context is selected for remaining capacity. The admitted
+hit page is bounded by `max_results` and by ten. Neither the passage page nor its
+ordering determines list membership or the count. An unsupported,
+ambiguous or unfinished proof returns the appropriate
+[`checked_answer`](#checked-answer) disposition alongside any available
+discovery context.
 
 ### 4. PLAN_REQ (0x22)
 
@@ -1241,11 +1271,13 @@ struct RecallResponseFrame {
     relevance: RecallRelevanceWire,
     memories: Vec<MemoryResult>,
     sets: Vec<SetView>,                      // omitted when empty
+    paths: Vec<PathView>,                    // omitted when empty
     is_final: bool,
     cumulative_count: u32,
     estimated_remaining: Option<u32>,
     trace: Option<RecallTrace>,
     event_result: Option<EventResultWire>,
+    checked_answer: Option<CheckedAnswerWire>,
     settled_through_lsn: u64,
     accepted_write_lsn: u64,
     degraded: Option<RecallDegradedWire>,
@@ -1280,10 +1312,12 @@ struct ClaimView {
 | `relevance` | Unjudged=0, Matched=1, NoMatch=2. Whether a Passages answer found anything that answers the cue, judged per memory against the space's own statistics (§13.01 "Relevance: no match"). NoMatch returns no memories. Every other shape is Unjudged. |
 | `premise` | Omitted when the recall did not judge it. Whether a Passages answer's evidence holds the cue's premise: `state` Supported=1, Contradicted=2, NoEvidence=3, Contested=4, Unknown=5; `asked` the entities the cue names; `found` the holders holding the support (Supported), the other subjects whose claim excludes the named one (Contradicted `other_subject`), the entities both affirmed and denied (Contested), or the other subjects holding the asked fact (Unknown `other_holder`). `contradiction` (present exactly when Contradicted): OtherSubject=1, another subject holds the asked thing under a relation the schema declares to hold for one subject per object (a relation type of cardinality one-to-one or one-to-many); Value=2, a named subject's single-valued property holds another value; Denied=3, the named subjects' own claims deny the premise in more memories than affirm it. The absence of the named subject's claims never contradicts a premise. `unknown` (present exactly when Unknown): Unresolved=1, ExtractionPending=2, ExtractionFailed=3, ReadFault=4, OtherHolder=5 (no named subject holds a matching fact and other subjects do, under no relation that excludes the named one; `claims` then lists their claims). Only an actual fact bears on a premise: an intent, an arrangement, a duty or a permission neither supports nor denies it, so a premise held only as an intent is NoEvidence. Contested: the answering memories hold actual facts affirming and denying the premise on one element that nothing orders in time (no later `valid_from` ends the other); every memory holding one carries the hit flag `CONTESTED`. |
 | `sets` | Omitted when empty. What each holder the cue binds has under the spans the cue binds, read past the hit limit; see `SetView` below. Every member and occurrence the read found is listed while the frame fits one payload beside the response envelope; what does not fit is counted in `total` and `occurrence_total` and marked by `truncation`. |
+| `paths` | Omitted when empty. Complete and partial discovery paths, or one complete checked path. A checked path carries its typed terminal answer and one delivered source memory per edge. Its score is zero, and it carries no discovery walk trace. A checked path is omitted as a whole if any edge or source is unavailable or the response cannot fit it. |
+| `checked_answer` | The independent typed proof disposition of an opt-in checked relationship read, carried only on the final non-event frame. The outer passage shape and any auxiliary discovery evidence remain available. |
 | `trace` | Omitted unless requested. |
 | `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
 | `accepted_write_lsn` | The space's newest accepted write when the read started. |
-| `degraded` | Omitted when the recall ran whole. One value per frame; when several apply, the one that lost the most information is sent, in the order SemanticUnavailable > SemanticPartial > SlotsPartial > SemanticApproximate > GraphWalk. SemanticUnavailable=0: the embedding endpoint has not verified the deployment's vector space, or is unreachable, so the cue was not embedded and the answer was read without the semantic lane (term, entity and structured matches only). A recall after the endpoint answers runs whole. An endpoint serving another vector space is not a degradation: RECALL is refused with `VectorSpaceMismatch` (0x00A2). GraphWalk=1: the graph walk of a chain of relations stopped at the deadline before its last relation; the frame's paths include partial ones marked `deadline`. SemanticPartial=2: the semantic lane stopped at the end of its share of the deadline after scoring part of the space, so a memory it did not reach can be missing; every returned memory's rank and score are exact. An index probe that also stopped at its share reports SemanticPartial. SemanticApproximate=3: the semantic lane's candidates came from the space's approximate index, so a memory the index did not offer can be missing; every returned memory was re-read and re-scored exactly. SlotsPartial=4: binding the cue's subject slots against the space's inventory stopped at its share of the deadline or its work allowance before every slot was bound, so a memory reached only through an unbound slot can be missing; every returned memory's rank and score are exact. RECALL never refuses a semantic read because the space is large; a large space is answered, possibly with SemanticPartial or SemanticApproximate. |
+| `degraded` | Omitted when the recall ran whole. One value per frame; when several apply, the one that lost the most information is sent, in the order SemanticUnavailable > SemanticPartial > SlotsPartial > SemanticApproximate > GraphWalk. SemanticUnavailable=0: the cue has no eligible cached query vector, so the answer uses local term, entity and structured matches without the semantic lane. GraphWalk=1: the graph walk of a chain of relations stopped at the deadline before its last relation; the frame's paths include partial ones marked `deadline`. SemanticPartial=2: the semantic lane stopped at the end of its share of the deadline after scoring part of the space, so a memory it did not reach can be missing; every returned memory's rank and score are exact. An index probe that also stopped at its share reports SemanticPartial. SemanticApproximate=3: the semantic lane's candidates came from the space's approximate index, so a memory the index did not offer can be missing; every returned memory was re-read and re-scored exactly. SlotsPartial=4: binding the cue's subject slots against the space's inventory stopped at its share of the deadline or its work allowance before every slot was bound, so a memory reached only through an unbound slot can be missing; every returned memory's rank and score are exact. RECALL never refuses a semantic read because the space is large; a large space is answered, possibly with SemanticPartial or SemanticApproximate. |
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as
 NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
@@ -1375,7 +1409,7 @@ struct SetView {
 
 struct SetSpan {
     readings: Vec<SetReading>,               // the ways the span's words bound; a member satisfies any one
-    relaxed: bool,                           // dropped because no set satisfies it beside the kept spans
+    relaxed: bool,                           // omitted after completed counts found no member under stronger conjunctions
     occurrences: Option<SetOccurrences>,     // the holder's occurrences under the span; omitted for holdings and facts
 }
 
@@ -1442,6 +1476,10 @@ listed occurrences, and a member quote citing a memory none of its listed
 occurrences is, are refused. A member's `evidence` is `hit` when a page hit
 is a memory telling it, else a quote of its first listed occurrence.
 
+Discovery keeps the most constrained conjunction with an admitted member.
+The minimum evidence for publishing an optional set is applied after those
+constraints are selected. An incomplete count cannot justify relaxing a span.
+
 `matched_question` follows `claims` in the encoded map. Its value
 is CBOR null or a map with `ordinal` (uint32), `source` (`hyde` or `turn`),
 `text` and `answer_range` (a map with `start` and `end`, uint32 byte offsets
@@ -1459,6 +1497,11 @@ promoted by an assertion and its matched exchange member carry the same
 assertion ID and time metadata. Each may have a different visible text
 prefix. Ordinary hits and contextual neighbors omit `promoted_assertion`.
 Traced and ordinary responses use the same result fields.
+
+An occurrence match supplies the promotion when present. Otherwise a fitted
+statement backed by a verified assertion event posting can supply the
+promotion for the hit and its matched exchange member. All verified times
+among the fitted statements must agree in bounds, precision, and approximation.
 
 `PromotedAssertionView` is `{assertion_id, time}`. Its scoped identifier
 selects the exact assertion from the memory's derivation generation
@@ -1500,6 +1543,35 @@ Intersection reserves a witness for each operand before filling the sample,
 with shared citations represented once. Counts have no continuation for any
 outcome. `evidence_complete` is true on a complete page, follows the inverse
 of `more_witnesses` on a complete count, and is false on `incomplete`.
+
+##### Checked answer
+
+`checked_answer` is a CBOR map tagged by snake_case `status` and omitted on
+ordinary passage, addressed-cell and explicit event responses.
+
+| `status` | Additional fields and meaning |
+|---|---|
+| `value` | `row` contains the checked value or existence result. |
+| `list` | `rows` contains one to ten distinct checked values, with citing sources per value. An exhausted empty list is represented by `absent`. |
+| `count` | `count` is the exhaustive distinct `u64` count and `sources` carries its citing memory IDs. A complete empty population has count zero. |
+| `absent` | The admitted proof establishes scoped absence under the checked interpretation. |
+| `ambiguous` | The interpretation or checked value is ambiguous. |
+| `incomplete` | `reason` explains why binding, execution or proof delivery could not complete. |
+
+Each row contains `value` and `sources`. A value map is tagged by `kind` and
+contains its payload under `value`: `claim` holds a `ClaimValueWire`,
+`boolean` holds a boolean, and `statement` holds a `StatementObjectWire`.
+Source IDs use the full packed `u128` memory ID. Across the projection a
+complete answer cites up to ten distinct sources, each present in
+`memories`. If a required source cannot be delivered, the checked field is
+`incomplete`. Size and evidence limits cannot turn an incomplete population
+into a smaller complete list, a count or an absence.
+
+The incomplete reasons are `unbound`, `binding_budget`, `unavailable`,
+`deadline`, `row_budget`, `work_budget`, `frontier_budget`, `page_budget`,
+`source_unavailable`, `unsupported_projection`, `premise_unproven`, and
+`execution`. In particular, `page_budget` identifies delivery limits
+independently of the planner's ability to establish the projection.
 
 #### 39.1 `RecallTrace`
 
@@ -1688,11 +1760,11 @@ ranked item kinds are Memory=0, Statement=1, Entity=2, Relation=3. Candidate tex
 `space_reads` is required and reports semantic read work in first-read order.
 On a resident exact-space read, `coverage` is Covered when the semantic lane read everything its path covers and Behind when it stopped at its share; `strategy` is ResidentHnsw for an index probe and Rescore for an exact or exact-bounded scan. A read whose plan came from no space statistics sends `rows_visited` and `planned` as null.
 `assembly.statement_sourced` records the statement hit whose fused position the projected memory inherited.
-`resolution.gaps` records evidence the caller did not receive. Each embed
-hedge flag is omitted when false and defaults to false on decode.
-`query_hedge_won` requires `query_hedge_fired`. `semantic_unavailable`
-is omitted when false and is set exactly when the frame's `degraded` is
-SemanticUnavailable.
+`resolution.gaps` records evidence the caller did not receive.
+`embed.query_latency_ms` measures the local query vector cache lookup.
+RECALL reports zero `cue_latency_ms` and false `query_reused_cue` and
+omits both hedge flags. `semantic_unavailable` is omitted when false and
+is set exactly when the frame's `degraded` is SemanticUnavailable.
 
 | Trace enum | Wire values |
 |---|---|

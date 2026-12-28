@@ -30,7 +30,11 @@ use brain_planner::query::{
 use brain_protocol::ops::memory::{
     EventOperandWire, EventOperatorWire, EventProjectionWire, EventResultWire,
 };
-use brain_protocol::{EvidenceRefWire, ResolvedCell, StatementObjectWire};
+use brain_protocol::{
+    CheckedAnswerWire, CheckedStopWire, CheckedValueWire, ClaimCurrencyWire, ClaimStateWire,
+    ClaimValueWire as NativeClaimValue, EvidenceRefWire, RecallRequest, RecallResponseFrame,
+    RequestBody, ResolvedCell, ResponseBody, StatementObjectWire, WantWire,
+};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
 use super::generated::{cases, hops, pin, Case, EntityKind, DEPTH, PREDICATE, SCOPE};
@@ -1909,9 +1913,149 @@ impl CueProofObserver {
     }
 }
 
+fn assert_checked_path(
+    frame: &brain_db_sdk::wire::types::RecallResponseFrame,
+    proof: &NativeProof,
+    relations: &[&str],
+) {
+    use brain_db_sdk::wire::types::{ClaimValueWire, PathDirectionWire, RelationClassWire};
+
+    let [path] = &frame.paths[..] else {
+        panic!("expected one checked path, got {:?}", frame.paths);
+    };
+    assert!(path.is_complete());
+    assert_eq!(path.score(), 0.0);
+    assert_eq!(path.truncated_steps(), 0);
+    let trace = frame.trace.as_ref().expect("requested native trace");
+    assert!(trace.walk.is_none(), "checked proof entered discovery walk");
+    assert_eq!(path.anchor().entity.id, proof.hops[0].entry);
+    assert_eq!(path.anchor().operand, 0);
+    assert!(!path.anchor().ambiguous);
+    assert_eq!(path.edges().len(), proof.hops.len());
+    assert_eq!(path.edges().len(), relations.len());
+    for ((edge, hop), label) in path.edges().iter().zip(&proof.hops).zip(relations) {
+        let [witness] = hop.witnesses.as_slice() else {
+            panic!("expected a single admitted witness for {hop:?}");
+        };
+        assert_eq!(
+            edge.evidence,
+            brain_db_sdk::wire::types::PathEdgeEvidenceWire::Claim {
+                statement_id: witness.claim
+            }
+        );
+        assert_eq!(edge.relation.label, *label);
+        assert_eq!(edge.relation.class, RelationClassWire::Declared);
+        assert_eq!(edge.direction, PathDirectionWire::Forward);
+        assert_eq!(edge.from.id, hop.entry);
+        if let Some(exit) = hop.exit {
+            assert!(matches!(&edge.to, ClaimValueWire::Entity { entity, .. } if entity.id == exit));
+        }
+        let [citation] = &edge.memories[..] else {
+            panic!("expected one delivered citation on {edge:?}");
+        };
+        assert_eq!(citation.memory_id, u128::from_be_bytes(witness.source));
+        let source = frame
+            .memories
+            .iter()
+            .find(|hit| hit.memory_id == citation.memory_id)
+            .expect("the checked citation is present in the native evidence page");
+        assert!(source
+            .claims
+            .iter()
+            .any(|claim| claim.relation == edge.relation
+                && claim
+                    .sources
+                    .first()
+                    .iter()
+                    .any(|source| source.memory_id == citation.memory_id)));
+    }
+    match (&proof.value, path.answer()) {
+        (NativeValue::Entity(expected), Some(ClaimValueWire::Entity { entity, .. })) => {
+            assert_eq!(entity.id, *expected);
+        }
+        (NativeValue::Text(expected), Some(ClaimValueWire::Literal { text })) => {
+            assert_eq!(text, expected);
+        }
+        (expected, answer) => panic!("checked proof {expected:?} has unexpected answer {answer:?}"),
+    }
+    assert_eq!(path.answer(), path.edges().last().map(|edge| &edge.to));
+}
+
+fn assert_no_checked_path(frame: &brain_db_sdk::wire::types::RecallResponseFrame) {
+    assert!(
+        frame.paths.is_empty()
+            || frame
+                .trace
+                .as_ref()
+                .is_some_and(|trace| trace.walk.is_some()),
+        "a request without a checked proof published {:?}",
+        frame.paths
+    );
+}
+
+fn checked_request(cue: &str, want: WantWire) -> RecallRequest {
+    RecallRequest {
+        want: Some(want),
+        act_as: None,
+        include_graph: true,
+        ..recall_request(SPACE, cue)
+    }
+}
+
+async fn checked_recall(
+    client: &mut crate::support_derived::Client,
+    request: RecallRequest,
+) -> RecallResponseFrame {
+    let limit = request.max_results as usize;
+    let (_, response) = client.call(RequestBody::Recall(request)).await;
+    let ResponseBody::Recall(frame) = response else {
+        panic!("expected checked recall response: {response:?}");
+    };
+    assert!(
+        frame.is_final,
+        "the bounded evidence page must fit one frame"
+    );
+    assert!(frame.memories.len() <= limit);
+    assert!(frame.cell.is_none() && frame.event_result.is_none());
+    assert!(
+        frame.checked_answer.is_some(),
+        "checked result was not published"
+    );
+    frame
+}
+
+fn checked_entity_id(value: &CheckedValueWire) -> Key {
+    match value {
+        CheckedValueWire::Claim {
+            value: NativeClaimValue::Entity { entity, .. },
+        } => entity.id,
+        CheckedValueWire::Statement {
+            value: StatementObjectWire::EntityRef(id),
+        } => *id,
+        _ => panic!("expected checked entity value, got {value:?}"),
+    }
+}
+
+fn assert_required_prefix(frame: &RecallResponseFrame, sources: impl IntoIterator<Item = u128>) {
+    let expected: BTreeSet<_> = sources.into_iter().collect();
+    let prefix: BTreeSet<_> = frame
+        .memories
+        .iter()
+        .take(expected.len())
+        .map(|hit| hit.memory_id)
+        .collect();
+    assert_eq!(
+        prefix, expected,
+        "required proof sources must precede optional hits"
+    );
+}
+
 #[tokio::test]
 async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
-    use brain_db_sdk::wire::types::{AnswerShapeWire, ClaimValueWire, PremiseStateWire};
+    use brain_db_sdk::wire::types::{
+        AnswerShapeWire, ClaimValueWire, PremiseStateWire, RecallTraceSlot,
+        RecallTraceSlotResolution,
+    };
     use brain_db_sdk::RecallBuilder;
     use tracing_subscriber::prelude::*;
 
@@ -1938,6 +2082,7 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         r#"namespace scenario_lab
          define entity_type Organization {}
          define entity_type Place {}
+         define entity_type Beacon {}
          define label_group proof_referents {
              kind: Entity
              labels: [station: "named place" -> Place,
@@ -1961,6 +2106,18 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
              kind: Fact subject: Entity<Place> object: Value<text>
              fact_types: [State, Relationship]
              roles: [station: required Entity<Place> slot subject, reading: required text slot object]
+         }
+         define predicate maintains {
+             kind: Fact subject: Entity<Place> object: Entity<Beacon>
+             fact_types: [State, Relationship]
+             roles: [station: required Entity<Place> slot subject,
+                     instrument: required Entity<Beacon> slot object]
+         }
+         define predicate calibrates {
+             kind: Event subject: Entity<Place> object: Value<text>
+             fact_types: [Event]
+             roles: [station: required Entity<Place> slot subject,
+                     instrument: required text slot object]
          }
          define predicate audits {
              kind: Fact subject: Entity<Organization> object: Value<text>
@@ -2151,6 +2308,11 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
             };
             assert_eq!((proof.branch, &proof.value), (0, &expected_value));
             assert_eq!(proof.hops.len(), expected.proof.len());
+            if text == &chain {
+                assert_checked_path(&frame, proof, &["routes", "measures"]);
+            } else {
+                assert_no_checked_path(&frame);
+            }
             for (hop, expected) in proof.hops.iter().zip(&expected.proof) {
                 assert_eq!(hop.entry, modeled[expected.fact as usize]);
                 let exit = (expected.fact == 0).then_some(modeled[1]);
@@ -2206,6 +2368,51 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         }
     }
 
+    let single_checked =
+        checked_recall(&mut writer, checked_request(&single, WantWire::Checked)).await;
+    let Some(CheckedAnswerWire::Value { row }) = single_checked.checked_answer.as_deref() else {
+        panic!("expected checked single value: {single_checked:?}");
+    };
+    assert_eq!(checked_entity_id(&row.value), station_id);
+    assert_eq!(&row.sources[..], &[route_source.memory]);
+    assert_required_prefix(&single_checked, [route_source.memory]);
+
+    let chain_checked =
+        checked_recall(&mut writer, checked_request(&chain, WantWire::Checked)).await;
+    let Some(CheckedAnswerWire::Value { row }) = chain_checked.checked_answer.as_deref() else {
+        panic!("expected checked chain value: {chain_checked:?}");
+    };
+    assert!(
+        matches!(&row.value, CheckedValueWire::Claim { value: NativeClaimValue::Literal { text } }
+            if text == &site),
+        "{row:?}"
+    );
+    assert_eq!(
+        row.sources.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from(source_ids)
+    );
+    assert_required_prefix(&chain_checked, source_ids);
+    let [path] = &chain_checked.paths[..] else {
+        panic!("expected checked chain path: {:?}", chain_checked.paths);
+    };
+    assert!(path.is_complete());
+    assert!(chain_checked
+        .trace
+        .as_ref()
+        .is_some_and(|trace| trace.walk.is_none()));
+    assert_eq!(path.edges().len(), 2);
+
+    let mut short_request = checked_request(&chain, WantWire::Checked);
+    short_request.max_results = 1;
+    let short_checked = checked_recall(&mut writer, short_request).await;
+    assert_eq!(
+        short_checked.checked_answer.as_deref(),
+        Some(&CheckedAnswerWire::Incomplete {
+            reason: CheckedStopWire::PageBudget
+        })
+    );
+    assert!(!short_checked.evidence_complete && short_checked.paths.is_empty());
+
     let window = brain_db_sdk::wire::types::RecallTimeWindowWire::range(
         Some(crate::harness::noon_nanos("2001-03-02") as i64),
         None,
@@ -2222,12 +2429,13 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
     // satisfy a hard event-time predicate on its behalf.
     let mut request = cue(&chain).build();
     request.age_bound_unix_nanos = Some(1);
-    let (_, hard) = observer.recall(&client, request).await;
+    let (hard_frame, hard) = observer.recall(&client, request).await;
     assert_eq!(
         (hard.branches, hard.exhausted, hard.sources),
         (2, 2, 0),
         "{hard:?}"
     );
+    assert_no_checked_path(&hard_frame);
 
     let (short, trace) = observer
         .recall(&client, cue(&chain).max_results(1).build())
@@ -2243,10 +2451,15 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         "{trace:?}"
     );
     assert!(short.memories.is_empty() && !short.evidence_complete && short.trace.is_some());
-    let (_, historical) = observer
+    assert!(
+        short.paths.is_empty(),
+        "the checked evidence grant was refused"
+    );
+    let (historical_frame, historical) = observer
         .recall(&client, cue(&chain).as_of(route_source.ingested_at).build())
         .await;
     assert_eq!(historical.status, "history_unavailable");
+    assert_no_checked_path(&historical_frame);
     let (empty, trace) = observer
         .recall(&client, cue(&format!("{anchor} audits")).build())
         .await;
@@ -2259,12 +2472,13 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         empty.premise.as_ref().map(|premise| premise.state),
         Some(PremiseStateWire::NoEvidence)
     );
+    assert_no_checked_path(&empty);
 
     let extra_site = case.name(2);
     let extra_route = format!("{anchor} routes {extra_site}");
     let extra = lab
         .write(
-            &Memory::new(&extra_route),
+            &Memory::new(&extra_route).said_on("2001-03-04"),
             &Composition::new()
                 .name(&anchor, Kind::Organization)
                 .name(&extra_site, Kind::Place)
@@ -2303,6 +2517,59 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         .collect();
     assert_eq!(prefix, BTreeSet::from(source_ids));
     assert!(!prefix.contains(&extra.memory));
+    let proofs = proof_results.lock().unwrap().remove(&trace.id).unwrap();
+    let [proof] = proofs.as_slice() else {
+        panic!("the denied branch must leave one checked proof: {proofs:?}");
+    };
+    assert_checked_path(&joined, proof, &["routes", "measures"]);
+
+    let extra_station_id = lab
+        .entities()
+        .await
+        .into_iter()
+        .find(|entity| is_named(entity, &extra_site))
+        .expect("second station")
+        .entity_id;
+    let membership = format!("{anchor} routes place");
+    let list = checked_recall(
+        &mut writer,
+        checked_request(&membership, WantWire::CheckedList),
+    )
+    .await;
+    let Some(CheckedAnswerWire::List { rows }) = list.checked_answer.as_deref() else {
+        panic!("expected two checked members: {list:?}");
+    };
+    let members = rows
+        .iter()
+        .map(|row| (checked_entity_id(&row.value), row.sources.to_vec()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        members,
+        BTreeMap::from([
+            (station_id, vec![route_source.memory]),
+            (extra_station_id, vec![extra.memory]),
+        ])
+    );
+    assert_required_prefix(&list, [route_source.memory, extra.memory]);
+
+    let count = checked_recall(
+        &mut writer,
+        checked_request(&membership, WantWire::CheckedCount),
+    )
+    .await;
+    let Some(CheckedAnswerWire::Count {
+        count: total,
+        sources,
+    }) = count.checked_answer.as_deref()
+    else {
+        panic!("expected a checked count: {count:?}");
+    };
+    assert_eq!(*total, 2);
+    assert_eq!(
+        sources.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([route_source.memory, extra.memory])
+    );
+    assert_required_prefix(&count, [route_source.memory, extra.memory]);
 
     let entities = lab.entities().await;
     let holder = entities
@@ -2349,14 +2616,22 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
                 ("ambiguous", 0, 0),
                 "{trace:?}"
             );
+            assert_no_checked_path(&frame);
+            let ambiguity =
+                checked_recall(&mut writer, checked_request(&alias_cue, WantWire::Checked)).await;
+            assert_eq!(
+                ambiguity.checked_answer.as_deref(),
+                Some(&CheckedAnswerWire::Ambiguous)
+            );
         }
     }
 
     // The subject and object types admit the inverse orientation only when
     // the requested roles can be joined. Rank cannot turn it into a witness.
     let inverse = format!("{site} routes measures");
-    let (_, trace) = observer.recall(&client, cue(&inverse).build()).await;
+    let (inverse_frame, trace) = observer.recall(&client, cue(&inverse).build()).await;
     assert_eq!((trace.branches, trace.projected), (0, 0), "{trace:?}");
+    assert_no_checked_path(&inverse_frame);
 
     let pending = Memory::new(format!("{anchor} audits rejected{}", case.seed));
     let negative = Composition::new().name(&anchor, Kind::Organization).fact(
@@ -2377,6 +2652,7 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         "{trace:?}"
     );
     assert!(!stopped.evidence_complete);
+    assert_no_checked_path(&stopped);
     let negative_source = lab.follow(ack).await.settled();
     let (denial, trace) = observer.recall(&client, cue(&audit).build()).await;
     assert_eq!(
@@ -2392,6 +2668,7 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         denial.premise.as_ref().map(|premise| premise.state),
         Some(PremiseStateWire::Unknown)
     );
+    assert_no_checked_path(&denial);
 
     let denied_target = case.name(3);
     let denied_route = format!("{anchor} routes {denied_target}");
@@ -2424,6 +2701,257 @@ async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
         denial.premise.as_ref().map(|premise| premise.state),
         Some(PremiseStateWire::Contradicted)
     );
+    assert_no_checked_path(&denial);
+
+    let (_, types) = writer
+        .call(brain_protocol::RequestBody::EntityTypeList(
+            brain_protocol::EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
+                act_as: None,
+            },
+        ))
+        .await;
+    let brain_protocol::ResponseBody::EntityTypeList(types) = types else {
+        panic!("expected the declared beacon type: {types:?}");
+    };
+    let beacon_type = types
+        .items
+        .iter()
+        .find(|row| row.type_qname == "scenario_lab:Beacon")
+        .unwrap_or_else(|| panic!("missing space-local beacon type in {:?}", types.items))
+        .entity_type_id;
+    let beacon = case.name(4);
+    let (_, entity) = writer
+        .call(brain_protocol::RequestBody::EntityCreate(
+            brain_protocol::EntityCreateRequest {
+                entity_type_id: beacon_type,
+                canonical_name: beacon.clone(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                session_id: 0,
+                act_as: None,
+            },
+        ))
+        .await;
+    let brain_protocol::ResponseBody::EntityCreate(beacon_entity) = entity else {
+        panic!("expected a typed beacon entity: {entity:?}");
+    };
+    let maintenance = format!("{site} maintains {beacon}");
+    let maintenance_source = lab
+        .write(&Memory::new(&maintenance), &Composition::new())
+        .await
+        .settled();
+    let (_, receipt) = writer
+        .call(brain_protocol::RequestBody::StatementCreate(
+            brain_protocol::StatementCreateRequest {
+                subject: station_id,
+                object: StatementObjectWire::EntityRef(beacon_entity.entity_id),
+                kind: brain_protocol::StatementKindWire::Fact,
+                predicate: "scenario_lab:maintains".into(),
+                confidence: 1.0,
+                evidence: EvidenceRefWire::Inline(vec![maintenance_source.memory.to_be_bytes()]),
+                extractor_id: 0,
+                valid_from_unix_nanos: 1,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 1,
+                session_id: 0,
+                act_as: None,
+            },
+        ))
+        .await;
+    let brain_protocol::ResponseBody::StatementCreate(maintenance_claim) = receipt else {
+        panic!("expected an admitted maintenance claim: {receipt:?}");
+    };
+    let qualified = format!("{anchor} routes maintains beacon");
+    let (frame, trace) = observer.recall(&client, cue(&qualified).build()).await;
+    assert_eq!((trace.exhausted, trace.projected, trace.sources), (2, 1, 2));
+    let slots = frame
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.diagnostics.multihop.as_ref())
+        .and_then(|trace| trace.slots.as_ref())
+        .expect("traced class-qualified cue");
+    assert!(slots.rows.iter().any(|slot| matches!(
+        slot,
+        RecallTraceSlot::AnswerType {
+            resolution: RecallTraceSlotResolution::Resolved { value }
+        } if *value == beacon_type
+    )));
+    let proofs = proof_results.lock().unwrap().remove(&trace.id).unwrap();
+    let [proof] = proofs.as_slice() else {
+        panic!("expected one class-qualified checked proof: {proofs:?}");
+    };
+    assert_eq!(proof.value, NativeValue::Entity(beacon_entity.entity_id));
+    assert_checked_path(&frame, proof, &["routes", "maintains"]);
+    let terminal = &frame.paths[0].edges()[1];
+    assert_eq!(
+        terminal.evidence,
+        brain_db_sdk::wire::types::PathEdgeEvidenceWire::Claim {
+            statement_id: maintenance_claim.statement_id
+        }
+    );
+    assert_eq!(terminal.memories[0].memory_id, maintenance_source.memory);
+
+    let calibration_value = format!("instrument {}", case.seed);
+    let calibration = format!("On 2001-03-02, {site} calibrates {calibration_value}");
+    let calibration_source = lab
+        .write(
+            &Memory::new(&calibration).said_on("2001-03-02"),
+            &Composition::new().name(&site, Kind::Place).fact(
+                crate::harness::Fact::new(&calibration, "calibrates", "calibrates")
+                    .subject(Role::named(&site, Kind::Place))
+                    .object(Role::literal(&calibration_value))
+                    .at(crate::harness::Time::day("2001-03-02", "2001-03-02")),
+            ),
+        )
+        .await
+        .settled();
+    assert!(
+        lab.statements().await.iter().any(|statement| {
+            statement.predicate == "scenario_lab:calibrates"
+                && statement.kind == brain_protocol::StatementKindWire::Event
+                && statement.subject == station_id
+        }),
+        "the declared timed event must be projected by extraction"
+    );
+    let timed_cue = format!("{site} calibrates");
+    let mut timed = checked_request(&timed_cue, WantWire::Checked);
+    timed.age_bound_unix_nanos = Some(crate::harness::noon_nanos("2001-03-01"));
+    let in_window = checked_recall(&mut writer, timed.clone()).await;
+    let Some(CheckedAnswerWire::Value { row }) = in_window.checked_answer.as_deref() else {
+        panic!("expected the event in the checked time window: {in_window:?}");
+    };
+    assert!(
+        matches!(&row.value, CheckedValueWire::Claim { value: NativeClaimValue::Literal { text } }
+            if text == &calibration_value),
+        "{row:?}"
+    );
+    assert_eq!(&row.sources[..], &[calibration_source.memory]);
+    timed.age_bound_unix_nanos = Some(crate::harness::noon_nanos("2001-03-03"));
+    let outside_window = checked_recall(&mut writer, timed).await;
+    assert!(
+        matches!(
+            outside_window.checked_answer.as_deref(),
+            Some(CheckedAnswerWire::Absent | CheckedAnswerWire::Incomplete { .. })
+        ),
+        "an event outside its checked time window cannot answer: {outside_window:?}"
+    );
+
+    let second_maintenance = format!("{extra_site} maintains {beacon}");
+    let second_maintenance_source = lab
+        .write(&Memory::new(&second_maintenance), &Composition::new())
+        .await
+        .settled();
+    let (_, receipt) = writer
+        .call(RequestBody::StatementCreate(
+            brain_protocol::StatementCreateRequest {
+                subject: extra_station_id,
+                object: StatementObjectWire::EntityRef(beacon_entity.entity_id),
+                kind: brain_protocol::StatementKindWire::Fact,
+                predicate: "scenario_lab:maintains".into(),
+                confidence: 1.0,
+                evidence: EvidenceRefWire::Inline(vec![second_maintenance_source
+                    .memory
+                    .to_be_bytes()]),
+                extractor_id: 0,
+                valid_from_unix_nanos: 1,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 1,
+                session_id: 0,
+                act_as: None,
+            },
+        ))
+        .await;
+    assert!(
+        matches!(receipt, ResponseBody::StatementCreate(_)),
+        "{receipt:?}"
+    );
+    let distinct = checked_recall(
+        &mut writer,
+        checked_request(&qualified, WantWire::CheckedCount),
+    )
+    .await;
+    assert!(
+        matches!(
+            distinct.checked_answer.as_deref(),
+            Some(CheckedAnswerWire::Count { count: 1, .. })
+        ),
+        "two independent paths to one entity count once: {distinct:?}"
+    );
+
+    let disputed_route = format!("{anchor} does not route to {extra_site}");
+    let disputed_source = lab
+        .write(
+            &Memory::new(&disputed_route).said_on("2001-03-04"),
+            &Composition::new()
+                .name(&anchor, Kind::Organization)
+                .name(&extra_site, Kind::Place)
+                .fact(
+                    crate::harness::Fact::new(&disputed_route, "routes", "routes")
+                        .subject(Role::named(&anchor, Kind::Organization))
+                        .object(Role::named(&extra_site, Kind::Place))
+                        .negative(),
+                ),
+        )
+        .await
+        .settled();
+    let routes: Vec<_> = lab
+        .claims_of(modeled[0])
+        .await
+        .into_iter()
+        .filter(|claim| claim.predicate == "scenario_lab:routes")
+        .collect();
+    for (source, affirmed) in [(extra.memory, true), (disputed_source.memory, false)] {
+        assert!(
+            routes.iter().any(|claim| {
+                claim.object == StatementObjectWire::EntityRef(extra_station_id)
+                    && claim.state == ClaimStateWire::Contested
+                    && crate::harness::is_affirmed(claim) == affirmed
+                    && matches!(&claim.evidence, EvidenceRefWire::Inline(ids)
+                        if ids.contains(&source.to_be_bytes()))
+            }),
+            "both readings of the same member must be stored as contested: {routes:?}"
+        );
+    }
+    assert!(
+        routes.iter().any(|claim| {
+            claim.object == StatementObjectWire::EntityRef(station_id)
+                && claim.state == ClaimStateWire::Current
+        }),
+        "the other member stays current: {routes:?}"
+    );
+    for want in [WantWire::CheckedList, WantWire::CheckedCount] {
+        let dispute = checked_recall(&mut writer, checked_request(&membership, want)).await;
+        assert_eq!(
+            dispute.checked_answer.as_deref(),
+            Some(&CheckedAnswerWire::Ambiguous),
+            "a contested member cannot certify the rest of the population: {want:?}"
+        );
+        assert!(dispute.paths.is_empty());
+        assert!(
+            dispute.memories.iter().any(|memory| {
+                memory.memory_id == extra.memory
+                    && memory
+                        .claims
+                        .iter()
+                        .any(|claim| claim.currency == ClaimCurrencyWire::Contested)
+            }),
+            "the disputed proof retains its citing memory and currency: {want:?}"
+        );
+    }
+    let mut ordinary_request = checked_request(&extra_route, WantWire::Passages);
+    ordinary_request.want = None;
+    let ordinary = writer.call(RequestBody::Recall(ordinary_request)).await.1;
+    let ResponseBody::Recall(ordinary) = ordinary else {
+        panic!("expected ordinary recall: {ordinary:?}");
+    };
+    assert!(ordinary.checked_answer.is_none());
+    assert!(ordinary.memories.iter().any(|memory| {
+        memory.memory_id == extra.memory || memory.memory_id == disputed_source.memory
+    }));
 
     drop(client);
     let lab = lab.pause().await;

@@ -5,7 +5,10 @@ use brain_core::{EntityId, EntityTypeId, PredicateId, SpaceId};
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
-use super::{bind_cell, entity_value, predicate_value, BoundRecall, ClaimFields, CueProjection};
+use super::{
+    bind_cell, entity_value, predicate_value, BoundRecall, CheckedProjection, ClaimFields,
+    CueProjection,
+};
 use crate::plan::recall::{
     AnswerTypeCandidate, LinkEnd, RecallSlotInput, RecallSlots, RelationLink, SlotInventory,
     StoredEntityClass, StoredValue,
@@ -18,10 +21,12 @@ use crate::query::{
     BoundQuery, ClaimCell, Direction, Expr, QueryScope, RowOperator, RowPlan, RowPredicateSummary,
     Scalar, ScalarType, SeekConstraint, TimeAxis, Truth, Var,
 };
+use brain_metadata::schema::predicate::ObjectConstraint;
 use brain_metadata::tables::entity_mention::{CueStatement, StatedText};
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch,
 };
+use brain_metadata::tables::predicate::PredicateDefinition;
 
 /// What a stored claim holds at its object end.
 #[derive(Clone, Copy)]
@@ -32,12 +37,16 @@ enum Far {
 
 /// A space of named entities, relation labels and stored claims, read the
 /// way the recall inventory reads a space.
+#[derive(Default)]
 struct Space {
     names: Vec<(&'static str, EntityId, EntityTypeId)>,
     relations: Vec<(&'static str, PredicateId)>,
     claims: Vec<(EntityId, PredicateId, Far)>,
     stated_literal: Option<(&'static str, PredicateId)>,
     declarations: Vec<(PredicateId, EntityId, LinkEnd)>,
+    predicates: Vec<PredicateDefinition>,
+    inverses: Vec<(PredicateId, PredicateId)>,
+    answer_types: Vec<(&'static str, EntityTypeId)>,
     membership_probes: Cell<usize>,
 }
 
@@ -106,6 +115,31 @@ impl SlotInventory for Space {
             .collect())
     }
 
+    fn declared_predicate(
+        &self,
+        predicate: PredicateId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<PredicateDefinition>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(self
+            .predicates
+            .iter()
+            .find(|row| row.id() == predicate)
+            .cloned())
+    }
+
+    fn declared_inverse(
+        &self,
+        predicate: PredicateId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<PredicateId>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(self
+            .inverses
+            .iter()
+            .find_map(|&(id, inverse)| (id == predicate).then_some(inverse)))
+    }
+
     fn relation_links(
         &self,
         senses: &[PredicateId],
@@ -160,11 +194,19 @@ impl SlotInventory for Space {
 
     fn answer_types(
         &self,
-        _span: &str,
+        span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
         budget.probe()?;
-        Ok(InventoryMatch::Unknown)
+        Ok(self
+            .answer_types
+            .iter()
+            .find_map(|&(name, class)| {
+                (name == span).then_some(InventoryMatch::Unique(AnswerTypeCandidate::EntityType(
+                    class,
+                )))
+            })
+            .unwrap_or(InventoryMatch::Unknown))
     }
 }
 
@@ -251,6 +293,7 @@ fn space(domain: &Domain, literal_first: bool, both_join: bool) -> Space {
         stated_literal: None,
         declarations: Vec::new(),
         membership_probes: Cell::new(0),
+        ..Space::default()
     }
 }
 
@@ -276,6 +319,17 @@ fn bind_with(
     time: RecallTimeConstraint,
     window: Option<&SaidAtWindow>,
     work: usize,
+) -> BoundRecall {
+    bind_projection(inventory, cue, time, window, work, CheckedProjection::Value)
+}
+
+fn bind_projection(
+    inventory: &dyn SlotInventory,
+    cue: &str,
+    time: RecallTimeConstraint,
+    window: Option<&SaidAtWindow>,
+    work: usize,
+    projection: CheckedProjection,
 ) -> BoundRecall {
     let deadline = Instant::now() + Duration::from_secs(60);
     let bound = BoundQuery::new(
@@ -303,7 +357,7 @@ fn bind_with(
     );
     let work = ranked
         .bind(slots)
-        .bind_rows(&bound, window, None, true, work, deadline)
+        .bind_checked_rows(&bound, window, None, true, work, deadline, projection)
         .unwrap();
     work.into_rows()
 }
@@ -652,6 +706,7 @@ fn declared_empty_cells_bind_without_a_membership_probe() {
             stated_literal: None,
             declarations: Vec::new(),
             membership_probes: Cell::new(0),
+            ..Space::default()
         };
         for number in 1..=senses {
             let sense = PredicateId::from(number);
@@ -756,6 +811,7 @@ fn ambiguous_or_interrupted_binding_keeps_its_outcome() {
             (PredicateId::from(2), entity(1), LinkEnd::Object),
         ],
         membership_probes: Cell::new(0),
+        ..Space::default()
     };
     let cue = "faro rango";
     let ambiguous = bind(&inventory, cue);
@@ -825,7 +881,7 @@ fn ambiguous_or_interrupted_binding_keeps_its_outcome() {
         work: 10,
         until: deadline,
     }
-    .bind(scope())
+    .bind(scope(), super::CheckedProjection::Value)
     .unwrap();
     assert!(matches!(
         interrupted.outcome(),
@@ -833,6 +889,411 @@ fn ambiguous_or_interrupted_binding_keeps_its_outcome() {
             reason: SlotStop::Deadline,
             ..
         })
+    ));
+}
+
+fn declared_chain_inventory() -> Space {
+    use brain_core::nodes::statement::Predicate;
+
+    let terminal_class = EntityTypeId(41);
+    let (first, second, reverse) = (
+        PredicateId::from(10),
+        PredicateId::from(11),
+        PredicateId::from(12),
+    );
+    let predicate = |id, name: &str, subject: EntityTypeId, object: EntityTypeId| {
+        PredicateDefinition::from_predicate(
+            &Predicate {
+                id,
+                namespace: "catalog".into(),
+                name: name.into(),
+                kind_constraint: None,
+                object_type_constraint_byte: ObjectConstraint::entity(object.raw())
+                    .object_type_byte,
+                object_entity_type_id: object.raw(),
+                subject_entity_type_id: subject.raw(),
+                schema_version: 1,
+                description: String::new(),
+                is_stateful: false,
+                volatile: false,
+            },
+            1,
+        )
+    };
+    Space {
+        names: vec![("faro", entity(1), PERSON)],
+        relations: vec![("conduce", first), ("inscribe", second)],
+        declarations: vec![(first, entity(1), LinkEnd::Subject)],
+        predicates: vec![
+            predicate(first, "conduce", PERSON, THING),
+            predicate(second, "inscribe", THING, terminal_class),
+            predicate(reverse, "inscrito", terminal_class, THING),
+        ],
+        inverses: vec![(second, reverse)],
+        answer_types: vec![("circuito", terminal_class), ("persona", PERSON)],
+        ..Space::default()
+    }
+}
+
+#[test]
+fn checked_relationship_projection_preserves_cell_scope_time_and_citations() {
+    use super::{
+        AnswerCardinality, AnswerRole, BindingOutcome, RequiredProjection, SourceRequirement,
+    };
+    use crate::plan::recall::MEMBER_TOTAL;
+    use crate::query::{AggregateExpr, OccurrenceTimePredicate, TimeForm, TimeRange, UnknownTime};
+
+    let sense = PredicateId::from(17);
+    let inventory = Space {
+        names: vec![("faro", entity(1), THING), ("lina", entity(2), PERSON)],
+        relations: vec![("clasifica", sense)],
+        declarations: vec![
+            (sense, entity(1), LinkEnd::Object),
+            (sense, entity(2), LinkEnd::Subject),
+        ],
+        ..Space::default()
+    };
+    let from = 120_000_000_000;
+    let time = RecallTimeConstraint {
+        event_from_unix_nanos: Some(from),
+        ..Default::default()
+    };
+    for projection in [CheckedProjection::List, CheckedProjection::Count] {
+        let result = bind_projection(&inventory, "faro clasifica", time, None, 16, projection);
+        let BindingOutcome::Bound(intent) = result.outcome() else {
+            panic!("declared reverse cell must bind a checked projection");
+        };
+        let [plan] = intent.alternatives() else {
+            panic!("expected one interpreted population");
+        };
+        let [branch] = intent.answer_requirements().branches() else {
+            panic!("expected one proof branch");
+        };
+        let [claim] = branch.occurrences() else {
+            panic!("one claim occurrence must supply the proof");
+        };
+        assert_eq!(plan.contract().scope(), scope());
+        assert_eq!(claim.source(), SourceRequirement::CitingSource);
+        assert_eq!(branch.premise().unwrap().anchor(), AnswerRole::Object);
+        let [(event, predicate)] = claim.time() else {
+            panic!("the event-time requirement must survive collection lowering");
+        };
+        let fields = ClaimFields::at(1);
+        assert_eq!(*event, fields.event);
+        assert_eq!(
+            *predicate,
+            OccurrenceTimePredicate::new(
+                fields.occurrence,
+                TimeRange::new(TimeAxis::Event, Some(from), None).unwrap(),
+                TimeForm::Point,
+            )
+            .unwrap()
+            .with_unknown(UnknownTime::Exclude)
+        );
+        match projection {
+            CheckedProjection::List => {
+                assert_eq!(intent.projection(), RequiredProjection::Set);
+                assert_eq!(
+                    intent.answer_requirements().cardinality(),
+                    AnswerCardinality::Set
+                );
+            }
+            CheckedProjection::Count => {
+                assert_eq!(intent.projection(), RequiredProjection::Aggregate);
+                assert_eq!(
+                    intent.answer_requirements().cardinality(),
+                    AnswerCardinality::Aggregate
+                );
+                assert_eq!(branch.reduction().distinct()[0].var(), fields.subject);
+                assert_eq!(
+                    branch.reduction().aggregates(),
+                    &[(
+                        MEMBER_TOTAL,
+                        AggregateExpr::Count {
+                            value: Some(fields.subject)
+                        }
+                    )],
+                );
+            }
+            CheckedProjection::Value => unreachable!("test exercises collection projections"),
+        }
+    }
+
+    assert_eq!(
+        bind_projection(
+            &inventory,
+            "lina clasifica faro",
+            time,
+            None,
+            16,
+            CheckedProjection::Count,
+        )
+        .outcome(),
+        &BindingOutcome::RankedDiscovery
+    );
+}
+
+#[test]
+fn checked_relationship_projection_deduplicates_alternatives_before_counting() {
+    use super::{AnswerCardinality, BindingOutcome, RequiredProjection, SourceRequirement};
+    use crate::query::{CandidateCoverage, JoinKind};
+
+    let mut inventory = declared_chain_inventory();
+    let cue = "faro conduce inscribe circuito";
+    let bind_count = |inventory: &Space| {
+        bind_projection(
+            inventory,
+            cue,
+            RecallTimeConstraint::default(),
+            None,
+            16,
+            CheckedProjection::Count,
+        )
+    };
+    let result = bind_count(&inventory);
+    let BindingOutcome::Bound(intent) = result.outcome() else {
+        panic!("expected a checked chain count");
+    };
+    assert_eq!(intent.projection(), RequiredProjection::Set);
+    assert_eq!(
+        intent.answer_requirements().cardinality(),
+        AnswerCardinality::Set
+    );
+    assert_eq!(intent.alternatives().len(), 2);
+    for (plan, branch) in intent
+        .alternatives()
+        .iter()
+        .zip(intent.answer_requirements().branches())
+    {
+        assert_eq!(plan.contract().coverage(), CandidateCoverage::Exact);
+        assert!(matches!(
+            plan.inputs()[0].operator(),
+            RowOperator::Join {
+                kind: JoinKind::Semi,
+                ..
+            }
+        ));
+        assert_eq!(
+            branch
+                .occurrences()
+                .iter()
+                .map(|occurrence| occurrence.source())
+                .collect::<Vec<_>>(),
+            [
+                SourceRequirement::CitingSource,
+                SourceRequirement::CitingSource,
+                SourceRequirement::Version
+            ]
+        );
+        assert!(branch.reduction().aggregates().is_empty());
+    }
+
+    inventory.inverses.clear();
+    let result = bind_count(&inventory);
+    let BindingOutcome::Bound(intent) = result.outcome() else {
+        panic!("expected a checked single-arm chain count");
+    };
+    assert_eq!(intent.projection(), RequiredProjection::Aggregate);
+    let [branch] = intent.answer_requirements().branches() else {
+        panic!("expected one count proof");
+    };
+    assert_eq!(
+        branch.reduction().distinct()[0].var(),
+        ClaimFields::at(2).object
+    );
+    assert_eq!(branch.occurrences().len(), 3);
+}
+
+#[test]
+fn checked_relationship_projection_keeps_unresolved_cues_out_of_proof() {
+    use super::BindingOutcome;
+
+    let mut inventory = declared_chain_inventory();
+    let project = |inventory: &Space, cue| {
+        bind_projection(
+            inventory,
+            cue,
+            RecallTimeConstraint::default(),
+            None,
+            16,
+            CheckedProjection::List,
+        )
+    };
+    assert_eq!(
+        project(&inventory, "faro conduce inscribe desconocido").outcome(),
+        &BindingOutcome::RankedDiscovery
+    );
+    inventory.names.push(("faro", entity(2), PERSON));
+    assert!(matches!(
+        project(&inventory, "faro conduce inscribe circuito").outcome(),
+        BindingOutcome::Ambiguous(_)
+    ));
+}
+
+#[test]
+fn grounded_chain_terminal_class_is_checked_in_every_arm() {
+    use super::BindingOutcome;
+    use crate::plan::recall::{
+        BindingStop, BindingUnavailable, SlotIntent, SlotStop, SourceRequirement,
+    };
+    use crate::query::{
+        EvidenceProjection, JoinKind, PhysicalPlan, RelationOccurrence, EXACT_RECALL_BUDGET,
+    };
+
+    let terminal_class = EntityTypeId(41);
+    let inventory = declared_chain_inventory();
+    let cue = "faro conduce inscribe circuito";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let bound = BoundQuery::new(
+        scope(),
+        Some(cue),
+        None,
+        RowPredicateSummary::Unfiltered,
+        10,
+        deadline,
+    )
+    .unwrap();
+    let slots = RecallSlotInput::new(
+        scope(),
+        &inventory,
+        cue,
+        brain_metadata::ReadInstant::at_unix_nanos(1),
+    );
+    let SlotIntent::Chain(chain) = slots.resolve_intent(&bound, deadline) else {
+        panic!("schema-backed cue must bind a chain");
+    };
+    assert_eq!(chain.terminal_class(), Some(terminal_class));
+
+    let result = bind_with(&inventory, cue, RecallTimeConstraint::default(), None, 6);
+    let BindingOutcome::Bound(intent) = result.outcome() else {
+        panic!("expected a checked path");
+    };
+    assert_eq!(intent.alternatives().len(), 2);
+    let fields = ClaimFields::at(2);
+    let claim_occurrences = [ClaimFields::at(1).occurrence, fields.occurrence];
+    let class_occurrence = RelationOccurrence(fields.occurrence.0 + 1);
+    for ((branch, plan), endpoint) in intent
+        .answer_requirements()
+        .branches()
+        .iter()
+        .zip(intent.alternatives())
+        .zip([fields.object, fields.subject])
+    {
+        let RowOperator::Project(projection) = plan.operator() else {
+            panic!("expected terminal projection");
+        };
+        assert_eq!(projection.values.as_ref(), &[endpoint]);
+        let evidence_order = [claim_occurrences[0], claim_occurrences[1], class_occurrence];
+        assert_eq!(
+            projection.evidence,
+            EvidenceProjection::Occurrences(Box::new(evidence_order))
+        );
+        assert_eq!(
+            branch
+                .occurrences()
+                .iter()
+                .map(|requirement| requirement.occurrence())
+                .collect::<Vec<_>>(),
+            evidence_order
+        );
+        for (requirement, source) in branch.occurrences().iter().zip([
+            SourceRequirement::CitingSource,
+            SourceRequirement::CitingSource,
+            SourceRequirement::Version,
+        ]) {
+            assert_eq!(requirement.source(), source);
+        }
+        assert!(!branch
+            .derivation()
+            .satisfied::<std::convert::Infallible>(|occurrence| Ok(occurrence != class_occurrence))
+            .unwrap());
+        let membership = &plan.inputs()[0];
+        let RowOperator::Join {
+            kind: JoinKind::Semi,
+            keys,
+            ..
+        } = membership.operator()
+        else {
+            panic!("expected terminal membership check");
+        };
+        assert_eq!(keys[0].left, endpoint);
+        let RowOperator::Seek {
+            source,
+            constraint: SeekConstraint::Prefix(class),
+        } = membership.inputs()[1].operator()
+        else {
+            panic!("expected membership lookup");
+        };
+        assert_eq!(source.name(), "entity_classes");
+        assert_eq!(source.occurrence(), class_occurrence);
+        assert_eq!(
+            class.as_ref(),
+            &[(
+                source.shape().fields()[1].var(),
+                Scalar::Unsigned(u64::from(terminal_class.raw()))
+            )]
+        );
+        assert_eq!(keys[0].right, source.shape().fields()[0].var());
+        let PhysicalPlan::Rows(physical) =
+            PhysicalPlan::lower_rows(plan, None, EXACT_RECALL_BUDGET, deadline).unwrap()
+        else {
+            panic!("expected checked physical rows");
+        };
+        assert_eq!(
+            physical.contract().coverage(),
+            crate::query::CandidateCoverage::Exact
+        );
+        assert_eq!(
+            physical.inputs()[0].inputs()[1].contract().occurrences(),
+            &[class_occurrence]
+        );
+    }
+
+    assert!(matches!(
+        bind_with(&inventory, cue, RecallTimeConstraint::default(), None, 5).outcome(),
+        BindingOutcome::Stopped(BindingStop::Plan(SlotStop::WorkLimit))
+    ));
+    let unqualified = bind_with(
+        &inventory,
+        "faro conduce inscribe",
+        RecallTimeConstraint::default(),
+        None,
+        4,
+    );
+    let BindingOutcome::Bound(intent) = unqualified.outcome() else {
+        panic!("classless path keeps its grant");
+    };
+    for plan in intent.alternatives() {
+        let RowOperator::Project(projection) = plan.operator() else {
+            panic!("expected projection");
+        };
+        assert_eq!(
+            projection.evidence,
+            EvidenceProjection::Occurrences(Box::new(claim_occurrences))
+        );
+    }
+    for unresolved in [
+        "faro conduce inscribe desconocido",
+        "faro conduce inscribe persona",
+    ] {
+        assert!(matches!(
+            bind(&inventory, unresolved).outcome(),
+            BindingOutcome::RankedDiscovery
+        ));
+    }
+    let historical = bind_with(
+        &inventory,
+        cue,
+        RecallTimeConstraint {
+            record_as_of_unix_nanos: Some(1),
+            ..Default::default()
+        },
+        None,
+        6,
+    );
+    assert!(matches!(
+        historical.outcome(),
+        BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary)
     ));
 }
 

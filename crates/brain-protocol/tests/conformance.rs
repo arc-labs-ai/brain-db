@@ -2617,6 +2617,7 @@ define predicate calibrated {
     };
     let recall_resp = RecallResponseFrame {
         event_result: None,
+        checked_answer: None,
         trace: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -2861,6 +2862,7 @@ define predicate calibrated {
     // shortfall and is reported as an EMPTY response.
     let recall_empty = RecallResponseFrame {
         event_result: None,
+        checked_answer: None,
         trace: None,
         shape: AnswerShapeWire::Empty,
         shape_disposition: ShapeDispositionWire::Honoured,
@@ -2895,6 +2897,7 @@ define predicate calibrated {
     // the statement id STATEMENT_RESOLVE_CONFLICT names.
     let recall_contested = RecallResponseFrame {
         event_result: None,
+        checked_answer: None,
         trace: None,
         shape: AnswerShapeWire::Contested,
         shape_disposition: ShapeDispositionWire::Displaced,
@@ -2955,6 +2958,7 @@ define predicate calibrated {
     // `RecallTrace` mirroring the read pipeline's per-stage observability.
     let recall_trace_resp = RecallResponseFrame {
         event_result: None,
+        checked_answer: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
         empty_reason: None,
@@ -4431,6 +4435,7 @@ define predicate calibrated {
     // Final streaming RECALL_RESP frame (EOS flag set in the header).
     let recall_eos = ResponseBody::Recall(RecallResponseFrame {
         event_result: None,
+        checked_answer: None,
         trace: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -6443,6 +6448,65 @@ fn golden_request(opcode: Opcode, golden: &[u8]) -> RequestBody {
 fn golden_response(opcode: Opcode, golden: &[u8]) -> ResponseBody {
     let (_, body) = ResponseEnvelope::decode_prefix(golden).expect("golden response envelope");
     ResponseBody::decode(opcode, body).expect("golden response body")
+}
+
+#[test]
+fn checked_relationship_conformance_pins_request_selectors() {
+    let RequestBody::Recall(mut recall) = golden_request(
+        Opcode::RecallReq,
+        include_bytes!("conformance/corpus/req_recall.bin"),
+    ) else {
+        panic!("expected RECALL request");
+    };
+    recall.resolved_cell = None;
+    recall.claims_cursor.clear();
+    for (want, value) in [
+        (WantWire::Checked, 4),
+        (WantWire::CheckedList, 5),
+        (WantWire::CheckedCount, 6),
+    ] {
+        recall.want = Some(want);
+        assert_eq!(
+            wire_field(&request_wire(RequestBody::Recall(recall.clone())), "want"),
+            Some(&Cbor::Integer(value.into()))
+        );
+    }
+}
+
+#[test]
+fn checked_relationship_conformance_pins_full_width_sources_and_rejects_overflow() {
+    use brain_protocol::ops::memory::{CheckedAnswerWire, CheckedSourcesWire, MAX_CHECKED_SOURCES};
+
+    let golden = include_bytes!("conformance/corpus/resp_recall.bin");
+    let (envelope, old_body) = ResponseEnvelope::decode_prefix(golden).unwrap();
+    let response = golden_response(Opcode::RecallResp, golden);
+    assert_eq!(response.encode(), old_body);
+    assert_eq!(encode_response(&response, Some(&envelope)), golden);
+    assert!(wire_field(&wire_map(old_body), "checked_answer").is_none());
+    let ResponseBody::Recall(mut recall) = response else {
+        panic!("expected RECALL response");
+    };
+    let source = [0xa7; 16];
+    let source_id = u128::from_be_bytes(source);
+    recall.memories.truncate(1);
+    recall.memories[0].memory_id = source_id;
+    recall.cumulative_count = 1;
+    recall.checked_answer = Some(Box::new(CheckedAnswerWire::Count {
+        count: 2,
+        sources: CheckedSourcesWire::new(vec![source_id]).unwrap(),
+    }));
+    let mut encoded = response_wire(ResponseBody::Recall(recall));
+    let mut expected = b"\xa3\x66status\x65count\x65count\x02\x67sources\x81\xc2\x50".to_vec();
+    expected.extend(source);
+    assert_eq!(wire_bytes(wire_at(&encoded, &["checked_answer"])), expected);
+
+    set_wire_field(
+        &mut encoded,
+        &["checked_answer", "sources"],
+        Cbor::Array(vec![Cbor::Integer(1.into()); MAX_CHECKED_SOURCES + 1]),
+    );
+    let error = ResponseBody::decode(Opcode::RecallResp, &wire_bytes(&encoded)).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::MalformedPayload);
 }
 
 #[test]

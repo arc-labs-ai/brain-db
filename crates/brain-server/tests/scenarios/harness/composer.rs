@@ -1,6 +1,6 @@
 //! The chat provider a scenario's space composes through: a loopback HTTP
-//! endpoint that answers each compose call with the reply recorded for its
-//! memory text. No model is in the loop; every reply is a fixture.
+//! endpoint that answers each compose call with its recorded reply.
+//! Every reply is a fixture.
 //!
 //! A follow-up call (the recall of target mentions) is answered with no
 //! further facts, so a memory's facts are exactly its recorded composition.
@@ -45,6 +45,17 @@ struct Book {
     /// each memory text, as the call wrote them.
     preceding: HashMap<String, Value>,
     unscripted: Vec<String>,
+}
+
+impl Book {
+    fn next_reply(&mut self, text: &str) -> Option<Reply> {
+        let calls = self.calls.entry(text.to_owned()).or_default();
+        let turn = *calls;
+        *calls += 1;
+        self.replies
+            .get(text)
+            .map(|replies| replies[turn.min(replies.len() - 1)].clone())
+    }
 }
 
 /// The loopback provider and the replies it holds.
@@ -132,7 +143,7 @@ impl Composer {
             .unwrap_or_default()
     }
 
-    /// Compose calls (follow-ups excluded) made for `text` so far.
+    /// Compose calls (follow-ups excluded) and registered user messages for `text` so far.
     pub fn calls_for(&self, text: &str) -> usize {
         self.book
             .lock()
@@ -238,9 +249,6 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
         }) => {
             let mut book = book.lock().expect("provider book");
             delay = book.delay.get(&text).copied().unwrap_or_default();
-            let calls = book.calls.entry(text.clone()).or_default();
-            *calls += 1;
-            let turn = *calls - 1;
             match preceding {
                 Some(turns) => book.preceding.insert(text.clone(), turns),
                 None => book.preceding.remove(&text),
@@ -253,11 +261,7 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
                 .entry(text.clone())
                 .or_default()
                 .push(misfiled);
-            let recorded = book
-                .replies
-                .get(&text)
-                .map(|replies| replies[turn.min(replies.len() - 1)].clone());
-            match recorded {
+            match book.next_reply(&text) {
                 Some(Reply::Document(document)) => Reply::Document(cite_offered(document, &known)),
                 Some(reply) => reply,
                 None => {

@@ -897,13 +897,16 @@ impl MemberRead<'_> {
             Err(_) => return Err(RecallSetsError::IncompleteBinding),
         };
         if count {
+            if stopped {
+                return Err(RecallSetsError::IncompleteBinding);
+            }
             total.map(Members::Count).ok_or(QueryStop::Work.into())
         } else {
             Ok(Members::Rows(result, stopped, reservation))
         }
     }
 
-    fn relaxation(&self, budget: &mut WorkBudget) -> Result<Vec<usize>, RecallSetsError> {
+    fn retained_spans(&self, budget: &mut WorkBudget) -> Result<Vec<usize>, RecallSetsError> {
         let all: Vec<usize> = (0..self.query.spans().len()).collect();
         if all.len() == 1 {
             return Ok(all);
@@ -921,10 +924,7 @@ impl MemberRead<'_> {
                 let Members::Count(count) = self.execute(&subset, true, budget)? else {
                     unreachable!("count plan produces a scalar");
                 };
-                if best.as_ref().is_none_or(|(least, _)| count < *least)
-                    && (count >= u64::from(SET_SHAPE_MEMBERS)
-                        || (count == 1 && self.has_repeated_member(&subset, budget)?))
-                {
+                if count != 0 && best.as_ref().is_none_or(|(least, _)| count < *least) {
                     best = Some((count, subset.clone()));
                 }
                 if !next_subset(&mut subset, all.len()) {
@@ -936,37 +936,6 @@ impl MemberRead<'_> {
             }
         }
         Ok(all)
-    }
-
-    fn has_repeated_member(
-        &self,
-        spans: &[usize],
-        budget: &mut WorkBudget,
-    ) -> Result<bool, RecallSetsError> {
-        let Members::Rows(mut rows, stopped, _memory) = self.execute(spans, false, budget)? else {
-            unreachable!("member plan produces rows");
-        };
-        if stopped {
-            return Err(RecallSetsError::IncompleteBinding);
-        }
-        if rows.len() != 1 {
-            return Ok(false);
-        }
-        let mut retained = budget.reserve(0)?;
-        let projection = project_member(
-            self,
-            rows.pop().expect("the plan produced one member"),
-            member_binding(self.query, spans),
-            budget,
-            &mut retained,
-        )?;
-        let repeated = projection
-            .member
-            .is_some_and(|member| member.occurrences.len() >= SET_SHAPE_MEMBERS as usize);
-        if !repeated && projection.proof_incomplete {
-            return Err(RecallSetsError::IncompleteBinding);
-        }
-        Ok(repeated)
     }
 }
 
@@ -1031,7 +1000,7 @@ fn read_sets(
             refused: Cell::new(false),
         };
         let candidate_window = NonZeroUsize::new(budget.remaining_rows());
-        let kept = match reader.relaxation(&mut budget) {
+        let kept = match reader.retained_spans(&mut budget) {
             Ok(kept) => kept,
             Err(
                 RecallSetsError::Stopped(_)

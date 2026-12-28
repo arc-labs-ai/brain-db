@@ -9,7 +9,8 @@ pub use exact_recall::membership::{MembershipAccount, MembershipAdmission, Membe
 pub use exact_recall::shape::{LaneFloor, RecallShape, ShapeAccount, ShapeBasis};
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
-    ClaimOutcome, CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,
+    CheckedAnswer, CheckedAnswerCount, CheckedAnswerIncomplete, CheckedAnswerValue, ClaimOutcome,
+    CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,
     ExactRecallOutput, HitRowSource, PathEdge, PathEvidence, PlannedSpaceRecall,
     PremiseUncertainty, PremiseWitness, PreparedVectorLane, RecallEvidence, RecallLaneMetrics,
     RecallPlanning, RecalledWalk, RequiredCoverage, RequiredPremiseVerdict, RequiredPremises,

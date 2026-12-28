@@ -21,12 +21,12 @@ pub use aggregate::{AggregateOperator, SetIntent, SetProjection};
 pub use bind::{
     bind_cell, bind_cell_intent, bind_members, event_fields, member_field, AnswerBranch,
     AnswerCardinality, AnswerDeclaration, AnswerNulls, AnswerRequirements, AnswerRole, AnswerType,
-    AnswerValue, AnswerValueSource, BindingOutcome, BoundRecall, CueProjection, DeclaredHop,
-    DeclaredOccurrence, DeclaredPath, DerivationRequirement, EventDistinctProjection, EventOperand,
-    EventOperation, EventOperator, IntentError, OccurrenceRequirement, PremiseModality,
-    PremiseOperand, PremiseRequirement, ReductionRequirement, RequiredIntent, RequiredProjection,
-    RoleBinding, SourceRequirement, WitnessMultiplicity, ASSERTION_RELATIONS, EVENT_COUNT,
-    MEMBER_TOTAL, PATH_LITERAL_CLAIMS,
+    AnswerValue, AnswerValueSource, BindingOutcome, BoundRecall, CheckedProjection, CueProjection,
+    DeclaredHop, DeclaredOccurrence, DeclaredPath, DerivationRequirement, EventDistinctProjection,
+    EventOperand, EventOperation, EventOperator, IntentError, OccurrenceRequirement,
+    PremiseModality, PremiseOperand, PremiseRequirement, ReductionRequirement, RequiredIntent,
+    RequiredProjection, RoleBinding, SourceRequirement, WitnessMultiplicity, ASSERTION_RELATIONS,
+    EVENT_COUNT, MEMBER_TOTAL, PATH_LITERAL_CLAIMS,
 };
 pub use modality::{bindable_label, claim_modality_label, ModalitySlot, CLAIM_MODALITIES};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
@@ -135,6 +135,28 @@ pub struct RankedRecallWork {
 
 impl RankedRecallWork {
     pub fn bind_rows(
+        self,
+        bound: &BoundQuery,
+        window: Option<&SaidAtWindow>,
+        record_as_of: Option<u64>,
+        paths: bool,
+        work: usize,
+        until: Instant,
+    ) -> Result<Self, RowPlanError> {
+        self.bind_checked_rows(
+            bound,
+            window,
+            record_as_of,
+            paths,
+            work,
+            until,
+            CheckedProjection::Value,
+        )
+    }
+
+    /// Bind the result of a grounded interpretation before evidence is paged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_checked_rows(
         mut self,
         bound: &BoundQuery,
         window: Option<&SaidAtWindow>,
@@ -142,6 +164,7 @@ impl RankedRecallWork {
         paths: bool,
         work: usize,
         until: Instant,
+        projection: CheckedProjection,
     ) -> Result<Self, RowPlanError> {
         self.rows = bind::RecallInputs {
             slots: &self.slots,
@@ -151,7 +174,7 @@ impl RankedRecallWork {
             work,
             until: until.min(bound.deadline()),
         }
-        .bind(bound.scope())?;
+        .bind(bound.scope(), projection)?;
         Ok(self)
     }
 

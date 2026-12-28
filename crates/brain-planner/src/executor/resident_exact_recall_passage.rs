@@ -1,13 +1,18 @@
 //! Publish whole required proof bundles through the passage delivery budget.
 
+use brain_metadata::sets::MemberCurrency;
 use brain_metadata::{read_status, ReportedStage};
+use brain_protocol::ops::memory::{MAX_CHECKED_ROWS, MAX_CHECKED_SOURCES};
 
 use crate::executor::coverage_assembly::{CoverageError, PageCost};
-use crate::executor::{PageAccessError, PageBinding};
-use crate::plan::recall::{BindingOutcome, BoundRecall};
+use crate::executor::{PageAccessError, PageBinding, PageIncomplete};
+use crate::plan::recall::{
+    BindingOutcome, BindingStop, BindingUnavailable, BoundRecall, CheckedProjection, SlotStop,
+};
 use crate::query::{
-    AnswerDelivery, AnswerDisposition, AnswerInsufficiency, AnswerNegativeRule, IdentityType,
-    IncompleteCause, InterpretationId, ReadDomain, ReadStatus,
+    AnswerAtom, AnswerDelivery, AnswerDeliveryFailure, AnswerDisposition, AnswerInsufficiency,
+    AnswerNegativeRule, CompleteAnswer, IncompleteCause, IncompleteReason, InterpretationId,
+    ReadDomain, ReadStatus, ResolutionFault, Scalar, SupportedAbstention,
 };
 use crate::retrieval::filters::read_created_at;
 
@@ -34,11 +39,210 @@ pub struct RequiredPassages {
     pub premise: PremiseCheck,
     pub complete: bool,
     pub residual: PageCost,
+    pub checked_answer: Option<CheckedAnswer>,
+}
+
+/// A delivered checked projection, or the disposition that withheld it.
+#[derive(Debug)]
+pub enum CheckedAnswer {
+    Value(CheckedAnswerValue),
+    List(Box<[CheckedAnswerValue]>),
+    Count(CheckedAnswerCount),
+    Absent,
+    Ambiguous,
+    Incomplete(CheckedAnswerIncomplete),
+}
+
+#[derive(Debug)]
+pub struct CheckedAnswerValue {
+    value: AnswerAtom,
+    sources: Box<[MemoryId]>,
+}
+
+impl CheckedAnswerValue {
+    pub fn value(&self) -> &AnswerAtom {
+        &self.value
+    }
+
+    pub fn sources(&self) -> &[MemoryId] {
+        &self.sources
+    }
+}
+
+#[derive(Debug)]
+pub struct CheckedAnswerCount {
+    value: u64,
+    sources: Box<[MemoryId]>,
+}
+
+impl CheckedAnswerCount {
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
+    pub fn sources(&self) -> &[MemoryId] {
+        &self.sources
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckedAnswerIncomplete {
+    Unbound,
+    BindingBudget,
+    Unavailable,
+    Deadline,
+    RowBudget,
+    WorkBudget,
+    FrontierBudget,
+    PageBudget,
+    SourceUnavailable,
+    UnsupportedProjection,
+    PremiseUnproven,
+    Execution,
+}
+
+impl CheckedAnswer {
+    /// The result when the planner could not open a checked execution.
+    pub fn from_binding(outcome: &BindingOutcome) -> Option<Self> {
+        let reason = match outcome {
+            BindingOutcome::Bound(_) => return None,
+            BindingOutcome::Ambiguous(_) => return Some(Self::Ambiguous),
+            BindingOutcome::RankedDiscovery => CheckedAnswerIncomplete::Unbound,
+            BindingOutcome::Stopped(
+                BindingStop::Slot {
+                    reason: SlotStop::Deadline,
+                    ..
+                }
+                | BindingStop::Plan(SlotStop::Deadline),
+            ) => CheckedAnswerIncomplete::Deadline,
+            BindingOutcome::Stopped(_) => CheckedAnswerIncomplete::BindingBudget,
+            BindingOutcome::Unavailable(
+                BindingUnavailable::HistoricalVocabulary | BindingUnavailable::Inventory,
+            ) => CheckedAnswerIncomplete::Unavailable,
+        };
+        Some(Self::Incomplete(reason))
+    }
+}
+
+impl CheckedAnswerIncomplete {
+    fn from_stop(stop: QueryStop) -> Self {
+        match stop {
+            QueryStop::Rows => Self::RowBudget,
+            QueryStop::Work => Self::WorkBudget,
+            QueryStop::Frontier => Self::FrontierBudget,
+            QueryStop::Deadline => Self::Deadline,
+            QueryStop::Cancelled => Self::Execution,
+        }
+    }
+
+    fn from_read_status(status: &ReadStatus) -> Self {
+        match status {
+            ReadStatus::Unbound => Self::Unbound,
+            ReadStatus::Incomplete(IncompleteCause::Ledger(reasons)) => [
+                QueryStop::Deadline,
+                QueryStop::Cancelled,
+                QueryStop::Rows,
+                QueryStop::Work,
+                QueryStop::Frontier,
+            ]
+            .into_iter()
+            .find(|stop| reasons.contains(IncompleteReason::Stopped(*stop)))
+            .map_or(Self::Unavailable, Self::from_stop),
+            ReadStatus::Incomplete(IncompleteCause::ConsumerPage) => Self::PageBudget,
+            ReadStatus::Incomplete(_)
+            | ReadStatus::Approximate(_)
+            | ReadStatus::HistoryUnavailable => Self::Unavailable,
+            ReadStatus::Cancelled
+            | ReadStatus::Faulted(_)
+            | ReadStatus::ExhaustedExact(_)
+            | ReadStatus::Ambiguous => Self::Execution,
+        }
+    }
+
+    fn from_delivery(delivery: AnswerDelivery) -> Self {
+        match delivery {
+            AnswerDelivery::Pending
+            | AnswerDelivery::Failed(AnswerDeliveryFailure::BundleTooWide) => Self::PageBudget,
+            AnswerDelivery::Failed(AnswerDeliveryFailure::Budget(stop)) => Self::from_stop(stop),
+            AnswerDelivery::Failed(AnswerDeliveryFailure::LeaseExpired) => Self::Deadline,
+            AnswerDelivery::Failed(
+                AnswerDeliveryFailure::Revoked | AnswerDeliveryFailure::RequiredSource,
+            ) => Self::SourceUnavailable,
+            AnswerDelivery::Complete => Self::Execution,
+        }
+    }
+
+    fn from_assembly(error: &CoverageError) -> Self {
+        match error {
+            CoverageError::Stopped(stop) | CoverageError::Access(PageIncomplete::Stopped(stop)) => {
+                Self::from_stop(*stop)
+            }
+            CoverageError::Access(PageIncomplete::Expired) => Self::Deadline,
+            CoverageError::RequiredRead { outcome, .. } => Self::from_read_status(outcome.status()),
+            CoverageError::Access(PageIncomplete::Read(outcome)) => {
+                Self::from_read_status(outcome.status())
+            }
+            CoverageError::Access(_) => Self::SourceUnavailable,
+            CoverageError::Cancelled | CoverageError::Fault(_) => Self::Execution,
+        }
+    }
 }
 
 impl RequiredPassages {
     #[allow(clippy::too_many_arguments)]
     pub fn read<K: SubjectDataKeys>(
+        space: &ResidentSpaceUse,
+        pin: (
+            &ExecutionContext<'_>,
+            &RecordsPhaseSnapshot<'_>,
+            &ResidentRecallRead<'_>,
+        ),
+        bound: &BoundRecall,
+        plan: &PhysicalPlan,
+        slots: &RecallSlots,
+        inputs: &ExactRecallInputs<'_>,
+        source: (
+            &CandidateCheck<'_>,
+            &impl Fn(&MemoryMetadata) -> bool,
+            &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        ),
+    ) -> RecallResult<Self> {
+        Self::read_projection(space, pin, bound, plan, slots, inputs, source, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_checked<K: SubjectDataKeys>(
+        space: &ResidentSpaceUse,
+        pin: (
+            &ExecutionContext<'_>,
+            &RecordsPhaseSnapshot<'_>,
+            &ResidentRecallRead<'_>,
+        ),
+        bound: &BoundRecall,
+        plan: &PhysicalPlan,
+        slots: &RecallSlots,
+        inputs: &ExactRecallInputs<'_>,
+        source: (
+            &CandidateCheck<'_>,
+            &impl Fn(&MemoryMetadata) -> bool,
+            &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        ),
+        projection: CheckedProjection,
+    ) -> RecallResult<Self> {
+        Self::read_projection(
+            space,
+            pin,
+            bound,
+            plan,
+            slots,
+            inputs,
+            source,
+            Some(projection),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_projection<K: SubjectDataKeys>(
         space: &ResidentSpaceUse,
         (context, snapshot, read): (
             &ExecutionContext<'_>,
@@ -54,6 +258,7 @@ impl RequiredPassages {
             &impl Fn(&MemoryMetadata) -> bool,
             &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         ),
+        projection: Option<CheckedProjection>,
     ) -> RecallResult<Self> {
         let BindingOutcome::Bound(intent) = bound.outcome() else {
             return Err(QueryExecutionError::InvalidRecallPlan);
@@ -241,13 +446,7 @@ impl RequiredPassages {
                         confidence: 0.0,
                     });
                 }
-                let witnesses = required
-                    .page_proofs()
-                    .flat_map(|proof| proof.coordinates().iter().copied())
-                    .filter(|witness| {
-                        witness.row().kind == IdentityType::Claim && witness.source().is_some()
-                    });
-                RecallEvidence::required(read, &mut hits, witnesses)
+                RecallEvidence::required(read, &mut hits, required)
             };
             match render() {
                 Ok(required_evidence) => evidence = required_evidence,
@@ -274,6 +473,24 @@ impl RequiredPassages {
         } else {
             PageCost::default()
         };
+        let checked_answer = projection.map(|projection| {
+            if published && evidence.withhold_contested_proof() {
+                status = "contested_proof";
+                if premise.claims().iter().any(|witness| {
+                    evidence
+                        .claim(witness.statement())
+                        .is_some_and(|claim| claim.currency == MemberCurrency::Contested)
+                }) {
+                    premise = PremiseCheck::of_required(
+                        premise.asked().to_vec(),
+                        PremiseState::Unknown(Unknown::Unresolved),
+                        [],
+                    );
+                }
+                return CheckedAnswer::Ambiguous;
+            }
+            checked_answer(projection, &result, published)
+        });
         tracing::debug!(
             request_id,
             required_branches_declared = intent.answer_requirements().branches().len(),
@@ -293,8 +510,174 @@ impl RequiredPassages {
             premise,
             residual,
             complete: published,
+            checked_answer,
         })
     }
+}
+
+fn checked_answer(
+    projection: CheckedProjection,
+    result: &ResidentProofResult<'_, '_, '_, ()>,
+    published: bool,
+) -> CheckedAnswer {
+    use CheckedAnswerIncomplete as Reason;
+
+    let disposition = result.disposition();
+    let projected = match disposition {
+        ResidentProofDisposition::Answer(AnswerDisposition::Complete(answer, _)) => match result {
+            ResidentProofResult::Bound(proof) if published => {
+                project_checked_answer(projection, answer, |member| {
+                    checked_source_ids(proof, member)
+                })
+            }
+            _ => Err(Reason::SourceUnavailable),
+        },
+        ResidentProofDisposition::Answer(AnswerDisposition::SupportedAbstention(
+            SupportedAbstention::ScopedAbsence(_),
+        )) if published => Ok(checked_absence(projection)),
+        ResidentProofDisposition::Answer(
+            AnswerDisposition::Ambiguous(_)
+            | AnswerDisposition::SupportedAbstention(SupportedAbstention::IncompatibleValues {
+                ..
+            }),
+        )
+        | ResidentProofDisposition::Premise(_, ResidentProofPremise::Contested { .. })
+        | ResidentProofDisposition::Binding(ReadStatus::Ambiguous) => Ok(CheckedAnswer::Ambiguous),
+        ResidentProofDisposition::Answer(AnswerDisposition::SupportedAbstention(_)) => {
+            Err(Reason::SourceUnavailable)
+        }
+        ResidentProofDisposition::Answer(AnswerDisposition::Insufficient(
+            AnswerInsufficiency::Execution(status),
+        ))
+        | ResidentProofDisposition::Binding(status) => Err(Reason::from_read_status(status)),
+        ResidentProofDisposition::Answer(AnswerDisposition::Insufficient(
+            AnswerInsufficiency::Resolution(ResolutionFault::Stopped(stop)),
+        )) => Err(Reason::from_stop(stop)),
+        ResidentProofDisposition::Answer(AnswerDisposition::Insufficient(
+            AnswerInsufficiency::Delivery(delivery),
+        )) => Err(Reason::from_delivery(delivery)),
+        ResidentProofDisposition::Answer(AnswerDisposition::Insufficient(_)) => {
+            Err(Reason::Execution)
+        }
+        ResidentProofDisposition::Delivery(error) => Err(Reason::from_assembly(error)),
+        ResidentProofDisposition::Premise(..) => Err(Reason::PremiseUnproven),
+    };
+    projected.unwrap_or_else(CheckedAnswer::Incomplete)
+}
+
+fn checked_absence(projection: CheckedProjection) -> CheckedAnswer {
+    if projection == CheckedProjection::Count {
+        CheckedAnswer::Count(CheckedAnswerCount {
+            value: 0,
+            sources: Box::new([]),
+        })
+    } else {
+        CheckedAnswer::Absent
+    }
+}
+
+fn project_checked_answer(
+    projection: CheckedProjection,
+    answer: CompleteAnswer<'_>,
+    mut sources: impl FnMut(Option<usize>) -> Result<Box<[MemoryId]>, CheckedAnswerIncomplete>,
+) -> Result<CheckedAnswer, CheckedAnswerIncomplete> {
+    use CheckedAnswerIncomplete as Reason;
+
+    let actual = match (projection, answer) {
+        (CheckedProjection::Value, CompleteAnswer::Single([value])) => {
+            CheckedAnswer::Value(CheckedAnswerValue {
+                value: value.clone(),
+                sources: sources(Some(0))?,
+            })
+        }
+        (CheckedProjection::Value, CompleteAnswer::Exists(value)) => {
+            CheckedAnswer::Value(CheckedAnswerValue {
+                value: AnswerAtom::Scalar(Scalar::Bool(value)),
+                sources: sources(None)?,
+            })
+        }
+        (CheckedProjection::List, CompleteAnswer::Set(records)) => {
+            if records.iter().len() > MAX_CHECKED_ROWS {
+                return Err(Reason::PageBudget);
+            }
+            let entries = records
+                .iter()
+                .enumerate()
+                .map(|(member, record)| {
+                    let [value] = record else {
+                        return Err(Reason::UnsupportedProjection);
+                    };
+                    Ok(CheckedAnswerValue {
+                        value: value.clone(),
+                        sources: sources(Some(member))?,
+                    })
+                })
+                .collect::<Result<Box<[_]>, _>>()?;
+            CheckedAnswer::List(entries)
+        }
+        (CheckedProjection::Count, CompleteAnswer::Set(records)) => {
+            CheckedAnswer::Count(CheckedAnswerCount {
+                value: records.iter().len() as u64,
+                sources: sources(None)?,
+            })
+        }
+        (CheckedProjection::Count, CompleteAnswer::Aggregate(records)) => {
+            let mut records = records.iter();
+            let (Some([AnswerAtom::Scalar(Scalar::Unsigned(value))]), None) =
+                (records.next(), records.next())
+            else {
+                return Err(Reason::UnsupportedProjection);
+            };
+            CheckedAnswer::Count(CheckedAnswerCount {
+                value: *value,
+                sources: sources(None)?,
+            })
+        }
+        _ => return Err(Reason::UnsupportedProjection),
+    };
+    Ok(actual)
+}
+
+fn checked_source_ids(
+    proof: &ResidentProofRead<'_, '_, '_, ()>,
+    member: Option<usize>,
+) -> Result<Box<[MemoryId]>, CheckedAnswerIncomplete> {
+    use CheckedAnswerIncomplete as Reason;
+
+    let page = proof.page().ok_or(Reason::SourceUnavailable)?;
+    let mut sources = Vec::new();
+    let mut add = |id| {
+        if let Err(index) = sources.binary_search(&id) {
+            if sources.len() == MAX_CHECKED_SOURCES {
+                return Err(Reason::PageBudget);
+            }
+            sources.insert(index, id);
+        }
+        Ok(())
+    };
+    if let Some(member) = member {
+        let mut selected = page
+            .required()
+            .filter(|bundle| *bundle.key().member() == member)
+            .peekable();
+        if selected.peek().is_none() {
+            return Err(Reason::SourceUnavailable);
+        }
+        for bundle in selected {
+            for source in bundle
+                .incidences()
+                .iter()
+                .filter_map(|witness| witness.source())
+            {
+                add(MemoryId::from_be_bytes(source.id))?;
+            }
+        }
+    } else {
+        for source in page.sources() {
+            add(MemoryId::from_be_bytes(source.version().id))?;
+        }
+    }
+    Ok(sources.into_boxed_slice())
 }
 
 fn coverage(read: &ResidentRecallRead<'_>) -> RequiredCoverage {
@@ -439,5 +822,82 @@ pub fn trace_discovery(outcome: &BindingOutcome, identity: Option<(&str, ServerR
             status,
             "recall required proof",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_answer_projection_keeps_typed_value_and_selected_sources() {
+        let value = AnswerAtom::Scalar(Scalar::Integer(-42));
+        let id = MemoryId::from_be_bytes([0xab; 16]);
+        let answer = project_checked_answer(
+            CheckedProjection::Value,
+            CompleteAnswer::Single(std::slice::from_ref(&value)),
+            |member| {
+                assert_eq!(member, Some(0));
+                Ok(Box::new([id]))
+            },
+        )
+        .unwrap();
+        let CheckedAnswer::Value(delivered) = answer else {
+            panic!("expected a checked value");
+        };
+        assert_eq!(delivered.value(), &value);
+        assert_eq!(delivered.sources(), &[id]);
+    }
+
+    #[test]
+    fn checked_answer_projection_withholds_unsupported_values_and_undelivered_sources() {
+        let value = AnswerAtom::Scalar(Scalar::Integer(-42));
+        let unsupported = project_checked_answer(
+            CheckedProjection::Count,
+            CompleteAnswer::Single(std::slice::from_ref(&value)),
+            |_| panic!("a single value cannot supply a count"),
+        );
+        assert!(matches!(
+            unsupported,
+            Err(CheckedAnswerIncomplete::UnsupportedProjection)
+        ));
+        let undelivered = project_checked_answer(
+            CheckedProjection::Value,
+            CompleteAnswer::Single(std::slice::from_ref(&value)),
+            |_| Err(CheckedAnswerIncomplete::PageBudget),
+        );
+        assert!(matches!(
+            undelivered,
+            Err(CheckedAnswerIncomplete::PageBudget)
+        ));
+        assert_eq!(
+            CheckedAnswerIncomplete::from_delivery(AnswerDelivery::Failed(
+                AnswerDeliveryFailure::BundleTooWide
+            )),
+            CheckedAnswerIncomplete::PageBudget
+        );
+        assert_eq!(
+            CheckedAnswerIncomplete::from_delivery(AnswerDelivery::Failed(
+                AnswerDeliveryFailure::RequiredSource
+            )),
+            CheckedAnswerIncomplete::SourceUnavailable
+        );
+        assert!(matches!(
+            CheckedAnswer::from_binding(&BindingOutcome::RankedDiscovery),
+            Some(CheckedAnswer::Incomplete(CheckedAnswerIncomplete::Unbound))
+        ));
+    }
+
+    #[test]
+    fn checked_answer_projection_distinguishes_certified_zero_from_unbound() {
+        assert!(matches!(
+            checked_absence(CheckedProjection::Value),
+            CheckedAnswer::Absent
+        ));
+        let CheckedAnswer::Count(count) = checked_absence(CheckedProjection::Count) else {
+            panic!("a certified absent population has count zero");
+        };
+        assert_eq!(count.value(), 0);
+        assert!(count.sources().is_empty());
     }
 }

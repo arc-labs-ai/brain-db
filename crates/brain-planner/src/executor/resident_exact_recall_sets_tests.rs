@@ -17,13 +17,13 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
 use super::{
-    keeps_narrower, quote_of, read_sets, OccurrenceSources, RecallSets, RecallSetsError, SetClaim,
-    SetScope,
+    keeps_narrower, member_grant, quote_of, read_sets, MemberRead, Members, OccurrenceSources,
+    RecallSets, RecallSetsError, SetClaim, SetPostings, SetScope,
 };
 use crate::executor::QueryDeadline;
 use crate::plan::recall::{AggregateOperator, AnswerTypeCandidate, RecallSlotInput, SlotInventory};
 use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
-use crate::query::{PullError, QueryFault, WorkBudget};
+use crate::query::{IncompleteReason, PullError, QueryFault, WorkBudget};
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 const DAY: u64 = 86_400 * 1_000_000_000;
@@ -218,6 +218,7 @@ fn store(statements: &[Statement], tags: &[(EntityId, u32)]) -> Store {
 struct Sources {
     texts: HashMap<MemoryId, Option<String>>,
     opened: usize,
+    incomplete: bool,
 }
 
 impl Sources {
@@ -228,6 +229,7 @@ impl Sources {
                 .map(|(slot, text)| (memory(*slot), text.map(str::to_owned)))
                 .collect(),
             opened: 0,
+            incomplete: false,
         }
     }
 }
@@ -260,6 +262,9 @@ impl OccurrenceSources for FixtureSources<'_> {
         else {
             return Ok(None);
         };
+        if self.sources.incomplete {
+            budget.mark_incomplete(IncompleteReason::IncompleteSource);
+        }
         Ok(Some(SetClaim {
             statement,
             stamp: RecordStamp::new(NOW, 1, 0),
@@ -543,6 +548,100 @@ fn a_relation_span_and_a_class_span_conjoin() {
     let set = &sets.sets()[0];
     assert!(set.relaxed().is_empty());
     assert_eq!(set.total(), 2);
+}
+
+#[test]
+fn set_constraint_selection_precedes_optional_set_publication() {
+    let members = [BILLING, LEDGER, BUILD_BOX];
+    let claims = std::array::from_fn::<_, 3, _>(|index| {
+        let slot = index as u64 + 1;
+        claim(
+            ATLAS,
+            DEPLOY,
+            StatementObject::Entity(members[index]),
+            &[(slot, slot)],
+        )
+    });
+    let tags = [(BILLING, APP), (LEDGER, APP)];
+    for strict_members in 0..=tags.len() {
+        let store = store(&claims, &tags[..strict_members]);
+        let mut sources = Sources::with(&[(1, Some("A")), (2, Some("B")), (3, Some("C"))]);
+        let sets = read(&store, "Which apps has Atlas deployed?", None, &mut sources);
+        match strict_members {
+            0 => {
+                let [set] = sets.sets() else {
+                    panic!("expected relaxed discovery")
+                };
+                assert_eq!(set.relaxed(), &[1]);
+                assert_eq!(set.total(), 3);
+            }
+            1 => assert!(
+                sets.is_empty(),
+                "a strictly matching singleton cannot widen the query"
+            ),
+            2 => {
+                let [set] = sets.sets() else {
+                    panic!("expected a strict set")
+                };
+                assert!(set.relaxed().is_empty());
+                assert_eq!(set.total(), 2);
+                assert_eq!(
+                    values(&sets, ATLAS),
+                    [BILLING, LEDGER].map(StatementObject::Entity)
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn set_constraint_rejects_a_count_from_incomplete_input() {
+    let store = store(
+        &[claim(
+            ATLAS,
+            DEPLOY,
+            StatementObject::Entity(BILLING),
+            &[(1, 1)],
+        )],
+        &[(BILLING, APP)],
+    );
+    let txn = store.db.read_txn().unwrap();
+    let postings = SetPostings::open(&txn, scope()).unwrap();
+    let at = SetScope {
+        rtxn: &txn,
+        scope: scope(),
+        query: query_scope(),
+        now_unix_nanos: NOW,
+    };
+    let aggregate = aggregate("Which apps has Atlas deployed?");
+    let query = &aggregate.reads()[0];
+    let mut sources = Sources::with(&[(1, Some("A"))]);
+    let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(5), Default::default());
+    for incomplete in [false, true] {
+        sources.incomplete = incomplete;
+        let sources = FixtureSources {
+            txn: &txn,
+            sources: &mut sources,
+        };
+        let reader = MemberRead {
+            at,
+            query,
+            store: &postings,
+            sources: &sources,
+            refused: Default::default(),
+        };
+        let mut budget = member_grant(&deadline).unwrap();
+        let counted = reader.execute(&[0, 1], true, &mut budget);
+        if incomplete {
+            assert!(budget
+                .incomplete()
+                .contains(IncompleteReason::IncompleteSource));
+            assert!(matches!(counted, Err(RecallSetsError::IncompleteBinding)));
+        } else {
+            assert!(matches!(counted, Ok(Members::Count(1))));
+        }
+    }
 }
 
 #[test]

@@ -511,14 +511,12 @@ async fn semantic_statement_recall_reuses_the_cue_embedding() {
     let warm = wait_for_vector_lane(&mut client, CUE, 2).await;
     assert!(cites(&warm, evidence, VALUE));
 
-    let before = fixture.dispatcher.calls_matching(|_| true);
-    let cue_before = fixture.dispatcher.calls_matching(|text| text == CUE);
     let answer = recall(&mut client, CUE, "").await;
     assert!(cites(&answer, evidence, VALUE));
-    assert_eq!(fixture.dispatcher.calls_matching(|_| true) - before, 1);
     assert_eq!(
-        fixture.dispatcher.calls_matching(|text| text == CUE) - cue_before,
-        1
+        fixture.dispatcher.calls_matching(|text| text == CUE),
+        0,
+        "recall uses the fixture's local cue vector"
     );
 
     drop(client);
@@ -712,7 +710,11 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
         );
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-    assert_eq!(fixture.dispatcher.calls_matching(|_| true) - before, 6);
+    assert_eq!(
+        fixture.dispatcher.calls_matching(|_| true),
+        before,
+        "repeated recall does not dispatch to the provider"
+    );
     let last_turn = warm_turns.turns.load(Ordering::Acquire);
     tokio::time::timeout(POLL_DEADLINE, async {
         while warm_turns.turns.load(Ordering::Acquire) <= last_turn {
@@ -749,7 +751,7 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
     server.stop().await;
 
     let (server, mut client) = fixture.boot().await;
-    // A cue that cannot be embedded admits no statement vector lane.
+    // A cue with no local vector admits only the lexical statement lane.
     fixture.dispatcher.fail_texts(&[VALUE]);
     let unembedded = recall(&mut client, VALUE, "").await;
     let [whole] = statement_limits(&unembedded)[..] else {

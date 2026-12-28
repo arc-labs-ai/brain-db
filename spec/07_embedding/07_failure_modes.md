@@ -8,14 +8,19 @@ Every failure here is a property of an endpoint, the credential presented to it,
 
 A boot never waits on the endpoint. It reads the key, the key's host pairing and the recorded vector space (all local), binds every arena to the space's name, and starts the shards; the **probe** runs beside it as a background task. The probe asks the endpoint for the frozen inputs, compares the rows against the recorded space (or, on a first boot, records them, crash-safely), and settles one process-wide **embedder gate**:
 
-| State | Embed of the operator endpoint | Write ack | Embedding workers | RECALL |
-|---|---|---|---|---|
-| `Pending` | waits for the probe | accepted | wait | the cue embed waits, up to the request's deadline |
-| `Verified` | runs | accepted | run | full |
-| `Mismatch` | refused before sending, naming both spaces | accepted | hold; work stays queued, no vector written | refused with `VectorSpaceMismatch` (0x00A2), naming both spaces |
-| `Unavailable` | refused before sending, naming the cause | accepted | retry with bounded backoff; work stays queued | runs without the semantic lane and reports `degraded: SemanticUnavailable` |
+| State | Embed of the operator endpoint | Write ack | Embedding workers |
+|---|---|---|---|
+| `Pending` | waits for the probe | accepted | wait |
+| `Verified` | runs | accepted | run |
+| `Mismatch` | refused before sending, naming both spaces | accepted | hold, with work still queued |
+| `Unavailable` | refused before sending, naming the cause | accepted | retry with bounded backoff |
 
 `Verified` and `Mismatch` are final for the life of the process. `Unavailable` is re-probed after a doubling backoff from one second up to a minute, and moves to `Verified` or `Mismatch` when the endpoint answers. Embedding is post-ack, so no write is refused by the gate; the settled watermark stays below any write whose embedding has not run. The probe logs one summary line each time the state changes — `embedder settled` with the state, `probe_ms`, `attempt`, `first_boot` and the space: INFO for `Verified`, WARN for `Unavailable`, ERROR for `Mismatch`. Readiness never dials the endpoint. A namespace's own registered embedding key is not gated: its endpoint was measured against the recorded rows when it was registered.
+
+RECALL uses local indexes and can reuse a query vector admitted from the cue
+cache for the effective namespace and space, current credential epoch and
+matching vector space. With no eligible cached vector, recall uses term,
+entity and structured matches and reports `degraded: SemanticUnavailable`.
 
 ## 1. The endpoint cannot be reached
 
@@ -23,7 +28,7 @@ A boot never waits on the endpoint. It reads the key, the key's host pairing and
 
 **Detection.** The transport's own error, classified into `EmbedError::ProviderTransport { detail }`.
 
-**Response.** The embed fails. **There is no fallback.** No second endpoint, no local model, no degraded mode: a fallback to another model would write vectors the arena refuses for the life of the data set ([`05_fingerprinting.md`](05_fingerprinting.md) §6), and a fallback that stored nothing would ack a write that has no vector. Embedding runs after the write is acknowledged, so a failed embed leaves the memory queued for the embedding worker; a `RECALL` whose cue cannot be embedded answers without its semantic lane, fuses the rest and reports `degraded: SemanticUnavailable`.
+**Response.** The embed fails. **There is no fallback.** No second endpoint, no local model, no degraded mode: a fallback to another model would write vectors the arena refuses for the life of the data set ([`05_fingerprinting.md`](05_fingerprinting.md) §6), and a fallback that stored nothing would ack a write that has no vector. Embedding runs after the write is acknowledged, so a failed embed leaves the memory queued for the embedding worker.
 
 There is **no retry** inside the dispatcher ([`02_inference_pipeline.md`](02_inference_pipeline.md) §11). An embed is on the write path ahead of the ack, so a retry here would hold the ack open for a backoff rather than telling the client what happened.
 
@@ -79,7 +84,7 @@ The delay is **not** confined to one operation. On the `ENCODE` path a request c
 
 **Client action.** Back off and retry, honouring `retry_after_ms`.
 
-**Operator action.** Size the endpoint's limit against the deployment's **write** rate, not its read rate: the cue cache absorbs repeated reads and nothing absorbs writes ([`01_model_choice.md`](01_model_choice.md) §2.4).
+**Operator action.** Size the endpoint's limit for write-side embeddings and other operations that request fresh vectors ([`01_model_choice.md`](01_model_choice.md) §2.4).
 
 ## 5. The credential is rejected
 
@@ -87,7 +92,7 @@ The delay is **not** confined to one operation. On the `ENCODE` path a request c
 
 **Detection.** `EmbedError::ProviderAuth { provider }`. The dispatcher also refuses before sending when the resolved key is empty, so an empty credential is never put on the wire.
 
-**Response.** **Terminal.** The same credential is presented on every later call, so no retry reaches a vector. At boot the probe's refusal leaves the gate `Unavailable` (§0): writes are acknowledged and queued, recall answers without the semantic lane; at run time every embed fails until the process is restarted with a key the endpoint accepts.
+**Response.** **Terminal.** The same credential is presented on every later call, so no retry reaches a vector. At boot the probe's refusal leaves the gate `Unavailable` (§0). Writes are acknowledged and queued. At run time every embed fails until the process is restarted with a key the endpoint accepts.
 
 No variant of `EmbedError` carries credential material, here or anywhere. Embedding errors travel to the client, so a key reaches a log only if something puts it there.
 
@@ -153,7 +158,7 @@ The classifier tier of the extractor pipeline is a different matter — it does 
 
 **Detection.** The background probe, and nothing else. It measures the endpoint's rows and compares them against the set this deployment recorded, by cosine with headroom sized for precision and kernel differences ([`05_fingerprinting.md`](05_fingerprinting.md) §3.1).
 
-**Response.** The gate settles to `Mismatch` (§0), logged at ERROR naming the space the arena holds, the space the endpoint serves, and the cosine that separated them. The process keeps serving: writes are acknowledged and their embedding stays queued, no vector from the other space is written, and RECALL is refused with `VectorSpaceMismatch` naming both spaces.
+**Response.** The gate settles to `Mismatch` (§0), logged at ERROR naming the space the arena holds, the space the endpoint serves, and the cosine that separated them. Writes are acknowledged and their embedding stays queued. Operations requiring new vectors from the mismatched endpoint receive `VectorSpaceMismatch`, which names both spaces. RECALL continues through its local retrieval path.
 
 The dangerous case is a change that happens **while a process runs**: the probe runs at boot and not again, so an endpoint repointed afterwards serves rows under the fingerprint the old space produced, and they are stored. Nothing detects it, because nothing compares a stored vector against anything. It surfaces as recall quality, not as an error (§15).
 
@@ -165,7 +170,7 @@ The dangerous case is a change that happens **while a process runs**: the probe 
 
 **Detection.** The background probe settles the gate to `Mismatch` (§10). This is the normal outcome and it happens before any vector moves: until the probe settles, the gate holds every embed.
 
-**Response.** Were vectors from a second model to reach the store anyway, the shard would start and keep serving reads, lexical recall and the graph lanes; every vector-bearing write would be refused with `WriterError::InvalidRequest` before the WAL append, and every semantic query with `EmbedderFingerprintMismatch`, so RECALL fuses its remaining lanes and reports the semantic lane as failed rather than ranking cross-geometry scores. Shard spawn logs the mismatch at `ERROR`, naming both ([`05_fingerprinting.md`](05_fingerprinting.md) §6). No metric carries a fingerprint distribution — there are no embedder metric series at all.
+**Response.** Were vectors from a second model to reach the store anyway, the shard would start and keep serving reads, including lexical recall and the graph lanes. The store refuses a mismatched vector-bearing write with `WriterError::InvalidRequest` before the WAL append and rejects a semantic query with an incompatible fingerprint through `EmbedderFingerprintMismatch`. RECALL uses its local term, entity and structured lanes when it has no eligible cached query vector. Shard spawn logs the mismatch at `ERROR`, naming both ([`05_fingerprinting.md`](05_fingerprinting.md) §6). No metric carries a fingerprint distribution — there are no embedder metric series at all.
 
 **Operator action.** Restore the bound endpoint, or [reset and ingest](06_model_cutover.md) for the target model.
 

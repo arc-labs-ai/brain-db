@@ -20,9 +20,11 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    AnswerShapeWire, ClaimStateWire, ClaimView, EmptyReasonWire, MemoryKindWire, MemoryResult,
-    RecallRequest, RecallResponseFrame, ResolvedCell, ShapeDispositionWire, StatementKindWire,
-    StatementObjectWire, StatementValueWire, StatementView, WantWire,
+    AnswerShapeWire, Capped, CheckedAnswerWire, CheckedRowWire, CheckedStopWire, CheckedValueWire,
+    ClaimStateWire, ClaimValueWire, ClaimView, EmptyReasonWire, MemoryKindWire, MemoryResult,
+    ProtocolError, RecallDegradedWire, RecallRequest, RecallResponseFrame, ResolvedCell,
+    ShapeDispositionWire, StatementKindWire, StatementObjectWire, StatementValueWire,
+    StatementView, WantWire, MAX_CHECKED_ROWS, MAX_CHECKED_SOURCES,
 };
 use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
 
@@ -66,6 +68,7 @@ fn claim(id: u8, label: &str, state: ClaimStateWire, tier: u8) -> ClaimView {
 fn base_frame() -> RecallResponseFrame {
     RecallResponseFrame {
         event_result: None,
+        checked_answer: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
         empty_reason: None,
@@ -514,7 +517,7 @@ fn half_a_declaration_addresses_no_cell() {
 }
 
 #[test]
-fn recall_request_refuses_an_unknown_want() {
+fn local_recall_wire_refuses_unknown_selectors() {
     let mut bytes = RequestBody::Recall(RecallRequest {
         want: Some(WantWire::Passages),
         ..base_request()
@@ -527,9 +530,178 @@ fn recall_request_refuses_an_unknown_want() {
         .expect("the request carries a want key");
     let value_at = at + key.len();
     assert_eq!(bytes[value_at], WantWire::Passages as u8);
-    bytes[value_at] = 9;
+    for value in [7, 9] {
+        bytes[value_at] = value;
+        assert!(
+            matches!(
+                RequestBody::decode(Opcode::RecallReq, &bytes),
+                Err(ProtocolError::MalformedPayload(_))
+            ),
+            "unknown recall selector {value}"
+        );
+    }
+}
 
-    assert!(RequestBody::decode(Opcode::RecallReq, &bytes).is_err());
+#[test]
+fn checked_answer_wire_selectors_are_explicit_and_keep_the_cell_contract() {
+    for (want, tag) in [
+        (WantWire::Checked, 4),
+        (WantWire::CheckedList, 5),
+        (WantWire::CheckedCount, 6),
+    ] {
+        let request = RecallRequest {
+            want: Some(want),
+            ..base_request()
+        };
+        assert_eq!(want as u8, tag);
+        assert!(want.is_checked());
+        assert!(!want.needs_a_declared_cell());
+        assert_eq!(round_trip_request(&request), request);
+    }
+}
+
+#[test]
+fn local_recall_wire_preserves_all_supported_selectors() {
+    let wants = [
+        WantWire::Singular,
+        WantWire::Set,
+        WantWire::Scalar,
+        WantWire::Passages,
+        WantWire::Checked,
+        WantWire::CheckedList,
+        WantWire::CheckedCount,
+    ];
+    for (tag, want) in (0_u8..).zip(wants) {
+        let request = RecallRequest {
+            want: Some(want),
+            ..base_request()
+        };
+        let bytes = RequestBody::Recall(request.clone()).encode();
+        let key = b"\x64want";
+        let at = bytes
+            .windows(key.len())
+            .position(|window| window == key)
+            .expect("an explicit selector encodes a want key");
+        assert_eq!(bytes[at + key.len()], tag);
+        assert_eq!(want.is_checked(), tag >= 4);
+        assert_eq!(want.needs_a_declared_cell(), tag <= 1);
+        assert_eq!(round_trip_request(&request), request);
+    }
+    assert_eq!(round_trip_request(&base_request()).want, None);
+}
+
+#[test]
+fn local_recall_wire_preserves_the_unbound_checked_disposition() {
+    let frame = RecallResponseFrame {
+        checked_answer: Some(Box::new(CheckedAnswerWire::Incomplete {
+            reason: CheckedStopWire::Unbound,
+        })),
+        degraded: Some(RecallDegradedWire::SemanticUnavailable),
+        ..base_frame()
+    };
+    round_trip(&frame);
+}
+
+#[test]
+fn checked_answer_wire_round_trips_typed_results_and_large_source_ids() {
+    let source_id = (1u128 << 100) | 0x1234;
+    let sources = Capped::new(vec![source_id]).unwrap();
+    let literal = CheckedRowWire {
+        value: CheckedValueWire::Claim {
+            value: ClaimValueWire::Literal {
+                text: "verified value".into(),
+            },
+        },
+        sources: sources.clone(),
+    };
+    let mut source = memory();
+    source.memory_id = source_id;
+    for answer in [
+        CheckedAnswerWire::Value {
+            row: CheckedRowWire {
+                value: CheckedValueWire::Boolean { value: true },
+                sources: sources.clone(),
+            },
+        },
+        CheckedAnswerWire::List {
+            rows: Capped::new(vec![literal]).unwrap(),
+        },
+        CheckedAnswerWire::Count {
+            count: (1u64 << 54) | 1,
+            sources,
+        },
+        CheckedAnswerWire::Absent,
+        CheckedAnswerWire::Ambiguous,
+        CheckedAnswerWire::Incomplete {
+            reason: CheckedStopWire::PageBudget,
+        },
+    ] {
+        let frame = RecallResponseFrame {
+            checked_answer: Some(Box::new(answer)),
+            memories: vec![source.clone()],
+            cumulative_count: 1,
+            ..base_frame()
+        };
+        round_trip(&frame);
+    }
+}
+
+#[test]
+fn checked_answer_wire_omits_unrequested_answer_and_refuses_nonfinal_publication() {
+    let bytes = ResponseBody::Recall(base_frame()).encode();
+    assert!(!bytes
+        .windows(b"checked_answer".len())
+        .any(|window| window == b"checked_answer"));
+    assert!(decode_frame(&bytes).checked_answer.is_none());
+
+    let bytes = ResponseBody::Recall(RecallResponseFrame {
+        checked_answer: Some(Box::new(CheckedAnswerWire::Absent)),
+        is_final: false,
+        ..base_frame()
+    })
+    .encode();
+    assert!(ResponseBody::decode(Opcode::RecallResp, &bytes).is_err());
+}
+
+#[test]
+fn checked_answer_wire_enforces_row_source_and_disposition_bounds() {
+    let row = |id| {
+        serde_json::json!({
+            "value": {"kind": "boolean", "value": true},
+            "sources": [id],
+        })
+    };
+    let too_many_rows = serde_json::json!({
+        "status": "list",
+        "rows": vec![row(1); MAX_CHECKED_ROWS + 1],
+    });
+    let too_many_sources = serde_json::json!({
+        "status": "count",
+        "count": 1,
+        "sources": vec![1; MAX_CHECKED_SOURCES + 1],
+    });
+    let disjoint_sources = serde_json::json!({
+        "status": "list",
+        "rows": [
+            {"value": {"kind": "boolean", "value": true}, "sources": (1..=MAX_CHECKED_SOURCES).collect::<Vec<_>>()},
+            row(MAX_CHECKED_SOURCES + 1),
+        ],
+    });
+    for invalid in [
+        too_many_rows,
+        too_many_sources,
+        disjoint_sources,
+        serde_json::json!({"status": "list", "rows": []}),
+        serde_json::json!({"status": "incomplete", "reason": "row_budget", "row": row(1)}),
+        serde_json::json!({"status": "count", "count": 1}),
+    ] {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&invalid, &mut bytes).unwrap();
+        assert!(
+            ciborium::from_reader::<CheckedAnswerWire, _>(bytes.as_slice()).is_err(),
+            "{invalid}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

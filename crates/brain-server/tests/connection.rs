@@ -20,14 +20,17 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, ServerCapabilities,
 };
+#[cfg(feature = "wal-crash-test-hooks")]
+use brain_protocol::envelope::request::RecallRequest;
 use brain_protocol::envelope::request::{
-    CancelStreamRequest, CancellationReason, EncodeRequest, MemoryInspectRequest, RecallRequest,
+    CancelStreamRequest, CancellationReason, EncodeRequest, MemoryInspectRequest, ReasonRequest,
     RequestBody, SpaceCreateRequest,
 };
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::error::{ErrorCode, ProtocolError};
+#[cfg(feature = "wal-crash-test-hooks")]
 use brain_protocol::ops::memory::RecallScopeWire;
-use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
+use brain_protocol::{Frame, Header, ObservationInput, HEADER_SIZE, MAX_PAYLOAD_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, Semaphore};
@@ -859,7 +862,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     cancel_target(&mut client, 5, 1).await;
     assert_cancel_ack(&mut client, 5, 1).await;
 
-    send_gated_recall(&mut client, 7).await;
+    send_gated_reason(&mut client, 7).await;
     tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
         .await
         .expect("read reached the embedder");
@@ -912,7 +915,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     .await;
     cancellation_reply(&mut client, 7, Opcode::MemoryInspectResp).await;
 
-    send_gated_recall(&mut client, 13).await;
+    send_gated_reason(&mut client, 13).await;
     tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
         .await
         .expect("second read reached the shard embedder");
@@ -944,8 +947,12 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         let worker = &events.worker;
         let timeout = Duration::from_secs(5);
         worker.armed.store(true, Ordering::Release);
-        send_gated_recall(&mut client, 1).await;
-        dispatcher.read.release.add_permits(1);
+        send_request(
+            &mut client,
+            1,
+            RequestBody::Recall(recall_request(READ_CUE)),
+        )
+        .await;
         let entered = tokio::time::timeout(timeout, worker.entered.notified()).await;
         drop(client);
         let signalled = if entered.is_ok() {
@@ -983,8 +990,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     assert_eq!(events.warnings.load(Ordering::Relaxed), 0);
 }
 
-/// Waits until an ungated RECALL finds the acknowledged write, which it does
-/// once the write's embedding has landed.
+/// Waits until RECALL finds the acknowledged write.
 #[cfg(feature = "wal-crash-test-hooks")]
 async fn wait_recallable(client: &mut TcpStream) {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1008,15 +1014,26 @@ async fn wait_recallable(client: &mut TcpStream) {
     .expect("the acknowledged write became recallable");
 }
 
-async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {
+async fn send_gated_reason(client: &mut TcpStream, stream_id: u32) {
     send_request(
         client,
         stream_id,
-        RequestBody::Recall(recall_request(READ_CUE)),
+        RequestBody::Reason(ReasonRequest {
+            observation: ObservationInput::ByText(READ_CUE.into()),
+            depth: 1,
+            confidence_threshold: 0.5,
+            session_filter: None,
+            max_inferences: 5,
+            budget_wall_time_ms: 10_000,
+            txn_id: None,
+            trace: false,
+            act_as: None,
+        }),
     )
     .await;
 }
 
+#[cfg(feature = "wal-crash-test-hooks")]
 fn recall_request(cue: &str) -> RecallRequest {
     RecallRequest {
         scope: RecallScopeWire::Space,

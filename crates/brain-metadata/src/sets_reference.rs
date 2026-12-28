@@ -154,7 +154,8 @@ impl SetReadBudget {
 /// dating occurrences by when their memories happened as `occurred` reads it.
 ///
 /// Members are the holder's own claims only; another holder's claims are never
-/// members. Spans conjoin, with the least relaxation the module doc states.
+/// members. Spans conjoin. Relaxation requires completed zero counts for
+/// stronger conjunctions.
 /// Each listed member reads its own supporting claims and nothing else; the
 /// rows read are the spans' set rows, one class probe per candidate for a
 /// class-only span, the members' claim rows and their primary rows, each
@@ -398,10 +399,10 @@ impl<'a, 't> Join<'a, 't> {
         Ok((!budget.stopped()).then_some(count))
     }
 
-    /// The indexes of `spans` the read keeps, ascending: every span when
-    /// their conjunction holds a set, else the largest subset that does,
-    /// fewest members first on a tie, earliest spans first after that. Every
-    /// span when no subset holds a set or the budget stops the search.
+    /// The indexes of `spans` the read keeps, ascending: the largest subset
+    /// with any member, fewest members first on a tie, earliest spans first
+    /// after that. Keeps every span when all subsets are empty or the budget
+    /// stops the search.
     fn least_relaxation(
         &self,
         spans: &[SetSpan],
@@ -415,9 +416,8 @@ impl<'a, 't> Join<'a, 't> {
             return Ok(all);
         }
         match self.count(&pick(&all), budget)? {
-            Some(count) if count >= SET_SHAPE_MEMBERS => return Ok(all),
-            None => return Ok(all),
-            Some(_) => {}
+            Some(0) => {}
+            Some(_) | None => return Ok(all),
         }
         for size in (1..spans.len()).rev() {
             let mut best: Option<(u32, Vec<usize>)> = None;
@@ -426,9 +426,7 @@ impl<'a, 't> Join<'a, 't> {
                 let Some(count) = self.count(&pick(&subset), budget)? else {
                     return Ok(all);
                 };
-                if count >= SET_SHAPE_MEMBERS
-                    && best.as_ref().is_none_or(|(least, _)| count < *least)
-                {
+                if count > 0 && best.as_ref().is_none_or(|(least, _)| count < *least) {
                     best = Some((count, subset.clone()));
                 }
                 if !next_subset(&mut subset, spans.len()) {

@@ -1,6 +1,8 @@
 # 05.03 Read Pipeline
 
-The read-side cognitive primitives: RECALL (the primary read), PLAN (graph paths from start to goal), and REASON (supporting and contradicting evidence). These all start from a vector lookup and then differ in how they traverse the edge graph.
+RECALL retrieves stored evidence locally. PLAN finds graph paths from start to
+goal, and REASON retrieves supporting and contradicting evidence. PLAN and
+REASON can embed text inputs to anchor their searches.
 
 Every latency number in this file is a **design target**. No read percentile has
 been measured; do not publish one as though it had been.
@@ -97,7 +99,8 @@ RECALL(cue_text, space_id, filter, max_results, ...) → RecallAnswer
 Brain runs a single pipeline on every request:
 
 ```
-RECALL → validate → embed cue → lexical + ANN retrieval
+RECALL → validate → look up a scoped cached query vector
+       → lexical + structured retrieval, plus vector search on a cache hit
        → graph reach over the fused order: the occurrence walk and the
          second hop (seeded from top direct hits); reach admits, lanes rank
        → claim lookup when `resolved_cell` declares a cell
@@ -109,8 +112,11 @@ RECALL → validate → embed cue → lexical + ANN retrieval
        → wire response
 ```
 
-Exact-space RECALL runs lexical, ANN, and one-hop memory graph retrieval by
-default. Claim lookup uses the caller-declared `resolved_cell`. Subject
+Exact-space RECALL runs local lexical and structured retrieval, with bounded
+memory graph retrieval when enabled. An eligible query vector from the
+[scoped cue cache](../07_embedding/03_caching.md) enables exact or approximate
+vector search. A cache miss leaves the local retrieval lanes available.
+Claim lookup uses the caller-declared `resolved_cell`. Subject
 statement ranking may use known names detected in cue text. Exact-space
 RECALL is pinned to one `(namespace, space, generation)` snapshot and refuses
 namespace scope.
@@ -277,7 +283,7 @@ Elapsed time is in whole microseconds. A measured stage may have zero rows,
 zero candidates or an elapsed value that rounds to zero. Fused predicate time
 is measured at the callback and excluded from its access record. Rank time
 includes lane ordering and RRF. Total latency is independently measured wall
-time plus embedding, including diagnostic overhead. The carrier adds no
+time including cue cache lookup and diagnostic overhead. The carrier adds no
 timings to that total. Diagnostic integers saturate at the unsigned 64-bit
 ceiling, with the existing 32-bit structured counts saturating to their
 own width. The retriever statuses, candidate samples, and structured fields
@@ -484,7 +490,7 @@ defines the paging controls.
 When `req.txn_id` is set, the txn's pending ENCODE buffer is overlaid on the committed retrieval result before the response is built:
 
 - Tombstoned ids in the buffer drop committed hits.
-- Pending encodes are scored against the cue vector and merged with the committed list.
+- With an eligible cue vector, pending encodes can be scored against it and merged with the committed list.
 - The combined list is re-sorted by similarity (descending); membership shaping then runs over it, bounded only by the `max_results` safety ceiling.
 
 This is the single read-your-writes path; the same overlay runs whether or not a schema is active.
@@ -493,9 +499,11 @@ This is the single read-your-writes path; the same overlay runs whether or not a
 
 #### cue_text
 
-The query. Embedded with the same model used for stored memories.
+The query text. A cached query vector may drive the semantic lane when it
+matches the scope and vector space used to read stored memories.
 
-The cue can be a single word, a sentence, a longer document — whatever the agent thinks is a useful query. Note that very short cues may be ambiguous and produce broad results; very long cues are truncated by the embedder.
+The cue can be a word, a sentence, or a longer document. Short cues may
+be ambiguous and produce broad results.
 
 #### space_id
 
@@ -926,9 +934,9 @@ broad `Many`) costs marginally more to project, and nothing more to retrieve.
 
 Target, not a measurement: ~5K-20K RECALLs per second per shard. Bounded by
 
-- embedder throughput for the cue (much higher on a cache hit — see [`02_write_pipeline.md`](02_write_pipeline.md) §11 for the reference embedding costs), and
-- the lexical and ANN search cost over their bounded candidate pools; optional
-graph and claim work is governed by its request-specific limits.
+- local cue lookup and lexical and structured search over bounded candidate pools,
+- vector search when an eligible cached query vector is available,
+- graph and claim work under their request-specific limits.
 
 Shards are the unit of parallelism, so higher throughput means more shards.
 

@@ -24,8 +24,8 @@ use crate::tables::set_members::{
     SET_MEMBERS_TABLE, SET_MEMBER_CLAIMS_TABLE,
 };
 
-/// The fewest members a set answer has: one member is a single claim, the
-/// claim lane's answer, not a collection. Relaxation looks for this many.
+/// Minimum distinct members or occurrences for publishing an optional
+/// discovery set after the retained conjunction is selected.
 pub const SET_SHAPE_MEMBERS: u32 = 2;
 
 const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;

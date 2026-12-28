@@ -94,15 +94,19 @@ use redb::ReadableTable;
 
 struct MockDispatcher;
 
+impl MockDispatcher {
+    fn vector(text: &str) -> [f32; VECTOR_DIM] {
+        let mut vector = [0.0f32; VECTOR_DIM];
+        for (index, byte) in text.as_bytes().iter().enumerate() {
+            vector[index % VECTOR_DIM] += f32::from(*byte) / 255.0;
+        }
+        vector
+    }
+}
+
 impl Dispatcher for MockDispatcher {
     fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
-        Box::pin(async move {
-            let mut v = [0.0f32; VECTOR_DIM];
-            for (i, byte) in text.as_bytes().iter().enumerate() {
-                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-            }
-            Ok(v)
-        })
+        Box::pin(async move { Ok(Self::vector(text)) })
     }
 
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
@@ -118,6 +122,9 @@ impl Dispatcher for MockDispatcher {
     fn query_prefix(&self) -> &str {
         ""
     }
+    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
+        Some(Self::vector(text))
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -126,6 +133,7 @@ impl Dispatcher for MockDispatcher {
 #[derive(Default)]
 struct CountingDispatcher {
     calls: AtomicUsize,
+    cache_lookups: AtomicUsize,
 }
 
 impl Dispatcher for CountingDispatcher {
@@ -141,6 +149,11 @@ impl Dispatcher for CountingDispatcher {
 
     fn query_prefix(&self) -> &str {
         MockDispatcher.query_prefix()
+    }
+
+    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
+        self.cache_lookups.fetch_add(1, Ordering::Relaxed);
+        MockDispatcher.cached_query(text)
     }
 
     fn fingerprint(&self) -> [u8; 16] {
@@ -338,7 +351,7 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
 }
 
 #[test]
-fn recall_cue_byte_cap_is_enforced_before_embedding() {
+fn recall_cue_byte_cap_is_enforced_before_retrieval() {
     run_in_glommio(|| async {
         let embedder = Arc::new(CountingDispatcher::default());
         let fix = Fixture::new(embedder.clone());
@@ -353,12 +366,14 @@ fn recall_cue_byte_cap_is_enforced_before_embedding() {
                 result.as_ref().err()
             );
             assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(embedder.cache_lookups.load(Ordering::Relaxed), 0);
         }
 
         fix.recall(recall_req(&at_cap, 5))
             .await
             .expect("cue at the byte cap must be accepted");
-        assert!(embedder.calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(embedder.cache_lookups.load(Ordering::Relaxed), 1);
     });
 }
 
@@ -376,6 +391,7 @@ fn blank_recall_cue_without_anchor_or_filter_is_refused() {
                 result.as_ref().err()
             );
             assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(embedder.cache_lookups.load(Ordering::Relaxed), 0);
         }
     });
 }
@@ -839,11 +855,43 @@ fn recall_trace_absent_when_not_requested() {
 
 #[test]
 fn recall_trace_populated_when_requested() {
+    use brain_metadata::{tables::memory::MemoryVersion, RecordStamp, VersionWriter};
+
     run_in_glommio(|| async {
         let fix = build_fixture();
-        fix.seed("delta").await;
-        fix.seed("epsilon").await;
-        fix.seed("zeta").await;
+        let rows = [
+            (fix.seed("delta").await, "delta"),
+            (fix.seed("epsilon").await, "epsilon"),
+            (fix.seed("zeta").await, "zeta"),
+        ];
+        let records = redb::Database::open(fix.paths.records()).unwrap();
+        let txn = records.begin_write().unwrap();
+        let indexer = brain_metadata::LexicalIndexing::new(
+            &brain_planner::executor::ProcessLexicalAnalyzer,
+            fix.published.read_keys(fix.space).as_ref(),
+        );
+        let scope = RowScope::new(fix.published.namespace(), fix.space);
+        let mut versions = VersionWriter::open(&txn, scope).unwrap();
+        let memories = txn.open_table(MEMORIES_TABLE).unwrap();
+        for (id, text) in rows {
+            let id = MemoryId::from_raw(id);
+            let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+            MemoryVersion::publish(&mut versions, RecordStamp::new(0, 0, 0), &row).unwrap();
+            indexer
+                .file(
+                    &txn,
+                    fix.published.namespace().raw(),
+                    fix.space,
+                    id,
+                    text,
+                    None,
+                )
+                .unwrap();
+        }
+        drop(memories);
+        drop(versions);
+        txn.commit().unwrap();
+        drop(records);
 
         let mut req = recall_req("delta", 5);
         req.trace = true;
@@ -852,6 +900,7 @@ fn recall_trace_populated_when_requested() {
         let trace = frame
             .trace
             .expect("trace=true must populate the frame trace");
+        assert!(!trace.embed.semantic_unavailable, "{:?}", trace.embed);
         assert!(
             !trace.retrievers.is_empty(),
             "trace must record at least one retriever lane",
@@ -871,7 +920,8 @@ fn recall_trace_populated_when_requested() {
         let any_candidates = trace.retrievers.iter().any(|r| !r.candidates.is_empty());
         assert!(
             any_candidates,
-            "full-detail trace must carry per-lane candidates, not just counts",
+            "full-detail trace must carry per-lane candidates: {:?}",
+            trace.retrievers,
         );
         // Fusion breakdown: every fused item's per-lane score contribution.
         let fusion = trace
@@ -889,7 +939,7 @@ fn recall_trace_populated_when_requested() {
         assert!(!trace.embed.query_reused_cue);
         assert!(
             trace.embed.query_latency_ms > 0.0,
-            "the query embed is timed; got {}",
+            "the local cue lookup is timed; got {}",
             trace.embed.query_latency_ms,
         );
 

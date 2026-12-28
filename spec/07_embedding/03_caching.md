@@ -1,70 +1,47 @@
 # 07.03 The Cue Cache
 
-A round trip to the embedding endpoint is the embedding layer's expensive operation, and it is billed. Repeated cues (e.g., similar queries from the same agent) shouldn't pay for it twice. This file specifies the LRU cache that absorbs repeats.
+The cue cache stores vectors that embedding operations produce. RECALL can
+reuse eligible vectors through a local lookup. PLAN and REASON may request
+fresh embeddings for text inputs.
 
 ## 1. The cache
 
-A least-recently-used cache keyed by a hash of the text and its retrieval role, with normalized vectors as values. It is a decorator: `CachingDispatcher<D>` wraps any `Dispatcher` and implements `Dispatcher` itself, so callers see only the trait (`crates/brain-embed/src/dispatcher/cache.rs:116-126`).
+`CueCache` owns a bounded, striped LRU of normalized vectors. Its
+`ScopedCues` view implements `Dispatcher` for an effective namespace, space
+and credential epoch. A lookup takes the lock for one stripe. Cache
+statistics use atomics.
 
-```rust
-pub struct CachingDispatcher<D: Dispatcher> {
-    inner: D,
-    /// `None` when the budget does not cover one entry — pure passthrough.
-    state: Option<Arc<Mutex<LruCache<[u8; 16], CachedEmbedding>>>>,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
-}
+Rows carry no insertion timestamp, so the age-based eviction described in
+§6a cannot use their age.
 
-#[derive(Clone, Copy)]
-struct CachedEmbedding {
-    vector: [f32; VECTOR_DIM],
-    fingerprint: [u8; 16],
-}
-```
+## 2. Scoped cache key
 
-An entry carries **no timestamp**. There is nowhere to read an insertion time from, which is why the age-based prune of §6a cannot be implemented against this type as it stands.
+The scoped cue cache derives a 32-byte keyed digest over the effective
+namespace and space, credential identity, model fingerprint, retrieval role
+and exact text. The credential epoch must be live for lookup or insertion.
+A provider with symmetric query and passage embeddings uses its passage
+cache key for query lookups. With asymmetric embeddings, the query lookup
+uses the distinct query role.
 
-The map is behind a `parking_lot::Mutex`; the three counters are atomics so an observer never contends the lock.
-
-## 2. Cache key: text hash plus retrieval role
-
-Cache keys are 16-byte hashes of the input text and the side of retrieval it was embedded for, not the text itself. The role is part of the key because a provider may answer the same text differently on each side — a retrieval prefix in the text, or a request field the text never carries — so a cached vector belongs to one side and never satisfies the other (`crates/brain-embed/src/fingerprint.rs:145`).
-
-The hash function: [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), truncated to 16 bytes.
-
-Why hash:
-
-- **Compact.** 16 bytes per key vs potentially kilobytes of text.
-- **Fast comparison.** Hashmap lookup compares 16 bytes; full-text comparison is O(text length).
-- **Privacy.** The cache holds hashes, not original text — useful for memory dumps and logs.
-
-Why BLAKE3:
-
-- Faster than SHA-256 on modern CPUs.
-- Cryptographically strong (collision-resistant).
-- Pure Rust implementation; no FFI.
-
-The 16-byte truncation keeps keys compact. Collision probability at this length is ~10^-19 per pair; for any realistic cache size (~10^6 entries), the probability of a collision in the cache is essentially zero.
+Keys contain the digest of those inputs. The cache stores the resulting
+vector without storing the cue text.
 
 ## 3. Cache hits
 
-When a cue cache hit occurs:
-
-1. Compute the text hash.
-2. `peek` the cache — which deliberately does *not* bump recency.
-3. Compare the entry's fingerprint against the inner dispatcher's current fingerprint.
-4. On a match, promote the key to most-recently-used, count a hit, and return the vector.
-
-Splitting `peek` from the promotion is what keeps a fingerprint mismatch from counting as a use: a stale entry must not stay resident because something kept asking for it.
-
-A fingerprint mismatch falls through to the miss path. The stale entry is **not** deleted there and then (§8).
-
-Cache-hit latency is a BLAKE3 of the text plus one map lookup under the mutex — orders of magnitude below a round trip, and the figure that matters is the one it avoids. It also avoids the call's tokens.
+The lookup computes the scoped key and checks the credential epoch under
+the relevant cache stripe's lock. A hit promotes the entry within the
+stripe, increments the hit counter and returns the vector. The model
+fingerprint is part of the key, so an entry from a different vector space
+cannot satisfy the lookup.
 
 ## 4. Cache misses
 
-When a cue cache miss occurs:
+RECALL uses `Dispatcher::cached_query`. A miss records the cache outcome and
+starts local lexical and structured discovery without a semantic vector.
+The read neither sends an embedding request nor inserts a cache row.
+
+An operation using the dispatching `embed` or `embed_query` can fill the
+cache after a miss:
 
 1. Count the miss.
 2. Run the inner dispatcher's full pipeline: shape the request, await the round trip, check the row, normalize it.
@@ -72,7 +49,8 @@ When a cue cache miss occurs:
 
 `push` is used rather than `put` precisely so evictions can be counted: `put` would return the old value on a same-key overwrite, which is not an eviction. The eviction counter skips the case where the returned key equals the inserted one.
 
-Cache-miss latency is the round trip ([`02_inference_pipeline.md`](02_inference_pipeline.md) §18), and a billed call.
+For a dispatching operation a miss can incur an endpoint round trip
+([`02_inference_pipeline.md`](02_inference_pipeline.md) §18) and a billed call.
 
 An error from the inner dispatcher leaves **no row**. A provider fault is not cached as a result, so the next call for that text reaches the endpoint again rather than being refused from a stored failure.
 
@@ -86,7 +64,9 @@ The budget is bytes rather than rows because rows are not what runs a machine ou
 
 **A budget under one entry disables the cache**, which is a passthrough rather than an error. No configuration can produce that: the floor is 4 MiB and no key reaches it, so the passthrough mode is unreachable in a deployment — see §13.
 
-**One cache per process, not per shard.** `build_api_dispatcher` probes the endpoint once, wraps the dispatcher in one `CachingDispatcher`, and clones the resulting `Arc<dyn Dispatcher>` into every shard's executor (`crates/brain-server/src/lib.rs:533-656`). So the budget is a process-wide one that every shard shares, and the mutex is the one piece of cross-core coordination on the single-text embed path. It is also what makes the cache worth more than a per-shard one would be: a cue embeds to the same vector whichever shard the request routed to, so a hot cue is warm for every shard after one call.
+The store shares a single process-wide capacity budget across shards. A
+shard can reuse an entry populated by another shard when their effective
+scopes and input keys match.
 
 ## 6. Eviction policy: LRU
 
@@ -113,7 +93,8 @@ A worker exists for it and does nothing. `WorkerKind::EmbedderCacheEvict` runs o
 Two things are missing behind that seam, and both are in this layer:
 
 - `CachingDispatcher` exposes no `prune_older_than`, and its entries carry no insertion time to compare against (§1).
-- A shard reaches the embedder as `Arc<dyn Dispatcher>`, and the trait has no cache surface, so there is no path from the worker to the cache even if the method existed.
+- The `Dispatcher` trait exposes query lookup but carries no age-based
+  eviction operation for the worker.
 
 The practical effect: capacity is the only thing that ever removes an entry. A cached vector for a cue nobody asks for again survives until 10,000 newer cues have displaced it.
 
@@ -121,13 +102,15 @@ The practical effect: capacity is the only thing that ever removes an entry. A c
 
 Brain uses the [`lru`](https://github.com/jeromefroe/lru-rs) crate. It provides a HashMap-backed LRU with O(1) put, get, and eviction.
 
-The cache is **process-wide** (§5): one instance behind one mutex, shared by every shard. That choice trades a little lock contention for a hot set that no shard has to warm up on its own — a cue embeds to the same vector regardless of which shard the request routed to, since vectors are per-text and carry no scope.
+The process-wide store shares capacity across shards. A striped lookup
+reuses entries only within the scope and credential represented by its key.
 
 ## 8. The fingerprint check
 
-Every cache entry carries the fingerprint of the model that produced it, and the lookup compares it against the inner dispatcher's current fingerprint. A mismatch is treated as a miss, and the miss path then overwrites the entry with a fresh vector under the current fingerprint.
-
-Stale entries are **not** proactively removed. Removing them would mean scanning the whole map on a fingerprint change, and a fingerprint cannot change within a process's lifetime anyway (the vector space is settled once at startup and the fingerprint derived from it — [`02_inference_pipeline.md`](02_inference_pipeline.md) §21). The check is defence against a composition that mixes fingerprints, not against a running model change.
+The model fingerprint identifies the query vector space in the cache key.
+A different fingerprint yields a different key. A dispatching operation may
+insert a fresh vector under its own fingerprint, while RECALL continues
+through its local retrieval lanes if the matching key has no eligible row.
 
 ## 9. Cache invalidation on model change
 
@@ -140,33 +123,35 @@ A model change requires a restart, and a restart drops the cache entirely — it
 The cache maintains four counters, readable through `CachingDispatcher::stats` as a `CacheStats` snapshot:
 
 - **`hits`** — lookups satisfied from the cache.
-- **`misses`** — lookups that went to the endpoint, fingerprint mismatches included. Every miss is a billed call, which makes the hit rate an unobservable cost figure as well as an unobservable latency one.
+- **`misses`** — lookups without an eligible entry, including cache-only RECALL misses.
 - **`evictions`** — capacity-driven removals, excluding same-key overwrites.
 - **`size`** — current entry count, read under the lock.
 
 `CacheStats::hit_rate()` derives `hits / (hits + misses)` as lifetime totals — not a rolling window — and returns `None` when the cache has done no work.
 
-**None of this is exposed.** No `brain_` metric series carries embedder cache numbers, and no admin surface reads `stats()`; the only caller in the tree is `brain-embed`'s own test suite. An operator cannot observe the hit rate today.
+Cache hits, misses, evictions and entry counts are reported by operator and
+tenant credential billing class. A cache-only miss contributes to the miss
+count without an endpoint call.
 
 ## 11. What's not cached
 
-The cache covers the **single-text** path: `Dispatcher::embed` and the `embed_query` that delegates to it. That is `RECALL` / `PLAN` / `REASON` cues, entity canonical names, and the worker-side single embeds.
+RECALL reads cached query vectors through `cached_query`. PLAN and REASON
+can use dispatching query embeddings for their text inputs. Single-text
+embedding can also cache entity canonical names and worker-side results.
 
 What's not cached:
 
 - **`ENCODE` memory text.** `embed_batch` is a pure pass-through — the cache is neither consulted nor populated by it. Since `ENCODE` goes through the shard's batch window ([`04_batching_gpu.md`](04_batching_gpu.md) §3), which always calls `embed_batch`, a passage embed never touches the cache even for a batch of one. Re-encoding identical text pays the endpoint again; what collapses a true duplicate is the content-hash dedup check, which runs *before* the embed ([`00_purpose.md`](00_purpose.md) §4.1).
 - **Stored vectors** — those live in redb and, after a restart's replay, in the arena. The page cache handles the arena's hot/cold management.
-- **Request bodies and responses** — nothing holds an HTTP-level cache. The only cache is this one, keyed on text and role rather than on bytes.
+- **Request bodies and responses** — the cue cache stores no HTTP responses.
 
 ## 12. Cache poisoning
 
-The cache could be poisoned if two requests with the same key resolved to different vectors. This doesn't happen because:
-
-- The key is `BLAKE3(text)[..16]` and nothing else — no per-request state, no space, no session.
-- The endpoint is assumed deterministic, and the startup probe refuses one that visibly is not ([`02_inference_pipeline.md`](02_inference_pipeline.md) §24).
-- The retrieval role is part of the key, so a query and a passage over the same surface text are different keys rather than a collision ([`02_inference_pipeline.md`](02_inference_pipeline.md) §9).
-
-The cache is shared across every space and every shard in the process. That is deliberate — a vector is a function of text alone — and it is not a privacy leak in itself: the cache holds hashes and vectors, never the text. It does mean a cache hit is observable as a latency difference, so a text's *presence* in the cache is not a secret.
+The scoped lookup separates entries by the request scope, credential, model
+fingerprint and retrieval role. The credential epoch limits entry reuse
+across credential changes. The startup probe checks the endpoint's vector
+space and rejects visibly unstable providers
+([`02_inference_pipeline.md`](02_inference_pipeline.md) §24).
 
 ## 13. The case against caching
 
@@ -176,7 +161,9 @@ Some workloads see almost no cache hit rate:
 - A research workload encoding diverse content.
 - A system test with synthetic random text.
 
-For these, the cache is overhead — every query misses, the cache fills with cold entries that get evicted on the next query. Brain's behavior is correct (the cache returns no useful answers; the full inference path runs every time), just not helpful.
+With few repeats, most lookups miss. Dispatching operations can populate
+cold entries that later evict. On a cache-only miss, RECALL continues with
+local retrieval and adds no entry.
 
 **There is no knob to switch it off.** `CachingDispatcher::new` treats a budget under one entry as "disabled, pure passthrough", but the budget is derived from the machine with a 4 MiB floor and no configuration key reaches it (§5), so the passthrough mode is unreachable in a deployment. For a workload with no repeats the cost is one hash, one lock acquisition and one insert per embed, against a network round trip — which is why nothing has been done about it.
 

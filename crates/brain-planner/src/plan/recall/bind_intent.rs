@@ -9,7 +9,8 @@ use crate::query::{
     RelationOccurrence, RowOperator, RowPlan, RowPlanError, RowStream, Scalar, ScalarType, Var,
 };
 
-use super::{equal, filter, unvisited, EventDistinctProjection};
+use super::{equal, filter, unvisited, CheckedProjection, EventDistinctProjection};
+use crate::plan::recall::{SetIntent, SetProjection, MEMBER_TOTAL};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequiredProjection {
@@ -565,6 +566,31 @@ impl RequiredIntent {
     pub fn into_alternatives(self) -> Box<[RowPlan]> {
         self.alternatives
     }
+
+    /// Count the distinct entity endpoints of one complete population.
+    pub fn count_members(
+        rows: RowPlan,
+        member: Var,
+        mut declaration: AnswerDeclaration,
+    ) -> Result<Self, IntentError> {
+        let plan = SetIntent::new(
+            vec![rows],
+            vec![],
+            vec![member],
+            SetProjection::Count {
+                output: MEMBER_TOTAL,
+                present: Some(member),
+            },
+        )?
+        .into_plan(vec![])?;
+        declaration.values = vec![AnswerValueSource::Row(MEMBER_TOTAL)];
+        Self::reduced(
+            RequiredProjection::Aggregate,
+            AnswerCardinality::Aggregate,
+            plan,
+            declaration,
+        )
+    }
 }
 
 fn check_branch(
@@ -1075,6 +1101,40 @@ impl DeclaredPath {
 }
 
 impl RequiredIntent {
+    pub fn checked_paths(
+        mut paths: Vec<DeclaredPath>,
+        projection: CheckedProjection,
+        entity_terminal: bool,
+    ) -> Result<Self, IntentError> {
+        if projection == CheckedProjection::Value {
+            return Self::paths(paths, WitnessMultiplicity::Canonical);
+        }
+        if projection == CheckedProjection::Count && entity_terminal && paths.len() == 1 {
+            let path = paths.pop().expect("one declared path");
+            let (operator, inputs) = path.plan.into_parts();
+            let (RowOperator::Project(project), Ok(inputs)) =
+                (operator, <Box<[RowPlan; 1]>>::try_from(inputs))
+            else {
+                return Err(IntentError::AlternativeContract);
+            };
+            let [member] = *project.values else {
+                return Err(IntentError::AlternativeContract);
+            };
+            let [rows] = *inputs;
+            return Self::count_members(rows, member, path.answer);
+        }
+        // The exact answer set deduplicates typed terminals across inverse
+        // alternatives. Counts over that set must not sum per-arm counts.
+        Self::checked(
+            RequiredProjection::Set,
+            AnswerCardinality::Set,
+            paths
+                .into_iter()
+                .map(|path| (path.plan, path.answer))
+                .collect(),
+        )
+    }
+
     pub fn paths(
         paths: impl IntoIterator<Item = DeclaredPath>,
         witnesses: WitnessMultiplicity,
@@ -1109,6 +1169,17 @@ impl DeclaredHop {
         rest: impl IntoIterator<Item = Self>,
         semantics: PathSemantics,
         values: Vec<Var>,
+    ) -> Result<DeclaredPath, IntentError> {
+        Self::declared_path_with_terminal(first, rest, semantics, values, |_, rows| Ok(rows))
+    }
+
+    /// Apply a constraint to the joined terminal endpoint before projecting the path proof.
+    pub fn declared_path_with_terminal(
+        first: Self,
+        rest: impl IntoIterator<Item = Self>,
+        semantics: PathSemantics,
+        values: Vec<Var>,
+        qualify: impl FnOnce(Var, RowPlan) -> Result<RowPlan, RowPlanError>,
     ) -> Result<DeclaredPath, IntentError> {
         let mut answer =
             AnswerDeclaration::rows(values.iter().copied(), WitnessMultiplicity::Canonical);
@@ -1151,6 +1222,14 @@ impl DeclaredHop {
             endpoint_type = hop.exit_field.scalar_type();
             visited.push(endpoint);
         }
+        let rows = qualify(endpoint, rows)?;
+        occurrences.extend(
+            rows.contract()
+                .occurrences()
+                .iter()
+                .copied()
+                .filter(|occurrence| !seen.contains(occurrence)),
+        );
         let plan = RowPlan::new(
             scope,
             RowOperator::Project(Projection {

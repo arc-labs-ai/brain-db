@@ -124,6 +124,17 @@ pub enum BindingOutcome {
     Unavailable(BindingUnavailable),
 }
 
+/// The result requested from a checked relationship interpretation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckedProjection {
+    /// The value or existence result implied by the grounded operands.
+    Value,
+    /// The distinct typed endpoints of the grounded relationship.
+    List,
+    /// The number of distinct typed endpoints of the grounded relationship.
+    Count,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct BoundRecall {
     cue: CueProjection,
@@ -191,7 +202,11 @@ pub struct RecallInputs<'a> {
 }
 
 impl RecallInputs<'_> {
-    pub fn bind(self, scope: QueryScope) -> Result<BoundRecall, RowPlanError> {
+    pub fn bind(
+        self,
+        scope: QueryScope,
+        projection: CheckedProjection,
+    ) -> Result<BoundRecall, RowPlanError> {
         let time = self.slots.time().resolved().copied().unwrap_or_default();
         let eligible = self.slots.filter() != RowPredicateSummary::Contradictory;
         let record_as_of = self.record_as_of.or(time.record_as_of_unix_nanos);
@@ -204,7 +219,7 @@ impl RecallInputs<'_> {
         let outcome = if eligible {
             match self.slots.intent(scope)? {
                 SlotIntent::Chain(_) if !self.paths => BindingOutcome::RankedDiscovery,
-                intent => binder.required(intent, record_as_of)?,
+                intent => binder.required(intent, record_as_of, projection)?,
             }
         } else {
             BindingOutcome::RankedDiscovery
@@ -242,7 +257,7 @@ pub fn bind_slot_intent(
         work,
         until,
     }
-    .required(intent, record_as_of)?;
+    .required(intent, record_as_of, CheckedProjection::Value)?;
     Ok(BoundRecall {
         record_as_of,
         outcome,
@@ -411,14 +426,22 @@ impl Binder {
         &mut self,
         intent: &SlotIntent,
         record_as_of: Option<u64>,
+        projection: CheckedProjection,
     ) -> Result<BindingOutcome, RowPlanError> {
         Ok(match intent {
             SlotIntent::Grounded(_) | SlotIntent::Chain(_) if record_as_of.is_some() => {
                 BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary)
             }
-            SlotIntent::Grounded(cell) => {
-                self.admit(cell.scope(), 1, |binder| binder.grounded_cell(cell))?
+            SlotIntent::Grounded(cell)
+                if projection != CheckedProjection::Value
+                    && cell.endpoints().subject().is_some()
+                    && cell.endpoints().object().is_some() =>
+            {
+                BindingOutcome::RankedDiscovery
             }
+            SlotIntent::Grounded(cell) => self.admit(cell.scope(), 1, |binder| {
+                binder.grounded_cell(cell, projection)
+            })?,
             SlotIntent::Chain(chain) => {
                 let inverse_sites = chain
                     .hops()
@@ -426,12 +449,10 @@ impl Binder {
                     .filter(|hop| hop.inverse.is_some())
                     .count();
                 let arms = 1_usize.checked_shl(inverse_sites as u32);
-                match arms.and_then(|arms| {
-                    arms.checked_mul(chain.hops().len())
-                        .map(|work| (arms, work))
-                }) {
+                let reads = chain.hops().len() + usize::from(chain.terminal_class().is_some());
+                match arms.and_then(|arms| arms.checked_mul(reads).map(|work| (arms, work))) {
                     Some((arms, work)) => self.admit(chain.scope(), work, |binder| {
-                        binder.grounded_chain(chain, arms)
+                        binder.grounded_chain(chain, arms, projection)
                     })?,
                     None => BindingOutcome::Stopped(BindingStop::Plan(SlotStop::WorkLimit)),
                 }
@@ -467,6 +488,7 @@ impl Binder {
         &self,
         chain: &GroundedChain,
         arms: usize,
+        projection: CheckedProjection,
     ) -> Result<RequiredIntent, RowPlanError> {
         let mut paths = Vec::with_capacity(arms);
         let mut hops = Vec::with_capacity(chain.hops().len());
@@ -491,12 +513,14 @@ impl Binder {
                     *hop
                 }
             }));
-            paths.push(self.grounded_path(chain.anchor(), &hops)?);
+            paths.push(self.grounded_path(chain.anchor(), &hops, chain.terminal_class())?);
             hops.clear();
         }
-        Ok(RequiredIntent::paths(
+        let entity_terminal = chain.hops().last().is_some_and(|hop| hop.entity_exit);
+        Ok(RequiredIntent::checked_paths(
             paths,
-            WitnessMultiplicity::Canonical,
+            projection,
+            entity_terminal,
         )?)
     }
 
@@ -504,6 +528,7 @@ impl Binder {
         &self,
         anchor: EntityId,
         path: &[GroundedHop],
+        terminal_class: Option<EntityTypeId>,
     ) -> Result<DeclaredPath, RowPlanError> {
         let first = path.first().expect("grounded chain has an anchor hop");
         let last = path.last().expect("grounded chain has a terminal hop");
@@ -541,11 +566,12 @@ impl Binder {
             operand.orient(entry, exit)
         });
         let root = hops.next().expect("grounded chain")?;
-        let mut declaration = DeclaredHop::declared_path(
+        let mut declaration = DeclaredHop::declared_path_with_terminal(
             root,
             hops.collect::<Result<Vec<_>, _>>()?,
             PathSemantics::Simple,
             vec![output],
+            |endpoint, rows| self.class_filter(endpoint, terminal_class, rows),
         )?;
         if !last.entity_exit {
             declaration = declaration.with_claim_object(terminal.occurrence, terminal.claim);
@@ -570,18 +596,34 @@ impl Binder {
         Ok(declaration)
     }
 
-    fn grounded_cell(&self, cell: &GroundedCell) -> Result<RequiredIntent, RowPlanError> {
+    fn grounded_cell(
+        &self,
+        cell: &GroundedCell,
+        projection: CheckedProjection,
+    ) -> Result<RequiredIntent, RowPlanError> {
         let fields = ClaimFields::at(cell.occurrence());
         let endpoints = cell.endpoints();
         let constraints = [
             (fields.subject, endpoints.subject()),
             (fields.object, endpoints.object()),
         ];
-        let claims = filter(
-            self.scope,
-            equal(fields.predicate, predicate_value(cell.sense())),
-            fields.scan(self.scope)?,
-        )?;
+        let predicate = equal(fields.predicate, predicate_value(cell.sense()));
+        let claims = if projection == CheckedProjection::Value {
+            filter(self.scope, predicate, fields.scan(self.scope)?)?
+        } else {
+            filter(
+                self.scope,
+                Expr::And(Box::new([
+                    predicate,
+                    equal(fields.affirmed_actual, Scalar::Bool(true)),
+                ])),
+                fields.scan_claims(
+                    self.scope,
+                    Field::required(fields.subject, ENTITY),
+                    Some(Field::required(fields.affirmed_actual, ScalarType::Bool)),
+                )?,
+            )?
+        };
         let claims =
             constraints
                 .iter()
@@ -596,12 +638,11 @@ impl Binder {
             fields.subject
         };
         let claims = self.class_filter(answer, cell.class(), claims)?;
-        let rows = project(self.scope, claims, vec![fields.claim, answer])?;
         let both_bound = endpoints.subject().is_some() && endpoints.object().is_some();
-        let cardinality = if both_bound {
-            AnswerCardinality::Exists
-        } else {
-            AnswerCardinality::Single
+        let cardinality = match projection {
+            CheckedProjection::List | CheckedProjection::Count => AnswerCardinality::Set,
+            CheckedProjection::Value if both_bound => AnswerCardinality::Exists,
+            CheckedProjection::Value => AnswerCardinality::Single,
         };
         let mut declaration = AnswerDeclaration::rows([answer], WitnessMultiplicity::Canonical);
         if both_bound {
@@ -640,8 +681,18 @@ impl Binder {
             PremiseModality::Actual,
             Box::new([]),
         ));
+        let entity_terminal = cell.class().is_some() || answer == fields.subject;
+        if projection == CheckedProjection::Count && entity_terminal {
+            return Ok(RequiredIntent::count_members(claims, answer, declaration)?);
+        }
+        let rows = project(self.scope, claims, vec![fields.claim, answer])?;
+        let required = if cardinality == AnswerCardinality::Set {
+            RequiredProjection::Set
+        } else {
+            RequiredProjection::Claims
+        };
         Ok(RequiredIntent::checked(
-            RequiredProjection::Claims,
+            required,
             cardinality,
             vec![(rows, declaration)],
         )?)

@@ -696,8 +696,7 @@ fn spans_conjoin_a_relation_and_a_class_to_their_shared_members() {
     assert!(view.relaxed().is_empty());
 }
 
-/// When no member satisfies every span, the span whose drop leaves a set is
-/// dropped and reported; the kept spans are as many as can hold a set.
+/// When the full conjunction is empty, keep the most spans with any member.
 #[test]
 fn an_unsatisfiable_span_is_dropped_and_reported_relaxed() {
     const DRUG: u32 = 920;
@@ -719,8 +718,8 @@ fn an_unsatisfiable_span_is_dropped_and_reported_relaxed() {
         ],
     );
     let view = read(&db, neria, vec![relation(&[PRESCRIBE]), class(DEVICE)]);
-    assert_eq!(view.relaxed(), &[1]);
-    assert_eq!(entities(&view), vec![Some(metformin), Some(insulin)]);
+    assert_eq!(view.relaxed(), &[0]);
+    assert_eq!(entities(&view), vec![Some(pump)]);
 
     let view = read(
         &db,
@@ -730,11 +729,12 @@ fn an_unsatisfiable_span_is_dropped_and_reported_relaxed() {
     assert_eq!(
         view.relaxed(),
         &[0],
-        "two of three spans hold a set, so only one is dropped"
+        "two of three spans share members, so only one is dropped"
     );
+    assert_eq!(entities(&view), vec![Some(metformin), Some(insulin)]);
 }
 
-/// Among subsets of one size that each hold a set, the one with the fewest
+/// Among nonempty subsets of one size, the one with the fewest
 /// members is kept: the read stays as close to the full conjunction as the
 /// data allows.
 #[test]
@@ -746,11 +746,9 @@ fn among_equal_relaxations_the_tightest_set_is_kept() {
     for byte in 10..14u8 {
         tag(&db, scope(), entity(byte), A);
     }
-    for byte in 20..22u8 {
-        tag(&db, scope(), entity(byte), B);
-    }
+    tag(&db, scope(), entity(20), B);
     let mut claims: Vec<Statement> = (10..14u8)
-        .chain(20..22u8)
+        .chain([20])
         .map(|byte| claim(holder, 40, StatementObject::Entity(entity(byte))))
         .collect();
     claims.push(claim(holder, 41, StatementObject::Entity(entity(30))));
@@ -759,25 +757,49 @@ fn among_equal_relaxations_the_tightest_set_is_kept() {
     assert_eq!(
         view.relaxed(),
         &[0],
-        "B's two members are tighter than A's four"
+        "B's one member is tighter than A's four"
     );
-    assert_eq!(view.total(), 2);
+    assert_eq!(view.total(), 1);
+    assert_eq!(entities(&view), vec![Some(entity(20))]);
 }
 
-/// A set of one member is no set: nothing is relaxed to make one, and the
-/// full conjunction is returned as found.
 #[test]
-fn no_relaxation_when_no_subset_holds_a_set() {
+fn set_constraint_keeps_all_spans_for_one_matching_member() {
+    let (_dir, db) = open();
+    let holder = entity(1);
+    let (shared, relation_member, class_member) = (entity(10), entity(11), entity(12));
+    tag(&db, scope(), shared, 950);
+    tag(&db, scope(), class_member, 950);
+    put(
+        &db,
+        scope(),
+        &[
+            claim(holder, 50, StatementObject::Entity(shared)),
+            claim(holder, 50, StatementObject::Entity(relation_member)),
+            claim(holder, 51, StatementObject::Entity(class_member)),
+        ],
+    );
+    let view = read(&db, holder, vec![relation(&[50]), class(950)]);
+    assert!(!view.stopped());
+    assert!(view.relaxed().is_empty());
+    assert_eq!(view.total(), 1);
+    assert_eq!(entities(&view), vec![Some(shared)]);
+}
+
+#[test]
+fn set_constraint_keeps_all_spans_when_every_subset_is_empty() {
     let (_dir, db) = open();
     let holder = entity(1);
     put(
         &db,
         scope(),
-        &[claim(holder, 50, StatementObject::Entity(entity(10)))],
+        &[claim(holder, 52, StatementObject::Entity(entity(10)))],
     );
     let view = read(&db, holder, vec![relation(&[50]), relation(&[51])]);
+    assert!(!view.stopped());
     assert!(view.relaxed().is_empty());
     assert_eq!(view.total(), 0);
+    assert!(view.members().is_empty());
 }
 
 /// The services that depend on a library are its converse set: the subjects
@@ -907,32 +929,20 @@ mod properties {
         sets.fold(first, |acc, set| acc.intersection(&set).copied().collect())
     }
 
-    /// The spans the read keeps: all when their conjunction holds a set or
-    /// no subset does; else the largest subsets holding a set, the one with
-    /// the fewest members, the first in index order among equals.
+    /// Maximize the number of conjoined spans with at least one member,
+    /// then minimize member count and choose the earliest equal subset.
     fn kept(store: &Store, holder: u8, spans: &[Span]) -> Vec<usize> {
-        let all: Vec<usize> = (0..spans.len()).collect();
-        let shape = SET_SHAPE_MEMBERS as usize;
-        let count = |indexes: &[usize]| {
-            let picked: Vec<&Span> = indexes.iter().map(|i| &spans[*i]).collect();
-            conjunction(store, holder, &picked).len()
-        };
-        if spans.len() == 1 || count(&all) >= shape {
-            return all;
-        }
-        for size in (1..spans.len()).rev() {
-            let mut best: Option<(usize, Vec<usize>)> = None;
-            for subset in subsets(spans.len(), size) {
-                let found = count(&subset);
-                if found >= shape && best.as_ref().is_none_or(|(least, _)| found < *least) {
-                    best = Some((found, subset));
-                }
-            }
-            if let Some((_, subset)) = best {
+        for size in (1..=spans.len()).rev() {
+            let nonempty = subsets(spans.len(), size).into_iter().filter_map(|subset| {
+                let picked: Vec<&Span> = subset.iter().map(|&i| &spans[i]).collect();
+                let count = conjunction(store, holder, &picked).len();
+                (count > 0).then_some((count, subset))
+            });
+            if let Some((_, subset)) = nonempty.min() {
                 return subset;
             }
         }
-        all
+        (0..spans.len()).collect()
     }
 
     /// Every `size`-subset of `0..of`, ascending, in lexicographic order.
@@ -962,7 +972,7 @@ mod properties {
 
         /// The read lists every member of the spans it keeps, counts them
         /// exactly, and reports exactly the spans it dropped, dropping the
-        /// fewest that leave a set.
+        /// fewest that leave any member.
         #[test]
         fn a_set_read_returns_the_least_relaxed_conjunction_exactly(
             store in store(),

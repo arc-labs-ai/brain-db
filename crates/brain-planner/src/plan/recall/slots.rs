@@ -496,6 +496,7 @@ pub struct GroundedChain {
     scope: QueryScope,
     anchor: EntityId,
     hops: Vec<GroundedHop>,
+    terminal_class: Option<EntityTypeId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -518,6 +519,10 @@ impl GroundedChain {
 
     pub fn hops(&self) -> &[GroundedHop] {
         &self.hops
+    }
+
+    pub fn terminal_class(&self) -> Option<EntityTypeId> {
+        self.terminal_class
     }
 }
 
@@ -544,13 +549,40 @@ struct DeclaredRelation {
 }
 
 impl DeclaredRelation {
+    fn new(
+        occurrence: usize,
+        sense: PredicateId,
+        definition: PredicateDefinition,
+        inventory: &dyn SlotInventory,
+        budget: &mut InventoryBudget,
+    ) -> Result<Self, InventoryLookupError> {
+        let object = match definition.object_type_constraint_byte {
+            variant if variant == ObjectConstraint::entity(0).object_type_byte => {
+                DeclaredEnd::Entity(definition.object_entity_type_id)
+            }
+            variant if variant == ObjectConstraint::ANY.object_type_byte => DeclaredEnd::Unknown,
+            _ => DeclaredEnd::Value,
+        };
+        let inverse = if matches!(object, DeclaredEnd::Entity(_)) {
+            inventory.declared_inverse(sense, budget)?
+        } else {
+            None
+        };
+        Ok(Self {
+            occurrence,
+            sense,
+            subject: DeclaredEnd::Entity(definition.subject_entity_type_id),
+            object,
+            inverse,
+        })
+    }
+
     fn ends(&self, entry: LinkEnd) -> (DeclaredEnd, DeclaredEnd) {
         match entry {
             LinkEnd::Subject => (self.subject, self.object),
             LinkEnd::Object => (self.object, self.subject),
         }
     }
-
     fn hop(&self, entry: LinkEnd) -> GroundedHop {
         GroundedHop {
             occurrence: self.occurrence,
@@ -1446,27 +1478,13 @@ impl Binding<'_, '_> {
             let Some(predicate) = self.input.inventory.declared_predicate(sense, budget)? else {
                 return Ok(SlotIntent::Discovery);
             };
-            let object = match predicate.object_type_constraint_byte {
-                variant if variant == ObjectConstraint::entity(0).object_type_byte => {
-                    DeclaredEnd::Entity(predicate.object_entity_type_id)
-                }
-                variant if variant == ObjectConstraint::ANY.object_type_byte => {
-                    DeclaredEnd::Unknown
-                }
-                _ => DeclaredEnd::Value,
-            };
-            let inverse = if matches!(object, DeclaredEnd::Entity(_)) {
-                self.input.inventory.declared_inverse(sense, budget)?
-            } else {
-                None
-            };
-            relations.push(DeclaredRelation {
-                occurrence: tokens.start,
+            relations.push(DeclaredRelation::new(
+                tokens.start,
                 sense,
-                subject: DeclaredEnd::Entity(predicate.subject_entity_type_id),
-                object,
-                inverse,
-            });
+                predicate,
+                self.input.inventory,
+                budget,
+            )?);
         }
         let anchor_ends = self
             .input
@@ -1532,6 +1550,7 @@ impl Binding<'_, '_> {
             scope: self.input.scope,
             anchor,
             hops,
+            terminal_class: class,
         }))
     }
 

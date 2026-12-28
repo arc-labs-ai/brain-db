@@ -17,9 +17,9 @@
 //!
 //! Whatever the composer did, the memory itself stays stored and recallable
 //! by its own words, the space ends settled with every failure counted, and a
-//! later good memory derives normally. With the embedder down, recall answers
-//! from the lexical lanes and says it is degraded; once the embedder answers
-//! again, recall is whole.
+//! later good memory derives normally. Recall uses the lexical lanes when
+//! the fixture withholds a query vector. It uses the semantic lane again when
+//! the fixture supplies one, with no dispatched read in either case.
 
 use brain_protocol::ops::subscribe::LifecycleState;
 use brain_protocol::{LifecycleFailureCause, LifecycleStage, RecallDegradedWire};
@@ -323,7 +323,7 @@ async fn a_space_derives_normally_after_a_failed_write() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recall_with_the_embedder_down_answers_degraded_from_the_lexical_lanes() {
+async fn local_recall_provider_outage_preserves_lexical_results() {
     let mut lab = Lab::boot(Setup::default()).await;
     let written = lab
         .write_reply(
@@ -335,7 +335,9 @@ async fn recall_with_the_embedder_down_answers_degraded_from_the_lexical_lanes()
         )
         .await
         .settled();
+    assert_settled_with_failures(&mut lab, &written, 0).await;
     lab.embedder.set_failing(true);
+    let embed_calls = lab.embedder.calls();
     let recalled = lab.recall(REPAIRS_CUE).await;
     assert_eq!(
         recalled.degraded(),
@@ -346,14 +348,18 @@ async fn recall_with_the_embedder_down_answers_degraded_from_the_lexical_lanes()
     assert!(lanes.contains("MemoryLexical"), "{lanes:?}");
     assert!(
         !lanes.contains("Semantic") && !lanes.contains("StatementVector"),
-        "no vector lane answers without the embedder: {lanes:?}"
+        "an uncached cue has no vector lane: {lanes:?}"
     );
+    let embed = &recalled.frame.trace.as_ref().unwrap().embed;
+    assert!(embed.semantic_unavailable);
+    assert!(!embed.query_hedge_fired);
+    assert_eq!(lab.embedder.calls(), embed_calls);
     lab.embedder.set_failing(false);
     lab.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recall_is_whole_again_once_the_embedder_answers() {
+async fn local_recall_provider_recovery_restores_writes_and_local_fixture_vectors() {
     let mut lab = Lab::boot(Setup::default()).await;
     let written = lab
         .write_reply(
@@ -365,16 +371,25 @@ async fn recall_is_whole_again_once_the_embedder_answers() {
         )
         .await
         .settled();
+    assert_settled_with_failures(&mut lab, &written, 0).await;
+    let embed_calls = lab.embedder.calls();
     lab.embedder.set_failing(true);
-    assert!(lab.recall(REPAIRS_CUE).await.degraded().is_some());
+    let recalled = lab.recall(REPAIRS_CUE).await;
+    assert_eq!(
+        recalled.degraded(),
+        Some(RecallDegradedWire::SemanticUnavailable)
+    );
+    recalled.assert_within(written.memory, 1);
+    assert_eq!(lab.embedder.calls(), embed_calls);
+
     lab.embedder.set_failing(false);
     let recalled = lab.recall(REPAIRS_CUE).await;
-    assert_eq!(recalled.degraded(), None, "the embedder answers again");
-    assert!(
-        recalled.lanes_of(written.memory).contains("Semantic"),
-        "{:?}",
-        recalled.lanes_of(written.memory)
-    );
+    assert_eq!(recalled.degraded(), None);
+    assert!(recalled.lanes_of(written.memory).contains("Semantic"));
+    assert_eq!(lab.embedder.calls(), embed_calls);
+
+    assert_next_write_derives(&mut lab).await;
+    assert!(lab.embedder.calls() > embed_calls);
     lab.stop().await;
 }
 

@@ -455,7 +455,17 @@ impl ResponseBody {
             Opcode::AuthOk => Self::AuthOk(from_cbor_bytes(bytes)?),
             Opcode::EncodeResp => Self::Encode(from_cbor_bytes(bytes)?),
             Opcode::EncodeVectorDirectResp => Self::EncodeVectorDirect(from_cbor_bytes(bytes)?),
-            Opcode::RecallResp => Self::Recall(from_cbor_bytes(bytes)?),
+            Opcode::RecallResp => {
+                let frame: RecallResponseFrame = from_cbor_bytes(bytes)?;
+                if frame.checked_answer.is_some()
+                    && (!frame.is_final || frame.event_result.is_some())
+                {
+                    return Err(ProtocolError::MalformedPayload(
+                        "a checked answer belongs on a final non-event recall frame".into(),
+                    ));
+                }
+                Self::Recall(frame)
+            }
             Opcode::PlanResp => Self::Plan(from_cbor_bytes(bytes)?),
             Opcode::ReasonResp => Self::Reason(from_cbor_bytes(bytes)?),
             Opcode::ForgetResp => Self::Forget(from_cbor_bytes(bytes)?),
@@ -889,6 +899,7 @@ mod tests {
         .unwrap();
         round_trip(ResponseBody::Recall(RecallResponseFrame {
             event_result: None,
+            checked_answer: None,
             trace: None,
             shape: AnswerShapeWire::Singular,
             shape_disposition: ShapeDispositionWire::Honoured,
@@ -1007,6 +1018,7 @@ mod tests {
         };
         round_trip(ResponseBody::Recall(RecallResponseFrame {
             event_result: None,
+            checked_answer: None,
             shape: AnswerShapeWire::Empty,
             shape_disposition: ShapeDispositionWire::Honoured,
             empty_reason: Some(EmptyReasonWire::NoCell),
@@ -1381,6 +1393,7 @@ mod tests {
         let seq: Vec<ResponseBody> = vec![
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
+                checked_answer: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -1404,6 +1417,7 @@ mod tests {
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
+                checked_answer: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -1427,6 +1441,7 @@ mod tests {
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
+                checked_answer: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -1471,6 +1486,7 @@ mod tests {
         assert_eq!(
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
+                checked_answer: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,

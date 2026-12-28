@@ -191,6 +191,14 @@ impl KeywordDispatcher {
         vector
     }
 
+    fn fails_for(&self, texts: &[&str]) -> bool {
+        match &*self.failing.lock().expect("failing lock") {
+            Failing::None => false,
+            Failing::All => true,
+            Failing::Texts(failing) => texts.iter().any(|text| failing.iter().any(|f| f == text)),
+        }
+    }
+
     async fn answer(
         &self,
         texts: &[&str],
@@ -205,12 +213,7 @@ impl KeywordDispatcher {
         })
         .await
         .expect("dispatcher owns the hold gate");
-        let fails = match &*self.failing.lock().expect("failing lock") {
-            Failing::None => false,
-            Failing::All => true,
-            Failing::Texts(failing) => texts.iter().any(|text| failing.iter().any(|f| f == text)),
-        };
-        if fails {
+        if self.fails_for(texts) {
             return Err(brain_embed::EmbedError::ProviderTransport {
                 provider: "keyword-fixture",
                 detail: "the fixture is failing".into(),
@@ -233,6 +236,9 @@ impl Dispatcher for KeywordDispatcher {
     }
     fn query_prefix(&self) -> &str {
         ""
+    }
+    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
+        (!self.fails_for(&[text])).then(|| self.vector_of(text))
     }
     fn fingerprint(&self) -> [u8; 16] {
         *self.fingerprint.lock().expect("fingerprint lock")

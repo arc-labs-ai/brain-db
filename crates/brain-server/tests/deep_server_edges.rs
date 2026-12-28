@@ -44,12 +44,11 @@ mod scaffold {
         AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
         ServerCapabilities,
     };
-    use brain_protocol::envelope::request::{RecallRequest, RequestBody};
+    use brain_protocol::envelope::request::RequestBody;
     use brain_protocol::envelope::response::ResponseBody;
-    use brain_protocol::ops::memory::RecallScopeWire;
     use brain_protocol::{
-        Frame, Header, MemoryListDirWire, MemoryListRequest, MemoryListSortWire, Opcode,
-        ResponseEnvelope, HEADER_SIZE, MAX_PAYLOAD_BYTES,
+        Frame, Header, MemoryListDirWire, MemoryListRequest, MemoryListSortWire, ObservationInput,
+        Opcode, ReasonRequest, ResponseEnvelope, HEADER_SIZE, MAX_PAYLOAD_BYTES,
     };
     use brain_server::bootstrap::tls::load_server_tls_config;
     use brain_server::network::auth::{AuthStore, MintedKey};
@@ -473,6 +472,26 @@ mod scaffold {
             }
         }
 
+        pub async fn expect_reason_reply(&mut self, stream_id: u32) {
+            loop {
+                let frame = self.reply_on(stream_id).await;
+                assert_eq!(
+                    frame.header.opcode_u16(),
+                    Opcode::ReasonResp.as_u16(),
+                    "{:?}",
+                    body(&frame)
+                );
+                let ResponseBody::Reason(answer) = body(&frame) else {
+                    panic!("expected a REASON reply");
+                };
+                let eos = frame.header.flags_u8() & FLAG_EOS != 0;
+                assert_eq!(answer.is_final, eos);
+                if eos {
+                    break;
+                }
+            }
+        }
+
         pub async fn call(&mut self, request: RequestBody) -> (u16, ResponseBody) {
             let stream_id = self.send(&request, None).await;
             let frame = self.reply_on(stream_id).await;
@@ -531,32 +550,17 @@ mod scaffold {
         }
     }
 
-    pub fn recall(space: Space, cue: &str) -> RequestBody {
-        RequestBody::Recall(RecallRequest {
-            scope: RecallScopeWire::Space,
-            trace: false,
-            cue_text: cue.into(),
-            subject_name: String::new(),
-            max_results: 5,
-            confidence_threshold: 0.0,
+    pub fn gated_reason(space: Space) -> RequestBody {
+        RequestBody::Reason(ReasonRequest {
+            observation: ObservationInput::ByText(GATED_CUE.into()),
+            depth: 1,
+            confidence_threshold: 0.5,
             session_filter: None,
-            age_bound_unix_nanos: None,
-            as_of_record_time_unix_nanos: None,
-            kinds: Vec::new(),
-            speaker: None,
-            entity: None,
-            state: brain_protocol::ops::memory::MemoryListStateWire::Current,
-            salience_floor: 0.0,
-            include_edges: false,
-            include_graph: false,
-            include_text: false,
+            max_inferences: 5,
+            budget_wall_time_ms: 10_000,
             txn_id: None,
+            trace: false,
             act_as: space.act_as(SUBJECT),
-            want: None,
-            resolved_cell: None,
-            claims_cursor: Vec::new(),
-            event_operator: None,
-            time_window: None,
         })
     }
 
@@ -867,11 +871,11 @@ mod connection {
         encode_ok(&mut wire, IN_FLIGHT, "The gated fixture memory is here.").await;
 
         let stream_id = 101;
-        wire.send_on(stream_id, &recall(IN_FLIGHT, GATED_CUE), None)
+        wire.send_on(stream_id, &gated_reason(IN_FLIGHT), None)
             .await;
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
-            .expect("the first RECALL reached the embedder");
+            .expect("the first REASON reached the embedder");
 
         wire.send_on(stream_id, &status(IN_FLIGHT), None).await;
         let refusal = wire.reply_on(stream_id).await;
@@ -883,18 +887,7 @@ mod connection {
         assert!(error.message.contains("in-flight"), "{error:?}");
 
         gate.release.add_permits(1);
-        let first = loop {
-            let frame = wire.reply_on(stream_id).await;
-            if frame.header.flags_u8() & FLAG_EOS != 0 {
-                break frame;
-            }
-        };
-        assert_eq!(
-            first.header.opcode_u16(),
-            Opcode::RecallResp.as_u16(),
-            "the first request keeps its own reply: {:?}",
-            body(&first)
-        );
+        wire.expect_reason_reply(stream_id).await;
 
         // The id is free once its reply is out; allow the task to retire.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1798,10 +1791,10 @@ mod shutdown {
         let mut idle = Wire::connect(server.data_plane_addr).await;
         idle.handshake(&key.secret_bytes).await;
 
-        let stream_id = busy.send(&recall(IN_FLIGHT, GATED_CUE), None).await;
+        let stream_id = busy.send(&gated_reason(IN_FLIGHT), None).await;
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
-            .expect("the RECALL reached the embedder");
+            .expect("REASON reached the embedder");
 
         server.trigger.signal();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1825,13 +1818,7 @@ mod shutdown {
         }
 
         gate.release.add_permits(1);
-        let answer = busy.reply_on(stream_id).await;
-        assert!(
-            answer.header.opcode_u16() == Opcode::RecallResp.as_u16()
-                || answer.header.opcode_u16() == Opcode::Error.as_u16(),
-            "the in-flight RECALL is answered before EOF: {:?}",
-            answer.header
-        );
+        busy.expect_reason_reply(stream_id).await;
         assert!(
             closes_within(&mut busy.stream, Duration::from_secs(2)).await,
             "the busy connection closes once its last reply is out"
@@ -1903,10 +1890,10 @@ mod shutdown {
         let key = mint_service(&server.auth_store, IN_FLIGHT);
         let mut client = Wire::connect(listener.addr).await;
         client.handshake(&key.secret_bytes).await;
-        let stream_id = client.send(&recall(IN_FLIGHT, GATED_CUE), None).await;
+        let stream_id = client.send(&gated_reason(IN_FLIGHT), None).await;
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
-            .expect("the RECALL reached the embedder");
+            .expect("REASON reached the embedder");
 
         let started = tokio::time::Instant::now();
         listener.trigger.signal();

@@ -9,13 +9,14 @@
 //! [`brain_protocol::ops::memory::MAX_HIT_CLAIMS`] claims; the sets fill the
 //! response's set budget ([`sets`]).
 //!
-//! The graph walk's paths go beside them: each path from its anchor, every
+//! Discovery walks and checked paths go beside them: each path from its anchor, every
 //! edge with its claim's relation, direction, ends and the admitted memories
 //! that cite it with their quotes. A path whose relation was not labelled, or
 //! that does not fit the wire's bounds, is not sent.
 
 mod sets;
 
+use crate::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES;
 use brain_core::{EntityId, MemoryId, StatementKind, StatementObject, StatementValue};
 use brain_metadata::query_access::{ReadBudget, ScopedRead};
 use brain_metadata::sets::MemberCurrency;
@@ -24,20 +25,23 @@ use brain_planner::executor::claim_text::{
     claim_modality, claim_object_display, ClaimLabels, MatchedStatement, RelationClass, StatedClaim,
 };
 use brain_planner::executor::{
-    ExactRecallMetrics, RecallEvidence, RecalledWalk, ResidentRecallRead, WalkCompletion, WalkPath,
-    WalkStop,
+    CheckedAnswer, CheckedAnswerIncomplete, CheckedAnswerValue, ExactRecallMetrics, RecallEvidence,
+    RecalledWalk, ResidentRecallRead, WalkCompletion, WalkPath, WalkStop,
 };
 use brain_planner::query::{
-    PulledRow, QueryFault, ReadDomain, ReadGrant, ReadOutcome, Witness, WorkBudget,
+    AnswerAtom, IdentityType, PulledRow, QueryFault, ReadDomain, ReadGrant, ReadOutcome, Scalar,
+    Witness, WorkBudget,
 };
 use brain_planner::resolution::CellReading;
 use brain_protocol::envelope::response::{RecallResponseFrame, RecallTraceStatementSource};
 use brain_protocol::ops::memory::{
-    Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire, ClaimSources,
-    ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim, HitClaims, PathAnchorWire,
-    PathCompletionWire, PathDirectionWire, PathEdgeWire, PathMemoryWire, PathStopWire, PathView,
-    Paths, PropertyCardinalityWire, RecallTraceWalk, RecallTraceWalkDepth, RecallTraceWalkPath,
-    RecallTraceWalkRefusals, RecallTraceWalkStop, RelationClassWire, MAX_PATHS,
+    encoded_len, Capped, CheckedAnswerWire, CheckedRowWire, CheckedSourcesWire, CheckedStopWire,
+    CheckedValueWire, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire,
+    ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim, HitClaims,
+    PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire,
+    PathMemoryWire, PathStopWire, PathView, Paths, PropertyCardinalityWire, RecallTraceWalk,
+    RecallTraceWalkDepth, RecallTraceWalkPath, RecallTraceWalkRefusals, RecallTraceWalkStop,
+    RelationClassWire, MAX_CHECKED_SOURCES, MAX_PATHS,
 };
 
 /// Project optional evidence from rows supplied by the required read. The consumer
@@ -118,12 +122,244 @@ fn with_source_quote<T>(
 
 /// Attach paths and their public trace; return whether the walk reached its deadline.
 pub fn attach_paths(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) -> bool {
+    if let Some(path) = evidence.checked_path() {
+        let labels = evidence.labels();
+        let edges = path.edges().iter().map(|edge| {
+            checked_path_edge(
+                evidence.claim(edge.statement())?,
+                edge.from(),
+                edge.to_entity(),
+                edge.end(),
+                edge.memory(),
+                labels,
+            )
+        });
+        let paths = checked_recall_path(edges).unwrap_or_default();
+        if let Some(trace) = &mut frame.trace {
+            trace.walk = None;
+        }
+        fit_checked_paths(
+            frame,
+            paths,
+            brain_protocol::MAX_PAYLOAD_BYTES.saturating_sub(RECALL_ENVELOPE_RESERVE_BYTES),
+        );
+        return false;
+    }
     let (paths, walk, deadline) = frame_paths(evidence, frame.trace.is_some());
     frame.paths = paths;
     if let Some(trace) = &mut frame.trace {
         trace.walk = walk;
     }
     deadline
+}
+
+fn fit_checked_paths(frame: &mut RecallResponseFrame, paths: Paths, payload_limit: usize) {
+    frame.paths = paths;
+    let missing_source = frame.paths.iter().flat_map(PathView::edges).any(|edge| {
+        edge.memories.iter().any(|source| {
+            !frame
+                .memories
+                .iter()
+                .any(|memory| memory.memory_id == source.memory_id)
+        })
+    });
+    if missing_source || (!frame.paths.is_empty() && encoded_len(frame) > payload_limit) {
+        frame.paths = Paths::default();
+    }
+}
+
+/// Publish the checked result while its proof sources still fit in the frame.
+pub fn attach_checked_answer(
+    frame: &mut RecallResponseFrame,
+    answer: &CheckedAnswer,
+    labels: &ClaimLabels,
+) {
+    let projected = project_checked_answer(answer, labels)
+        .unwrap_or_else(|reason| CheckedAnswerWire::Incomplete { reason });
+    fit_checked_answer(
+        frame,
+        projected,
+        brain_protocol::MAX_PAYLOAD_BYTES.saturating_sub(RECALL_ENVELOPE_RESERVE_BYTES),
+    );
+}
+
+fn fit_checked_answer(
+    frame: &mut RecallResponseFrame,
+    answer: CheckedAnswerWire,
+    payload_limit: usize,
+) {
+    let missing = |memory_id| {
+        !frame
+            .memories
+            .iter()
+            .any(|memory| memory.memory_id == memory_id)
+    };
+    let missing_source = match &answer {
+        CheckedAnswerWire::Value { row } => row.sources.iter().copied().any(missing),
+        CheckedAnswerWire::List { rows } => rows
+            .iter()
+            .flat_map(|row| row.sources.iter().copied())
+            .any(missing),
+        CheckedAnswerWire::Count { sources, .. } => sources.iter().copied().any(missing),
+        _ => false,
+    };
+    let complete = !matches!(
+        answer,
+        CheckedAnswerWire::Incomplete { .. } | CheckedAnswerWire::Ambiguous
+    );
+    frame.checked_answer = Some(Box::new(answer));
+    let failure = if missing_source {
+        Some(CheckedStopWire::SourceUnavailable)
+    } else if complete && encoded_len(frame) > payload_limit {
+        Some(CheckedStopWire::PageBudget)
+    } else {
+        None
+    };
+    if let Some(reason) = failure {
+        frame.evidence_complete = false;
+        frame.checked_answer = Some(Box::new(CheckedAnswerWire::Incomplete { reason }));
+    }
+}
+
+fn project_checked_answer(
+    answer: &CheckedAnswer,
+    labels: &ClaimLabels,
+) -> Result<CheckedAnswerWire, CheckedStopWire> {
+    let projected = match answer {
+        CheckedAnswer::Value(row) => CheckedAnswerWire::Value {
+            row: checked_row(row, labels)?,
+        },
+        CheckedAnswer::List(rows) if rows.is_empty() => CheckedAnswerWire::Absent,
+        CheckedAnswer::List(rows) => {
+            let rows = rows
+                .iter()
+                .map(|row| checked_row(row, labels))
+                .collect::<Result<Vec<_>, _>>()?;
+            let sources = rows
+                .iter()
+                .flat_map(|row| row.sources.iter().copied())
+                .collect::<std::collections::BTreeSet<_>>();
+            if sources.len() > MAX_CHECKED_SOURCES {
+                return Err(CheckedStopWire::PageBudget);
+            }
+            CheckedAnswerWire::List {
+                rows: Capped::new(rows).map_err(|_| CheckedStopWire::PageBudget)?,
+            }
+        }
+        CheckedAnswer::Count(count) => CheckedAnswerWire::Count {
+            count: count.value(),
+            sources: checked_sources(count.sources())?,
+        },
+        CheckedAnswer::Absent => CheckedAnswerWire::Absent,
+        CheckedAnswer::Ambiguous => CheckedAnswerWire::Ambiguous,
+        CheckedAnswer::Incomplete(reason) => CheckedAnswerWire::Incomplete {
+            reason: checked_stop(*reason),
+        },
+    };
+    Ok(projected)
+}
+
+fn checked_sources(sources: &[MemoryId]) -> Result<CheckedSourcesWire, CheckedStopWire> {
+    Capped::new(sources.iter().map(|source| source.raw()).collect())
+        .map_err(|_| CheckedStopWire::PageBudget)
+}
+
+fn checked_row(
+    row: &CheckedAnswerValue,
+    labels: &ClaimLabels,
+) -> Result<CheckedRowWire, CheckedStopWire> {
+    let value = match row.value() {
+        AnswerAtom::Scalar(Scalar::Bool(value))
+        | AnswerAtom::Object(StatementObject::Value(StatementValue::Bool(value))) => {
+            CheckedValueWire::Boolean { value: *value }
+        }
+        AnswerAtom::Scalar(Scalar::Identity(IdentityType::Entity, id)) => CheckedValueWire::Claim {
+            value: claim_value(
+                &StatementObject::Entity(EntityId::from_bytes(*id)),
+                "",
+                labels,
+            ),
+        },
+        AnswerAtom::Object(
+            value @ (StatementObject::Entity(_)
+            | StatementObject::Value(StatementValue::Text(_) | StatementValue::Time(_))),
+        ) => CheckedValueWire::Claim {
+            value: claim_value(value, "", labels),
+        },
+        AnswerAtom::Object(value) => CheckedValueWire::Statement {
+            value: brain_protocol::ops::statement::statement_object_to_wire(value),
+        },
+        _ => return Err(CheckedStopWire::UnsupportedProjection),
+    };
+    Ok(CheckedRowWire {
+        value,
+        sources: checked_sources(row.sources())?,
+    })
+}
+
+fn checked_stop(reason: CheckedAnswerIncomplete) -> CheckedStopWire {
+    match reason {
+        CheckedAnswerIncomplete::Unbound => CheckedStopWire::Unbound,
+        CheckedAnswerIncomplete::BindingBudget => CheckedStopWire::BindingBudget,
+        CheckedAnswerIncomplete::Unavailable => CheckedStopWire::Unavailable,
+        CheckedAnswerIncomplete::Deadline => CheckedStopWire::Deadline,
+        CheckedAnswerIncomplete::RowBudget => CheckedStopWire::RowBudget,
+        CheckedAnswerIncomplete::WorkBudget => CheckedStopWire::WorkBudget,
+        CheckedAnswerIncomplete::FrontierBudget => CheckedStopWire::FrontierBudget,
+        CheckedAnswerIncomplete::PageBudget => CheckedStopWire::PageBudget,
+        CheckedAnswerIncomplete::SourceUnavailable => CheckedStopWire::SourceUnavailable,
+        CheckedAnswerIncomplete::UnsupportedProjection => CheckedStopWire::UnsupportedProjection,
+        CheckedAnswerIncomplete::PremiseUnproven => CheckedStopWire::PremiseUnproven,
+        CheckedAnswerIncomplete::Execution => CheckedStopWire::Execution,
+    }
+}
+
+fn checked_path_edge(
+    claim: &StatedClaim,
+    from: EntityId,
+    to: Option<EntityId>,
+    end: StepEnd,
+    source: MemoryId,
+    labels: &ClaimLabels,
+) -> Option<PathEdgeWire> {
+    labels.entity(from)?;
+    let to = match to {
+        Some(to) => {
+            labels.entity(to)?;
+            claim_value(&StatementObject::Entity(to), "", labels)
+        }
+        None if end == StepEnd::Subject && matches!(claim.value, StatementObject::Value(_)) => {
+            claim_value(&claim.value, "", labels)
+        }
+        None => return None,
+    };
+    Some(PathEdgeWire {
+        evidence: PathEdgeEvidenceWire::Claim {
+            statement_id: claim.statement.to_bytes(),
+        },
+        relation: relation(claim.predicate, labels)?,
+        direction: path_direction(end),
+        from: entity_ref(from, labels),
+        to,
+        memories: Capped::first_of([PathMemoryWire {
+            memory_id: source.raw(),
+            quote: None,
+        }]),
+    })
+}
+
+fn checked_recall_path(edges: impl IntoIterator<Item = Option<PathEdgeWire>>) -> Option<Paths> {
+    let mut bounded = Capped::default();
+    for edge in edges {
+        bounded.try_push(edge?).ok()?;
+    }
+    let anchor = PathAnchorWire {
+        entity: bounded.first()?.from.clone(),
+        operand: 0,
+        ambiguous: false,
+    };
+    let path = PathView::new(anchor, bounded, PathCompletionWire::Complete, 0.0, 0).ok()?;
+    Paths::new(Capped::first_of([path])).ok()
 }
 
 /// Sets share the bytes left by all other public evidence and degradation fields.
@@ -290,6 +526,13 @@ const fn path_stop(stop: WalkStop) -> PathStopWire {
     }
 }
 
+const fn path_direction(end: StepEnd) -> PathDirectionWire {
+    match end {
+        StepEnd::Subject => PathDirectionWire::Forward,
+        StepEnd::Object => PathDirectionWire::Backward,
+    }
+}
+
 /// One path on the wire; `None` when an edge's relation or claim was not
 /// described.
 fn path_view(
@@ -300,7 +543,7 @@ fn path_view(
     let labels = evidence.labels();
     let mut edges = Capped::default();
     use brain_planner::executor::PathEvidence;
-    use brain_protocol::ops::memory::{AssertionPathEdgeWire, PathEdgeEvidenceWire};
+    use brain_protocol::ops::memory::AssertionPathEdgeWire;
 
     for edge in path.edges() {
         let witness = match edge.stored() {
@@ -324,10 +567,7 @@ fn path_view(
         let wire = PathEdgeWire {
             evidence: witness,
             relation: relation(edge.predicate(), labels)?,
-            direction: match edge.end() {
-                StepEnd::Subject => PathDirectionWire::Forward,
-                StepEnd::Object => PathDirectionWire::Backward,
-            },
+            direction: path_direction(edge.end()),
             from: entity_ref(edge.from(), labels),
             to,
             memories: Capped::first_of(edge.evidence().iter().map(|memory| PathMemoryWire {
@@ -475,4 +715,217 @@ fn claim_sources(
         })),
     )
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use brain_core::{ClaimModality, Polarity, PredicateId, StatementId};
+    use brain_planner::executor::claim_text::{EntityLabel, RelationLabel};
+    use brain_protocol::ops::memory::{
+        ExchangeMember, MemoryLifecycleWire, MemoryPipelineWire, MemoryResult, MAX_PATH_EDGES,
+    };
+    use brain_protocol::ops::space_state::{Known, UnknownReason};
+    use brain_protocol::MemoryKindWire;
+
+    use super::*;
+
+    fn delivered_memory(id: MemoryId) -> MemoryResult {
+        MemoryResult {
+            speaker: None,
+            memory_id: id.raw(),
+            text: String::new(),
+            attachments: Vec::new(),
+            claims: HitClaims::default(),
+            matched_question: None,
+            exchange: vec![ExchangeMember {
+                memory_id: id.raw(),
+                text: String::new(),
+                speaker: None,
+                attachments: Vec::new(),
+                created_at: None,
+                ingested_at: 0,
+                promoted_assertion: None,
+                matched: true,
+            }],
+            similarity_score: 0.0,
+            confidence: 0.0,
+            salience_now: 0.0,
+            kind: MemoryKindWire::Episodic,
+            space_id: [1; 16],
+            session_id: 0,
+            session_ordinal: None,
+            lifecycle: MemoryLifecycleWire::Current,
+            counts: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            pipeline: MemoryPipelineWire::Settled,
+            ingested_at: 0,
+            edges: None,
+            contributing_retrievers: Vec::new(),
+            fused_score: 0.0,
+            rerank_score: None,
+            salience_initial: 0.0,
+            lsn: 0,
+            flags: 1,
+            consolidated_at_unix_nanos: None,
+            created_at: None,
+            promoted_assertion: None,
+            edges_out_count: 0,
+            edges_in_count: 0,
+            graph: None,
+        }
+    }
+
+    #[test]
+    fn checked_recall_frame_withholds_a_value_without_its_sources_or_budget() {
+        let source = MemoryId::from_be_bytes([0xaf; 16]);
+        let answer = crate::resolution::resolve_passages(&[], Some(10), 0, &[]).unwrap();
+        let mut frame = crate::handlers::recall::recall_frame(Vec::new(), &answer, None, None);
+        let checked = CheckedAnswerWire::Count {
+            count: 2,
+            sources: Capped::new(vec![source.raw()]).unwrap(),
+        };
+        fit_checked_answer(&mut frame, checked.clone(), usize::MAX);
+        assert_eq!(
+            frame.checked_answer.as_deref(),
+            Some(&CheckedAnswerWire::Incomplete {
+                reason: CheckedStopWire::SourceUnavailable,
+            })
+        );
+        frame.memories.push(delivered_memory(source));
+        fit_checked_answer(&mut frame, checked.clone(), usize::MAX);
+        assert_eq!(frame.checked_answer.as_deref(), Some(&checked));
+        let limit = encoded_len(&frame);
+        fit_checked_answer(&mut frame, checked, limit - 1);
+        assert_eq!(
+            frame.checked_answer.as_deref(),
+            Some(&CheckedAnswerWire::Incomplete {
+                reason: CheckedStopWire::PageBudget,
+            })
+        );
+        assert!(!frame.evidence_complete);
+    }
+
+    #[test]
+    fn checked_recall_path_requires_a_complete_fitted_view() {
+        let anchor = EntityId::from_bytes([1; 16]);
+        let holder = EntityId::from_bytes([2; 16]);
+        let first_source = MemoryId::pack(1, 3, 1);
+        let final_source = MemoryId::pack(1, 4, 1);
+        let predicate = PredicateId::from(5);
+        let mut labels = ClaimLabels::default();
+        labels.entities.insert(
+            anchor,
+            EntityLabel {
+                name: Some("x".into()),
+                ..EntityLabel::default()
+            },
+        );
+        labels.entities.insert(
+            holder,
+            EntityLabel {
+                name: Some("y".into()),
+                ..EntityLabel::default()
+            },
+        );
+        labels.relations.insert(
+            predicate,
+            RelationLabel {
+                label: "p".into(),
+                class: RelationClass::Declared,
+            },
+        );
+        let first = StatedClaim {
+            statement: StatementId::from([6; 16]),
+            holder: Some(holder),
+            predicate,
+            value: StatementObject::Entity(anchor),
+            kind: StatementKind::Fact,
+            polarity: Polarity::Affirmed,
+            modality: ClaimModality::Actual,
+            stated_by: None,
+            event_at_unix_nanos: None,
+            assertion_times: Vec::new(),
+            currency: MemberCurrency::Current,
+            source_count: 1,
+            sources: vec![first_source],
+        };
+        let last = StatedClaim {
+            statement: StatementId::from([7; 16]),
+            value: StatementObject::Value(StatementValue::Integer(12)),
+            sources: vec![final_source],
+            ..first.clone()
+        };
+        let first_edge = checked_path_edge(
+            &first,
+            anchor,
+            Some(holder),
+            StepEnd::Object,
+            first_source,
+            &labels,
+        )
+        .unwrap();
+        let last_edge =
+            checked_path_edge(&last, holder, None, StepEnd::Subject, final_source, &labels)
+                .unwrap();
+        let paths =
+            checked_recall_path([Some(first_edge.clone()), Some(last_edge.clone())]).unwrap();
+        let [path] = &paths[..] else {
+            panic!("expected one complete path");
+        };
+        assert_eq!(path.anchor().entity.id, anchor.to_bytes());
+        assert_eq!(path.completion(), PathCompletionWire::Complete);
+        assert_eq!(path.score(), 0.0);
+        assert_eq!(path.edges()[0].direction, PathDirectionWire::Backward);
+        assert_eq!(path.edges()[1].direction, PathDirectionWire::Forward);
+        assert_eq!(
+            path.answer(),
+            Some(&ClaimValueWire::Quantity {
+                value: "12".into(),
+                high: None,
+                unit: None
+            })
+        );
+        for (edge, source) in path.edges().iter().zip([first_source, final_source]) {
+            assert_eq!(
+                &edge.memories[..],
+                &[PathMemoryWire {
+                    memory_id: source.raw(),
+                    quote: None
+                }]
+            );
+        }
+
+        assert!(checked_recall_path(std::iter::repeat_n(
+            Some(first_edge.clone()),
+            MAX_PATH_EDGES + 1
+        ))
+        .is_none());
+        labels.relations.remove(&predicate);
+        let unlabelled =
+            checked_path_edge(&last, holder, None, StepEnd::Subject, final_source, &labels);
+        assert!(checked_recall_path([Some(first_edge), unlabelled]).is_none());
+
+        let answer = crate::resolution::resolve_passages(&[], Some(10), 0, &[]).unwrap();
+        let mut frame = crate::handlers::recall::recall_frame(
+            vec![delivered_memory(first_source)],
+            &answer,
+            None,
+            None,
+        );
+        fit_checked_paths(&mut frame, paths.clone(), usize::MAX);
+        assert!(
+            frame.paths.is_empty(),
+            "an undelivered source withholds the whole path"
+        );
+        frame.memories.push(delivered_memory(final_source));
+        fit_checked_paths(&mut frame, paths.clone(), usize::MAX);
+        assert_eq!(frame.paths, paths);
+
+        let limit = encoded_len(&frame);
+        fit_checked_paths(&mut frame, paths.clone(), limit - 1);
+        assert!(frame.paths.is_empty());
+        fit_checked_paths(&mut frame, paths.clone(), limit);
+        assert_eq!(frame.paths, paths);
+    }
 }

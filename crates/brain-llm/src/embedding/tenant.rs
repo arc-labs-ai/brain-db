@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
-use brain_embed::{BatchLimits, Dispatcher, EmbedBatchFuture, EmbedFuture};
+use brain_embed::{BatchLimits, Dispatcher, EmbedBatchFuture, EmbedFuture, VECTOR_DIM};
 use parking_lot::Mutex;
 
 use crate::resolver::CredentialScope;
@@ -170,6 +170,10 @@ impl Dispatcher for TenantEmbeds {
         self.scoped(self.inner.embed_query(text))
     }
 
+    fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
+        self.inner.cached_query(text)
+    }
+
     fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
         self.scoped(self.inner.embed_query_batch(texts))
     }
@@ -200,5 +204,47 @@ impl std::fmt::Debug for TenantEmbeds {
         f.debug_struct("TenantEmbeds")
             .field("tenant", &self.tenant)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VECTOR: [f32; VECTOR_DIM] = [0.25; VECTOR_DIM];
+
+    struct LocalVectors;
+
+    impl Dispatcher for LocalVectors {
+        fn embed<'a>(&'a self, _: &'a str) -> EmbedFuture<'a> {
+            panic!("a cache-only query touched the passage embedder")
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            panic!("a cache-only query touched the batch embedder")
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn cached_query(&self, text: &str) -> Option<[f32; VECTOR_DIM]> {
+            assert!(caller().is_none());
+            (text == "cached cue").then_some(VECTOR)
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [1; 16]
+        }
+    }
+
+    #[test]
+    fn local_recall_cache_lookup_through_tenant_accounting_does_not_dispatch() {
+        let inner: Arc<dyn Dispatcher> = Arc::new(LocalVectors);
+        let tenant = CredentialScope::from_identifier("tenant");
+        let dispatcher = TenantEmbedders::new().for_tenant(&inner, tenant);
+        assert_eq!(dispatcher.cached_query("cached cue"), Some(VECTOR));
+        assert!(dispatcher.cached_query("uncached cue").is_none());
+        assert_eq!(dispatcher.fingerprint(), inner.fingerprint());
     }
 }

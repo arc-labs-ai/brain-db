@@ -35,8 +35,8 @@ use brain_planner::executor::{
     StatementVectorWidth, VectorAccessCosts, VectorLaneOutcome, WeighingAccount,
 };
 use brain_planner::plan::recall::{
-    EventDistinctProjection, EventOperand, EventOperation, EventOperator, ReadInstant,
-    RecallTimeConstraint, SaidAtWindow, SlotRequest,
+    CheckedProjection, EventDistinctProjection, EventOperand, EventOperation, EventOperator,
+    ReadInstant, RecallTimeConstraint, SaidAtWindow, SlotRequest,
 };
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse,
@@ -64,7 +64,7 @@ use brain_protocol::ops::memory::{
     validate_event_operator, validate_time_window, EventIncompleteReasonWire, EventOperandWire,
     EventOperatorWire, EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire,
     EventWitnessWire, EventWitnessesWire, RecallDegradedWire, RecallTraceLane, TraceSpan,
-    EVENT_MAX_FILTERS_PER_KIND, EVENT_MAX_INTERSECT_OPERANDS,
+    EVENT_MAX_FILTERS_PER_KIND, EVENT_MAX_INTERSECT_OPERANDS, MAX_CHECKED_SOURCES,
 };
 use brain_protocol::{
     ExchangeMember, MemoryKindWire, MemoryLifecycleWire, MemoryListStateWire, RetrieverNameWire,
@@ -508,6 +508,15 @@ fn require_exact_recall_scope(req: &RecallRequest) -> Result<(), OpError> {
     Ok(())
 }
 
+fn checked_projection(want: Option<brain_protocol::WantWire>) -> Option<CheckedProjection> {
+    match want? {
+        brain_protocol::WantWire::Checked => Some(CheckedProjection::Value),
+        brain_protocol::WantWire::CheckedList => Some(CheckedProjection::List),
+        brain_protocol::WantWire::CheckedCount => Some(CheckedProjection::Count),
+        _ => None,
+    }
+}
+
 /// Validates the exact-space shape of a recall and extracts its claim request.
 ///
 /// A claim request is addressed only by `resolved_cell`; the cue and
@@ -533,6 +542,20 @@ fn refuse_unsupported_resident_recall(
         .as_ref()
         .is_some_and(brain_protocol::ResolvedCell::addresses_a_cell);
     normalize_recall(req, addressed)?;
+    if checked_projection(req.want).is_some() {
+        if req.resolved_cell.is_some() {
+            return Err(OpError::InvalidRequest(
+                "recall: checked projections cannot use resolved_cell".into(),
+            ));
+        }
+        if !req.claims_cursor.is_empty() {
+            return Err(OpError::InvalidRequest(
+                "recall: checked projections cannot use claims_cursor".into(),
+            ));
+        }
+        req.max_results = req.max_results.min(MAX_CHECKED_SOURCES as u32);
+        return Ok(None);
+    }
     let want = match req.want {
         None | Some(brain_protocol::WantWire::Passages) => None,
         Some(brain_protocol::WantWire::Singular) => Some(Want::Singular),
@@ -756,10 +779,10 @@ pub struct PlannedResidentRecall {
     txn_context: Option<RecallTxnContext>,
 }
 
-/// How a recall's query-cue embed went, as its trace reports it.
+/// Cue preparation for recall's semantic lane, as its trace reports it.
 #[derive(Clone, Copy, Debug, Default)]
 struct CueEmbedReport {
-    /// Wall time of the embed, hedge included; zero on an untraced recall.
+    /// Wall time of cue lookup, or zero on an untraced recall.
     ms: f64,
     hedge: crate::HedgeOutcome,
     /// The cue was not embedded, so the answer was read without the
@@ -1152,6 +1175,7 @@ impl ResidentRecall {
         caller.require(brain_metadata::api_keys::bits::RECALL, "RECALL")?;
         let claim = refuse_unsupported_resident_recall(&mut req)?;
         let (query_vector, cue_embed) = if !req.cue_text.is_empty() {
+            // Credential resolution selects the caller's cache scope.
             let embedder = crate::handlers::embed_credential::embedder_for(
                 ctx,
                 &caller.namespace,
@@ -1159,22 +1183,14 @@ impl ResidentRecall {
                 crate::handlers::embed_credential::EmbedUse::Read,
             )
             .await?;
-            let embed_started = req.trace.then(Instant::now);
-            let embed =
-                crate::embed_query_hedged(&embedder, &req.cue_text, ctx.query_embed_hedge()).await;
-            ctx.query_metrics.record_embed_hedge(embed.outcome);
-            tracing::debug!(
-                target: "brain_ops::recall",
-                hedge = embed.outcome.label(),
-                hedge_delay_ms = ctx.query_embed_hedge().millis(),
-                "query cue embedded"
-            );
-            let query_vector = query_vector_or_report(embed.result)?
+            let lookup_started = req.trace.then(Instant::now);
+            let query_vector = embedder
+                .cached_query(&req.cue_text)
                 .map(|vector| (embedder.fingerprint(), vector));
             let report = CueEmbedReport {
-                ms: elapsed_ms(embed_started),
-                hedge: embed.outcome,
+                ms: elapsed_ms(lookup_started),
                 semantic_unavailable: query_vector.is_none(),
+                ..CueEmbedReport::default()
             };
             (query_vector, report)
         } else {
@@ -1387,6 +1403,9 @@ impl ResidentRecall {
             req.confidence_threshold,
         )
         .with_record_as_of(req.as_of_record_time_unix_nanos);
+        if let Some(projection) = checked_projection(req.want) {
+            inputs = inputs.with_checked_projection(projection);
+        }
         if let Some((vectors, costs)) = &self.memory_access {
             inputs = inputs.with_memory_access(vectors, costs);
             if let Some(offer) = &self.ivf_offer {
@@ -1749,6 +1768,7 @@ impl PlannedResidentRecall {
             )
             .map_err(map_error)?;
         let required_evidence_complete = output.required_evidence_complete();
+        let checked_answer = output.take_checked_answer();
         let claim_outcome = output.take_claim();
         let evidence = output.take_evidence();
         let relevance = output.relevance();
@@ -1955,6 +1975,9 @@ impl PlannedResidentRecall {
         frame.premise = premise;
         if required_evidence_complete == Some(false) {
             frame.evidence_complete = false;
+        }
+        if let Some(checked_answer) = checked_answer.as_ref() {
+            wire_evidence::attach_checked_answer(&mut frame, checked_answer, evidence.labels());
         }
         let walk_deadline = wire_evidence::attach_paths(&mut frame, &evidence);
         frame.degraded = recall_degraded(
@@ -2555,45 +2578,6 @@ fn elapsed_ms(started: Option<Instant>) -> f64 {
     started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// The recall query's vector, or `None` when the recall answers without the
-/// semantic lane.
-///
-/// A cue the embedder refuses leaves the vector lanes with no probe, so the
-/// recall is answered by the term lanes alone and the frame reports
-/// `degraded: SemanticUnavailable`. A provider's own refusal is recorded at
-/// WARN with its message; the embedder gate's refusal at DEBUG, because the
-/// probe logs the gate's state once. An endpoint serving another vector space
-/// refuses the recall instead: its vector is not comparable with any stored
-/// one.
-fn query_vector_or_report(
-    embedded: Result<[f32; brain_embed::VECTOR_DIM], brain_embed::EmbedError>,
-) -> Result<Option<[f32; brain_embed::VECTOR_DIM]>, OpError> {
-    match embedded {
-        Ok(vector) => Ok(Some(vector)),
-        Err(brain_embed::EmbedError::VectorSpaceMismatch { bound, measured }) => {
-            Err(OpError::VectorSpaceMismatch { bound, measured })
-        }
-        Err(e) if e.is_gate_refusal() => {
-            tracing::debug!(
-                target: "brain_ops::recall",
-                stage = "query",
-                error = %e,
-                "cue embedding held by the embedder gate; recall answers without the semantic lane",
-            );
-            Ok(None)
-        }
-        Err(e) => {
-            tracing::warn!(
-                target: "brain_ops::recall",
-                stage = "query",
-                error = %e,
-                "cue embedding refused; recall answers from the term lanes alone",
-            );
-            Ok(None)
-        }
-    }
-}
-
 /// Reject a gate value that is not a probability.
 ///
 /// `max_results` is clamped rather than refused because `0` is its documented
@@ -2736,6 +2720,7 @@ fn recall_frame(
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
         degraded: None,
+        checked_answer: None,
     }
 }
 
@@ -5510,6 +5495,160 @@ pub mod tests {
             "recall: want Scalar is not served by space recall; \
              ask Singular or Set with resolved_cell, or Passages",
         );
+    }
+
+    #[test]
+    fn checked_recall_request_has_one_projection_and_caps_its_evidence() {
+        for (want, projection) in [
+            (brain_protocol::WantWire::Checked, CheckedProjection::Value),
+            (
+                brain_protocol::WantWire::CheckedList,
+                CheckedProjection::List,
+            ),
+            (
+                brain_protocol::WantWire::CheckedCount,
+                CheckedProjection::Count,
+            ),
+        ] {
+            let mut req = req_with_max(50);
+            req.want = Some(want);
+            assert!(refuse_unsupported_resident_recall(&mut req)
+                .expect("a checked recall is served")
+                .is_none());
+            assert_eq!(checked_projection(req.want), Some(projection));
+            assert_eq!(req.max_results as usize, MAX_CHECKED_SOURCES);
+            req.claims_cursor = vec![1];
+            let error = refuse_unsupported_resident_recall(&mut req)
+                .err()
+                .expect("checked recall has no claim cursor");
+            assert!(error.to_string().contains("claims_cursor"));
+            req.claims_cursor.clear();
+            req.resolved_cell = Some(brain_protocol::ResolvedCell {
+                subject: [1; 16],
+                predicate: "test:predicate".into(),
+            });
+            let error = refuse_unsupported_resident_recall(&mut req)
+                .err()
+                .expect("checked recall cannot address a cell");
+            assert!(error.to_string().contains("resolved_cell"));
+        }
+    }
+
+    #[derive(Default)]
+    struct RemoteCueDispatcher {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl brain_embed::Dispatcher for RemoteCueDispatcher {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok([0.25; brain_embed::VECTOR_DIM]) })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move { Ok(vec![[0.25; brain_embed::VECTOR_DIM]; texts.len()]) })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn occupies_calling_thread(&self) -> bool {
+            false
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [7; 16]
+        }
+    }
+
+    #[tokio::test]
+    async fn local_recall_uses_scoped_cache_without_dispatching_a_query() {
+        use std::num::NonZeroUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::handlers::embed_credential::{embedder_for, EmbedUse};
+
+        let root = tempfile::tempdir().unwrap();
+        let remote = Arc::new(RemoteCueDispatcher::default());
+        let fixture = crate::test_support::keyed_ops_context_for_tests(remote.clone(), root.path());
+        let cache =
+            brain_embed::CueCache::new(16 * brain_embed::ENTRY_BYTES as u64, NonZeroUsize::MIN)
+                .unwrap();
+        let ctx = fixture.ctx.with_cue_cache(Arc::new(cache));
+        let caller = crate::RequestCaller::from_scope(
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            [0; 16],
+            [1; 16],
+            "fixture".into(),
+            brain_metadata::api_keys::bits::RECALL,
+        );
+        let req = req_with_max(10);
+        let scopes = [None, Some(brain_protocol::WantWire::CheckedCount)];
+
+        for want in scopes {
+            let recall = ResidentRecall::prepare(
+                RecallRequest {
+                    want,
+                    ..req.clone()
+                },
+                &caller,
+                &ctx,
+            )
+            .await
+            .expect("a cache miss leaves a usable recall");
+            assert!(recall.query_vector.is_none());
+            assert!(recall.cue_embed.semantic_unavailable);
+            assert!(!recall.cue_embed.hedge.fired());
+            assert_eq!(recall.request.cue_text, req.cue_text);
+            assert_eq!(recall.request.want, want);
+        }
+        assert_eq!(remote.calls.load(Ordering::Relaxed), 0);
+
+        let dispatcher = embedder_for(
+            &ctx,
+            &caller.namespace,
+            caller.space_id.into(),
+            EmbedUse::Read,
+        )
+        .await
+        .unwrap();
+        let cached = dispatcher.embed_query(&req.cue_text).await.unwrap();
+        assert_eq!(remote.calls.load(Ordering::Relaxed), 1);
+        for want in scopes {
+            let recall = ResidentRecall::prepare(
+                RecallRequest {
+                    want,
+                    ..req.clone()
+                },
+                &caller,
+                &ctx,
+            )
+            .await
+            .expect("a recall uses its cached vector");
+            assert_eq!(recall.query_vector, Some(([7; 16], cached)));
+            assert!(!recall.cue_embed.semantic_unavailable);
+            assert!(!recall.cue_embed.hedge.fired());
+        }
+        // The same cue and model in another authorized scope still miss.
+        for (namespace, space) in [("other", 1), ("fixture", 2)] {
+            let other = crate::RequestCaller::from_scope(
+                brain_core::SpaceId(uuid::Uuid::from_u128(space)),
+                [0; 16],
+                [1; 16],
+                namespace.into(),
+                brain_metadata::api_keys::bits::RECALL,
+            );
+            let recall = ResidentRecall::prepare(req.clone(), &other, &ctx)
+                .await
+                .unwrap();
+            assert!(recall.query_vector.is_none());
+            assert!(recall.cue_embed.semantic_unavailable);
+        }
+        assert_eq!(remote.calls.load(Ordering::Relaxed), 1);
     }
 
     fn page_identity() -> brain_storage::SpaceIdentity {

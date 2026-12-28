@@ -226,7 +226,7 @@ impl AnswerProofSource for ScopedAnswerProofSource<'_, '_> {
 }
 
 /// Typed values are independent of their labels and source rendering.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnswerAtom {
     Scalar(Scalar),
     Object(StatementObject),

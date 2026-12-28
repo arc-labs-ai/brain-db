@@ -7,9 +7,8 @@
 //!   however many questions the composer proposed for it, judged on cosines a
 //!   real model measured; an unrelated question or one about another person
 //!   never is.
-//! - Degradation: with the embedder unreachable a recall says it read
-//!   without the semantic lane, and no semantic lane ranks; a healthy recall
-//!   never says so.
+//! - Degradation: a recall without an admitted query vector says it read
+//!   without the semantic lane, and no semantic lane ranks.
 //! - Record time: a recall as of an earlier moment returns what was recorded
 //!   by then and nothing recorded after.
 //! - Current state, history and multi-hop: the newest residence ranks first
@@ -336,47 +335,55 @@ async fn an_unrelated_question_in_a_many_memory_space_is_no_match() {
     lab.stop().await;
 }
 
-/// With the embedder unreachable a recall still answers from terms and
-/// facts, and says it read without the semantic lane.
+/// A cold cue still answers from terms and facts during a provider outage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recall_with_the_embedder_down_is_degraded_semantic_unavailable() {
+async fn local_recall_provider_outage_marks_the_missing_semantic_lane() {
     let mut lab = Lab::boot(Setup::default()).await;
     let ids = write_each(&mut lab, &[recital(), orchard(), ferry()]).await;
     lab.embedder.set_failing(true);
+    let embed_calls = lab.embedder.calls();
     let recalled = lab.recall("Jonas Berg bees").await;
     assert_eq!(
         recalled.degraded(),
         Some(RecallDegradedWire::SemanticUnavailable)
     );
     recalled.assert_within(ids[1], 1);
+    assert_eq!(lab.embedder.calls(), embed_calls);
     lab.stop().await;
 }
 
-/// A degraded recall never ranks a memory through the semantic lane.
+/// The deterministic fixture supplies a vector in process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_degraded_recall_ranks_nothing_through_the_semantic_lane() {
+async fn local_recall_provider_fixture_vector_ranks_without_dispatch() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let ids = write_each(&mut lab, &[recital(), orchard(), ferry()]).await;
+    let embed_calls = lab.embedder.calls();
+    let recalled = lab.recall("Jonas Berg bees").await;
+    let embed = &recalled.frame.trace.as_ref().unwrap().embed;
+    assert!(!embed.semantic_unavailable);
+    assert!(!embed.query_hedge_fired);
+    assert_eq!(recalled.degraded(), None);
+    assert!(recalled.lane_ranked(RecallTraceLane::Semantic, ids[1]));
+    assert_eq!(lab.embedder.calls(), embed_calls);
+    lab.stop().await;
+}
+
+/// An explicit checked request has the same local cue boundary as discovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_recall_provider_checked_request_keeps_the_cold_cue_local() {
     let mut lab = Lab::boot(Setup::default()).await;
     let ids = write_each(&mut lab, &[recital(), orchard(), ferry()]).await;
     lab.embedder.set_failing(true);
-    let recalled = lab.recall("Jonas Berg bees").await;
-    for memory in ids {
-        assert!(
-            !recalled.lane_ranked(RecallTraceLane::Semantic, memory),
-            "no semantic lane runs without the embedder: {:?}",
-            recalled.lanes_of(memory)
-        );
-    }
-    lab.stop().await;
-}
-
-/// A recall with every lane available is never marked degraded.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_healthy_recall_is_never_degraded() {
-    let mut lab = Lab::boot(Setup::default()).await;
-    let ids = write_each(&mut lab, &[recital(), orchard(), ferry()]).await;
-    let recalled = lab.recall("Jonas Berg bees").await;
-    assert_eq!(recalled.degraded(), None);
+    let embed_calls = lab.embedder.calls();
+    let mut request = recall_request(SPACE, "Jonas Berg bees");
+    request.want = Some(brain_protocol::WantWire::Checked);
+    let recalled = lab.recall_with(request).await;
+    assert_eq!(
+        recalled.degraded(),
+        Some(RecallDegradedWire::SemanticUnavailable)
+    );
     recalled.assert_within(ids[1], 1);
+    assert_eq!(lab.embedder.calls(), embed_calls);
     lab.stop().await;
 }
 

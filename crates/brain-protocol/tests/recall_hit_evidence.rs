@@ -61,6 +61,7 @@ fn hit(memory_id: u128) -> MemoryResult {
 fn frame(memories: Vec<MemoryResult>, sets: Sets) -> RecallResponseFrame {
     RecallResponseFrame {
         event_result: None,
+        checked_answer: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
         empty_reason: None,

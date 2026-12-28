@@ -53,9 +53,9 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AggregateOperator, AnswerTypeCandidate, BindingOutcome, CueProjection, RankedRecallPlan,
-    RankedRecallWork, RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow,
-    SlotResolution, SlotStop, StatementKindBudgets, TraversalDirection,
+    AggregateOperator, AnswerTypeCandidate, BindingOutcome, CheckedProjection, CueProjection,
+    RankedRecallPlan, RankedRecallWork, RecallSlotInput, RecallSlotStatus, RecallSlots,
+    RelationSlot, SaidAtWindow, SlotResolution, SlotStop, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     fuse_admitted, AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan,
@@ -111,6 +111,7 @@ mod passage;
 #[cfg(feature = "proof-test-observer")]
 pub use passage::install_required_cue_proof_observer;
 use passage::RequiredPassages;
+pub use passage::{CheckedAnswer, CheckedAnswerCount, CheckedAnswerIncomplete, CheckedAnswerValue};
 #[path = "resident_exact_recall_paths.rs"]
 mod paths;
 #[path = "resident_exact_recall_premise.rs"]
@@ -337,6 +338,7 @@ fn exchange_member(
 
 pub struct ExactRecallInputs<'a> {
     cue: &'a str,
+    checked_projection: Option<CheckedProjection>,
     eligibility: Option<RecallEligibility<'a>>,
     restorable_tombstones: bool,
     hit_row_projector: Option<&'a HitRowProjector<'a>>,
@@ -485,6 +487,7 @@ impl<'a> ExactRecallInputs<'a> {
     ) -> Self {
         Self {
             cue,
+            checked_projection: None,
             eligibility: None,
             restorable_tombstones: false,
             hit_row_projector: None,
@@ -518,6 +521,13 @@ impl<'a> ExactRecallInputs<'a> {
             vector_share_from: None,
             prepared_vector: None,
         }
+    }
+
+    /// Select a checked answer for this exact-space recall.
+    #[must_use]
+    pub fn with_checked_projection(mut self, projection: CheckedProjection) -> Self {
+        self.checked_projection = Some(projection);
+        self
     }
 
     /// Supplies the facet that bounds the recall predicate for planning and snapshot reads.
@@ -1200,6 +1210,18 @@ pub struct ResidentMemoryHit {
 }
 
 impl ResidentMemoryHit {
+    fn publish_assertion(&mut self, occurrence: Option<PromotedAssertion>) {
+        self.assertion = occurrence.or(self.assertion);
+        let id = self.row.memory_id();
+        if let Some(anchor) = self
+            .exchange
+            .iter_mut()
+            .find(|member| member.matched() && member.memory_id() == id)
+        {
+            anchor.assertion = self.assertion;
+        }
+    }
+
     /// How strongly the hit answers the cue, in `[0, 1]`; see [`Relevance`].
     pub fn confidence(&self) -> f32 {
         self.confidence
@@ -1727,6 +1749,7 @@ pub struct ExactRecallOutput {
     binding: Option<SlotBinding>,
     required_evidence_complete: Option<bool>,
     members: Vec<crate::executor::MemberListing>,
+    checked_answer: Option<CheckedAnswer>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1875,6 +1898,10 @@ impl ExactRecallOutput {
         self.required_evidence_complete
     }
 
+    pub fn take_checked_answer(&mut self) -> Option<CheckedAnswer> {
+        self.checked_answer.take()
+    }
+
     fn empty() -> Self {
         Self {
             hits: Vec::new(),
@@ -1889,6 +1916,7 @@ impl ExactRecallOutput {
             binding: None,
             required_evidence_complete: None,
             members: Vec::new(),
+            checked_answer: None,
         }
     }
 
@@ -2909,16 +2937,20 @@ fn bind_slots(
     deadline: &QueryDeadline,
     inputs: &ExactRecallInputs<'_>,
 ) -> RecallResult<(RankedRecallWork, Option<SlotBinding>)> {
-    let bind_rows = |slots, until| {
+    let bind_rows = |slots: RecallSlots, until| {
+        let projection = inputs
+            .checked_projection
+            .unwrap_or(CheckedProjection::Value);
         ranked
             .bind(slots)
-            .bind_rows(
+            .bind_checked_rows(
                 bound,
                 inputs.said_at_window,
                 inputs.record_as_of,
                 inputs.graph_enabled,
                 ranked.binding().candidates(),
                 until,
+                projection,
             )
             .map_err(|_| QueryExecutionError::InvalidRecallPlan)
     };
@@ -3172,15 +3204,29 @@ impl ResidentSpaceRead {
                     if planned.plan().claim().is_none()
                         && matches!(work.rows().outcome(), BindingOutcome::Bound(_)) =>
                 {
-                    Some(RequiredPassages::read(
-                        resident,
-                        (&context, snapshot, read),
-                        work.rows(),
-                        plan,
-                        work.slots(),
-                        &inputs,
-                        (&check, &accepts, &mut keys),
-                    )?)
+                    let pin = (&context, snapshot, read);
+                    let source = (&check, &accepts, &mut keys);
+                    Some(match inputs.checked_projection {
+                        Some(projection) => RequiredPassages::read_checked(
+                            resident,
+                            pin,
+                            work.rows(),
+                            plan,
+                            work.slots(),
+                            &inputs,
+                            source,
+                            projection,
+                        )?,
+                        None => RequiredPassages::read(
+                            resident,
+                            pin,
+                            work.rows(),
+                            plan,
+                            work.slots(),
+                            &inputs,
+                            source,
+                        )?,
+                    })
                 }
                 _ => {
                     if let Some(work) = &work {
@@ -3190,14 +3236,17 @@ impl ResidentSpaceRead {
                 }
             };
             let execute = Instant::now();
-            let can_rank = required.as_ref().is_none_or(|required| {
+            let ranked_required = required.as_ref().filter(|proof| {
+                inputs.checked_projection.is_none() || proof.complete || !proof.hits.is_empty()
+            });
+            let can_rank = ranked_required.is_none_or(|required| {
                 required.residual.sources() > 0 && required.residual.bytes() > 0
             });
             let ranked = if can_rank {
                 resident.execute_recall(
                     (&context, &deadline),
                     (planned.plan(), work.as_ref()),
-                    (&inputs, admitted.as_ref(), retrieval_end, required.as_ref()),
+                    (&inputs, admitted.as_ref(), retrieval_end, ranked_required),
                     &accepts,
                     keys,
                     capture_trace,
@@ -3210,7 +3259,7 @@ impl ResidentSpaceRead {
             };
             let mut output = match ranked {
                 Ok(output) => output,
-                Err(error) if required.is_some() => {
+                Err(error) if ranked_required.is_some() => {
                     context.check()?;
                     tracing::debug!(error = %error, "optional recall context unavailable");
                     ExactRecallOutput::empty()
@@ -3244,6 +3293,18 @@ impl ResidentSpaceRead {
             }
             output.planning = Some(planning);
             output.binding = binding;
+            if inputs.checked_projection.is_some() {
+                output.checked_answer = Some(
+                    work.as_ref()
+                        .map_or(
+                            Some(CheckedAnswer::Incomplete(CheckedAnswerIncomplete::Unbound)),
+                            |work| CheckedAnswer::from_binding(work.rows().outcome()),
+                        )
+                        .unwrap_or(CheckedAnswer::Incomplete(
+                            CheckedAnswerIncomplete::Unavailable,
+                        )),
+                );
+            }
             if let Some(read) = admitted.as_ref() {
                 let walk = output.walk.take();
                 let members = std::mem::take(&mut output.members);
@@ -3260,11 +3321,20 @@ impl ResidentSpaceRead {
                             None,
                             members,
                         )
+                    } else if inputs.checked_projection.is_some() && required.hits.is_empty() {
+                        RecallEvidence::read(
+                            read,
+                            work.as_ref().map(|work| (work, context.scope())),
+                            optional,
+                            walk,
+                            members,
+                        )
                     } else {
                         required.evidence
                     };
                     output.premise = Some(required.premise);
                     output.required_evidence_complete = Some(required.complete);
+                    output.checked_answer = required.checked_answer;
                     if !required.hits.is_empty() {
                         output.relevance = Relevance::Matched;
                         required.hits.append(&mut output.hits);
@@ -4650,6 +4720,7 @@ impl ResidentSpaceUse {
             binding: None,
             required_evidence_complete: None,
             members,
+            checked_answer: None,
         })
     }
 
@@ -4986,9 +5057,11 @@ impl ResidentSpaceUse {
             if overlay.is_some_and(|overlay| overlay.encodes.contains_key(&id)) {
                 hit.row_source = HitRowSource::Pending;
             }
-            hit.assertion = promotions
-                .get(&id)
-                .map(occurrences::AssertionPromotion::assertion);
+            hit.publish_assertion(
+                promotions
+                    .get(&id)
+                    .map(occurrences::AssertionPromotion::assertion),
+            );
             if let Some(question) = questions.get(id) {
                 hit.matched_question = self.matched_question(read, &hit.row, question, keys)?;
             }
@@ -5005,15 +5078,17 @@ impl ResidentSpaceUse {
                 if member_id == id {
                     member.created_at = hit.created_at.clone();
                     member.attachments = hit.attachments.clone();
-                } else if let Some(row) = self.read_memory_from(table, member_id)? {
-                    if let Some(source) = keys.source_context(read, &row, Some(&member.text))? {
-                        member.created_at = source.created_at().cloned();
-                        member.attachments = source.attachments().to_vec();
+                } else {
+                    if let Some(row) = self.read_memory_from(table, member_id)? {
+                        if let Some(source) = keys.source_context(read, &row, Some(&member.text))? {
+                            member.created_at = source.created_at().cloned();
+                            member.attachments = source.attachments().to_vec();
+                        }
                     }
+                    member.assertion = promotions
+                        .get(&member_id)
+                        .map(occurrences::AssertionPromotion::assertion);
                 }
-                member.assertion = promotions
-                    .get(&member_id)
-                    .map(occurrences::AssertionPromotion::assertion);
             }
             hits.push(hit);
         }

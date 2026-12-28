@@ -14,12 +14,14 @@ use crate::shared::primitives::{
     EdgeKindWire, ForgetMode, MemoryKindWire, ObservationInput, PlanState, PlanStrategy,
 };
 
+mod checked_answer;
 mod event_operator;
 mod hit_evidence;
 mod multihop_trace;
 mod recall_paths;
 mod time_window;
 
+pub use checked_answer::*;
 pub use event_operator::*;
 pub use hit_evidence::*;
 pub use multihop_trace::*;
@@ -400,8 +402,9 @@ pub struct RecallRequest {
     /// Honoured, refused, or displaced by the truth state with the state
     /// named — never approximated, and never silently. `None` (the common
     /// case, and omitted on the wire) declares no shape and resolves to
-    /// `PASSAGES`, which the response reports as not-declared rather than as
-    /// an inference: the engine never derives a shape from the cue.
+    /// `PASSAGES`, which the response reports as not-declared. The checked
+    /// options ask the planner to ground the cue and publish a typed proof
+    /// disposition separately from the passage shape.
     ///
     /// `Singular` or `Set` asked for with no `resolved_cell` is refused
     /// `invalid_argument` with `PASSAGES` named as the alternative in the
@@ -517,6 +520,12 @@ pub enum WantWire {
     /// never adds a memory. Available on request, and what an omitted
     /// `want` resolves to.
     Passages = 3,
+    /// A checked relationship value or existence result.
+    Checked = 4,
+    /// The distinct values of a checked relationship projection.
+    CheckedList = 5,
+    /// The count of distinct values of a checked relationship projection.
+    CheckedCount = 6,
 }
 
 impl WantWire {
@@ -525,6 +534,12 @@ impl WantWire {
     #[must_use]
     pub const fn needs_a_declared_cell(self) -> bool {
         matches!(self, Self::Singular | Self::Set)
+    }
+
+    /// Whether the caller requested checked relationship projection.
+    #[must_use]
+    pub const fn is_checked(self) -> bool {
+        matches!(self, Self::Checked | Self::CheckedList | Self::CheckedCount)
     }
 }
 
@@ -2352,10 +2367,8 @@ pub enum RecallRelevanceWire {
 )]
 #[repr(u8)]
 pub enum RecallDegradedWire {
-    /// The embedding endpoint has not verified the deployment's vector space
-    /// or is unreachable, so the cue was not embedded and the answer was read
-    /// without the semantic lane: term, entity and structured matches only.
-    /// A later recall reads the full pipeline once the endpoint answers.
+    /// The cue has no eligible cached query vector. Recall uses local term,
+    /// entity and structured matches without the semantic lane.
     SemanticUnavailable = 0,
     /// The graph walk of a chain of relations stopped at the deadline before
     /// its last relation: the frame's paths include partial ones marked
@@ -2719,8 +2732,8 @@ pub struct RecallResponseFrame {
     /// past the hit limit. Omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "Sets::is_empty")]
     pub sets: Sets,
-    /// The graph paths a cue's chain of relations walked from its bound
-    /// subjects: complete paths first. Omitted from the wire when empty.
+    /// Discovery paths in complete-first order, or one complete checked path.
+    /// Omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "Paths::is_empty")]
     pub paths: Paths,
     pub is_final: bool,
@@ -2739,6 +2752,10 @@ pub struct RecallResponseFrame {
     /// frame, with no passage memories, resolved cell or claims.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_result: Option<EventResultWire>,
+    /// The result of an opt-in checked relationship query, carried on the
+    /// final frame. Its sources are part of the frame's passage evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_answer: Option<Box<CheckedAnswerWire>>,
     /// The space's settled watermark when the read started: every write at
     /// or below this LSN was fully processed (meaning, facts, links) and is
     /// visible to this read. Text matches can come from newer writes.
@@ -2781,6 +2798,7 @@ impl RecallResponseFrame {
             estimated_remaining: None,
             trace,
             event_result: Some(event_result),
+            checked_answer: None,
             settled_through_lsn: 0,
             accepted_write_lsn: 0,
             degraded: None,
@@ -2863,7 +2881,7 @@ pub struct RecallTrace {
     /// present on a traced recall.
     pub embed: RecallTraceEmbed,
     pub diagnostics: RecallTraceDiagnostics,
-    /// The graph walk of a recall that planned a chain of relations.
+    /// Trace of the discovery graph walk, present only when that walk ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk: Option<RecallTraceWalk>,
 }
@@ -3231,40 +3249,23 @@ pub enum RecallTraceReadStrategy {
     DiskIvf = 5,
 }
 
-/// The cue's embed stage in a traced RECALL.
-///
-/// The cue is embedded twice on a provider that treats the query and passage
-/// sides differently, and once on a provider that does not. Both numbers are
-/// wall-time around the embed call, so a provider-served embed includes its
-/// network time.
-///
-/// Neither number says whether the embed was served from the shard's
-/// embedding cache: the cache's hit counters sit on the caching dispatcher and
-/// not on the `Dispatcher` surface the read path holds.
+/// The cache-only query vector lookup in a traced RECALL.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceEmbed {
-    /// Wall-time of the cue-side embed, in milliseconds.
+    /// Zero for RECALL.
     pub cue_latency_ms: f64,
-    /// Wall-time of the query-side embed, in milliseconds — the vector the
-    /// semantic lane probes with. `0.0` when `query_reused_cue` is set and no
-    /// second embed was issued.
+    /// Wall-time of the local query vector cache lookup, in milliseconds.
     pub query_latency_ms: f64,
-    /// Whether the query side reused the cue's vector. True for a provider
-    /// that embeds both sides alike, in which case one embed answers for both.
+    /// False for RECALL.
     pub query_reused_cue: bool,
-    /// Whether the query-side embed was still open at the deployment's hedge
-    /// delay and sent its one duplicate request. `query_latency_ms` covers
-    /// both requests. Absent from the wire when false.
+    /// False for RECALL and omitted from its trace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub query_hedge_fired: bool,
-    /// Whether the query vector came from the hedge rather than the first
-    /// request. Never true unless `query_hedge_fired` is. Absent from the
-    /// wire when false.
+    /// False for RECALL and omitted from its trace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub query_hedge_won: bool,
-    /// Whether the cue went unembedded because the embedding endpoint has not
-    /// verified the vector space or is unreachable, so the semantic lane did
-    /// not run. Absent from the wire when false.
+    /// Whether no eligible cached query vector was available for a cue.
+    /// Absent from the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub semantic_unavailable: bool,
 }
