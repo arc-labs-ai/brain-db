@@ -893,10 +893,12 @@ S → C  0x00E0  stream=5  EOS
        ResponseEnvelope with receipt.op=0x0060 and outcome.kind="ok"
        {
          "accepted_write_lsn": 0, "settled_through_lsn": 0, "settled": true,
+         "quiescent": true,
          "embedding_pending": 0, "extraction_pending": 0, "entity_resolution_pending": 0,
          "statement_indexing_pending": 0, "lexical_publication_pending": 0,
          "statement_vectors_queued": 0, "statement_vectors_in_flight": 0,
-         "auto_edges_pending": 0, "temporal_edges_pending": 0, "failed_writes": 0,
+         "links_pending": 0, "auto_edges_pending": 0, "temporal_edges_pending": 0,
+         "consolidation_pending": 0, "failed_writes": 0,
          "first_failure": null, "latest_failure": null,
          "schema_rederivation": {
            "schema_generation_id": generation_bytes, "state": "idle", "scan_complete": false,

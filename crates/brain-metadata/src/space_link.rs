@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, HashSet};
 use brain_core::similarity_calibration::{pair_draw, SimilarityPopulation, SAMPLE};
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef};
 use brain_storage::{wal::Lsn, SpaceIdentity};
-use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
+use redb::{
+    ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition, WriteTransaction,
+};
 
 use crate::space_derivation::{memory_obligation, memory_write_root};
 use crate::space_history::{
@@ -816,6 +818,28 @@ pub fn link_queue(txn: &ReadTransaction, limit: usize) -> Result<Vec<MemoryId>, 
         }
     }
     Ok(out)
+}
+
+/// How many memories wait for their links; a missing table holds none.
+pub fn link_queue_len(txn: &ReadTransaction) -> Result<u64, SpaceLinkError> {
+    queue_len(txn, QUEUE)
+}
+
+/// How many memories wait for consolidation, including those a running pass
+/// holds until it commits; a missing table holds none.
+pub fn consolidation_queue_len(txn: &ReadTransaction) -> Result<u64, SpaceLinkError> {
+    queue_len(txn, CONSOLIDATION_QUEUE)
+}
+
+fn queue_len(
+    txn: &ReadTransaction,
+    table: TableDefinition<[u8; 16], u64>,
+) -> Result<u64, SpaceLinkError> {
+    match txn.open_table(table) {
+        Ok(queue) => Ok(queue.len()?),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// At most `limit` memories queued for consolidation, in memory-id order,

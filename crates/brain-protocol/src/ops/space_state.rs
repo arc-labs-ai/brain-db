@@ -39,6 +39,12 @@ pub struct SpaceStatusResponse {
     pub settled_through_lsn: u64,
     /// No write has outstanding work; terminal failures do not hold it false.
     pub settled: bool,
+    /// Every write is settled and no derivation stage has work queued or in
+    /// flight: embedding, extraction, entity resolution, statement indexing,
+    /// lexical publication, statement vectors, links, auto and temporal
+    /// edges, consolidation and schema re-derivation. Only background work
+    /// started by a later write or schema change makes it false again.
+    pub quiescent: bool,
     /// Writes whose memory still waits for its embedding.
     pub embedding_pending: u64,
     pub extraction_pending: u64,
@@ -47,8 +53,13 @@ pub struct SpaceStatusResponse {
     pub lexical_publication_pending: u64,
     pub statement_vectors_queued: u64,
     pub statement_vectors_in_flight: u64,
+    /// Memories queued for their similarity and temporal links.
+    pub links_pending: u64,
     pub auto_edges_pending: u64,
     pub temporal_edges_pending: u64,
+    /// Memories queued for consolidation, including those a running pass
+    /// holds until it commits.
+    pub consolidation_pending: u64,
     /// Writes whose processing ended in a terminal failure.
     pub failed_writes: u64,
     pub first_failure: Option<SpaceStatusFailure>,
@@ -59,6 +70,33 @@ pub struct SpaceStatusResponse {
     pub processing_lag: u64,
     /// The lag the space may reach before new writes wait for it to drain.
     pub processing_lag_budget: u64,
+}
+
+impl SpaceStatusResponse {
+    /// This status with `quiescent` decided from its own counters: true only
+    /// when every write is settled, every stage counter is zero and schema
+    /// re-derivation is not running.
+    #[must_use]
+    pub fn with_quiescent_verdict(self) -> Self {
+        let stages = [
+            self.embedding_pending,
+            self.extraction_pending,
+            self.entity_resolution_pending,
+            self.statement_indexing_pending,
+            self.lexical_publication_pending,
+            self.statement_vectors_queued,
+            self.statement_vectors_in_flight,
+            self.links_pending,
+            self.auto_edges_pending,
+            self.temporal_edges_pending,
+            self.consolidation_pending,
+            self.processing_lag,
+        ];
+        let quiescent = self.settled
+            && stages.iter().all(|pending| *pending == 0)
+            && self.schema_rederivation.state() != SchemaRederivationState::Running;
+        Self { quiescent, ..self }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -321,6 +359,95 @@ pub struct StoreClassBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drained_status() -> SpaceStatusResponse {
+        SpaceStatusResponse {
+            accepted_write_lsn: 41,
+            settled_through_lsn: 41,
+            settled: true,
+            quiescent: false,
+            embedding_pending: 0,
+            extraction_pending: 0,
+            entity_resolution_pending: 0,
+            statement_indexing_pending: 0,
+            lexical_publication_pending: 0,
+            statement_vectors_queued: 0,
+            statement_vectors_in_flight: 0,
+            links_pending: 0,
+            auto_edges_pending: 0,
+            temporal_edges_pending: 0,
+            consolidation_pending: 0,
+            failed_writes: 1,
+            first_failure: None,
+            latest_failure: None,
+            schema_rederivation: SchemaRederivationStatus::idle(SchemaGenerationId::from_bytes(
+                [7; 32],
+            )),
+            processing_lag: 0,
+            processing_lag_budget: 1024,
+        }
+    }
+
+    #[test]
+    fn a_settled_space_is_quiescent_only_when_no_stage_holds_work() {
+        let drained = drained_status().with_quiescent_verdict();
+        assert!(drained.quiescent, "terminal failures do not hold it false");
+
+        let backlogs: [fn(&mut SpaceStatusResponse); 12] = [
+            |s| s.embedding_pending = 1,
+            |s| s.extraction_pending = 1,
+            |s| s.entity_resolution_pending = 1,
+            |s| s.statement_indexing_pending = 1,
+            |s| s.lexical_publication_pending = 1,
+            |s| s.statement_vectors_queued = 1,
+            |s| s.statement_vectors_in_flight = 1,
+            |s| s.links_pending = 1,
+            |s| s.auto_edges_pending = 1,
+            |s| s.temporal_edges_pending = 1,
+            |s| s.consolidation_pending = 1,
+            |s| s.processing_lag = 1,
+        ];
+        for (stage, backlog) in backlogs.iter().enumerate() {
+            let mut status = drained_status();
+            backlog(&mut status);
+            assert!(
+                !status.with_quiescent_verdict().quiescent,
+                "stage {stage} holds work"
+            );
+        }
+
+        let unsettled = SpaceStatusResponse {
+            settled: false,
+            ..drained_status()
+        };
+        assert!(!unsettled.with_quiescent_verdict().quiescent);
+
+        let rederiving = SpaceStatusResponse {
+            schema_rederivation: SchemaRederivationStatus::new(
+                SchemaGenerationId::from_bytes([8; 32]),
+                false,
+                3,
+                1,
+                0,
+                1,
+                0,
+            )
+            .unwrap(),
+            ..drained_status()
+        };
+        assert!(!rederiving.with_quiescent_verdict().quiescent);
+    }
+
+    #[test]
+    fn a_consolidation_backlog_alone_holds_a_settled_space_busy() {
+        let status = SpaceStatusResponse {
+            consolidation_pending: 32,
+            ..drained_status()
+        }
+        .with_quiescent_verdict();
+        assert!(status.settled);
+        assert!(!status.quiescent);
+    }
 
     #[test]
     fn memories_space_state_census_and_exactness() {

@@ -489,7 +489,7 @@
     "name": "resp_space_status",
     "opcode": "0x00E0",
     "kind": "response",
-    "payload_len": 784
+    "payload_len": 833
   },
   {
     "name": "req_space_state",
@@ -513,7 +513,7 @@
     "name": "resp_space_status_schema_rederivation",
     "opcode": "0x00E0",
     "kind": "response",
-    "payload_len": 692
+    "payload_len": 741
   },
   {
     "name": "req_receipt_lookup",

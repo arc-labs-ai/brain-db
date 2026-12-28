@@ -68,6 +68,7 @@
     "accepted_write_lsn": 42,
     "settled_through_lsn": 40,
     "settled": false,
+    "quiescent": false,
     "embedding_pending": 0,
     "extraction_pending": 1,
     "entity_resolution_pending": 0,
@@ -75,8 +76,10 @@
     "lexical_publication_pending": 0,
     "statement_vectors_queued": 0,
     "statement_vectors_in_flight": 1,
+    "links_pending": 1,
     "auto_edges_pending": 0,
     "temporal_edges_pending": 0,
+    "consolidation_pending": 3,
     "failed_writes": 2,
     "first_failure": {
       "write_lsn": 41,

@@ -378,6 +378,9 @@ impl SpaceOperations {
                         )) => 0,
                         Err(error) => return Err(unavailable(error)),
                     };
+                    let links_pending = brain_metadata::link_queue_len(txn).map_err(unavailable)?;
+                    let consolidation_pending =
+                        brain_metadata::consolidation_queue_len(txn).map_err(unavailable)?;
                     let lag = extraction_queued.saturating_add(
                         brain_metadata::memory_embed_queue_len(txn).map_err(unavailable)?,
                     );
@@ -414,6 +417,7 @@ impl SpaceOperations {
                         accepted_write_lsn: status.accepted_write_lsn(),
                         settled_through_lsn: status.settled_through_lsn(),
                         settled: status.settled(),
+                        quiescent: false,
                         embedding_pending: status.counts(ReportedStage::Embedding).pending(),
                         extraction_pending: status.counts(ReportedStage::Extraction).pending(),
                         entity_resolution_pending: status
@@ -427,17 +431,20 @@ impl SpaceOperations {
                             .pending(),
                         statement_vectors_queued: vectors.queued(),
                         statement_vectors_in_flight: vectors.running(),
+                        links_pending,
                         auto_edges_pending: status.counts(ReportedStage::AutoEdges).pending(),
                         temporal_edges_pending: status
                             .counts(ReportedStage::TemporalEdges)
                             .pending(),
+                        consolidation_pending,
                         failed_writes: status.failed_writes(),
                         first_failure: first_failure.map(status_failure),
                         latest_failure: latest_failure.map(status_failure),
                         schema_rederivation,
                         processing_lag: lag,
                         processing_lag_budget: budget,
-                    })
+                    }
+                    .with_quiescent_verdict())
                 })
         })
         .await

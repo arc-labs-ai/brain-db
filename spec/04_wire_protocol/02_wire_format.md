@@ -340,16 +340,26 @@ payload is two CBOR empty maps (`a0 a0`).
 | Response keys in encoder order | CBOR type |
 |---|---|
 | `accepted_write_lsn`, `settled_through_lsn` | uint, up to 64 bits each |
-| `settled` | bool |
+| `settled`, `quiescent` | bool each |
 | `embedding_pending` | uint, up to 64 bits |
 | `extraction_pending`, `entity_resolution_pending`, `statement_indexing_pending`, `lexical_publication_pending` | uint, up to 64 bits each |
 | `statement_vectors_queued`, `statement_vectors_in_flight` | uint, up to 64 bits each |
-| `auto_edges_pending`, `temporal_edges_pending`, `failed_writes` | uint, up to 64 bits each |
+| `links_pending`, `auto_edges_pending`, `temporal_edges_pending`, `consolidation_pending`, `failed_writes` | uint, up to 64 bits each |
 | `first_failure`, `latest_failure` | failure map or CBOR null, each key present |
 | `schema_rederivation` | required map |
 | `processing_lag`, `processing_lag_budget` | uint, up to 64 bits each |
 
 `extraction_pending` includes queued and running extraction work.
+`links_pending` counts memories queued for their similarity and temporal
+links. `consolidation_pending` counts memories queued for consolidation,
+including those a running pass holds until it commits.
+
+`settled` covers the work each write owes. `quiescent` is true only when
+`settled` is true, every stage counter above and `processing_lag` are zero,
+and `schema_rederivation.state` is not `running`: no background stage,
+consolidation included, will append to the space until a later write or
+schema change. Terminal failures do not hold either verdict false. A client
+that waits for derived state to stop changing waits for `quiescent`.
 
 A failure map has `write_lsn` (uint64), `member` (uint32), `stage` (uint8),
 and `cause` (uint8). The stage and cause codes are shared with the

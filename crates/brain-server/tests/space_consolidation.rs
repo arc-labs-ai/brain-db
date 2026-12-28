@@ -1099,3 +1099,164 @@ async fn consolidated_summaries_are_derived_and_every_recall_candidate_is_accoun
     }
     server.stop().await;
 }
+
+/// Runs the space consolidation and link workers once each.
+async fn run_consolidation_pass(server: &Server) {
+    let shard = &server.handles[0];
+    for worker in ["space_link", "space_consolidation"] {
+        assert!(
+            shard
+                .worker_control(worker.into(), WorkerAction::RunNow)
+                .await
+                .expect("the shard answers"),
+            "{worker} is registered"
+        );
+    }
+}
+
+/// Settled writes whose near-duplicates still await consolidation report the
+/// backlog and keep the space from being quiescent, also while a pass holds
+/// them; once consolidation drains, the space is quiescent and a further
+/// pass appends nothing. Each domain lives in its own space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_is_quiescent_only_after_consolidation_drains_and_an_idle_pass_appends_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let domains = [(TARGET, &DOMAINS[0]), (SIBLING, &DOMAINS[1])];
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let released = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&released);
+    let provider = FixtureProvider::start(move |request| {
+        if !request.contains(CONSOLIDATION_PROMPT) {
+            return NO_FACTS.into();
+        }
+        // The fixture's runtime keeps serving while this summary is held.
+        tokio::task::block_in_place(|| {
+            while !gate.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        DOMAINS
+            .iter()
+            .find(|domain| request.contains(domain.sources[0]))
+            .map_or_else(|| NO_FACTS.into(), |domain| domain.summary.into())
+    })
+    .await;
+    let start = || {
+        start_with_real_keystore_and_provider(
+            data_dir.path(),
+            KeywordDispatcher::new(&[("export", 0), ("dizziness", 1)], MODEL),
+            ProviderKey {
+                namespace: NAMESPACE,
+                provider: "openai",
+                base_url: &provider.base_url,
+                model: "fixture-chat",
+                api_key: API_KEY,
+            },
+        )
+    };
+    let server = start().await;
+    let mut svc = Client::connect(&server, &[NAMESPACE]).await;
+    for (space, _) in domains {
+        svc.create_space(space, SUBJECT).await;
+    }
+    drop(svc);
+    server.stop().await;
+    calibrate(data_dir.path(), &[TARGET, SIBLING], MODEL, ORTHOGONAL);
+    let server = start().await;
+    let mut svc = Client::connect(&server, &[NAMESPACE]).await;
+    for (space, domain) in domains {
+        let mut events = Subscription::open(&server, space).await;
+        for text in domain.sources {
+            let written = svc.encode(space, SUBJECT, text).await;
+            events.wait_for_settlement(written.lsn).await;
+        }
+    }
+
+    for (space, domain) in domains {
+        let started = Instant::now();
+        let status = loop {
+            let status = svc.space_status(space, SUBJECT).await;
+            if status.settled && status.consolidation_pending >= 2 {
+                break status;
+            }
+            assert!(
+                started.elapsed() < POLL_DEADLINE,
+                "{}: the near-duplicates were never queued for consolidation: {status:?}",
+                domain.name
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+        assert!(
+            !status.quiescent,
+            "{}: settled writes awaiting consolidation are not quiescent: {status:?}",
+            domain.name
+        );
+    }
+
+    // A pass now holds the queued memories while its summary is composed.
+    run_consolidation_pass(&server).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for (space, domain) in domains {
+        let status = svc.space_status(space, SUBJECT).await;
+        assert!(
+            status.consolidation_pending >= 2 && !status.quiescent,
+            "{}: memories a running pass holds are still pending: {status:?}",
+            domain.name
+        );
+    }
+
+    released.store(true, Ordering::Release);
+    let mut drained = Vec::new();
+    for (space, domain) in domains {
+        let started = Instant::now();
+        let status = loop {
+            let status = svc.space_status(space, SUBJECT).await;
+            if status.quiescent {
+                break status;
+            }
+            assert!(
+                started.elapsed() < POLL_DEADLINE,
+                "{}: the space never became quiescent: {status:?}",
+                domain.name
+            );
+            run_consolidation_pass(&server).await;
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+        assert!(status.settled, "{}: {status:?}", domain.name);
+        assert_eq!(status.consolidation_pending, 0, "{}", domain.name);
+        assert_eq!(status.links_pending, 0, "{}", domain.name);
+        let (hits, _) = traced_recall_of(
+            &mut svc,
+            space,
+            domain.summary_cue,
+            20,
+            vec![MemoryKindWire::Consolidated],
+        )
+        .await;
+        assert!(
+            hits.iter().any(|hit| hit.text == domain.summary),
+            "{}: a quiescent space holds its summary: {hits:?}",
+            domain.name
+        );
+        drained.push(status);
+    }
+    let summaries = provider.consolidations().len();
+    assert_eq!(summaries, domains.len(), "each cluster is summarised once");
+
+    for _ in 0..3 {
+        run_consolidation_pass(&server).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    for ((space, domain), before) in domains.into_iter().zip(drained) {
+        let after = svc.space_status(space, SUBJECT).await;
+        assert_eq!(
+            after.accepted_write_lsn, before.accepted_write_lsn,
+            "{}: an idle consolidation pass appends no record: {after:?}",
+            domain.name
+        );
+        assert!(after.quiescent, "{}: {after:?}", domain.name);
+    }
+    assert_eq!(provider.consolidations().len(), summaries);
+    server.stop().await;
+}
