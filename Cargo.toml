@@ -217,7 +217,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Pinning explicitly because cross-crate version mismatches in this
 # stack are the #1 reported papercut.
 opentelemetry = "0.24"
-opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
+opentelemetry_sdk = { version = "0.24", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.17", default-features = false, features = [
     "trace",
     "http-proto",
