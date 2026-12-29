@@ -623,7 +623,7 @@ Aliases are deduplicated server-side on the normalized form before insertion. A 
 
 | Field | Rule | Error code |
 |---|---|---|
-| `survivor`, `merged` | both non-zero; both exist; both same `entity_type_id` (cross-type merge currently forbidden) | `EntityNotFound` / `EntityTypeMismatch` |
+| `survivor`, `merged` | both non-zero; both exist; both same `entity_type_id` unless `merged` is an open entity, which merges into a survivor of any type | `EntityNotFound` / `EntityTypeMismatch` |
 | `survivor == merged` | rejected | `EntityMergeConflict` |
 | `merged.merged_into` | must be `None` (no double-merge) | `EntityMergeConflict` |
 | `survivor.merged_into` | must be `None` | `EntityMergeConflict` |

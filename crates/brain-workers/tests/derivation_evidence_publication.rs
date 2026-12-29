@@ -218,8 +218,8 @@ fn response(malformed: bool, organized: bool) -> Value {
     let mut assertions = vec![json!({
         "id": null, "quote": "Zoë reports that Alice catalogued cobalt for Atlas in Paris in 2024",
         "predicate": {"base_form": "catalogued", "definition": "record an item in a catalogue", "symmetric": false},
-        "roles": [{"role": "subject", "quote": actor}, {"role": "object", "quote": "cobalt"},
-            {"role": "project", "quote": "Atlas"}],
+        "roles": [{"role": "subject", "quote": actor, "description": null}, {"role": "object", "quote": "cobalt", "description": null},
+            {"role": "project", "quote": "Atlas", "description": null}],
         "circumstances": [{"kind": "location", "quote": "Paris"}],
         "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
         "time": {"value": "2024", "precision": "year", "anchor": null, "quote": "2024", "rule": null},
@@ -229,7 +229,7 @@ fn response(malformed: bool, organized: bool) -> Value {
         assertions.push(json!({
             "id": null, "quote": "joined Borealis.",
             "predicate": {"base_form": "joined", "definition": "become a member of a group", "symmetric": false},
-            "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Borealis"}],
+            "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Borealis", "description": null}],
             "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
             "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
             "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,

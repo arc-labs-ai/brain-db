@@ -152,7 +152,7 @@ fn fact(quote: &str, (base_form, definition): (&str, &str), roles: Value) -> Val
 }
 
 fn quoted(role: &str, quote: &str) -> Value {
-    json!({"role": role, "quote": quote})
+    json!({"role": role, "quote": quote, "description": null})
 }
 
 /// A role whose quoted words the composer resolves to the referent `name`,
@@ -163,7 +163,7 @@ fn named(role: &str, quote: &str, name: &str) -> Value {
         "Denver" | "Berlin" => "place",
         _ => "thing",
     };
-    json!({"role": role, "quote": quote, "name": name, "kind": kind})
+    json!({"role": role, "quote": quote, "description": null, "name": name, "kind": kind})
 }
 
 /// The facts a model composes for each memory: each referring word is quoted

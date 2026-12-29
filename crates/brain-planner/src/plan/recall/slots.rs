@@ -6,15 +6,17 @@ use std::{
 
 use brain_core::{word_ranges, EntityId, EntityTypeId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
-use brain_metadata::entity::ops::fold_name;
+use brain_metadata::entity::ops::{entity_identity_get, fold_name};
 use brain_metadata::schema::predicate::ObjectConstraint;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch, LabelFold,
 };
 use brain_metadata::tables::predicate::PredicateDefinition;
+use redb::ReadTransaction;
 
 use super::bind::{bind_slot_intent, BoundSpan, EndpointRole};
 use super::modality::ModalitySlot;
+use super::subject_standing::{NamedEntity, SubjectBinding};
 use super::BoundRecall;
 use crate::query::{BoundQuery, QueryScope, RowPlanError, RowPredicateSummary};
 
@@ -23,7 +25,7 @@ pub use brain_metadata::tables::entity_mention::{
     AnswerTypeCandidate, CueStatement, LinkEnd, RelationLink, ScopedRecallInventory, StatedText,
     StoredEntityClass, StoredValue,
 };
-pub use brain_metadata::ReadInstant;
+pub use brain_metadata::{EntityStanding, ReadInstant};
 
 const MAX_CUE_BYTES: usize = 4096;
 /// Most words a cue binds over: every word owns a bit of the `u64` word mask.
@@ -61,10 +63,12 @@ impl<T> SlotResolution<T> {
 }
 
 /// Each occurrence has its own position and the role the space's stored
-/// claims give it under the cue's relation.
+/// claims give it under the cue's relation. Its entity is the entities that
+/// decide the span ([`SubjectBinding`]); the unresolved entities it names are
+/// kept apart and decide nothing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectOperand {
-    entity: SlotResolution<EntityId>,
+    binding: SubjectBinding,
     tokens: Option<Range<usize>>,
     direction: Option<TraversalDirection>,
     holds: Vec<EntityId>,
@@ -107,7 +111,7 @@ impl UnresolvedSlots {
 
 impl SubjectOperand {
     fn state(&self, relation: Option<&RelationSlot>) -> OperandSlotState {
-        match (self.entity.resolved(), relation, self.direction) {
+        match (self.entity().resolved(), relation, self.direction) {
             (Some(&subject), Some(_), Some(direction)) => {
                 OperandSlotState::Resolved { subject, direction }
             }
@@ -127,9 +131,25 @@ impl SubjectOperand {
         }
     }
 
+    /// The entities deciding the operand: the only entities an answer's
+    /// shape, a set, a premise or a grounded cell is decided from.
     #[must_use]
     pub fn entity(&self) -> &SlotResolution<EntityId> {
-        &self.entity
+        self.binding.deciding()
+    }
+
+    /// The unresolved entities the operand's span names: found, so their
+    /// facts and memories may evidence an answer, but not known, so nothing
+    /// is decided from them.
+    #[must_use]
+    pub fn unresolved(&self) -> &[EntityId] {
+        self.binding.unresolved()
+    }
+
+    /// Whether the operand names only unresolved entities.
+    #[must_use]
+    pub fn only_unresolved(&self) -> bool {
+        self.binding.only_unresolved()
     }
 
     /// Zero-based cue tokens. A separate subject hint has no cue position.
@@ -785,6 +805,16 @@ pub trait SlotInventory {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<EntityId>, InventoryLookupError>;
 
+    /// Whether `entity`'s identity is known: `Confirmed`, or `Open` when it
+    /// was created from a name or description nothing matched and has not
+    /// been resolved into the entity it refers to. An entity whose row the
+    /// inventory cannot read is not known. One lookup.
+    fn standing(
+        &self,
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<EntityStanding, InventoryLookupError>;
+
     /// The predicates `span` names as a relation in any form: a label it
     /// spells, a label the space's lexical analyzer folds as it folds the
     /// span (an inflected verb, "visited", names the relation it inflects,
@@ -896,13 +926,40 @@ impl LabelFold for LexicalFold {
     }
 }
 
-impl SlotInventory for ScopedRecallInventory<'_> {
+/// The space's recall inventory with the standing of every entity it binds,
+/// read from the entity row in the same snapshot.
+pub struct RecallInventory<'r, 'a> {
+    records: &'r ScopedRecallInventory<'a>,
+    txn: &'r ReadTransaction,
+}
+
+impl<'r, 'a> RecallInventory<'r, 'a> {
+    /// `records` read with entity rows from `txn`, the snapshot `records`
+    /// borrows.
+    #[must_use]
+    pub fn new(records: &'r ScopedRecallInventory<'a>, txn: &'r ReadTransaction) -> Self {
+        Self { records, txn }
+    }
+}
+
+impl SlotInventory for RecallInventory<'_, '_> {
     fn subjects(
         &self,
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
-        self.lookup_subjects(span, budget)
+        self.records.lookup_subjects(span, budget)
+    }
+
+    fn standing(
+        &self,
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<EntityStanding, InventoryLookupError> {
+        budget.probe()?;
+        Ok(EntityStanding::of_row(
+            entity_identity_get(self.txn, entity)?.as_ref(),
+        ))
     }
 
     fn relations(
@@ -910,7 +967,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
-        self.lookup_relations(span, &LexicalFold, budget)
+        self.records.lookup_relations(span, &LexicalFold, budget)
     }
 
     fn declared_ends(
@@ -919,7 +976,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         entity: EntityId,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<LinkEnd>, InventoryLookupError> {
-        self.lookup_declared_ends(predicate, entity, budget)
+        self.records.lookup_declared_ends(predicate, entity, budget)
     }
 
     fn declared_predicate(
@@ -927,7 +984,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         predicate: PredicateId,
         budget: &mut InventoryBudget,
     ) -> Result<Option<PredicateDefinition>, InventoryLookupError> {
-        self.lookup_declared_predicate(predicate, budget)
+        self.records.lookup_declared_predicate(predicate, budget)
     }
 
     fn declared_inverse(
@@ -935,7 +992,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         predicate: PredicateId,
         budget: &mut InventoryBudget,
     ) -> Result<Option<PredicateId>, InventoryLookupError> {
-        self.lookup_declared_inverse(predicate, budget)
+        self.records.lookup_declared_inverse(predicate, budget)
     }
 
     fn relation_links(
@@ -945,7 +1002,8 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         at: ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
-        self.lookup_relation_links(senses, entity, at, budget)
+        self.records
+            .lookup_relation_links(senses, entity, at, budget)
     }
 
     fn stated_links(
@@ -955,7 +1013,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         at: ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
-        self.lookup_stated_links(senses, cue, at, budget)
+        self.records.lookup_stated_links(senses, cue, at, budget)
     }
 
     fn answer_types(
@@ -963,7 +1021,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
-        self.lookup_answer_types(span, budget)
+        self.records.lookup_answer_types(span, budget)
     }
 
     fn folded_answer_types(
@@ -971,7 +1029,8 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
-        self.lookup_folded_answer_types(span, &LexicalFold, budget)
+        self.records
+            .lookup_folded_answer_types(span, &LexicalFold, budget)
     }
 
     fn holdings(
@@ -980,7 +1039,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         at: ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<EntityId>, InventoryLookupError> {
-        self.lookup_holdings(holder, at, budget)
+        self.records.lookup_holdings(holder, at, budget)
     }
 }
 
@@ -1303,16 +1362,46 @@ struct Binding<'b, 'a> {
 }
 
 impl Binding<'_, '_> {
+    /// The entities `span` names, each with whether its identity is known.
+    /// One standing lookup per entity named.
+    fn named(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<NamedEntity>, InventoryLookupError> {
+        let inventory = self.input.inventory;
+        let name = |entity: EntityId, budget: &mut InventoryBudget| {
+            inventory
+                .standing(entity, budget)
+                .map(|standing| NamedEntity::new(entity, standing))
+        };
+        Ok(match inventory.subjects(span, budget)? {
+            InventoryMatch::Unknown => InventoryMatch::Unknown,
+            InventoryMatch::Exhausted => InventoryMatch::Exhausted,
+            InventoryMatch::Unique(entity) => InventoryMatch::Unique(name(entity, budget)?),
+            InventoryMatch::Ambiguous(entities) => InventoryMatch::Ambiguous(
+                entities
+                    .into_iter()
+                    .map(|entity| name(entity, budget))
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
+    }
+
+    /// The cue's subject spans, longest first over free words, each bound to
+    /// the entities that decide it with its unresolved entities kept apart
+    /// ([`SubjectBinding`]). A span naming only unresolved entities still
+    /// occupies its words: it names something, whose identity is not known.
     fn subject_spans(
         &self,
         occupied: &mut u64,
         budget: &mut InventoryBudget,
-    ) -> Result<StageMatches<EntityId>, InventoryLookupError> {
-        self.cue.find(occupied, self.deadline, |span| {
-            match self.input.inventory.subjects(span, budget)? {
+    ) -> Result<SubjectSpans, InventoryLookupError> {
+        let found = self.cue.find(occupied, self.deadline, |span| {
+            match self.named(span, budget)? {
                 InventoryMatch::Unknown => {
                     for spelling in joined_spellings(span) {
-                        match self.input.inventory.subjects(spelling, budget)? {
+                        match self.named(spelling, budget)? {
                             InventoryMatch::Unknown => {}
                             found => return Ok(found),
                         }
@@ -1321,6 +1410,14 @@ impl Binding<'_, '_> {
                 }
                 found => Ok(found),
             }
+        })?;
+        Ok(SubjectSpans {
+            matches: found
+                .matches
+                .into_iter()
+                .map(|(tokens, named)| (tokens, SubjectBinding::of(named)))
+                .collect(),
+            stop: found.stop,
         })
     }
 
@@ -1346,10 +1443,20 @@ impl Binding<'_, '_> {
         if relations.matches.is_empty() {
             return Ok(SlotIntent::Discovery);
         }
+        // A cue naming something whose identity is not known grounds no
+        // cell: a cell read without that operand would answer another
+        // question.
+        if names
+            .matches
+            .iter()
+            .any(|(_, named)| named.only_unresolved())
+        {
+            return Ok(SlotIntent::Discovery);
+        }
         let names_range = names.matches.first().map(|(tokens, _)| tokens.clone());
         let mut entities = Vec::new();
-        for (_, slot) in names.matches {
-            match slot {
+        for (_, named) in names.matches {
+            match named.deciding().clone() {
                 SlotResolution::Ambiguous(ids) => {
                     return Ok(SlotIntent::Ambiguous(BindingCandidates::Entity(ids)))
                 }
@@ -1616,18 +1723,18 @@ impl Binding<'_, '_> {
             stopped = Some((SlotStage::Subjects, SlotStop::Deadline));
             None
         } else {
-            match inventory.subjects(hint, budget) {
+            match self.named(hint, budget) {
                 Ok(InventoryMatch::Exhausted) | Err(InventoryLookupError::Exhausted) => {
                     stopped = Some((SlotStage::Subjects, SlotStop::WorkLimit));
                     None
                 }
                 Ok(found) => {
-                    let entity = into_slot(found);
+                    let binding = SubjectBinding::of(into_slot(found));
                     (!subject_spans
                         .matches
                         .iter()
-                        .any(|(_, found)| *found == entity))
-                    .then_some(entity)
+                        .any(|(_, found)| *found == binding))
+                    .then_some(binding)
                 }
                 Err(error) => return Err(error),
             }
@@ -1639,9 +1746,9 @@ impl Binding<'_, '_> {
         let operands: Vec<EntityId> = subject_spans
             .matches
             .iter()
-            .map(|(_, entity)| entity)
+            .map(|(_, binding)| binding)
             .chain(hint.as_ref())
-            .filter_map(SlotResolution::resolved)
+            .filter_map(|binding| binding.deciding().resolved())
             .fold(Vec::new(), |mut operands, entity| {
                 if !operands.contains(entity) {
                     operands.push(*entity);
@@ -1738,16 +1845,16 @@ impl Binding<'_, '_> {
         let subjects: Vec<_> = subject_spans
             .matches
             .into_iter()
-            .map(|(tokens, entity)| SubjectOperand {
-                direction: role(&entity),
-                holds: held(&entity),
+            .map(|(tokens, binding)| SubjectOperand {
+                direction: role(binding.deciding()),
+                holds: held(binding.deciding()),
                 tokens: Some(tokens),
-                entity,
+                binding,
             })
-            .chain(hint.map(|entity| SubjectOperand {
-                direction: role(&entity),
-                holds: held(&entity),
-                entity,
+            .chain(hint.map(|binding| SubjectOperand {
+                direction: role(binding.deciding()),
+                holds: held(binding.deciding()),
+                binding,
                 tokens: None,
             }))
             .collect();
@@ -2158,6 +2265,13 @@ struct StageMatches<T> {
     stop: Option<SlotStop>,
 }
 
+/// The subject spans the subject stage matched, each with its binding, and
+/// what stopped it early.
+struct SubjectSpans {
+    matches: Vec<(Range<usize>, SubjectBinding)>,
+    stop: Option<SlotStop>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CueSpans {
     text: String,
@@ -2331,11 +2445,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        folded_label, joined_spellings, AnswerTypeCandidate, InventoryBudget, InventoryLookupError,
-        InventoryMatch, LabelFold, LexicalFold, ReadInstant, RecallSlotInput, RecallSlotStatus,
-        RecallTimeConstraint, SlotBindingPlan, SlotInventory, SlotRequest, SlotResolution,
-        SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection,
-        INVENTORY_CANDIDATES, INVENTORY_PROBES,
+        folded_label, joined_spellings, AnswerTypeCandidate, EntityStanding, InventoryBudget,
+        InventoryLookupError, InventoryMatch, LabelFold, LexicalFold, NamedEntity, ReadInstant,
+        RecallSlotInput, RecallSlotStatus, RecallTimeConstraint, SlotBindingPlan, SlotInventory,
+        SlotRequest, SlotResolution, SlotStage, SlotStop, SpelledRelation, SubjectBinding,
+        SubjectOperand, TraversalDirection, INVENTORY_CANDIDATES, INVENTORY_PROBES,
     };
     use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
     use brain_core::{EntityId, PredicateId, SpaceId};
@@ -2355,6 +2469,14 @@ mod tests {
     }
 
     impl SlotInventory for Inventory {
+        fn standing(
+            &self,
+            _entity: EntityId,
+            _budget: &mut InventoryBudget,
+        ) -> Result<EntityStanding, InventoryLookupError> {
+            Ok(EntityStanding::Confirmed)
+        }
+
         fn subjects(
             &self,
             span: &str,
@@ -2666,6 +2788,14 @@ mod tests {
     }
 
     impl SlotInventory for ClassInventory {
+        fn standing(
+            &self,
+            _entity: EntityId,
+            _budget: &mut InventoryBudget,
+        ) -> Result<EntityStanding, InventoryLookupError> {
+            Ok(EntityStanding::Confirmed)
+        }
+
         fn subjects(
             &self,
             span: &str,
@@ -2811,6 +2941,14 @@ mod tests {
     }
 
     impl SlotInventory for Holdings {
+        fn standing(
+            &self,
+            _entity: EntityId,
+            _budget: &mut InventoryBudget,
+        ) -> Result<EntityStanding, InventoryLookupError> {
+            Ok(EntityStanding::Confirmed)
+        }
+
         fn subjects(
             &self,
             span: &str,
@@ -2948,6 +3086,14 @@ mod tests {
     }
 
     impl SlotInventory for NamedSpace {
+        fn standing(
+            &self,
+            _entity: EntityId,
+            _budget: &mut InventoryBudget,
+        ) -> Result<EntityStanding, InventoryLookupError> {
+            Ok(EntityStanding::Confirmed)
+        }
+
         fn subjects(
             &self,
             span: &str,
@@ -3113,7 +3259,10 @@ mod tests {
 
     fn operand(tokens: Range<usize>) -> SubjectOperand {
         SubjectOperand {
-            entity: SlotResolution::Resolved(EntityId::from_bytes([1; 16])),
+            binding: SubjectBinding::of(SlotResolution::Resolved(NamedEntity::new(
+                EntityId::from_bytes([1; 16]),
+                EntityStanding::Confirmed,
+            ))),
             tokens: Some(tokens),
             direction: None,
             holds: Vec::new(),
@@ -3243,6 +3392,14 @@ mod tests {
     }
 
     impl SlotInventory for Vocabulary {
+        fn standing(
+            &self,
+            _entity: EntityId,
+            _budget: &mut InventoryBudget,
+        ) -> Result<EntityStanding, InventoryLookupError> {
+            Ok(EntityStanding::Confirmed)
+        }
+
         fn subjects(
             &self,
             span: &str,
@@ -3565,6 +3722,14 @@ mod tests {
     }
 
     impl SlotInventory for Roles {
+        fn standing(
+            &self,
+            _entity: EntityId,
+            _budget: &mut InventoryBudget,
+        ) -> Result<EntityStanding, InventoryLookupError> {
+            Ok(EntityStanding::Confirmed)
+        }
+
         fn subjects(
             &self,
             span: &str,

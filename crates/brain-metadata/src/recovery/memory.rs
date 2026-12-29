@@ -3525,6 +3525,7 @@ impl MetadataDb {
             fingerprint: Option<FingerprintChange>,
             encoded_at_lsn: u64,
             said_at: Option<SaidAtKey>,
+            succession: crate::space_link::SuccessionMember,
         }
         let coords: Option<RowCoords> = {
             let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
@@ -3562,6 +3563,7 @@ impl MetadataDb {
                     fingerprint: FingerprintChange::forget(&mem),
                     encoded_at_lsn: mem.encoded_at_lsn,
                     said_at: SaidAtKey::of(&mem),
+                    succession: crate::space_link::SuccessionMember::of(&mem),
                 };
                 let was_active = mem.flags & flags::ACTIVE != 0;
                 prior = if was_active {
@@ -3624,6 +3626,18 @@ impl MetadataDb {
             }
             if let Some(said_at) = c.said_at {
                 said_at.remove(wtxn).map_err(transient)?;
+            }
+            // Take the memory off its subject's event-time timelines: its
+            // succession links go and its predecessor links to its successor.
+            {
+                let writer = super::edge::records_edge_writer(wtxn, forget_scope(p))?;
+                crate::space_link::withdraw_from_succession(
+                    wtxn,
+                    writer.as_ref(),
+                    &c.succession,
+                    timestamp_ns,
+                )
+                .map_err(succession_replay_error)?;
             }
 
             // Evict the dedup FINGERPRINTS row in the same txn as the
@@ -3954,6 +3968,21 @@ impl MetadataDb {
             crate::link_queue_enqueue(wtxn, p.memory_id, timestamp_ns).map_err(transient)?;
         }
         Ok(restored)
+    }
+}
+
+/// A storage fault stays transient; a malformed succession row or a refused
+/// edge write is corruption.
+fn succession_replay_error(error: crate::space_link::SpaceLinkError) -> MetadataSinkError {
+    use crate::space_link::SpaceLinkError;
+    match error {
+        SpaceLinkError::Table(cause) => transient(cause),
+        SpaceLinkError::Storage(redb::StorageError::Corrupted(detail)) => {
+            MetadataSinkError::Corruption(detail)
+        }
+        SpaceLinkError::Storage(cause) => transient(cause),
+        SpaceLinkError::Commit(cause) => transient(cause),
+        other => MetadataSinkError::Corruption(other.to_string()),
     }
 }
 

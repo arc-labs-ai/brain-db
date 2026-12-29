@@ -373,13 +373,13 @@ fn a_summary_of_an_update_keeps_the_newer_source_value_current_and_uncontested()
     }
 }
 
-/// The memories `memory` is joined to by derived `FollowedBy` edges, as
+/// The memories `memory` is joined to by derived `ContinuedBy` edges, as
 /// `(from, to)` pairs, in either direction.
 fn thread_links(db: &crate::MetadataDb, memory: MemoryId) -> Vec<(MemoryId, MemoryId)> {
     use crate::tables::edge::{range_bounds, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
     let read = db.read_txn().unwrap();
     let anchor = NodeRef::Memory(memory);
-    let kind = EdgeKindRef::Builtin(brain_core::EdgeKind::FollowedBy);
+    let kind = EdgeKindRef::Builtin(brain_core::EdgeKind::ContinuedBy);
     let (low, high) = range_bounds(anchor, Some(kind));
     let mut links = Vec::new();
     for (incoming, table) in [(false, EDGES_TABLE), (true, EDGES_REVERSE_TABLE)] {
@@ -412,7 +412,7 @@ fn a_summary_is_never_a_member_of_its_sources_thread() {
         assert_eq!(
             thread_links(db, memory(1)),
             vec![(memory(1), memory(2))],
-            "{}: the sources keep their own succession",
+            "{}: the sources keep their own thread",
             domain.property
         );
     }

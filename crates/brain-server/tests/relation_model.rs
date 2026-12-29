@@ -131,7 +131,7 @@ fn fact(
 }
 
 fn role(role: &str, quote: &str) -> Value {
-    json!({"role": role, "quote": quote})
+    json!({"role": role, "quote": quote, "description": null})
 }
 
 /// The fact a model composes for each memory.

@@ -6319,7 +6319,6 @@ mod links {
             LinkStageOutcome::Linked,
             vec![SimilarLink::new(fixture.memory(2), weight).unwrap()],
             LinkStageOutcome::Empty,
-            None,
         )
         .unwrap();
         let unlinked = SourceLinks::empty(fixture.memory(2)).unwrap();

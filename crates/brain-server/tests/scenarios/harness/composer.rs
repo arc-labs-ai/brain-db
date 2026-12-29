@@ -8,7 +8,10 @@
 //! A memory composed more than once gets its recorded replies in turn, the
 //! last one for every later call. A fact citing `"known": "cite:<property>"`
 //! cites the known property of that name the call offered, by its id, as a
-//! composer reading the offer would; `null` when the call offered none.
+//! composer reading the offer would; `null` when the call offered none. A
+//! role citing `"known": "cite:<name>"` likewise cites the offered known
+//! entity recorded under that name or one it is also called; `null` when the
+//! call offered none.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -178,13 +181,14 @@ impl Drop for Composer {
 }
 
 /// One compose call: the memory text, whether it is a follow-up, the
-/// earlier turns and known properties it offered, and the misfiled action
-/// objects it named.
+/// earlier turns, known properties and known entities it offered, and the
+/// misfiled action objects it named.
 struct Call {
     text: String,
     followup: bool,
     preceding: Option<Value>,
     known: Value,
+    entities: Value,
     misfiled: Value,
 }
 
@@ -202,17 +206,43 @@ fn compose_call(request: &Value) -> Option<Call> {
         followup: task["target_mentions"].is_array(),
         preceding: task.get("preceding_turns").cloned(),
         known: task.get("known_properties").cloned().unwrap_or(Value::Null),
+        entities: task.get("known_entities").cloned().unwrap_or(Value::Null),
         misfiled: task.get("misfiled_objects").cloned().unwrap_or(Value::Null),
     })
 }
 
-/// `document` with every `"known": "cite:<property>"` replaced by the id of
-/// the offered known property named `<property>`, or null.
-fn cite_offered(mut document: Value, known: &Value) -> Value {
+/// `document` with every fact's `"known": "cite:<property>"` replaced by the
+/// id of the offered known property named `<property>`, and every role's
+/// `"known": "cite:<name>"` by the id of the offered known entity called
+/// `<name>`; null when none was offered.
+fn cite_offered(mut document: Value, known: &Value, entities: &Value) -> Value {
     let Some(assertions) = document["assertions"].as_array_mut() else {
         return document;
     };
     for fact in assertions {
+        for role in fact["roles"].as_array_mut().into_iter().flatten() {
+            let Some(name) = role["known"]
+                .as_str()
+                .and_then(|key| key.strip_prefix("cite:"))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let called = |entity: &&Value| {
+                entity["name"].as_str() == Some(&name)
+                    || entity["also_called"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|other| other.as_str() == Some(&name))
+            };
+            role["known"] = entities
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(called)
+                .map_or(Value::Null, |entity| entity["id"].clone());
+        }
         let Some(property) = fact["property"]["known"]
             .as_str()
             .and_then(|key| key.strip_prefix("cite:"))
@@ -244,6 +274,7 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
             text,
             preceding,
             known,
+            entities,
             misfiled,
             ..
         }) => {
@@ -262,7 +293,9 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
                 .or_default()
                 .push(misfiled);
             match book.next_reply(&text) {
-                Some(Reply::Document(document)) => Reply::Document(cite_offered(document, &known)),
+                Some(Reply::Document(document)) => {
+                    Reply::Document(cite_offered(document, &known, &entities))
+                }
                 Some(reply) => reply,
                 None => {
                     book.unscripted.push(text);

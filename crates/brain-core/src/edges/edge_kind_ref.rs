@@ -159,6 +159,7 @@ fn edge_kind_from_u8(b: u8) -> Option<EdgeKind> {
         6 => EdgeKind::References,
         7 => EdgeKind::PartOf,
         8 => EdgeKind::Supersedes,
+        9 => EdgeKind::ContinuedBy,
         _ => return None,
     })
 }
@@ -228,7 +229,7 @@ mod tests {
         #[test]
         fn edge_kind_ref_roundtrip_arbitrary(
             tag in 0u8..=2,
-            kind_byte in 0u8..=7,
+            kind_byte in 0u8..=9,
             type_raw in any::<u32>(),
         ) {
             let kr = match tag {

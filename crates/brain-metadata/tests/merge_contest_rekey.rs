@@ -217,6 +217,7 @@ fn merge_re_keys_the_contest_so_the_survivors_cell_reads_contested() {
             0.95,
             "test".to_string(),
             MergeActor::System,
+            brain_metadata::entity::merge::MergeAuthority::Reviewer,
             GRACE_SECONDS,
             T0 + 100,
         )
@@ -307,6 +308,7 @@ fn both_sides_contesting_produce_one_contest_after_the_merge() {
             0.95,
             "test".to_string(),
             MergeActor::System,
+            brain_metadata::entity::merge::MergeAuthority::Reviewer,
             GRACE_SECONDS,
             T0 + 100,
         )
@@ -375,6 +377,7 @@ fn unmerge_returns_each_contest_to_the_cell_it_came_from() {
             0.95,
             "test".to_string(),
             MergeActor::System,
+            brain_metadata::entity::merge::MergeAuthority::Reviewer,
             GRACE_SECONDS,
             T0 + 100,
         )
@@ -440,6 +443,7 @@ fn the_merge_audit_id_survives_a_replay() {
             0.95,
             "replayed".to_string(),
             MergeActor::System,
+            brain_metadata::entity::merge::MergeAuthority::Reviewer,
             GRACE_SECONDS,
             T0 + 100,
         )

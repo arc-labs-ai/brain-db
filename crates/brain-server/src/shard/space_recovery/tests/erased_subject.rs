@@ -854,7 +854,6 @@ fn links_of_an_erased_subject_converge_after_a_crash() {
             LinkStageOutcome::Linked,
             vec![SimilarLink::new(second_memory(fixture), 0.9).unwrap()],
             LinkStageOutcome::Empty,
-            None,
         )
         .unwrap();
         let unlinked = SourceLinks::empty(second_memory(fixture)).unwrap();

@@ -345,6 +345,7 @@ payload is two CBOR empty maps (`a0 a0`).
 | `extraction_pending`, `entity_resolution_pending`, `statement_indexing_pending`, `lexical_publication_pending` | uint, up to 64 bits each |
 | `statement_vectors_queued`, `statement_vectors_in_flight` | uint, up to 64 bits each |
 | `links_pending`, `auto_edges_pending`, `temporal_edges_pending`, `consolidation_pending`, `failed_writes` | uint, up to 64 bits each |
+| `open_references`, `ambiguous_references`, `unkeyed_references`, `refused_facts` | uint, up to 64 bits each, each key present |
 | `first_failure`, `latest_failure` | failure map or CBOR null, each key present |
 | `schema_rederivation` | required map |
 | `processing_lag`, `processing_lag_budget` | uint, up to 64 bits each |
@@ -360,6 +361,39 @@ and `schema_rederivation.state` is not `running`: no background stage,
 consolidation included, will append to the space until a later write or
 schema change. Terminal failures do not hold either verdict false. A client
 that waits for derived state to stop changing waits for `quiescent`.
+
+Four resolution counters report what entity resolution left standing. Each
+is a durable state, not a fault: none is part of `failed_writes`, and none
+holds `settled` or `quiescent` false.
+
+- `open_references` counts open entities waiting for identity. One opens
+  when a referring role no identity resolves creates an open entity under
+  the name or description keys the role carried, and when an open entity
+  waits under its keys again (a restore of the memory that cites it, or an
+  unmerge). It closes when identity arrives for one of its keys and the
+  open entity merges into the one confirmed entity holding that key or is
+  confirmed, or when no active memory cites it any more. A restored open
+  entity settles its keys against their current holders at once.
+- `ambiguous_references` counts open references with a review proposal
+  pending against the confirmed entities holding their key. One opens when
+  a waiting open entity's first proposal is parked, or when it waits again
+  while a proposal kept across its discard is pending. It closes when
+  review decides its last pending proposal, or when the open entity is
+  resolved or stops waiting. A proposal decided while its open entity is
+  not waiting closes nothing.
+- `unkeyed_references` counts referring roles the space's current
+  publications keep as their words because they carry no key any identity
+  could resolve, such as a pro-form nothing names. They never become
+  entities and identity never resolves them. One opens when a memory
+  publishes such a role; it closes when the memory publishes again without
+  it, or is forgotten, and a restore opens it again.
+- `refused_facts` counts facts refused when they were composed, such as a
+  role with no cited words, and facts admission dropped as `self_relation`
+  because they state nothing. One opens when a memory publishes the
+  refusal; it closes when the memory publishes again without it, or is
+  forgotten, and a restore opens it again.
+
+A replayed derivation moves none of the four counters.
 
 A failure map has `write_lsn` (uint64), `member` (uint32), `stage` (uint8),
 and `cause` (uint8). The stage and cause codes are shared with the

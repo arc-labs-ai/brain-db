@@ -4,6 +4,14 @@
 //! - [`ENTITY_BY_NAME_TAG_TABLE`]  — the uniqueness constraint, over the
 //!   name tag.
 //! - [`ENTITY_ALIAS_TAGS_TABLE`]   — alias resolution, also over tags.
+//! - [`ENTITY_STATED_ALIASES_TABLE`] — spellings only the composer stated,
+//!   with their source memory and standing.
+//! - [`ENTITY_DESCRIPTION_KEYS_TABLE`] — descriptions entities are held
+//!   under, for single-holder resolution of described referents.
+//! - [`ENTITY_DESCRIPTION_WORDS_TABLE`] — the same holders by their words
+//!   alone, whatever anchor each description is scoped to, for recall.
+//! - [`ENTITY_KEY_WORDS_TABLE`] — the sealed words behind the keyed tags no
+//!   mention re-derives, for re-keying on a space-key rotation.
 //! - [`ENTITY_TRIGRAMS_TABLE`]     — fuzzy resolution via trigram index.
 //! - [`ENTITY_VECTORS_TABLE`]      — durable entity vectors for the HNSW.
 //! - [`ENTITY_MERGED_FROM_TABLE`]  — the entities merged into a survivor.
@@ -33,7 +41,7 @@
 //! same reason: an index cannot be both encrypted and searchable.
 
 use crate::impl_redb_rkyv_value;
-use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN, NO_NAME_TAG};
+use crate::tables::entity_mention::{MentionSeal, NameTag, NAME_TAG_LEN, NO_NAME_TAG};
 use crate::tables::scope::RowScope;
 use brain_core::{
     Entity, EntityAttributes, EntityId, EntityKind, EntityType, EntityTypeId, MemoryId,
@@ -138,6 +146,387 @@ pub const ENTITY_BY_NAME_TAG_TABLE: TableDefinition<'static, ByNameTagKey, [u8; 
 /// ambiguity surfaces to the resolver.
 pub const ENTITY_ALIAS_TAGS_TABLE: TableDefinition<'static, AliasTagKey, ()> =
     TableDefinition::new("entity_alias_tags");
+
+/// `(namespace_id, space_id_bytes, spelling tag, EntityId.to_bytes())` →
+/// [`StatedAlias`].
+///
+/// The spellings a memory gave an entity on the composer's word alone
+/// ([`brain_core::nodes::entity::AliasEvidence::Stated`]). The tag is the
+/// type-free subject-name tag, so a stated spelling compares with every
+/// name and confirmed alias of the space whatever their entity types. A
+/// confirmed spelling is held by [`ENTITY_ALIAS_TAGS_TABLE`] and the subject
+/// names instead, and has no row here. The row is keyed by the entity the
+/// memory resolved; a merge redirects it to the survivor and an unmerge
+/// returns it, exactly as the entity's mentions are.
+///
+/// Created by its first write: a read transaction reads an absent table as
+/// an empty one.
+pub const ENTITY_STATED_ALIASES_TABLE: TableDefinition<'static, StatedAliasKey, StatedAlias> =
+    TableDefinition::new("entity_stated_aliases");
+
+/// `(namespace_id, space_id_bytes, subject-name tag, entity id)`.
+pub type StatedAliasKey = (u32, [u8; 16], NameTag, [u8; 16]);
+
+/// Whether a stated spelling still binds mentions to its entity.
+///
+/// A stated spelling starts `Binding`. A confirmed binding of the same
+/// spelling on another entity demotes it for good; a different memory using
+/// it again for the same entity promotes it to a confirmed alias, which
+/// removes the row.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatedAliasStanding {
+    /// Binds a mention while its entity is the one live holder of the
+    /// spelling in the space.
+    Binding,
+    /// Kept for audit and never binds: the entity `by` holds the spelling as
+    /// a name or a confirmed alias.
+    Demoted { by: [u8; 16] },
+}
+
+/// One stated spelling of an entity: the memory that stated it, when it was
+/// recorded, its standing, and the spelling itself sealed exactly as a
+/// mention's spelling is, under the stating memory's subject data key, or
+/// the space payload key for a memory with no subject. The sealed spelling is
+/// what re-keys the row when the space key rotates; erasing the subject
+/// leaves it unreadable, and the row is dropped at the next rotation.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct StatedAlias {
+    memory: [u8; 16],
+    recorded_at_unix_nanos: u64,
+    standing: StatedAliasStanding,
+    subject: Option<[u8; 16]>,
+    spelling: MentionSeal,
+}
+
+impl StatedAlias {
+    /// A spelling `memory` stated at `recorded_at_unix_nanos`, binding, with
+    /// the spelling sealed under `subject`'s key as `spelling`.
+    #[must_use]
+    pub fn stated(
+        memory: MemoryId,
+        recorded_at_unix_nanos: u64,
+        subject: Option<SubjectId>,
+        spelling: MentionSeal,
+    ) -> Self {
+        Self {
+            memory: memory.to_be_bytes(),
+            recorded_at_unix_nanos,
+            standing: StatedAliasStanding::Binding,
+            subject: subject.map(|subject| subject.to_bytes()),
+            spelling,
+        }
+    }
+
+    /// The same spelling, demoted because `by` holds it as a name or a
+    /// confirmed alias.
+    #[must_use]
+    pub fn demoted(self, by: EntityId) -> Self {
+        Self {
+            standing: StatedAliasStanding::Demoted { by: by.to_bytes() },
+            ..self
+        }
+    }
+
+    /// The memory whose words stated the spelling.
+    #[must_use]
+    pub const fn memory(&self) -> MemoryId {
+        MemoryId::from_be_bytes(self.memory)
+    }
+
+    #[must_use]
+    pub const fn recorded_at_unix_nanos(&self) -> u64 {
+        self.recorded_at_unix_nanos
+    }
+
+    #[must_use]
+    pub const fn standing(&self) -> StatedAliasStanding {
+        self.standing
+    }
+
+    /// Whether the spelling may bind a mention at all.
+    #[must_use]
+    pub const fn binds(&self) -> bool {
+        matches!(self.standing, StatedAliasStanding::Binding)
+    }
+
+    /// The entity whose confirmed binding demoted the spelling.
+    #[must_use]
+    pub fn demoted_by(&self) -> Option<EntityId> {
+        match self.standing {
+            StatedAliasStanding::Binding => None,
+            StatedAliasStanding::Demoted { by } => Some(EntityId::from_bytes(by)),
+        }
+    }
+
+    /// The subject whose data key seals the spelling; `None` for the space
+    /// payload key.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        self.subject.map(SubjectId::from_bytes)
+    }
+
+    /// The sealed spelling.
+    #[must_use]
+    pub const fn sealed_spelling(&self) -> &MentionSeal {
+        &self.spelling
+    }
+}
+
+impl_redb_rkyv_value!(StatedAlias, "brain_metadata::StatedAlias");
+
+/// `(namespace_id, space_id_bytes, description tag, EntityId.to_bytes())`
+/// → `()`.
+///
+/// The descriptions entities are held under: what kind of thing an entity
+/// is or which role it holds ("the defendant", "the standby generator"),
+/// keyed by the type-free description tag under the space key, never the
+/// text. A description identifies an entity only while exactly one live
+/// confirmed entity holds it, counted by merge survivor; two holders make it
+/// ambiguous and it binds neither. A row is keyed by the entity that was
+/// described; a merge carries it to the survivor through the redirect and an
+/// unmerge returns it, as an entity's mentions are.
+///
+/// Created by its first write: a read transaction reads an absent table as
+/// an empty one.
+pub const ENTITY_DESCRIPTION_KEYS_TABLE: TableDefinition<'static, DescriptionKey, ()> =
+    TableDefinition::new("entity_description_keys");
+
+/// `(namespace_id, space_id_bytes, description tag, entity id)`.
+pub type DescriptionKey = (u32, [u8; 16], NameTag, [u8; 16]);
+
+/// The reverse of [`ENTITY_DESCRIPTION_KEYS_TABLE`], row for row, so the
+/// descriptions one entity holds are read without a scan. The value is the
+/// tag of the description's words scoped to no anchor, the row's key in
+/// [`ENTITY_DESCRIPTION_WORDS_TABLE`].
+pub const ENTITY_DESCRIPTION_KEYS_BY_ENTITY_TABLE: TableDefinition<
+    'static,
+    DescriptionByEntityKey,
+    NameTag,
+> = TableDefinition::new("entity_description_keys_by_entity");
+
+/// `(namespace_id, space_id_bytes, entity id, description tag)`.
+pub type DescriptionByEntityKey = (u32, [u8; 16], [u8; 16], NameTag);
+
+/// `(namespace_id, space_id_bytes, words tag, entity id, description tag)`
+/// → `()`.
+///
+/// Every row of [`ENTITY_DESCRIPTION_KEYS_TABLE`] again, keyed by the tag
+/// of the description's words scoped to no anchor: the holders of "build
+/// server" whichever speaker's build server each is. Written, re-keyed,
+/// released and purged with the description row it mirrors. Read only by
+/// recall, never by a binding.
+///
+/// Created by its first write: a read transaction reads an absent table as
+/// an empty one.
+pub const ENTITY_DESCRIPTION_WORDS_TABLE: TableDefinition<'static, DescriptionWordsKey, ()> =
+    TableDefinition::new("entity_description_words");
+
+/// `(namespace_id, space_id_bytes, words tag, entity id, description tag)`.
+pub type DescriptionWordsKey = (u32, [u8; 16], NameTag, [u8; 16], NameTag);
+
+/// `(namespace_id, space_id_bytes, anchor entity id, holder entity id)`: the
+/// holder keeps a description scoped to the anchor ("my boss" → the
+/// speaker). A merge of the anchor re-anchors each such description to the
+/// survivor; a row whose holder keeps no description of that anchor any
+/// more is dropped when read.
+///
+/// Created by its first write: a read transaction reads an absent table as
+/// an empty one.
+pub const ENTITY_DESCRIPTION_ANCHORS_TABLE: TableDefinition<'static, DescriptionAnchorKey, ()> =
+    TableDefinition::new("entity_description_anchors");
+
+/// `(namespace_id, space_id_bytes, anchor entity id, holder entity id)`.
+pub type DescriptionAnchorKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+
+/// `(namespace_id, space_id_bytes, entity id, use, tag)` → [`KeyWords`].
+///
+/// The words behind every keyed tag an entity holds that no mention
+/// re-derives: an open entity's reference keys, a description key, and the
+/// identity tag of an entity identified by words that are not its name (an
+/// open entity, a speaker's group). The words are sealed exactly as a
+/// mention's spelling is, so a space-key rotation opens them and re-keys the
+/// tag; a row whose subject was erased cannot be opened, and the rotation
+/// removes it together with the tag it kept.
+///
+/// Created by its first write: a read transaction reads an absent table as
+/// an empty one.
+pub const ENTITY_KEY_WORDS_TABLE: TableDefinition<'static, KeyWordsKey, KeyWords> =
+    TableDefinition::new("entity_key_words");
+
+/// `(namespace_id, space_id_bytes, entity id, [`KeyWordsUse`] byte, tag)`.
+pub type KeyWordsKey = (u32, [u8; 16], [u8; 16], u8, NameTag);
+
+/// What a [`KeyWords`] row keeps the words of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyWordsUse {
+    /// A name key an open entity waits under.
+    NameKey,
+    /// A description key: one an entity is held under, and the one an open
+    /// described entity waits under.
+    DescriptionKey,
+    /// The words the entity's identity tag is derived from.
+    Identity,
+}
+
+impl KeyWordsUse {
+    /// Every use, in stored order.
+    pub const ALL: [Self; 3] = [Self::NameKey, Self::DescriptionKey, Self::Identity];
+
+    /// The byte a row's key stores.
+    #[must_use]
+    pub const fn stored(self) -> u8 {
+        match self {
+            Self::NameKey => 1,
+            Self::DescriptionKey => 2,
+            Self::Identity => 3,
+        }
+    }
+
+    /// The use a stored byte names; `None` for a byte no use stores.
+    #[must_use]
+    pub const fn from_stored(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::NameKey),
+            2 => Some(Self::DescriptionKey),
+            3 => Some(Self::Identity),
+            _ => None,
+        }
+    }
+}
+
+/// How an identity tag is derived from its words.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityShape {
+    /// The words are a name: the tag is the name's own.
+    Named,
+    /// The words are a description, apart from every name, scoped to the
+    /// row's anchor when it has one.
+    Described,
+    /// The group the row's anchor speaks for, described by the words when
+    /// they are not empty.
+    SpeakerGroup,
+}
+
+/// The sealed words of one keyed tag.
+///
+/// - Ops log "the standby generator tripped", kept open → description key
+///   and identity words `standby generator`, no anchor.
+/// - Chat by Velk "my boss signed it" → description key `boss`, anchored to
+///   Velk's entity.
+/// - Chat by Velk "we won" → identity words empty, speaker group, anchored to
+///   Velk's entity.
+///
+/// The words are sealed under the stating memory's subject data key (the
+/// space payload key for a memory with no subject), bound to the entity they
+/// were sealed for and the stating memory. A row copied to a merge survivor
+/// keeps the entity it was sealed for, which tells the survivor's own rows
+/// from the ones it received.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct KeyWords {
+    sealed_for: [u8; 16],
+    memory: [u8; 16],
+    subject: Option<[u8; 16]>,
+    anchor: Option<[u8; 16]>,
+    /// The anchors the words were scoped to before each merge of an anchor
+    /// re-anchored them, the latest last.
+    reanchored_from: Vec<[u8; 16]>,
+    shape: Option<IdentityShape>,
+    words: MentionSeal,
+}
+
+impl KeyWords {
+    /// Words `memory` stated for `entity`, sealed under `subject`'s key as
+    /// `words`, scoped to `anchor`; `shape` says how an identity tag is
+    /// derived from them and is `None` for a reference or description key.
+    #[must_use]
+    pub fn sealed(
+        entity: EntityId,
+        memory: MemoryId,
+        subject: Option<SubjectId>,
+        anchor: Option<EntityId>,
+        shape: Option<IdentityShape>,
+        words: MentionSeal,
+    ) -> Self {
+        Self {
+            sealed_for: entity.to_bytes(),
+            memory: memory.to_be_bytes(),
+            subject: subject.map(|subject| subject.to_bytes()),
+            anchor: anchor.map(|anchor| anchor.to_bytes()),
+            reanchored_from: Vec::new(),
+            shape,
+            words,
+        }
+    }
+
+    /// The same words scoped to `anchor` by a merge of the anchor they are
+    /// scoped to now.
+    #[must_use]
+    pub fn reanchored(&self, anchor: EntityId) -> Self {
+        let mut moved = self.clone();
+        if let Some(from) = self.anchor {
+            moved.reanchored_from.push(from);
+        }
+        moved.anchor = Some(anchor.to_bytes());
+        moved
+    }
+
+    /// The same words scoped again to the anchor the latest merge moved
+    /// them from; `None` when no merge moved them.
+    #[must_use]
+    pub fn returned(&self) -> Option<Self> {
+        let mut moved = self.clone();
+        moved.anchor = Some(moved.reanchored_from.pop()?);
+        Some(moved)
+    }
+
+    /// The anchor the latest merge moved the words from.
+    #[must_use]
+    pub fn reanchored_from(&self) -> Option<EntityId> {
+        self.reanchored_from
+            .last()
+            .copied()
+            .map(EntityId::from_bytes)
+    }
+
+    /// The entity the words were sealed for.
+    #[must_use]
+    pub fn sealed_for(&self) -> EntityId {
+        EntityId::from_bytes(self.sealed_for)
+    }
+
+    /// The memory whose words these are.
+    #[must_use]
+    pub const fn memory(&self) -> MemoryId {
+        MemoryId::from_be_bytes(self.memory)
+    }
+
+    /// The subject whose data key seals the words; `None` for the space
+    /// payload key.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        self.subject.map(SubjectId::from_bytes)
+    }
+
+    /// The entity the key is scoped to ("my boss" → the speaker).
+    #[must_use]
+    pub fn anchor(&self) -> Option<EntityId> {
+        self.anchor.map(EntityId::from_bytes)
+    }
+
+    /// How an identity tag is derived from the words.
+    #[must_use]
+    pub const fn shape(&self) -> Option<IdentityShape> {
+        self.shape
+    }
+
+    /// The sealed words.
+    #[must_use]
+    pub const fn sealed_words(&self) -> &MentionSeal {
+        &self.words
+    }
+}
+
+impl_redb_rkyv_value!(KeyWords, "brain_metadata::KeyWords");
 
 /// `(namespace_id, space_id_bytes, entity_type_id, trigram,
 /// EntityId.to_bytes())` → `()`.
@@ -251,6 +640,79 @@ pub mod flags {
 // Value structs.
 // ---------------------------------------------------------------------------
 
+/// Whether an entity's identity is established.
+///
+/// - Lab note "Dr. Imre Hal signed the order", Imre Hal detected as a person
+///   → `Confirmed`.
+/// - Ops log "the standby generator tripped", nothing in the space described
+///   that way → `Open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntityStanding {
+    /// A name or declared identity backs the entity: typed evidence created
+    /// it, or confirmed an open one.
+    Confirmed,
+    /// The entity holds facts whose referring role no identity has resolved
+    /// yet. It lives in the open entity type and waits under the keys its
+    /// role carried; identity arriving under one of them merges it into the
+    /// confirmed entity holding that identity.
+    Open,
+}
+
+impl EntityStanding {
+    /// The standing a reader gives an entity from its row: the row's own,
+    /// and `Open` when no row is readable, since an entity the reader cannot
+    /// read is not known.
+    #[must_use]
+    pub fn of_row(row: Option<&EntityMetadata>) -> Self {
+        row.map_or(Self::Open, EntityMetadata::standing)
+    }
+}
+
+/// Which key an open entity was created under.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenIdentity {
+    /// A name the referring role called its referent by; the name is a
+    /// spelling of the entity.
+    Named,
+    /// Only a description of the referent; the description is never a
+    /// spelling of the entity.
+    Described,
+}
+
+/// The stored standing of an entity row: confirmed, or open under the key it
+/// was created by.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredStanding {
+    Confirmed,
+    Open(OpenIdentity),
+}
+
+/// The part an entity plays in the memories that name it, beside what it is.
+///
+/// - Chat turn by Velk → Velk's entity is a `SourceAgent`.
+/// - Chat by Velk "we won the final" → the group Velk speaks for is a
+///   `SpeakerGroup` of Velk's entity.
+/// - Ops log "the standby generator tripped" → `Plain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityRole {
+    /// Named by the memories' words alone.
+    Plain,
+    /// An agent of a memory's source: its creator, audience or another
+    /// declared participant.
+    SourceAgent,
+    /// The group a speaker speaks for ("we", "our team"), identified by its
+    /// speaker and its description, never by a name: no spelling of it is
+    /// indexed as a name.
+    SpeakerGroup(EntityId),
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredRole {
+    Plain,
+    SourceAgent,
+    SpeakerGroup([u8; 16]),
+}
+
 /// The entity identity row.
 ///
 /// There is no name here and no subject here. The name tag is the only
@@ -292,6 +754,11 @@ pub struct EntityMetadata {
     /// person in one memory and a thing in another stays one entity; this is
     /// the record of the disagreement.
     pub kind_evidence: Vec<KindEvidence>,
+    /// Whether the entity's identity is established ([`EntityStanding`]).
+    standing: StoredStanding,
+    /// The part the entity plays in the memories that name it
+    /// ([`EntityRole`]).
+    role: StoredRole,
 }
 
 /// Most distinct kinds recorded for one entity; a further kind is not
@@ -342,7 +809,87 @@ impl EntityMetadata {
             flags: 0,
             kind: None,
             kind_evidence: Vec::new(),
+            standing: StoredStanding::Confirmed,
+            role: StoredRole::Plain,
         }
+    }
+
+    /// This row as the group `speaker` speaks for
+    /// ([`EntityRole::SpeakerGroup`]).
+    #[must_use]
+    pub fn speaking_for(self, speaker: EntityId) -> Self {
+        Self {
+            role: StoredRole::SpeakerGroup(speaker.to_bytes()),
+            ..self
+        }
+    }
+
+    /// The part the entity plays in the memories that name it.
+    #[must_use]
+    pub fn role(&self) -> EntityRole {
+        match self.role {
+            StoredRole::Plain => EntityRole::Plain,
+            StoredRole::SourceAgent => EntityRole::SourceAgent,
+            StoredRole::SpeakerGroup(speaker) => {
+                EntityRole::SpeakerGroup(EntityId::from_bytes(speaker))
+            }
+        }
+    }
+
+    /// Records that the entity is an agent of a memory's source. Returns
+    /// whether the row changed: a source agent stays one, and a speaker's
+    /// group is never one.
+    pub fn mark_source_agent(&mut self) -> bool {
+        if self.role != StoredRole::Plain {
+            return false;
+        }
+        self.role = StoredRole::SourceAgent;
+        true
+    }
+
+    /// Whether the entity's spellings are indexed as names: an open
+    /// entity's and a speaker's group's never are, since words that are not
+    /// a name identify them.
+    #[must_use]
+    pub const fn names_by_spelling(&self) -> bool {
+        matches!(self.standing, StoredStanding::Confirmed)
+            && !matches!(self.role, StoredRole::SpeakerGroup(_))
+    }
+
+    /// This row as an open entity created under `identity`
+    /// ([`EntityStanding::Open`]).
+    #[must_use]
+    pub fn opened(self, identity: OpenIdentity) -> Self {
+        Self {
+            standing: StoredStanding::Open(identity),
+            ..self
+        }
+    }
+
+    /// Whether the entity's identity is established.
+    #[must_use]
+    pub const fn standing(&self) -> EntityStanding {
+        match self.standing {
+            StoredStanding::Confirmed => EntityStanding::Confirmed,
+            StoredStanding::Open(_) => EntityStanding::Open,
+        }
+    }
+
+    /// The key an open entity was created under; `None` once confirmed.
+    #[must_use]
+    pub const fn open_identity(&self) -> Option<OpenIdentity> {
+        match self.standing {
+            StoredStanding::Confirmed => None,
+            StoredStanding::Open(identity) => Some(identity),
+        }
+    }
+
+    /// Confirms an open entity's identity. Returns whether the row changed:
+    /// a confirmed entity stays as it is.
+    pub fn confirm(&mut self) -> bool {
+        let changed = self.standing != StoredStanding::Confirmed;
+        self.standing = StoredStanding::Confirmed;
+        changed
     }
 
     /// Records that one more memory gave the entity `kind`, from the write at
@@ -741,6 +1288,27 @@ mod tests {
         InMemoryEntityKeys::new([5u8; KEY_LEN])
             .name_tag(EntityTypeId::from(1), name)
             .unwrap()
+    }
+
+    #[test]
+    fn an_entity_is_known_only_when_its_row_says_confirmed() {
+        let row = EntityMetadata::new_identity(
+            EntityId::new(),
+            test_scope(),
+            EntityTypeId::from(1),
+            tag("standby generator"),
+        );
+        assert_eq!(
+            EntityStanding::of_row(Some(&row)),
+            EntityStanding::Confirmed
+        );
+        let opened = row.opened(OpenIdentity::Described);
+        assert_eq!(EntityStanding::of_row(Some(&opened)), EntityStanding::Open);
+        assert_eq!(
+            EntityStanding::of_row(None),
+            EntityStanding::Open,
+            "a row the reader cannot read is not known"
+        );
     }
 
     #[test]

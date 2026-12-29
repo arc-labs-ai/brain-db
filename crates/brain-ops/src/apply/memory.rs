@@ -120,8 +120,9 @@ pub fn apply_upsert_memory(
         displaced.is_none()
     };
 
-    // Timeline index. The TemporalEdgeStrategy walks this index in
-    // descending-time order to find each new memory's predecessor.
+    // Timeline index. The exact-space link pipeline walks this index in
+    // descending-time order to find each new memory's `FollowedBy`
+    // predecessor.
     {
         let mut timeline_t = wtxn
             .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)

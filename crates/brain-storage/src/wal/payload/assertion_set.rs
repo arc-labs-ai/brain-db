@@ -3,13 +3,15 @@ use brain_core::nodes::assertion_derivation::{
     AdmitFailure, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows, ComposeDisposition,
     ComposeFailure, ComposeReason, ComposeReceiptRow, ComposeRefusal, ComposeRows,
     ComposeWindowFailure, DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt,
-    DetectFailure, DetectFindings, DetectReceipt, DetectedSpan, DetectionLabelId, DowngradeReason,
-    FactFieldPath, RefusedFact, SchemaGenerationId, SlotDowngrade, SpanId, StageState,
-    MAX_COMPOSE_WINDOWS, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    DesignationFailure, DetectFailure, DetectFindings, DetectReceipt, DetectedSpan,
+    DetectionLabelId, DowngradeReason, FactFieldPath, LinkFailure, OpenedRole, PlacementFailure,
+    ReferentKeyKind, RefusalDetail, RefusedFact, RefusedLink, RefusedRole, RefusedWords,
+    RoleOpening, SchemaGenerationId, SlotDowngrade, SpanId, StageState, MAX_COMPOSE_WINDOWS,
+    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_RECEIPT_LISTED_ROWS, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::{
-    Assertion, AssertionError, AssertionTimeError, SourceContextError, StructuralSlot, Value,
-    ValueError,
+    Assertion, AssertionError, AssertionTimeError, ReferenceLabel, SourceContextError,
+    StructuralSlot, Value, ValueError,
 };
 use brain_core::time::{Span, SpanError};
 
@@ -19,7 +21,8 @@ const ASSERTION_SET_FORMAT: &[u8] = b"canonical-assertion-set\0";
 
 const MAX_RECEIPT_ROWS: usize = 2 * MAX_DETECTED_SPANS
     + 2 * MAX_DERIVATION_CANDIDATES
-    + 2 * MAX_SLOT_DOWNGRADES
+    + MAX_SLOT_DOWNGRADES
+    + 2 * MAX_RECEIPT_LISTED_ROWS
     + MAX_COMPOSE_WINDOWS
     + 1;
 
@@ -86,6 +89,12 @@ pub enum AssertionSetCodecError {
     InvalidField(&'static str),
     #[error("refused fact words are blank, too long or not UTF-8")]
     RefusedFact,
+    #[error("refusal detail words are blank, untrimmed, too long or not UTF-8")]
+    RefusalWords,
+    #[error("refusal detail disagrees with its reason")]
+    RefusalDetail,
+    #[error("opened role has a referent key but no words")]
+    OpenedKeyWords,
 }
 
 type CodecResult<T> = Result<T, AssertionSetCodecError>;
@@ -294,6 +303,7 @@ impl<'a> ReceiptRows<'a> {
             + compose.unused().len()
             + compose.outcomes().len()
             + compose.window_failures().len()
+            + compose.opened().len()
             + admit.outcomes().len()
             + admit.downgrades().len()
             + admit.diagnostics().len();
@@ -329,6 +339,7 @@ impl<'a> ReceiptRows<'a> {
             out.put(&row.filler.to_le_bytes())?;
             out.byte(downgrade_tag(row.reason))?;
         }
+        out.put(&self.admit.diagnostics().total().to_le_bytes())?;
         out.count(self.admit.diagnostics().len())?;
         for row in self.admit.diagnostics() {
             out.put(&row.ordinal.to_le_bytes())?;
@@ -397,15 +408,80 @@ fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
         match &row.outcome {
             ComposeDisposition::Decoded => out.byte(0)?,
             ComposeDisposition::Refused(refusal) => {
+                if !refusal.is_recorded() {
+                    return Err(AssertionSetCodecError::RefusalDetail);
+                }
                 out.byte(1)?;
                 write_compose_reason(out, refusal.reason())?;
                 write_fact_path(out, refusal.path())?;
                 write_refused_fact(out, refusal.fact())?;
+                write_refusal_detail(out, refusal.detail())?;
             }
             ComposeDisposition::Rejected(_) => return Err(AssertionSetCodecError::FactPath),
         }
     }
+    out.put(&compose.opened().total().to_le_bytes())?;
+    out.count(compose.opened().len())?;
+    for role in compose.opened() {
+        write_opened_role(out, role)?;
+    }
     Ok(())
+}
+
+/// One referring role a decoded fact kept open: the compose ordinal (u32
+/// LE), the role's fact path, slot tag, reference label tag, key tag (0 kept
+/// as its words, 1 name, 2 description), its words (a length byte, 0 when
+/// absent, then UTF-8) and the placement failure tag. A key always carries
+/// its words.
+fn write_opened_role(out: &mut Writer, role: &OpenedRole) -> CodecResult<()> {
+    let opening = &role.opening;
+    if opening.key().is_some() && opening.words().is_none() {
+        return Err(AssertionSetCodecError::OpenedKeyWords);
+    }
+    out.put(&role.ordinal.to_le_bytes())?;
+    write_fact_path(out, opening.path())?;
+    out.byte(slot_tag(opening.slot()))?;
+    out.byte(reference_label_tag(opening.label()))?;
+    out.byte(referent_key_tag(opening.key()))?;
+    write_detail_words(out, opening.words())?;
+    out.byte(placement_failure_tag(opening.cause()))
+}
+
+fn read_opened_role(r: &mut Reader<'_>) -> CodecResult<OpenedRole> {
+    let ordinal = r.u32_le()?;
+    let path = read_fact_path(r)?.ok_or(AssertionSetCodecError::FactPath)?;
+    let slot = read_slot(r)?;
+    let label = read_reference_label(r)?;
+    let key = read_referent_key(r)?;
+    let words = read_detail_words(r)?;
+    let cause = read_placement_failure(r)?;
+    if key.is_some() && words.is_none() {
+        return Err(AssertionSetCodecError::OpenedKeyWords);
+    }
+    Ok(OpenedRole {
+        ordinal,
+        opening: RoleOpening::new(path, slot, label, key, words, cause),
+    })
+}
+
+fn referent_key_tag(key: Option<ReferentKeyKind>) -> u8 {
+    match key {
+        None => 0,
+        Some(ReferentKeyKind::Name) => 1,
+        Some(ReferentKeyKind::Description) => 2,
+    }
+}
+
+fn read_referent_key(r: &mut Reader<'_>) -> CodecResult<Option<ReferentKeyKind>> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(ReferentKeyKind::Name)),
+        2 => Ok(Some(ReferentKeyKind::Description)),
+        tag => Err(AssertionSetCodecError::Tag {
+            section: "referent key",
+            tag,
+        }),
+    }
 }
 
 fn write_fact_path(out: &mut Writer, path: FactFieldPath) -> CodecResult<()> {
@@ -444,6 +520,73 @@ fn read_refused_fact(reader: &mut Reader<'_>) -> CodecResult<Option<RefusedFact>
             tag,
         }),
     }
+}
+
+/// A refusal's detail: tag 0 when it records none; tag 1 for a refused
+/// role, then its relation, slot tag, reference label tag, words and
+/// designation failure tag; tag 2 for a refused link, then its relation and
+/// link failure tag. Optional words are a length byte, 0 when absent, then
+/// UTF-8.
+fn write_refusal_detail(out: &mut Writer, detail: Option<&RefusalDetail>) -> CodecResult<()> {
+    match detail {
+        None => out.byte(0),
+        Some(RefusalDetail::Role(role)) => {
+            out.byte(1)?;
+            write_detail_words(out, role.relation())?;
+            out.byte(slot_tag(role.slot()))?;
+            out.byte(reference_label_tag(role.label()))?;
+            write_detail_words(out, role.words())?;
+            out.byte(designation_failure_tag(role.cause()))
+        }
+        Some(RefusalDetail::Link(link)) => {
+            out.byte(2)?;
+            write_detail_words(out, link.relation())?;
+            out.byte(link_failure_tag(link.cause()))
+        }
+    }
+}
+
+fn write_detail_words(out: &mut Writer, words: Option<&RefusedWords>) -> CodecResult<()> {
+    let words = words.map_or("", RefusedWords::as_str);
+    out.byte(u8::try_from(words.len()).map_err(|_| AssertionSetCodecError::RefusalWords)?)?;
+    out.put(words.as_bytes())
+}
+
+fn read_refusal_detail(reader: &mut Reader<'_>) -> CodecResult<Option<RefusalDetail>> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => {
+            let relation = read_detail_words(reader)?;
+            let slot = read_slot(reader)?;
+            let label = read_reference_label(reader)?;
+            let words = read_detail_words(reader)?;
+            let cause = read_designation_failure(reader)?;
+            Ok(Some(RefusalDetail::Role(RefusedRole::new(
+                relation, slot, label, words, cause,
+            ))))
+        }
+        2 => {
+            let relation = read_detail_words(reader)?;
+            let cause = read_link_failure(reader)?;
+            Ok(Some(RefusalDetail::Link(RefusedLink::new(relation, cause))))
+        }
+        tag => Err(AssertionSetCodecError::Tag {
+            section: "refusal detail",
+            tag,
+        }),
+    }
+}
+
+fn read_detail_words(reader: &mut Reader<'_>) -> CodecResult<Option<RefusedWords>> {
+    let length = reader.u8()? as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    let words = std::str::from_utf8(reader.take(length)?)
+        .map_err(|_| AssertionSetCodecError::RefusalWords)?;
+    RefusedWords::exact(words)
+        .map(Some)
+        .ok_or(AssertionSetCodecError::RefusalWords)
 }
 
 fn read_refused_words<'a>(reader: &mut Reader<'a>) -> CodecResult<&'a str> {
@@ -494,6 +637,11 @@ impl ReceiptReader<'_> {
             },
         )?;
         Ok(failures.into_boxed_slice())
+    }
+
+    /// The stored total of a listed collection, read before its rows.
+    fn listed_total(&mut self) -> CodecResult<u32> {
+        Ok(self.bytes.u32_le()?)
     }
 
     fn rows<T>(
@@ -551,7 +699,8 @@ fn decode_receipt(
             reason: read_downgrade_reason(r)?,
         })
     })?;
-    let diagnostics = r.rows("admission diagnostics", MAX_SLOT_DOWNGRADES, 6, |r| {
+    let diagnostics_total = r.listed_total()?;
+    let diagnostics = r.rows("admission diagnostics", MAX_RECEIPT_LISTED_ROWS, 6, |r| {
         Ok(AdmissionDiagnostic {
             ordinal: r.u32_le()?,
             kind: read_diagnostic(r)?,
@@ -576,7 +725,12 @@ fn decode_receipt(
     Ok(DerivationReceipt::new(
         detect,
         StageState::Completed(compose),
-        StageState::Completed(AdmitRows::new(admitted, downgrades, diagnostics)?),
+        StageState::Completed(AdmitRows::stored(
+            admitted,
+            downgrades,
+            diagnostics,
+            diagnostics_total,
+        )?),
     )?)
 }
 
@@ -608,11 +762,20 @@ fn decode_compose(
         let outcome = match r.u8()? {
             0 => ComposeDisposition::Decoded,
             1 => {
-                let refusal = ComposeRefusal::new(
-                    read_compose_reason(r)?,
-                    read_fact_path(r)?.ok_or(AssertionSetCodecError::FactPath)?,
-                );
-                ComposeDisposition::Refused(match read_refused_fact(r)? {
+                let reason = read_compose_reason(r)?;
+                let path = read_fact_path(r)?.ok_or(AssertionSetCodecError::FactPath)?;
+                let fact = read_refused_fact(r)?;
+                let refusal = match read_refusal_detail(r)? {
+                    Some(detail) if reason == ComposeReason::InvalidReference => {
+                        ComposeRefusal::unresolved(path, detail)
+                    }
+                    Some(_) => return Err(AssertionSetCodecError::RefusalDetail),
+                    None => ComposeRefusal::new(reason, path),
+                };
+                if !refusal.is_recorded() {
+                    return Err(AssertionSetCodecError::RefusalDetail);
+                }
+                ComposeDisposition::Refused(match fact {
                     Some(fact) => refusal.withholding(fact),
                     None => refusal,
                 })
@@ -629,7 +792,17 @@ fn decode_compose(
     check_order("used finding IDs", &used, |id| *id)?;
     check_order("unused finding IDs", &unused, |id| *id)?;
     check_order("compose outcomes", &composed, |row| row.ordinal)?;
-    Ok(ComposeRows::new(used, unused, composed)?)
+    let opened_total = reader.listed_total()?;
+    let opened = reader.rows(
+        "opened roles",
+        MAX_RECEIPT_LISTED_ROWS,
+        10,
+        read_opened_role,
+    )?;
+    check_order("opened roles", &opened, |role| {
+        (role.ordinal, role.opening.path())
+    })?;
+    Ok(ComposeRows::new(used, unused, composed)?.with_stored_opened(opened, opened_total)?)
 }
 
 /// Encode a terminal stage receipt and its completed prerequisites.
@@ -662,7 +835,8 @@ pub fn encode_failed_derivation_receipt(
                 + compose.used().len()
                 + compose.unused().len()
                 + compose.outcomes().len()
-                + compose.window_failures().len();
+                + compose.window_failures().len()
+                + compose.opened().len();
             check_count("receipt rows", count, limits.max_receipt_rows)?;
             out.put(&[2, admit_failure_tag(*reason)])?;
             encode_detection(detect, &mut out)?;
@@ -755,6 +929,20 @@ reason_tags!(slot_tag, read_slot, StructuralSlot, "structural slot";
     5 => Origin, 6 => Destination, 7 => Qualifiers, 8 => About, 9 => Location,
     10 => Time, 11 => Reason, 12 => Manner, 13 => Condition, 14 => Quantity,
 );
+reason_tags!(reference_label_tag, read_reference_label, ReferenceLabel, "reference label";
+    0 => Speaker, 1 => Addressee, 2 => Reader, 3 => SpeakerGroup, 4 => Narrator,
+    5 => Named, 6 => ProForm, 7 => Described,
+);
+reason_tags!(placement_failure_tag, read_placement_failure, PlacementFailure, "placement failure";
+    0 => NoAgent, 1 => NoIdentity, 2 => Contradicted, 3 => NoReferent, 4 => NoMembers,
+);
+reason_tags!(designation_failure_tag, read_designation_failure, DesignationFailure,
+    "designation failure";
+    0 => Uncited,
+);
+reason_tags!(link_failure_tag, read_link_failure, LinkFailure, "link failure";
+    0 => NoWindowFact, 1 => NoPriorFact,
+);
 reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admission diagnostic";
     0 => DeclaredRoleMismatch, 1 => DeclaredValueMismatch, 2 => MissingTimeAnchor,
     3 => UnresolvedTimeAnchor,
@@ -763,8 +951,8 @@ reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admissio
     10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous, 12 => TimeInvalidEdtf,
     13 => TimePrecisionMismatch, 14 => TimeDurationMismatch, 15 => TimeActualAfterCreatedAt,
     16 => TimeUnsplitRange, 17 => TimeYearFromReference, 18 => UngroundedValue,
-    19 => ReplacedValueDenied, 20 => UnresolvedReference, 21 => TimeInvalidRecurrence,
-    22 => TimeRecurringPoint,
+    19 => ReplacedValueDenied, 20 => AgentDesignationIgnored, 21 => TimeInvalidRecurrence,
+    22 => TimeRecurringPoint, 23 => SameAsMalformed, 24 => SameAsNoEntity,
 );
 
 /// Compose reason tags are dense from 0; `MalformedTimeAt` carries a fact
@@ -843,6 +1031,7 @@ fn admission_tag(reason: AdmissionReason) -> u8 {
         AdmissionReason::InvalidLink => 10,
         AdmissionReason::InvalidTimeAnchor => 11,
         AdmissionReason::InvalidQuantityReference => 12,
+        AdmissionReason::SelfRelation => 13,
     }
 }
 
@@ -861,6 +1050,7 @@ fn read_admission_reason(r: &mut Reader<'_>) -> CodecResult<AdmissionReason> {
         10 => Ok(AdmissionReason::InvalidLink),
         11 => Ok(AdmissionReason::InvalidTimeAnchor),
         12 => Ok(AdmissionReason::InvalidQuantityReference),
+        13 => Ok(AdmissionReason::SelfRelation),
         tag => Err(AssertionSetCodecError::Tag {
             section: "admit reason",
             tag,
@@ -881,8 +1071,7 @@ mod row {
         Fallback, IdentityRule, Link, LinkKind, Modality, Polarity, PredicateResolution,
         PropertyValues, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef,
         QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis,
-        ReferenceLabel, ReferenceResolution, Role, RoleReference, StateProperty, TimeAnchor,
-        TimeBasis, Zone,
+        ReferenceLabel, ReferenceResolution, Role, RoleReference, StateProperty, TimeAnchor, Zone,
     };
     use brain_core::time::{
         CivilDateTime, RecurrenceRule, TimePoint, TimePrecision, ZoneOffset, MAX_RULE_BYTES,
@@ -1274,11 +1463,7 @@ mod row {
                 }
             })
         })?;
-        out.optional(time.rule(), |out, rule| out.text(&rule.to_string()))?;
-        out.byte(match time.basis() {
-            TimeBasis::Stated => 0,
-            TimeBasis::MemoryTime => 1,
-        })
+        out.optional(time.rule(), |out, rule| out.text(&rule.to_string()))
     }
 
     fn write_zone(out: &mut Writer, zone: &Zone) -> CodecResult<()> {
@@ -1662,11 +1847,6 @@ mod row {
                 Some(rule) => time.with_rule(rule)?,
                 None => time,
             };
-            let time = time.with_basis(match self.bytes.u8()? {
-                0 => TimeBasis::Stated,
-                1 => TimeBasis::MemoryTime,
-                _ => return Err(AssertionSetCodecError::InvalidField("time basis")),
-            });
             if time.approximate() != approximate {
                 return Err(AssertionSetCodecError::InvalidField("time approximation"));
             }
@@ -1806,7 +1986,6 @@ mod row {
     #[cfg(test)]
     mod time_tests {
         use super::*;
-        use brain_core::nodes::{IngestedAt, ReferenceTime};
 
         fn round_trip(time: &AssertionTime) -> AssertionTime {
             let mut out = Writer {
@@ -1822,7 +2001,7 @@ mod row {
         }
 
         #[test]
-        fn a_stored_time_keeps_whether_it_is_stated_or_its_memorys() {
+        fn a_stored_time_keeps_its_stated_day_or_stays_unknown() {
             // A dated clinical note and an untimed deploy log line.
             let stated = AssertionTime::new(
                 None,
@@ -1834,39 +2013,19 @@ mod row {
                 None,
             )
             .unwrap();
-            let reference =
-                ReferenceTime::of_memory(None, IngestedAt::from_commit_clock(1_700_000_000));
-            let memory = AssertionTime::memory_time(&reference).unwrap();
-            assert_eq!(stated.basis(), TimeBasis::Stated);
-            assert_eq!(memory.basis(), TimeBasis::MemoryTime);
-            for time in [stated, memory] {
-                assert_eq!(round_trip(&time), time);
-            }
-        }
-
-        #[test]
-        fn an_unknown_time_basis_is_refused() {
-            let time = AssertionTime::new(
+            let unknown = AssertionTime::new(
                 None,
                 None,
-                Some("2034-05-11".into()),
-                TimePrecision::Day,
+                None,
+                TimePrecision::Unknown,
                 Zone::Floating,
                 false,
                 None,
             )
             .unwrap();
-            let mut out = Writer {
-                bytes: Vec::new(),
-                max: 256,
-            };
-            write_time(&mut out, &time).unwrap();
-            *out.bytes.last_mut().unwrap() = 2;
-            let mut input = Decoder {
-                bytes: Reader::new(&out.bytes),
-                memory_text: "",
-            };
-            assert!(input.time().is_err());
+            for time in [stated, unknown] {
+                assert_eq!(round_trip(&time), time);
+            }
         }
     }
 
@@ -1945,6 +2104,10 @@ mod row {
 
 #[cfg(test)]
 mod tests {
+    use brain_core::nodes::assertion_derivation::{
+        MAX_RECEIPT_BYTES, MAX_REFUSED_WORDS, WORST_CASE_RECEIPT_BYTES,
+    };
+
     use super::*;
 
     #[test]
@@ -2003,9 +2166,11 @@ mod tests {
             AdmissionDiagnosticKind::TimeYearFromReference,
             AdmissionDiagnosticKind::UngroundedValue,
             AdmissionDiagnosticKind::ReplacedValueDenied,
-            AdmissionDiagnosticKind::UnresolvedReference,
+            AdmissionDiagnosticKind::AgentDesignationIgnored,
             AdmissionDiagnosticKind::TimeInvalidRecurrence,
             AdmissionDiagnosticKind::TimeRecurringPoint,
+            AdmissionDiagnosticKind::SameAsMalformed,
+            AdmissionDiagnosticKind::SameAsNoEntity,
         ];
         for (tag, kind) in diagnostics.into_iter().enumerate() {
             assert_eq!(diagnostic_tag(kind), tag as u8, "{kind:?}");
@@ -2144,9 +2309,15 @@ mod tests {
             ("You should reset the router.", "reset", "You"),
             ("Ella firmó el contrato.", "firmar", "Ella"),
         ] {
-            let refusal = ComposeRefusal::new(
-                ComposeReason::InvalidReference,
+            let refusal = ComposeRefusal::unresolved(
                 "facts[0].roles[0]".parse().unwrap(),
+                RefusalDetail::Role(RefusedRole::new(
+                    RefusedWords::new(relation),
+                    StructuralSlot::Subject,
+                    ReferenceLabel::ProForm,
+                    RefusedWords::new(subject),
+                    DesignationFailure::Uncited,
+                )),
             )
             .withholding(RefusedFact::new(relation, subject).unwrap());
             let rows = refused_set(refusal);
@@ -2192,5 +2363,890 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!((fact.relation(), fact.subject()), ("start", "She"));
+    }
+
+    const DETAIL_LIMITS: AssertionSetCodecLimits = AssertionSetCodecLimits {
+        max_assertions: 1,
+        max_receipt_rows: 8,
+        max_bytes: 4096,
+    };
+
+    fn kept_refusal(rows: &AssertionSetRows) -> &ComposeRefusal {
+        let StageState::Completed(compose) = rows.receipt().compose() else {
+            panic!("the compose stage is kept: {rows:?}");
+        };
+        let ComposeDisposition::Refused(kept) = &compose.outcomes()[0].outcome else {
+            panic!("the refusal is kept: {rows:?}");
+        };
+        kept
+    }
+
+    #[test]
+    fn every_refused_role_and_link_detail_survives_the_wal() {
+        let role = |relation: Option<&str>, slot, label, words: Option<&str>, cause| {
+            RefusalDetail::Role(RefusedRole::new(
+                relation.and_then(RefusedWords::new),
+                slot,
+                label,
+                words.and_then(RefusedWords::new),
+                cause,
+            ))
+        };
+        let details = [
+            // Retail chat "Le remboursement est allé à la cliente", cited nowhere.
+            (
+                "facts[0].roles[1]",
+                role(
+                    Some("rembourser"),
+                    StructuralSlot::Object,
+                    ReferenceLabel::Described,
+                    Some("la cliente épuisée"),
+                    DesignationFailure::Uncited,
+                ),
+            ),
+            // Infrastructure ticket: a qualifier with no words and no relation.
+            (
+                "facts[0].roles[2]",
+                role(
+                    None,
+                    StructuralSlot::Qualifiers,
+                    ReferenceLabel::Described,
+                    None,
+                    DesignationFailure::Uncited,
+                ),
+            ),
+            (
+                "facts[0].roles[3]",
+                role(
+                    Some("提出"),
+                    StructuralSlot::Recipient,
+                    ReferenceLabel::Named,
+                    Some("裁判所"),
+                    DesignationFailure::Uncited,
+                ),
+            ),
+            // Legal filing: a fact linking to no fact of its window.
+            (
+                "facts[0].links",
+                RefusalDetail::Link(RefusedLink::new(
+                    RefusedWords::new("appeal"),
+                    LinkFailure::NoWindowFact,
+                )),
+            ),
+            (
+                "facts[0].links",
+                RefusalDetail::Link(RefusedLink::new(None, LinkFailure::NoPriorFact)),
+            ),
+        ];
+        for (path, detail) in details {
+            let rows = refused_set(ComposeRefusal::unresolved(
+                path.parse().unwrap(),
+                detail.clone(),
+            ));
+            let bytes = encode_assertion_set_rows(&rows, DETAIL_LIMITS).unwrap();
+            let decoded = decode_assertion_set_rows(&bytes, DETAIL_LIMITS, "Ana arrived").unwrap();
+            assert_eq!(decoded, rows);
+            let kept = kept_refusal(&decoded);
+            assert_eq!(kept.reason(), ComposeReason::InvalidReference);
+            assert_eq!(kept.detail(), Some(&detail));
+            assert!(kept.fact().is_none(), "a detail never withholds: {kept:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_detail_adds_at_most_its_two_bounded_words_to_the_record() {
+        let detail = |words: Option<&str>| {
+            RefusalDetail::Role(RefusedRole::new(
+                words.and_then(RefusedWords::new),
+                StructuralSlot::Subject,
+                ReferenceLabel::Named,
+                words.and_then(RefusedWords::new),
+                DesignationFailure::Uncited,
+            ))
+        };
+        let encoded = |detail| {
+            encode_assertion_set_rows(
+                &refused_set(ComposeRefusal::unresolved(
+                    "facts[0].roles[0]".parse().unwrap(),
+                    detail,
+                )),
+                DETAIL_LIMITS,
+            )
+            .unwrap()
+            .len()
+        };
+        let longest = "é".repeat(MAX_REFUSED_WORDS);
+        let bare = encoded(detail(None));
+        let full = encoded(detail(Some(&longest)));
+        assert!(full - bare <= 2 * MAX_REFUSED_WORDS, "{bare} -> {full}");
+    }
+
+    #[test]
+    fn an_unresolved_reference_without_its_detail_is_never_stored() {
+        let undetailed = refused_set(ComposeRefusal::new(
+            ComposeReason::InvalidReference,
+            "facts[0].roles[1]".parse().unwrap(),
+        ));
+        assert!(matches!(
+            encode_assertion_set_rows(&undetailed, DETAIL_LIMITS),
+            Err(AssertionSetCodecError::RefusalDetail)
+        ));
+    }
+
+    /// The stored bytes of `refusal` with the compose reason byte before its
+    /// path replaced by `reason`.
+    fn with_reason_byte(refusal: ComposeRefusal, reason: u8) -> Vec<u8> {
+        let path = refusal.path().to_string();
+        let mut bytes = encode_assertion_set_rows(&refused_set(refusal), DETAIL_LIMITS).unwrap();
+        let at = bytes
+            .windows(path.len())
+            .position(|window| window == path.as_bytes())
+            .expect("the stored path");
+        assert_eq!(usize::from(bytes[at - 1]), path.len());
+        bytes[at - 2] = reason;
+        bytes
+    }
+
+    #[test]
+    fn a_stored_detail_disagreeing_with_its_reason_is_refused() {
+        // A quote refusal carrying a detail.
+        let detailed = with_reason_byte(
+            ComposeRefusal::unresolved(
+                "facts[0].links".parse().unwrap(),
+                RefusalDetail::Link(RefusedLink::new(None, LinkFailure::NoPriorFact)),
+            ),
+            9,
+        );
+        assert!(matches!(
+            decode_assertion_set_rows(&detailed, DETAIL_LIMITS, "Ana arrived"),
+            Err(AssertionSetCodecError::RefusalDetail)
+        ));
+        // An unresolved reference carrying none.
+        let bare = with_reason_byte(
+            ComposeRefusal::new(
+                ComposeReason::QuoteNotFound,
+                "facts[0].roles[0]".parse().unwrap(),
+            ),
+            7,
+        );
+        assert!(matches!(
+            decode_assertion_set_rows(&bare, DETAIL_LIMITS, "Ana arrived"),
+            Err(AssertionSetCodecError::RefusalDetail)
+        ));
+    }
+
+    #[test]
+    fn a_truncated_or_malformed_refusal_detail_is_refused() {
+        let read = |bytes: &[u8]| read_refusal_detail(&mut Reader::new(bytes));
+        assert!(read(&[0]).unwrap().is_none());
+        assert!(matches!(
+            read(&[3]),
+            Err(AssertionSetCodecError::Tag {
+                section: "refusal detail",
+                tag: 3
+            })
+        ));
+        // A whole role: relation "start", subject slot, pro_form, "She",
+        // uncited.
+        let role = [
+            1, 5, b's', b't', b'a', b'r', b't', 0, 6, 3, b'S', b'h', b'e', 0,
+        ];
+        let Some(RefusalDetail::Role(kept)) = read(&role).unwrap() else {
+            panic!("a whole role reads back");
+        };
+        assert_eq!(kept.relation().map(RefusedWords::as_str), Some("start"));
+        assert_eq!(kept.slot(), StructuralSlot::Subject);
+        assert_eq!(kept.label(), ReferenceLabel::ProForm);
+        assert_eq!(kept.words().map(RefusedWords::as_str), Some("She"));
+        assert_eq!(kept.cause(), DesignationFailure::Uncited);
+        // Every proper prefix is truncated.
+        for end in 0..role.len() {
+            assert!(read(&role[..end]).is_err(), "prefix of {end} bytes");
+        }
+        // Unknown slot, label and cause tags.
+        for (at, tag) in [(7, 15), (8, 8), (13, 1)] {
+            let mut bad = role;
+            bad[at] = tag;
+            assert!(
+                matches!(read(&bad), Err(AssertionSetCodecError::Tag { .. })),
+                "byte {at} = {tag}"
+            );
+        }
+        // Untrimmed, blank and non-UTF-8 words.
+        for words in [&b" She"[..], &b"   "[..], &[0xff_u8, 0xfe][..]] {
+            let mut bad = vec![1, 0, 0, 6, words.len() as u8];
+            bad.extend_from_slice(words);
+            bad.push(0);
+            assert!(
+                matches!(read(&bad), Err(AssertionSetCodecError::RefusalWords)),
+                "{words:?}"
+            );
+        }
+        // A link with an unknown cause, and one cut before its cause.
+        assert!(matches!(
+            read(&[2, 0, 2]),
+            Err(AssertionSetCodecError::Tag { .. })
+        ));
+        assert!(read(&[2, 0]).is_err());
+        assert_eq!(
+            read(&[2, 0, 1]).unwrap(),
+            Some(RefusalDetail::Link(RefusedLink::new(
+                None,
+                LinkFailure::NoPriorFact
+            )))
+        );
+    }
+
+    #[test]
+    fn stored_refusal_detail_tags_are_dense_and_unique() {
+        for (tag, label) in ReferenceLabel::ALL.into_iter().enumerate() {
+            assert_eq!(reference_label_tag(label), tag as u8, "{label:?}");
+            assert_eq!(
+                read_reference_label(&mut Reader::new(&[tag as u8])).unwrap(),
+                label
+            );
+        }
+        for (tag, cause) in PlacementFailure::ALL.into_iter().enumerate() {
+            assert_eq!(placement_failure_tag(cause), tag as u8, "{cause:?}");
+            assert_eq!(
+                read_placement_failure(&mut Reader::new(&[tag as u8])).unwrap(),
+                cause
+            );
+        }
+        let past = PlacementFailure::ALL.len() as u8;
+        assert!(read_placement_failure(&mut Reader::new(&[past])).is_err());
+        for (tag, cause) in DesignationFailure::ALL.into_iter().enumerate() {
+            assert_eq!(designation_failure_tag(cause), tag as u8, "{cause:?}");
+            assert_eq!(
+                read_designation_failure(&mut Reader::new(&[tag as u8])).unwrap(),
+                cause
+            );
+        }
+        let past = DesignationFailure::ALL.len() as u8;
+        assert!(read_designation_failure(&mut Reader::new(&[past])).is_err());
+        for (tag, key) in [
+            None,
+            Some(ReferentKeyKind::Name),
+            Some(ReferentKeyKind::Description),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(referent_key_tag(key), tag as u8, "{key:?}");
+            assert_eq!(
+                read_referent_key(&mut Reader::new(&[tag as u8])).unwrap(),
+                key
+            );
+        }
+        assert!(matches!(
+            read_referent_key(&mut Reader::new(&[3])),
+            Err(AssertionSetCodecError::Tag {
+                section: "referent key",
+                tag: 3
+            })
+        ));
+        for (tag, cause) in LinkFailure::ALL.into_iter().enumerate() {
+            assert_eq!(link_failure_tag(cause), tag as u8, "{cause:?}");
+            assert_eq!(
+                read_link_failure(&mut Reader::new(&[tag as u8])).unwrap(),
+                cause
+            );
+        }
+    }
+
+    #[test]
+    fn a_self_relation_refusal_is_stored_under_its_own_tag() {
+        let tag = admission_tag(AdmissionReason::SelfRelation);
+        assert_eq!(tag, 13);
+        assert_eq!(
+            read_admission_reason(&mut Reader::new(&[tag])).unwrap(),
+            AdmissionReason::SelfRelation
+        );
+        assert!(read_admission_reason(&mut Reader::new(&[tag + 1])).is_err());
+    }
+
+    /// The stored set of one memory with two decoded facts, ordinals 1 and 2,
+    /// a refused fact, ordinal 3, and `opened` roles of the decoded facts.
+    fn opened_set(opened: Vec<OpenedRole>) -> AssertionSetRows {
+        let memory = brain_core::MemoryId::pack(1, 1, 1);
+        let key = DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap();
+        let refusal = ComposeRefusal::new(
+            ComposeReason::QuoteNotFound,
+            "facts[2].quote".parse().unwrap(),
+        );
+        let compose = ComposeRows::new(
+            vec![],
+            vec![],
+            vec![
+                ComposeReceiptRow {
+                    ordinal: 1,
+                    outcome: ComposeDisposition::Decoded,
+                },
+                ComposeReceiptRow {
+                    ordinal: 2,
+                    outcome: ComposeDisposition::Decoded,
+                },
+                ComposeReceiptRow {
+                    ordinal: 3,
+                    outcome: ComposeDisposition::Refused(refusal),
+                },
+            ],
+        )
+        .unwrap()
+        .with_opened(opened)
+        .unwrap();
+        let dropped = |ordinal| AdmitReceiptRow {
+            ordinal,
+            disposition: AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape),
+        };
+        let admitted = AdmitRows::new(
+            vec![
+                dropped(1),
+                dropped(2),
+                AdmitReceiptRow {
+                    ordinal: 3,
+                    disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                        ComposeReason::QuoteNotFound,
+                    )),
+                },
+            ],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let receipt = DerivationReceipt::new(
+            StageState::NotRun,
+            StageState::Completed(compose),
+            StageState::Completed(admitted),
+        )
+        .unwrap();
+        AssertionSetRows::new(
+            key,
+            1,
+            SchemaGenerationId::from_bytes([2; 32]),
+            vec![],
+            receipt,
+        )
+        .unwrap()
+    }
+
+    fn opening(
+        ordinal: u32,
+        path: &str,
+        label: ReferenceLabel,
+        key: Option<ReferentKeyKind>,
+        words: Option<&str>,
+        cause: PlacementFailure,
+    ) -> OpenedRole {
+        OpenedRole {
+            ordinal,
+            opening: RoleOpening::new(
+                path.parse().unwrap(),
+                StructuralSlot::Subject,
+                label,
+                key,
+                words.map(|words| RefusedWords::exact(words).expect("kept words")),
+                cause,
+            ),
+        }
+    }
+
+    fn kept_opened(rows: &AssertionSetRows) -> &[OpenedRole] {
+        let StageState::Completed(compose) = rows.receipt().compose() else {
+            panic!("the compose stage is kept: {rows:?}");
+        };
+        compose.opened()
+    }
+
+    #[test]
+    fn opened_roles_survive_the_wal_with_their_key_words_and_cause() {
+        let roles = vec![
+            // Ops log "the standby generator tripped", no identity declared.
+            opening(
+                1,
+                "facts[0].roles[0]",
+                ReferenceLabel::Described,
+                Some(ReferentKeyKind::Description),
+                Some("standby generator"),
+                PlacementFailure::NoIdentity,
+            ),
+            // Lab note naming "Schwester Jürgensen", whom the context contradicts.
+            opening(
+                1,
+                "facts[0].roles[1]",
+                ReferenceLabel::Named,
+                Some(ReferentKeyKind::Name),
+                Some("Schwester Jürgensen"),
+                PlacementFailure::Contradicted,
+            ),
+            // Chat "They are so cute", kept as its words.
+            opening(
+                2,
+                "facts[1].roles[0]",
+                ReferenceLabel::ProForm,
+                None,
+                Some("They"),
+                PlacementFailure::NoReferent,
+            ),
+            // Court record in Japanese: an unnamed group with no members.
+            opening(
+                2,
+                "facts[1].roles[1]",
+                ReferenceLabel::ProForm,
+                None,
+                Some("彼ら"),
+                PlacementFailure::NoMembers,
+            ),
+            // A role kept with no words at all.
+            opening(
+                2,
+                "facts[1].roles[2]",
+                ReferenceLabel::ProForm,
+                None,
+                None,
+                PlacementFailure::NoAgent,
+            ),
+        ];
+        let rows = opened_set(roles.clone());
+        let bytes = encode_assertion_set_rows(&rows, OPENED_LIMITS).unwrap();
+        let decoded = decode_assertion_set_rows(&bytes, OPENED_LIMITS, "Ana arrived").unwrap();
+        assert_eq!(decoded, rows);
+        assert_eq!(kept_opened(&decoded), roles.as_slice());
+        let none = opened_set(vec![]);
+        let bytes = encode_assertion_set_rows(&none, OPENED_LIMITS).unwrap();
+        let decoded = decode_assertion_set_rows(&bytes, OPENED_LIMITS, "Ana arrived").unwrap();
+        assert!(kept_opened(&decoded).is_empty());
+    }
+
+    #[test]
+    fn opened_roles_count_against_the_receipt_row_limit() {
+        let roles = vec![opening(
+            1,
+            "facts[0].roles[0]",
+            ReferenceLabel::Described,
+            Some(ReferentKeyKind::Description),
+            Some("presiding judge"),
+            PlacementFailure::NoIdentity,
+        )];
+        // Three compose outcomes and three admit outcomes leave no row for it.
+        let tight = AssertionSetCodecLimits {
+            max_receipt_rows: 6,
+            ..OPENED_LIMITS
+        };
+        assert!(matches!(
+            encode_assertion_set_rows(&opened_set(roles.clone()), tight),
+            Err(AssertionSetCodecError::Count {
+                section: "receipt rows",
+                ..
+            })
+        ));
+        let room = AssertionSetCodecLimits {
+            max_receipt_rows: 7,
+            ..OPENED_LIMITS
+        };
+        assert!(encode_assertion_set_rows(&opened_set(roles), room).is_ok());
+    }
+
+    #[test]
+    fn an_opened_key_without_words_is_never_stored() {
+        let keyless = OpenedRole {
+            ordinal: 1,
+            opening: RoleOpening::new(
+                "facts[0].roles[0]".parse().unwrap(),
+                StructuralSlot::Subject,
+                ReferenceLabel::Named,
+                Some(ReferentKeyKind::Name),
+                None,
+                PlacementFailure::NoIdentity,
+            ),
+        };
+        let mut out = Writer {
+            bytes: Vec::new(),
+            max: 4096,
+        };
+        assert!(matches!(
+            write_opened_role(&mut out, &keyless),
+            Err(AssertionSetCodecError::OpenedKeyWords)
+        ));
+    }
+
+    #[test]
+    fn a_truncated_or_malformed_opened_role_is_refused() {
+        let read = |bytes: &[u8]| read_opened_role(&mut Reader::new(bytes));
+        let path = b"facts[0].roles[0]";
+        // Ordinal 1, the path, subject, described, description key,
+        // "standby generator", no_identity.
+        let mut whole = vec![1, 0, 0, 0, path.len() as u8];
+        whole.extend_from_slice(path);
+        let slot_at = whole.len();
+        whole.extend_from_slice(&[0, 7, 2, 17]);
+        whole.extend_from_slice(b"standby generator");
+        let cause_at = whole.len();
+        whole.push(1);
+        let kept = read(&whole).unwrap();
+        assert_eq!(kept.ordinal, 1);
+        assert_eq!(kept.opening.key(), Some(ReferentKeyKind::Description));
+        assert_eq!(
+            kept.opening.words().map(RefusedWords::as_str),
+            Some("standby generator")
+        );
+        assert_eq!(kept.opening.cause(), PlacementFailure::NoIdentity);
+        for end in 0..whole.len() {
+            assert!(read(&whole[..end]).is_err(), "prefix of {end} bytes");
+        }
+        // Unknown slot, label, key and cause tags.
+        for (at, tag) in [
+            (slot_at, 15),
+            (slot_at + 1, 8),
+            (slot_at + 2, 3),
+            (cause_at, 5),
+        ] {
+            let mut bad = whole.clone();
+            bad[at] = tag;
+            assert!(
+                matches!(read(&bad), Err(AssertionSetCodecError::Tag { .. })),
+                "byte {at} = {tag}"
+            );
+        }
+        // A key with no words.
+        let mut keyless = whole[..slot_at + 3].to_vec();
+        keyless.extend_from_slice(&[0, 1]);
+        assert!(matches!(
+            read(&keyless),
+            Err(AssertionSetCodecError::OpenedKeyWords)
+        ));
+        // Kept as its words with no words is a whole row.
+        let mut wordless = whole[..slot_at + 2].to_vec();
+        wordless.extend_from_slice(&[0, 0, 3]);
+        let kept = read(&wordless).unwrap();
+        assert_eq!((kept.opening.key(), kept.opening.words()), (None, None));
+        // Untrimmed, blank and non-UTF-8 words.
+        for words in [&b" They"[..], &b"  "[..], &[0xc3_u8, 0x28][..]] {
+            let mut bad = whole[..slot_at + 3].to_vec();
+            bad.push(words.len() as u8);
+            bad.extend_from_slice(words);
+            bad.push(0);
+            assert!(
+                matches!(read(&bad), Err(AssertionSetCodecError::RefusalWords)),
+                "{words:?}"
+            );
+        }
+        // An absent or malformed fact path.
+        let mut pathless = vec![1, 0, 0, 0, 0];
+        pathless.extend_from_slice(&whole[slot_at..]);
+        assert!(matches!(
+            read(&pathless),
+            Err(AssertionSetCodecError::FactPath)
+        ));
+        let mut misplaced = vec![1, 0, 0, 0, 9];
+        misplaced.extend_from_slice(b"facts[0]x");
+        misplaced.extend_from_slice(&whole[slot_at..]);
+        assert!(matches!(
+            read(&misplaced),
+            Err(AssertionSetCodecError::FactPath)
+        ));
+    }
+
+    /// The stored bytes of `rows` with the ordinal stored before `path`, the
+    /// first opened role at that path, replaced by `ordinal`.
+    fn with_opened_ordinal(rows: &AssertionSetRows, path: &str, ordinal: u32) -> Vec<u8> {
+        let mut bytes = encode_assertion_set_rows(rows, OPENED_LIMITS).unwrap();
+        let at = bytes
+            .windows(path.len())
+            .position(|window| window == path.as_bytes())
+            .expect("the stored path");
+        assert_eq!(usize::from(bytes[at - 1]), path.len());
+        bytes[at - 5..at - 1].copy_from_slice(&ordinal.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_stored_opened_role_of_a_refused_or_missing_fact_or_out_of_order_is_refused() {
+        let rows = opened_set(vec![
+            opening(
+                1,
+                "facts[0].roles[0]",
+                ReferenceLabel::ProForm,
+                None,
+                Some("She"),
+                PlacementFailure::NoReferent,
+            ),
+            opening(
+                2,
+                "facts[1].roles[1]",
+                ReferenceLabel::Described,
+                Some(ReferentKeyKind::Description),
+                Some("returned blender"),
+                PlacementFailure::NoIdentity,
+            ),
+        ]);
+        let decode = |bytes: &[u8]| decode_assertion_set_rows(bytes, OPENED_LIMITS, "Ana arrived");
+        // Ordinal 3 was refused; ordinal 9 was never composed.
+        for ordinal in [3, 9] {
+            let bytes = with_opened_ordinal(&rows, "facts[1].roles[1]", ordinal);
+            assert!(
+                matches!(
+                    decode(&bytes),
+                    Err(AssertionSetCodecError::Domain(
+                        DerivationError::CandidateDisposition(_)
+                    ))
+                ),
+                "ordinal {ordinal}"
+            );
+        }
+        // The second role stored before the first.
+        let bytes = with_opened_ordinal(&rows, "facts[1].roles[1]", 0);
+        assert!(matches!(
+            decode(&bytes),
+            Err(AssertionSetCodecError::Order("opened roles"))
+        ));
+    }
+
+    const OPENED_LIMITS: AssertionSetCodecLimits = AssertionSetCodecLimits {
+        max_assertions: 1,
+        max_receipt_rows: 16,
+        max_bytes: 4096,
+    };
+
+    const CAPPED_LIMITS: AssertionSetCodecLimits = AssertionSetCodecLimits {
+        max_assertions: MAX_DERIVATION_CANDIDATES,
+        max_receipt_rows: MAX_RECEIPT_ROWS,
+        max_bytes: MAX_DERIVATION_RECORD_BYTES,
+    };
+
+    /// `count` roles the first decoded fact kept open as their words.
+    fn many_opened(count: usize) -> Vec<OpenedRole> {
+        (0..count)
+            .map(|role| OpenedRole {
+                ordinal: 1,
+                opening: RoleOpening::new(
+                    format!("facts[0].roles[{role}]").parse().unwrap(),
+                    StructuralSlot::Subject,
+                    ReferenceLabel::ProForm,
+                    None,
+                    RefusedWords::new("they"),
+                    PlacementFailure::NoReferent,
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opened_roles_past_the_listed_cap_are_counted_exactly_and_never_stored() {
+        for count in [
+            MAX_RECEIPT_LISTED_ROWS,
+            MAX_RECEIPT_LISTED_ROWS + 1,
+            4096,
+            4097,
+        ] {
+            let roles = many_opened(count);
+            let rows = opened_set(roles.clone());
+            let bytes = encode_assertion_set_rows(&rows, CAPPED_LIMITS).unwrap();
+            let decoded = decode_assertion_set_rows(&bytes, CAPPED_LIMITS, "Ana arrived").unwrap();
+            assert_eq!(decoded, rows, "{count}");
+            let StageState::Completed(compose) = decoded.receipt().compose() else {
+                panic!("the compose stage is kept: {decoded:?}");
+            };
+            assert_eq!(compose.opened().total() as usize, count);
+            assert_eq!(
+                kept_opened(&decoded),
+                &roles[..count.min(MAX_RECEIPT_LISTED_ROWS)],
+                "{count}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_opened_total_below_its_listed_rows_is_refused() {
+        let rows = opened_set(many_opened(2));
+        let mut bytes = encode_assertion_set_rows(&rows, CAPPED_LIMITS).unwrap();
+        let total = 2u32.to_le_bytes();
+        let listed = 2u32.to_le_bytes();
+        let at = bytes
+            .windows(8)
+            .rposition(|window| window[..4] == total && window[4..] == listed)
+            .expect("the stored opened total and count");
+        bytes[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            decode_assertion_set_rows(&bytes, CAPPED_LIMITS, "Ana arrived"),
+            Err(AssertionSetCodecError::Domain(
+                DerivationError::ListedTotal("opened roles")
+            ))
+        ));
+    }
+
+    /// The largest receipt the caps allow, every collection past its cap
+    /// and every row as wide as the codec stores it.
+    fn worst_case_receipt(key: DerivationKey) -> DerivationReceipt {
+        let longest_path: FactFieldPath =
+            "facts[511].circumstances[65535].quantity".parse().unwrap();
+        let widest_words = || RefusedWords::exact(&"w".repeat(MAX_REFUSED_WORDS));
+        let decoded = MAX_RECEIPT_LISTED_ROWS as u32;
+        let findings = DetectFindings::new(
+            (0..MAX_DETECTED_SPANS as u32)
+                .map(|id| DetectedSpan {
+                    id: SpanId(id),
+                    label: DetectionLabelId(u16::MAX),
+                    span: Span::new(id, id + 1).unwrap(),
+                    score: 1.0,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let refusal = || {
+            ComposeRefusal::unresolved(
+                longest_path,
+                RefusalDetail::Role(RefusedRole::new(
+                    widest_words(),
+                    StructuralSlot::Subject,
+                    ReferenceLabel::Described,
+                    widest_words(),
+                    DesignationFailure::Uncited,
+                )),
+            )
+            .withholding(
+                RefusedFact::new(
+                    &"r".repeat(MAX_REFUSED_WORDS),
+                    &"s".repeat(MAX_REFUSED_WORDS),
+                )
+                .unwrap(),
+            )
+        };
+        let ordinals = 1..=MAX_DERIVATION_CANDIDATES as u32;
+        let compose = ComposeRows::new(
+            vec![],
+            findings
+                .as_slice()
+                .iter()
+                .map(|finding| finding.id)
+                .collect(),
+            ordinals
+                .clone()
+                .map(|ordinal| ComposeReceiptRow {
+                    ordinal,
+                    outcome: if ordinal <= decoded {
+                        ComposeDisposition::Decoded
+                    } else {
+                        ComposeDisposition::Refused(refusal())
+                    },
+                })
+                .collect(),
+        )
+        .unwrap()
+        .with_window_failures(
+            (0..=MAX_COMPOSE_WINDOWS as u32)
+                .map(|window| ComposeWindowFailure {
+                    window,
+                    span: Span::new(window, window + 1).unwrap(),
+                    reason: ComposeFailure::Declined,
+                })
+                .collect(),
+        )
+        .unwrap()
+        .with_opened(
+            (0..MAX_SLOT_DOWNGRADES + 1)
+                .map(|role| OpenedRole {
+                    ordinal: 1,
+                    opening: RoleOpening::new(
+                        format!("facts[0].roles[{role}]").parse().unwrap(),
+                        StructuralSlot::Subject,
+                        ReferenceLabel::Described,
+                        Some(ReferentKeyKind::Description),
+                        widest_words(),
+                        PlacementFailure::NoIdentity,
+                    ),
+                })
+                .collect(),
+        )
+        .unwrap();
+        let admit = AdmitRows::new(
+            ordinals
+                .map(|ordinal| AdmitReceiptRow {
+                    ordinal,
+                    disposition: if ordinal <= decoded {
+                        AdmissionDisposition::Admitted(key.assertion_id(ordinal))
+                    } else {
+                        AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                            ComposeReason::InvalidReference,
+                        ))
+                    },
+                })
+                .collect(),
+            (0..MAX_SLOT_DOWNGRADES)
+                .map(|index| SlotDowngrade {
+                    ordinal: 1 + (index as u32 % decoded),
+                    slot: StructuralSlot::Subject,
+                    filler: (index / MAX_RECEIPT_LISTED_ROWS) as u16,
+                    reason: DowngradeReason::UnresolvedEntity,
+                })
+                .collect(),
+            (0..MAX_SLOT_DOWNGRADES + 1)
+                .map(|_| AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::StringifiedFieldRepaired,
+                    path: Some(longest_path),
+                })
+                .collect(),
+        )
+        .unwrap();
+        DerivationReceipt::new(
+            StageState::Completed(findings),
+            StageState::Completed(compose),
+            StageState::Completed(admit),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_worst_case_receipt_fits_its_share_of_the_record_and_survives_the_wal() {
+        let memory = brain_core::MemoryId::pack(1, 1, 1);
+        let key = DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap();
+        let receipt = worst_case_receipt(key);
+        let mut out = Writer {
+            bytes: Vec::new(),
+            max: MAX_RECEIPT_BYTES,
+        };
+        ReceiptRows::new(&receipt, MAX_RECEIPT_ROWS)
+            .unwrap()
+            .encode(&mut out)
+            .unwrap();
+        assert!(
+            out.bytes.len() <= WORST_CASE_RECEIPT_BYTES,
+            "{} > {WORST_CASE_RECEIPT_BYTES}",
+            out.bytes.len()
+        );
+        let decoded = decode_receipt(&out.bytes, key, MAX_RECEIPT_ROWS).unwrap();
+        assert_eq!(decoded, receipt);
+        let (StageState::Completed(compose), StageState::Completed(admit)) =
+            (decoded.compose(), decoded.admit())
+        else {
+            panic!("every stage completed: {decoded:?}");
+        };
+        let worded = compose
+            .outcomes()
+            .iter()
+            .filter_map(|row| row.outcome.refusal())
+            .filter(|refusal| refusal.has_words())
+            .count();
+        assert_eq!(
+            worded, MAX_RECEIPT_LISTED_ROWS,
+            "only listed refusals keep words"
+        );
+        assert_eq!(
+            compose
+                .outcomes()
+                .iter()
+                .filter(|row| row.outcome.refusal().is_some())
+                .count(),
+            MAX_DERIVATION_CANDIDATES - MAX_RECEIPT_LISTED_ROWS,
+            "every refusal is stored"
+        );
+        assert_eq!(compose.opened().len(), MAX_RECEIPT_LISTED_ROWS);
+        assert_eq!(compose.opened().total() as usize, MAX_SLOT_DOWNGRADES + 1);
+        assert_eq!(admit.diagnostics().len(), MAX_RECEIPT_LISTED_ROWS);
+        assert_eq!(
+            admit.diagnostics().total() as usize,
+            MAX_SLOT_DOWNGRADES + 1
+        );
     }
 }

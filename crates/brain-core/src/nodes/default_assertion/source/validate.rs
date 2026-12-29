@@ -94,6 +94,16 @@ impl SourceContext {
             .unwrap_or(&super::utterance::UNDECLARED)
     }
 
+    /// The kind of agent the writer declares the creator to be; `None` when
+    /// undeclared, which means unknown and is never defaulted.
+    ///
+    /// - Chat turn by a customer, `creator_kind=person` → `Some(Person)`.
+    /// - Thermostat reading with no declared kind → `None`.
+    #[must_use]
+    pub fn creator_kind(&self) -> Option<AgentKind> {
+        self.utterance().creator_kind()
+    }
+
     /// The one agent the content addresses in the second person: the single
     /// primary audience member, else the single participant other than the
     /// speaker of `citation`. `None` when the context names no one or several.

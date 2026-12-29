@@ -9,11 +9,13 @@
 //!
 //! - Every span a composed role cites is stored in its slot, as a referent,
 //!   its own words or a value, except a pro-form no name resolves: the fact
-//!   holding it is refused, whatever its slot.
+//!   holding it is kept with the pro-form open: kept as its words or held by
+//!   an open entity, never a confirmed entity and never found by its words
+//!   as a name, whatever its slot.
 //! - Respelling a domain's concept and pronoun words consistently, in the
 //!   text and the composer's answer, changes no stored decision.
 //! - A pro-form binds only the referent the composer names, never names an
-//!   entity by its own words and is never stored as its words; a deictic reference binds only a declared
+//!   entity by its own words, and one nothing names stays open; a deictic reference binds only a declared
 //!   source agent; every referent records how it was decided.
 //! - A reference nothing resolved stays searchable by its words, a question
 //!   or an unresolved reference is never premise support, and one name is
@@ -23,8 +25,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+use brain_core::nodes::assertion_derivation::PlacementFailure;
 use brain_core::nodes::SourceKind;
 use brain_metadata::schema::predicate::OpenPredicateName;
+use brain_metadata::tables::entity_mention::InventoryMatch;
+use brain_metadata::EntityStanding;
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseUnknownWire};
 use brain_protocol::{StatementObjectWire, StatementView};
 use serde_json::{json, Value};
@@ -205,9 +210,9 @@ impl Corpus {
                     .any(|agent| agent.eq_ignore_ascii_case(name)))
     }
 
-    /// Whether the composed `fact` of a memory whose text is `text` is
-    /// refused: a role of it is a pro-form no name resolves.
-    fn refused(&self, text: &str, fact: &Value) -> bool {
+    /// Whether the composed `fact` of a memory whose text is `text` holds a
+    /// pro-form no name resolves, which the fact keeps open.
+    fn holds_open_pro_form(&self, text: &str, fact: &Value) -> bool {
         fact["roles"]
             .as_array()
             .into_iter()
@@ -215,12 +220,13 @@ impl Corpus {
             .any(|role| self.unresolved_pro_form(text, role))
     }
 
-    /// Whether some kept fact of the `index`th memory quoting `fact` holds a
-    /// resolved role of `slot` quoting `quote`, so those words are stored.
+    /// Whether some fact of the `index`th memory quoting `fact` holds a
+    /// resolved role of `slot` quoting `quote`, so those words are stored. A
+    /// fact holding a pro-form no name resolves is kept, its other roles
+    /// stored.
     fn kept(&self, index: usize, text: &str, fact: &str, slot: &str, quote: &str) -> bool {
         self.facts(index).iter().any(|composed| {
             composed["quote"].as_str() == Some(fact)
-                && !self.refused(text, composed)
                 && composed["roles"]
                     .as_array()
                     .into_iter()
@@ -343,15 +349,26 @@ fn stored_for<'a>(
         .collect()
 }
 
-/// Whether any stored filler holds `words` as a literal value citing words
-/// overlapping `span`.
-fn words_kept(assertions: &[Value], span: (u64, u64), words: &str) -> bool {
-    assertions.iter().flat_map(fillers).any(|filler| {
-        filler["value"]["literal"].as_str() == Some(words)
-            && cited_spans(filler)
-                .into_iter()
-                .any(|cited| overlaps(cited, span))
+/// Whether every stored filler among `kept` is kept as its words or binds
+/// an open entity: none binds a confirmed entity.
+fn held_open(lab: &Lab, kept: &[&Value]) -> bool {
+    kept.iter().all(|filler| {
+        serde_json::from_value::<Vec<u8>>(filler["value"]["entity"]["id"].clone())
+            .ok()
+            .and_then(|id| <[u8; 16]>::try_from(id).ok())
+            .is_none_or(|id| lab.standing(id) == EntityStanding::Open)
     })
+}
+
+/// Whether no stored filler among `kept` binds an entity named by `words`.
+fn binds_no_entity_named(
+    entities: &[brain_protocol::EntityView],
+    kept: &[&Value],
+    words: &str,
+) -> bool {
+    kept.iter()
+        .filter_map(|filler| bound_name(entities, filler))
+        .all(|named| !named.eq_ignore_ascii_case(words))
 }
 
 /// The canonical name of the entity a stored filler binds.
@@ -476,13 +493,14 @@ async fn written(corpus: &Corpus) -> (Lab, Vec<Written>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_span_a_kept_role_cites_is_stored_and_a_pro_form_no_name_resolves_never_is_in_every_domain(
+async fn every_span_a_kept_role_cites_is_stored_and_a_pro_form_no_name_resolves_stays_open_in_every_domain(
 ) {
     let mut unresolved = 0;
-    let mut refused = 0;
+    let mut opened = 0;
     for name in DOMAINS {
         let corpus = Corpus::of(name);
         let (mut lab, written) = written(&corpus).await;
+        let entities = lab.entities().await;
         for (index, write) in written.iter().enumerate() {
             let text = corpus.memories()[index]["text"].as_str().expect("a text");
             let stored = lab.assertions(write.memory).await;
@@ -498,34 +516,33 @@ async fn every_span_a_kept_role_cites_is_stored_and_a_pro_form_no_name_resolves_
                         !kept.is_empty(),
                         "{name}: {slot} {quote:?} of {fact:?} is not stored: {stored:#?}"
                     );
-                } else {
-                    assert!(
-                        kept.is_empty(),
-                        "{name}: {slot} {quote:?} of {fact:?} is an unresolved pro-form or in a refused fact and is not stored: {kept:#?}"
-                    );
                 }
                 if corpus.unresolved_pro_form(text, role) {
                     unresolved += 1;
                     assert!(
-                        !words_kept(&stored, span, quote),
-                        "{name}: the unresolved pro-form {quote:?} of {fact:?} is never stored as its words: {stored:#?}"
+                        binds_no_entity_named(&entities, &kept, quote),
+                        "{name}: the unresolved pro-form {quote:?} of {fact:?} stays open and binds no entity by its words: {kept:#?}"
+                    );
+                    assert!(
+                        held_open(&lab, &kept),
+                        "{name}: the unresolved pro-form {quote:?} of {fact:?} is kept as its words or held open, never by a confirmed entity: {kept:#?}"
+                    );
+                    assert_eq!(
+                        lab.findable(quote),
+                        InventoryMatch::Unknown,
+                        "{name}: the unresolved pro-form {quote:?} is never found by name"
                     );
                 }
             }
             for composed in corpus.facts(index) {
                 let fact = composed["quote"].as_str().expect("a fact quote");
-                let all_refused = corpus
-                    .facts(index)
-                    .iter()
-                    .filter(|other| other["quote"].as_str() == Some(fact))
-                    .all(|other| corpus.refused(text, other));
-                if all_refused {
-                    refused += 1;
+                if corpus.holds_open_pro_form(text, composed) {
+                    opened += 1;
                     assert!(
                         stored
                             .iter()
-                            .all(|assertion| assertion["text"].as_str() != Some(fact)),
-                        "{name}: {fact:?}, holding a pro-form no name resolves, is refused: {stored:#?}"
+                            .any(|assertion| assertion["text"].as_str() == Some(fact)),
+                        "{name}: {fact:?}, holding a pro-form no name resolves, is kept with the pro-form open: {stored:#?}"
                     );
                 }
             }
@@ -537,7 +554,7 @@ async fn every_span_a_kept_role_cites_is_stored_and_a_pro_form_no_name_resolves_
         "the corpora hold pro-forms no name resolves"
     );
     assert!(
-        refused > 0,
+        opened > 0,
         "the corpora hold facts with a pro-form no name resolves"
     );
 }
@@ -601,12 +618,17 @@ async fn a_pro_form_binds_only_the_referent_named_for_it_and_never_names_an_enti
                 let kept = stored_for(&stored, fact, slot, span);
                 if corpus.unresolved_pro_form(text, role) {
                     assert!(
-                        kept.is_empty(),
-                        "{name}: {quote:?}, which nothing names, is dropped: {kept:#?}"
+                        binds_no_entity_named(&entities, &kept, quote),
+                        "{name}: {quote:?}, which nothing names, stays open and binds no entity by its words: {kept:#?}"
                     );
                     assert!(
-                        !words_kept(&stored, span, quote),
-                        "{name}: {quote:?}, which nothing names, is never stored as its words"
+                        held_open(&lab, &kept),
+                        "{name}: {quote:?}, which nothing names, is kept as its words or held open, never by a confirmed entity: {kept:#?}"
+                    );
+                    assert_eq!(
+                        lab.findable(quote),
+                        InventoryMatch::Unknown,
+                        "{name}: {quote:?}, which nothing names, is never found by name"
                     );
                     unresolved += 1;
                     continue;
@@ -653,10 +675,7 @@ async fn a_pro_form_binds_only_the_referent_named_for_it_and_never_names_an_enti
         lab.stop().await;
     }
     assert!(bound > 0, "some pro-form binds its named referent");
-    assert!(
-        unresolved > 0,
-        "some pro-form nothing names is dropped, never kept as its words"
-    );
+    assert!(unresolved > 0, "some pro-form nothing names stays open");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -711,7 +730,7 @@ async fn a_reference_nothing_resolved_is_found_by_its_own_words() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn second_person_words_with_no_declared_audience_refuse_the_fact_and_name_no_one() {
+async fn second_person_words_with_no_declared_audience_keep_the_fact_open_and_name_no_one() {
     let mut lab = Lab::boot(Setup::default()).await;
     let text = "You should confirm the dose with the pharmacy.";
     let written = lab
@@ -734,17 +753,42 @@ async fn second_person_words_with_no_declared_audience_refuse_the_fact_and_name_
         .settled();
     let stored = lab.assertions(written.memory).await;
     assert!(
+        stored
+            .iter()
+            .any(|assertion| assertion["text"] == "You should confirm the dose with the pharmacy"),
+        "a fact whose subject names no one is kept with the subject open: {stored:#?}"
+    );
+    assert!(
         stored_for(
             &stored,
             "You should confirm the dose with the pharmacy",
             "subject",
             (0, 3),
         )
-        .is_empty(),
-        "a fact whose subject names no one is refused: {stored:#?}"
+        .iter()
+        .all(|filler| filler["value"].get("entity").is_none()),
+        "the open subject binds no one: {stored:#?}"
     );
     assert!(lab.entities_named("You").await.is_empty());
-    assert!(lab.statements().await.is_empty(), "nothing is on record");
+    assert!(
+        lab.opened_roles(written.memory)
+            .await
+            .iter()
+            .any(|opened| opened.opening.cause() == PlacementFailure::NoAgent),
+        "the subject is opened as an agent the source does not declare"
+    );
+    let entities: BTreeSet<_> = lab
+        .entities()
+        .await
+        .iter()
+        .map(|entity| entity.entity_id)
+        .collect();
+    for statement in lab.statements().await {
+        assert!(
+            !entities.contains(&statement.subject),
+            "only the words said are on record, naming no one: {statement:?}"
+        );
+    }
     lab.stop().await;
 }
 
@@ -811,8 +855,8 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
     )
     .await
     .settled();
-    // A pro-form subject nothing names refuses its fact.
-    let refused = lab
+    // A pro-form subject nothing names keeps its fact with the subject open.
+    let opened = lab
         .write(
             &Memory::new("She started metformin last week.")
                 .authored_by("Dr. Okafor", SourceKind::Note)
@@ -827,14 +871,20 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
         )
         .await
         .settled();
-    let stored = lab.assertions(refused.memory).await;
+    let stored = lab.assertions(opened.memory).await;
     assert!(
         stored
             .iter()
-            .all(|assertion| assertion["text"] != "She started metformin"),
-        "a fact whose pro-form subject nothing names is refused: {stored:#?}"
+            .any(|assertion| assertion["text"] == "She started metformin"),
+        "a fact whose pro-form subject nothing names is kept with the subject open: {stored:#?}"
     );
-    // A subject no declared audience resolves refuses its fact too.
+    assert!(
+        stored_for(&stored, "She started metformin", "subject", (0, 3))
+            .iter()
+            .all(|filler| filler["value"].get("entity").is_none()),
+        "the open pro-form binds no one: {stored:#?}"
+    );
+    // A subject no declared audience resolves keeps its fact open too.
     let addressed = lab
         .write(
             &Memory::new("You started metformin last week.")
@@ -854,8 +904,14 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
     assert!(
         stored
             .iter()
-            .all(|assertion| assertion["text"] != "You started metformin"),
-        "a fact whose subject no declared audience resolves is refused: {stored:#?}"
+            .any(|assertion| assertion["text"] == "You started metformin"),
+        "a fact whose subject no declared audience resolves is kept with the subject open: {stored:#?}"
+    );
+    assert!(
+        stored_for(&stored, "You started metformin", "subject", (0, 3))
+            .iter()
+            .all(|filler| filler["value"].get("entity").is_none()),
+        "the open subject binds no one: {stored:#?}"
     );
     // A subject declared to mean no individual is stored as its words: the
     // fact matches the cue but resolves no subject.

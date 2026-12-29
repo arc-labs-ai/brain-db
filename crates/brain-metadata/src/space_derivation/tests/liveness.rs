@@ -34,6 +34,7 @@ namespace acme
 
 define entity_type Person {}
 define entity_type Organization {}
+define entity_type Concept {}
 
 define label_group employment_entities {
     kind: Entity
@@ -197,6 +198,7 @@ pub struct FixtureExtraction<'a> {
     recurrence: Recurrence,
     window: u32,
     window_facts: u32,
+    limits: ComposeLimits,
 }
 
 impl<'a> FixtureExtraction<'a> {
@@ -230,6 +232,10 @@ impl<'a> FixtureExtraction<'a> {
             recurrence: Recurrence::Single,
             window: 0,
             window_facts: 0,
+            limits: ComposeLimits {
+                max_candidates: 4,
+                max_roles: 24,
+            },
         }
     }
 
@@ -306,6 +312,74 @@ impl<'a> FixtureExtraction<'a> {
             .unwrap();
     }
 
+    /// States on the last pushed candidate that the words `words` cites name
+    /// the referent of the filler `target`, by the role at `role` of the
+    /// fact.
+    pub fn same_as(
+        &mut self,
+        words: &str,
+        target: brain_core::nodes::assertion_derivation::IdentityTarget,
+        role: u16,
+    ) {
+        let words = citation(self.text, words);
+        let fact = self.candidates.len() - 1;
+        let Some(ComposedCandidate {
+            outcome: CandidateOutcome::Decoded(candidate),
+            ..
+        }) = self.candidates.last_mut()
+        else {
+            panic!("an identity claim belongs to a decoded candidate");
+        };
+        let path = format!("facts[{fact}].roles[{role}].same_as")
+            .parse()
+            .unwrap();
+        candidate
+            .state_identity(brain_core::nodes::assertion_derivation::CandidateIdentity {
+                words,
+                target,
+                path,
+            })
+            .unwrap();
+    }
+
+    /// Records on the last pushed candidate that its role in `slot` was kept
+    /// open as `referent`, as composition records a role it could not place.
+    /// Composes up to `max_candidates` facts holding `max_roles` roles in
+    /// all.
+    pub fn compose_limits(&mut self, max_candidates: usize, max_roles: usize) {
+        self.limits = ComposeLimits {
+            max_candidates,
+            max_roles,
+        };
+    }
+
+    pub fn opened_role(
+        &mut self,
+        slot: StructuralSlot,
+        referent: &brain_core::nodes::assertion_derivation::OpenReferent,
+    ) {
+        use brain_core::nodes::assertion_derivation::{
+            FactField, FactFieldPath, FactPathSegment, PlacementFailure, RoleOpening,
+        };
+        let fact = u32::try_from(self.candidates.len() - 1).unwrap();
+        let Some(ComposedCandidate {
+            outcome: CandidateOutcome::Decoded(candidate),
+            ..
+        }) = self.candidates.last_mut()
+        else {
+            panic!("an opening is recorded on a decoded candidate");
+        };
+        let path = FactFieldPath::new(fact, &[FactPathSegment::Field(FactField::Quote)]).unwrap();
+        candidate
+            .record_opening(RoleOpening::of(
+                path,
+                slot,
+                referent,
+                PlacementFailure::NoIdentity,
+            ))
+            .unwrap();
+    }
+
     /// Marks the referent quoted at `holder_quote` in the last pushed
     /// candidate as the holder of the filler quoted at `filler`, naming it
     /// `holder_name` with the referent label `holder_kind`.
@@ -328,6 +402,25 @@ impl<'a> FixtureExtraction<'a> {
                 .find(|label| label.key.rsplit(':').next() == Some(holder_kind))
                 .map(|label| label.id);
         }
+        let holder = brain_core::nodes::assertion_derivation::CandidateHolder::new(
+            citation(self.text, filler),
+            citation(self.text, holder_quote),
+            holder,
+        )
+        .unwrap();
+        let Some(ComposedCandidate {
+            outcome: CandidateOutcome::Decoded(candidate),
+            ..
+        }) = self.candidates.last_mut()
+        else {
+            panic!("a holder marks a decoded candidate");
+        };
+        candidate.hold(holder).unwrap();
+    }
+
+    /// Marks `holder`, its words quoted at `holder_quote`, as the holder of
+    /// the filler quoted at `filler` in the last pushed candidate.
+    pub fn held_by_entity(&mut self, filler: &str, holder_quote: &str, holder: CandidateEntity) {
         let holder = brain_core::nodes::assertion_derivation::CandidateHolder::new(
             citation(self.text, filler),
             citation(self.text, holder_quote),
@@ -368,20 +461,52 @@ impl<'a> FixtureExtraction<'a> {
         self
     }
 
-    /// The detector finding at `name`'s first occurrence.
+    /// The detector finding at `name`'s first occurrence, cited by a role the
+    /// composer gave the finding's own kind.
     pub fn finding(&self, name: &str) -> CandidateSlot {
-        let span = citation(self.text, name);
-        let finding = self
-            .findings
-            .as_slice()
-            .iter()
-            .find(|finding| finding.span == span)
-            .unwrap();
+        let finding = self.finding_at(name);
         CandidateSlot::Entity(CandidateEntity::new(
             CandidateEntityRef::Finding(finding.id),
+            self.composed_kind(finding),
+            false,
+        ))
+    }
+
+    /// The detector finding at `name`'s first occurrence, cited by a role the
+    /// composer gave no kind: only the detector labels it.
+    pub fn detected_only(&self, name: &str) -> CandidateSlot {
+        CandidateSlot::Entity(CandidateEntity::new(
+            CandidateEntityRef::Finding(self.finding_at(name).id),
             None,
             false,
         ))
+    }
+
+    fn finding_at(&self, name: &str) -> &brain_core::nodes::assertion_derivation::DetectedSpan {
+        let span = citation(self.text, name);
+        self.findings
+            .as_slice()
+            .iter()
+            .find(|finding| finding.span == span)
+            .unwrap()
+    }
+
+    /// The kind a composer agreeing with the detector proposes for
+    /// `finding`: the type its label names.
+    fn composed_kind(
+        &self,
+        finding: &brain_core::nodes::assertion_derivation::DetectedSpan,
+    ) -> Option<brain_core::nodes::AssertionEntityType> {
+        let label = self.vocabulary.detection_labels().get(finding.label)?;
+        brain_core::nodes::AssertionEntityType::new(
+            label.key.clone(),
+            label.prompt.clone(),
+            label.entity_type.map_or(
+                brain_core::nodes::EntityTypeResolution::Open,
+                brain_core::nodes::EntityTypeResolution::Declared,
+            ),
+        )
+        .ok()
     }
 
     pub fn with_resolved_subject(mut self, name: &'a str) -> Self {
@@ -523,8 +648,11 @@ impl<'a> FixtureExtraction<'a> {
                     text: quote.into(),
                 },
                 |finding| {
-                    let mut entity =
-                        CandidateEntity::new(CandidateEntityRef::Finding(finding.id), None, false);
+                    let mut entity = CandidateEntity::new(
+                        CandidateEntityRef::Finding(finding.id),
+                        self.composed_kind(finding),
+                        false,
+                    );
                     if let (StructuralSlot::Subject, Some(name)) = (slot, self.resolved_subject) {
                         entity.record_resolved_name(name).unwrap();
                     }
@@ -757,14 +885,7 @@ impl<'a> FixtureExtraction<'a> {
             Arc::clone(self.vocabulary.schema()),
         )
         .unwrap();
-        let compose = ComposedAssertions::new(
-            self.candidates,
-            ComposeLimits {
-                max_candidates: 4,
-                max_roles: 24,
-            },
-        )
-        .unwrap();
+        let compose = ComposedAssertions::new(self.candidates, self.limits).unwrap();
         let input = AdmissionInput::new(
             identity(),
             scope(),
@@ -864,6 +985,7 @@ fn merge_into(db: &crate::MetadataDb, survivor: EntityId, merged: EntityId) {
         0.9,
         "duplicate".into(),
         MergeActor::Space(scope().space_id_bytes),
+        crate::entity::merge::MergeAuthority::Reviewer,
         3600,
         AT,
     )

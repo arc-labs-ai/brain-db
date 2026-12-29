@@ -887,6 +887,7 @@ fn a_name_merged_into_a_removed_entity_waits_for_the_memories_before_it() {
         0.9,
         "duplicate".into(),
         crate::entity::merge::MergeActor::Space(scope().space_id_bytes),
+        crate::entity::merge::MergeAuthority::Reviewer,
         3600,
         AT,
     )

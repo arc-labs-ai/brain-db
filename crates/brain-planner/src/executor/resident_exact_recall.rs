@@ -54,8 +54,9 @@ use crate::executor::{
 };
 use crate::plan::recall::{
     AggregateOperator, AnswerTypeCandidate, BindingOutcome, CheckedProjection, CueProjection,
-    RankedRecallPlan, RankedRecallWork, RecallSlotInput, RecallSlotStatus, RecallSlots,
-    RelationSlot, SaidAtWindow, SlotResolution, SlotStop, StatementKindBudgets, TraversalDirection,
+    RankedRecallPlan, RankedRecallWork, RecallInventory, RecallSlotInput, RecallSlotStatus,
+    RecallSlots, RelationSlot, SaidAtWindow, SlotResolution, SlotStop, StatementKindBudgets,
+    TraversalDirection,
 };
 use crate::query::{
     fuse_admitted, AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan,
@@ -2974,7 +2975,8 @@ fn bind_slots(
     });
     let slots = read
         .with_inventory(|inventory| {
-            RecallSlotInput::from_request(request, inventory).resolve_until(bound, until)
+            let inventory = RecallInventory::new(inventory, read.transaction());
+            RecallSlotInput::from_request(request, &inventory).resolve_until(bound, until)
         })
         .map_err(|error| {
             QueryExecutionError::from(ResidentSpaceRecordsError::SearchIndex(error.to_string()))
@@ -4611,7 +4613,7 @@ impl ResidentSpaceUse {
                             }
                         }
                         if let Some(premise_read) = admitted.filter(|_| required.is_none()) {
-                        let lexicon = StoredLexicon::new(premise_read, inputs.cue);
+                        let lexicon = StoredLexicon::new(premise_read, inputs.cue, &premise_cue);
                         let space = self.identity();
                         // A memory's claims, with the references its assertions record
                         // for their subjects; any fault reads as a read fault.

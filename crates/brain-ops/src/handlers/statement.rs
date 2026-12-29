@@ -919,19 +919,19 @@ mod project_view_tests {
         let p = intern(&db, "employs");
         let keys = fixture_entity_keys();
         let (acme, neria) = (EntityId::new(), EntityId::new());
-        let wtxn = db.write_txn().expect("write txn");
-        for (id, name) in [(acme, "Acme Corp"), (neria, "Neria Chen")] {
-            let mention = MentionWrite::named(
-                FIXTURE_SUBJECT,
-                SessionId::NONE,
-                MemoryId::from_raw(1),
-                1,
-                name,
-            );
-            put_assertion_entity(&wtxn, &keys, scope(), id, EntityTypeId(0), None, &mention)
-                .expect("put entity");
-        }
-        wtxn.commit().expect("commit");
+        crate::test_support::publish_graph_fixture(&db, scope(), 1, |txn| {
+            for (id, name) in [(acme, "Acme Corp"), (neria, "Neria Chen")] {
+                let mention = MentionWrite::named(
+                    FIXTURE_SUBJECT,
+                    SessionId::NONE,
+                    MemoryId::from_raw(1),
+                    1,
+                    name,
+                );
+                put_assertion_entity(txn, &keys, scope(), id, EntityTypeId(0), None, &mention)
+                    .expect("put entity");
+            }
+        });
         let rtxn = db.read_txn().expect("read txn");
         let mut captions = EntityCaptions::new(&keys, scope());
         let named = |s: &Statement, captions: &mut EntityCaptions<'_>| {

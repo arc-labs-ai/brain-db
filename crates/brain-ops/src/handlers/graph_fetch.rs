@@ -900,6 +900,7 @@ fn builtin_edge_label(kind: EdgeKind) -> &'static str {
         EdgeKind::References => "references",
         EdgeKind::PartOf => "part_of",
         EdgeKind::Supersedes => "supersedes",
+        EdgeKind::ContinuedBy => "continued_by",
     }
 }
 
@@ -1308,6 +1309,7 @@ mod tests {
             EdgeKind::References,
             EdgeKind::PartOf,
             EdgeKind::Supersedes,
+            EdgeKind::ContinuedBy,
         ] {
             let byte = GraphEdgeKindWire::from(k) as u8;
             assert!(seen.insert(byte), "{k:?} duplicate wire byte {byte}");

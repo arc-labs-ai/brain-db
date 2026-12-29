@@ -310,6 +310,14 @@ mod tests {
     struct Inventory;
 
     impl SlotInventory for Inventory {
+        fn standing(
+            &self,
+            _entity: EntityId,
+            _budget: &mut InventoryBudget,
+        ) -> Result<brain_metadata::EntityStanding, InventoryLookupError> {
+            Ok(brain_metadata::EntityStanding::Confirmed)
+        }
+
         fn subjects(
             &self,
             span: &str,
@@ -421,12 +429,19 @@ mod tests {
         RelationSenses::new(&ids).expect("senses")
     }
 
+    /// A relation span whose words name exactly the relations `ids`, so its
+    /// breadth is their count.
     fn subject_of(ids: &[u32]) -> SetSpan {
-        SetSpan::new(vec![SetReading::Relation(senses(ids))]).expect("span")
+        SetSpan::new(vec![SetReading::Relation(senses(ids))])
+            .expect("span")
+            .with_breadth(ids.len())
     }
 
+    /// The converse span of [`subject_of`], with the same breadth.
     fn object_of(ids: &[u32]) -> SetSpan {
-        SetSpan::new(vec![SetReading::RelationOf(senses(ids))]).expect("span")
+        SetSpan::new(vec![SetReading::RelationOf(senses(ids))])
+            .expect("span")
+            .with_breadth(ids.len())
     }
 
     fn class(id: u32) -> SetSpan {

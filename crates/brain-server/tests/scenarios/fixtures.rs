@@ -27,12 +27,32 @@ pub const MOVED: &str = "Priya has moved from Berlin to Amsterdam; she no longer
 
 pub const RESIDENCE: &str = "place of residence";
 
+/// Priya by her full name, or by a short name citing the known Priya Raman.
 fn priya(quote: &str) -> Role {
-    Role::resolved(quote, PRIYA, Kind::Person)
+    if quote == PRIYA {
+        Role::named(PRIYA, Kind::Person)
+    } else {
+        Role::named(quote, Kind::Person).citing(PRIYA)
+    }
 }
 
+/// Tomasz by his full name, or by a short name citing the known Tomasz Novak.
 fn tomasz(quote: &str) -> Role {
-    Role::resolved(quote, TOMASZ, Kind::Person)
+    if quote == TOMASZ {
+        Role::named(TOMASZ, Kind::Person)
+    } else {
+        Role::named(quote, Kind::Person).citing(TOMASZ)
+    }
+}
+
+/// A pronoun standing in for Priya, citing her when she is known.
+fn priya_pronoun(quote: &str) -> Role {
+    Role::pro_form(quote, PRIYA, Kind::Person).citing(PRIYA)
+}
+
+/// A pronoun standing in for Tomasz, citing him when he is known.
+fn tomasz_pronoun(quote: &str) -> Role {
+    Role::pro_form(quote, TOMASZ, Kind::Person).citing(TOMASZ)
 }
 
 /// A person works at an organisation and lives in a city.
@@ -62,7 +82,7 @@ pub fn works_lives() -> (Memory, Composition) {
         )
         .fact(
             Fact::new("she lives in Berlin", "live in", "reside in a place")
-                .subject(priya("she"))
+                .subject(priya_pronoun("she"))
                 .object(Role::named(BERLIN, Kind::Place))
                 .property(RESIDENCE, Values::One)
                 .at(Time::as_of("2025-01-06")),
@@ -98,14 +118,14 @@ pub fn colleague() -> (Memory, Composition) {
                 "work at the same organization as someone",
             )
             .symmetric()
-            .subject(tomasz("he"))
-            .object(priya("her"))
+            .subject(tomasz_pronoun("he"))
+            .object(priya_pronoun("her"))
             .role("location", Role::named(HALCYON, Kind::Organization))
             .at(Time::as_of("2025-01-20")),
         )
         .fact(
             Fact::new("he lives in Lisbon", "live in", "reside in a place")
-                .subject(tomasz("he"))
+                .subject(tomasz_pronoun("he"))
                 .object(Role::named(LISBON, Kind::Place))
                 .property(RESIDENCE, Values::One)
                 .at(Time::as_of("2025-01-20")),
@@ -160,11 +180,7 @@ pub fn dated_event() -> (Memory, Composition) {
                 "show something to an audience",
             )
             .subject(priya("Priya"))
-            .object(Role::resolved(
-                "the Halcyon Robotics warehouse robot",
-                ROBOT,
-                Kind::Thing,
-            ))
+            .object(Role::called("the Halcyon Robotics warehouse robot", ROBOT, Kind::Thing))
             .role("location", Role::named(MUNICH, Kind::Place))
             .at(Time::day("2025-03-14", "14 March 2025")),
         )
@@ -175,11 +191,7 @@ pub fn dated_event() -> (Memory, Composition) {
                 "be associated with",
             )
             .subject(Role::named(HALCYON, Kind::Organization))
-            .object(Role::resolved(
-                "Halcyon Robotics warehouse robot",
-                ROBOT,
-                Kind::Thing,
-            ))
+            .object(Role::named(ROBOT, Kind::Thing))
             .at(Time::day("2025-03-14", "14 March 2025")),
         )
         .name("Priya", Kind::Person)
@@ -224,7 +236,7 @@ pub fn moved() -> (Memory, Composition) {
                 "live in",
                 "reside in a place",
             )
-            .subject(priya("she"))
+            .subject(priya_pronoun("she"))
             .object(Role::named(BERLIN, Kind::Place))
             .property(RESIDENCE, Values::One)
             .negative()
@@ -239,7 +251,7 @@ pub fn moved() -> (Memory, Composition) {
                 "live in",
                 "reside in a place",
             )
-            .subject(priya("she"))
+            .subject(priya_pronoun("she"))
             .object(Role::named(BERLIN, Kind::Place))
             .property(RESIDENCE, Values::One)
             .inferred()

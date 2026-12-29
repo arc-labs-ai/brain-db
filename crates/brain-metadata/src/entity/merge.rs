@@ -64,7 +64,9 @@ use crate::relation::ops::{
 };
 use crate::statement::crud::ObjectAdjacencyWriter;
 use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
-use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
+use crate::tables::entity::{
+    flags, EntityMetadata, EntityStanding, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE,
+};
 use crate::tables::entity_class::ClassTagWriter;
 use crate::tables::entity_mention::{
     citations_of_entity_bounds, mentions_of_memory_bounds, MentionStorageError,
@@ -86,6 +88,13 @@ use crate::tables::statement::{
 };
 
 use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
+
+mod late;
+
+pub use late::{
+    candidate_holders, confirm_open_entity, confirmed_name_holders, open_entity, settle_arrivals,
+    settle_open_support, LateResolutions, NameHolders, LATE_RESOLUTION_REASON,
+};
 
 // ---------------------------------------------------------------------------
 // Public types.
@@ -118,6 +127,18 @@ impl MergeActor {
     }
 }
 
+/// Whose decision a merge carries.
+///
+/// A reviewer's decision overrides review's verdict that the pair is
+/// distinct; an automatic one never does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeAuthority {
+    /// A human decision through the review or edit API, or the replay of one.
+    Reviewer,
+    /// A worker or resolver acting on its own evidence.
+    Automatic,
+}
+
 /// Errors from the merge / unmerge layer.
 #[derive(thiserror::Error, Debug)]
 pub enum EntityMergeOpError {
@@ -139,6 +160,9 @@ pub enum EntityMergeOpError {
     #[error("entity_ops: {0}")]
     EntityOp(#[from] EntityOpError),
 
+    #[error("review queue: {0}")]
+    Review(#[from] crate::entity::review::MergeReviewError),
+
     /// A rerouted claim's cell-index row could not be moved. A merge that
     /// reported success here would leave the survivor's cell short the
     /// claims it absorbed, so the whole merge fails instead.
@@ -154,6 +178,14 @@ pub enum EntityMergeOpError {
 
     #[error("survivor and merged are the same entity")]
     SelfMerge,
+
+    /// Review judged the pair's merge classes distinct, and only a
+    /// reviewer's merge overrides that. Nothing was written.
+    #[error("review judged {merged:?} distinct from {survivor:?}")]
+    JudgedDistinct {
+        survivor: EntityId,
+        merged: EntityId,
+    },
 
     /// Either side is already merged into another entity.
     #[error("entity {0:?} is already merged into {1:?}")]
@@ -299,8 +331,68 @@ pub fn merge_audit_id(
 ///
 /// Returns the freshly allocated audit id plus the number of statements
 /// and relations re-routed onto the survivor.
+///
+/// An open entity ([`EntityStanding::Open`]) merges into an entity of any
+/// type: its open-reference keys are retired and the space counts the
+/// reference resolved. Every open entity waiting under a spelling or
+/// description the survivor now holds is then settled
+/// ([`late::settle_arrivals`]), in this transaction. Every description scoped
+/// to `merged` is re-anchored to `survivor`
+/// ([`super::descriptions::reanchor_descriptions`]).
+///
+/// `authority` decides how review's verdict that the two merge classes are
+/// distinct ([`super::distinct`]) applies: a [`MergeAuthority::Reviewer`]
+/// merge overrides it and clears exactly the verdict rows linking the two
+/// classes; a [`MergeAuthority::Automatic`] merge of judged-distinct classes
+/// is refused with [`EntityMergeOpError::JudgedDistinct`] before anything is
+/// written.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_entity(
+    wtxn: &StatementWriteTransaction,
+    survivor: EntityId,
+    merged: EntityId,
+    confidence: f32,
+    reason: String,
+    actor: MergeActor,
+    authority: MergeAuthority,
+    grace_seconds: u64,
+    now_unix_nanos: u64,
+) -> Result<MergeOutcome, EntityMergeOpError> {
+    let scope = load_entity(wtxn, survivor)?.scope();
+    let linking = match authority {
+        MergeAuthority::Automatic => {
+            if super::distinct::judged_distinct(wtxn, scope, survivor, merged)? {
+                return Err(EntityMergeOpError::JudgedDistinct { survivor, merged });
+            }
+            None
+        }
+        MergeAuthority::Reviewer => Some(super::distinct::linking_verdicts(
+            wtxn, scope, survivor, merged,
+        )?),
+    };
+    let outcome = merge_rows(
+        wtxn,
+        survivor,
+        merged,
+        confidence,
+        reason,
+        actor,
+        grace_seconds,
+        now_unix_nanos,
+    )?;
+    if let Some(linking) = linking {
+        linking.clear(wtxn, scope)?;
+    }
+    let reanchored = super::descriptions::reanchor_descriptions(wtxn, scope, merged, survivor)?;
+    late::after_merge(wtxn, survivor, merged, now_unix_nanos)?;
+    late::settle_arrivals(wtxn, scope, &reanchored, now_unix_nanos)?;
+    Ok(outcome)
+}
+
+/// The rows of [`merge_entity`]: the redirect, the reroutes and the audit,
+/// with no open-reference bookkeeping.
+#[allow(clippy::too_many_arguments)]
+fn merge_rows(
     wtxn: &StatementWriteTransaction,
     survivor: EntityId,
     merged: EntityId,
@@ -334,7 +426,11 @@ pub fn merge_entity(
     if let Some(into) = merged_row.merged_into_bytes {
         return Err(EntityMergeOpError::AlreadyMerged(merged, into.into()));
     }
-    if survivor_row.entity_type_id != merged_row.entity_type_id {
+    // An open entity holds the open type until identity arrives, and joins
+    // the survivor of whatever type that identity has.
+    if survivor_row.entity_type_id != merged_row.entity_type_id
+        && merged_row.standing() != EntityStanding::Open
+    {
         return Err(EntityMergeOpError::TypeMismatch {
             survivor: EntityTypeId(survivor_row.entity_type_id),
             merged: EntityTypeId(merged_row.entity_type_id),
@@ -474,6 +570,14 @@ pub fn merge_entity(
 ///
 /// Refuses a tombstoned merged entity or current survivor before audit replay.
 /// Returns the survivor's `EntityId` for caller convenience.
+///
+/// A restored open entity takes the standing its citations support: it
+/// waits again, and is counted open again, only while an active memory
+/// cites it ([`late::after_unmerge`]).
+///
+/// The unmerge is review's verdict that `merged` is not its survivor: it is
+/// recorded ([`super::distinct`]), and automatic resolution never merges
+/// `merged` into that survivor again.
 pub fn unmerge_entity(
     wtxn: &StatementWriteTransaction,
     merged: EntityId,
@@ -598,6 +702,11 @@ pub fn unmerge_entity(
         scope.space_id_bytes,
         merged.to_bytes(),
     ))?;
+    super::descriptions::return_descriptions(wtxn, scope, survivor, merged)?;
+    for judged in [survivor, current_survivor] {
+        super::distinct::judge_distinct(wtxn, scope, merged, judged)?;
+    }
+    late::after_unmerge(wtxn, survivor, &merged_next, now_unix_nanos)?;
 
     Ok(survivor)
 }
@@ -1924,6 +2033,7 @@ mod tests {
                 0.92,
                 "duplicate".into(),
                 MergeActor::Space([1u8; 16]),
+                MergeAuthority::Reviewer,
                 GRACE_SECS,
                 LATER,
             )
@@ -1985,6 +2095,7 @@ mod tests {
             0.9,
             "self".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -2008,6 +2119,7 @@ mod tests {
             0.5,
             "low".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -2036,6 +2148,7 @@ mod tests {
                 0.9,
                 "first".into(),
                 MergeActor::Space([1; 16]),
+                MergeAuthority::Reviewer,
                 GRACE_SECS,
                 LATER,
             )
@@ -2052,6 +2165,7 @@ mod tests {
             0.9,
             "second".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -2078,6 +2192,7 @@ mod tests {
                 0.9,
                 "test".into(),
                 MergeActor::Space([1; 16]),
+                MergeAuthority::Reviewer,
                 GRACE_SECS,
                 merge_at,
             )
@@ -2144,6 +2259,7 @@ mod tests {
                 0.9,
                 "test".into(),
                 MergeActor::Space([1; 16]),
+                MergeAuthority::Reviewer,
                 grace,
                 merge_at,
             )
@@ -2199,6 +2315,7 @@ mod tests {
             0.9,
             "test".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -2583,6 +2700,7 @@ mod tests {
             0.99,
             "dup".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -2689,6 +2807,7 @@ mod tests {
             0.99,
             "duplicate".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -3226,6 +3345,7 @@ mod tests {
                     0.99,
                     "same identity".into(),
                     MergeActor::Space([1; 16]),
+                    MergeAuthority::Reviewer,
                     GRACE_SECS,
                     LATER,
                 )
@@ -4137,6 +4257,7 @@ mod tests {
             0.99,
             "dup".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -4185,6 +4306,7 @@ mod tests {
             0.99,
             "dup".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )
@@ -4245,6 +4367,7 @@ mod tests {
             0.99,
             "dup".into(),
             MergeActor::Space([1; 16]),
+            MergeAuthority::Reviewer,
             GRACE_SECS,
             LATER,
         )

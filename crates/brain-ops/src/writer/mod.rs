@@ -252,14 +252,6 @@ pub struct RealWriterHandle {
     // spawn; the field stays `Option` only for unit-test writers that
     // run without a shard.
     extractor_tx: Option<flume::Sender<ExtractorEnqueue>>,
-    /// Optional non-blocking sender feeding the per-shard
-    /// TemporalEdgeWorker. Each successful ENCODE enqueues
-    /// `(memory_id, space_id, session_id, created_at_unix_nanos)`
-    /// post-commit; the worker looks up the previous memory for the
-    /// same space + context in `MEMORIES_BY_SPACE_TIMELINE_TABLE`
-    /// and writes a `FollowedBy` auto-edge with decay-weighted
-    /// strength. `None` → worker disabled.
-    temporal_edge_tx: Option<flume::Sender<TemporalEdgeEnqueue>>,
     /// Shared metric handle for the AutoEdgeWorker family. When
     /// wired (production), `try_enqueue_auto_edge` bumps `drops_total`
     /// on `Full`. The worker holds the same `Arc` and publishes
@@ -270,11 +262,6 @@ pub struct RealWriterHandle {
     /// pipeline. Writer bumps `drops_total`; worker publishes the
     /// rest.
     extractor_metrics: Option<Arc<crate::metrics::ExtractorMetrics>>,
-    /// Companion to [`Self::auto_edge_metrics`] for the
-    /// TemporalEdgeWorker. Writer bumps `drops_total` on `Full`;
-    /// the worker publishes edges-written / cycle-duration / skip
-    /// reasons.
-    temporal_edge_metrics: Option<Arc<crate::metrics::TemporalEdgeMetrics>>,
     /// The shard's lexical indexers. Every committed phase that changes a
     /// space's lexical documents is published to them after its write
     /// commits, so a single-op write and a transaction batch index alike.
@@ -684,22 +671,6 @@ pub type AutoEdgeEnqueue = (brain_core::MemoryId, [f32; brain_embed::VECTOR_DIM]
 /// extractor's hot path).
 pub type ExtractorEnqueue = (brain_core::MemoryId, std::sync::Arc<str>);
 
-/// What the writer pushes into the TemporalEdgeWorker's channel after
-/// a successful ENCODE. The worker uses
-/// `(memory_id, space_id, session_id, created_at_unix_nanos)` to look
-/// up the predecessor via `MEMORIES_BY_SPACE_TIMELINE_TABLE`, and the
-/// inline `vector` to topical-gate the candidate edge (cosine
-/// similarity against the predecessor; below the configured floor →
-/// drop). The vector is carried inline (matching `AutoEdgeEnqueue`)
-/// because the HNSW reader exposes no public per-id vector accessor.
-pub type TemporalEdgeEnqueue = (
-    brain_core::MemoryId,
-    brain_core::SpaceId,
-    brain_core::SessionId,
-    u64,
-    [f32; brain_embed::VECTOR_DIM],
-);
-
 /// What the ExtractorWorker pushes into the CausalEdgeWorker's channel
 /// post-statement-commit, when the statement's predicate is in the
 /// resolved causal whitelist. Only the `StatementId` travels — the
@@ -847,10 +818,8 @@ impl RealWriterHandle {
             wal_sink: None,
             auto_edge_tx: None,
             extractor_tx: None,
-            temporal_edge_tx: None,
             auto_edge_metrics: None,
             extractor_metrics: None,
-            temporal_edge_metrics: None,
 
             lexical: crate::index::text_indexer::LexicalUpdates::default(),
             statement_question_index: None,
@@ -1224,29 +1193,6 @@ impl RealWriterHandle {
         self.extractor_metrics.as_ref()
     }
 
-    /// Wire the TemporalEdgeWorker's feed channel. After this call
-    /// every successful ENCODE enqueues
-    /// `(memory_id, space_id, session_id, created_at_unix_nanos)`
-    /// post-commit. Without this call the enqueue path is a no-op
-    /// (matches `set_auto_edge_sender`).
-    pub fn set_temporal_edge_sender(&mut self, sender: flume::Sender<TemporalEdgeEnqueue>) {
-        self.temporal_edge_tx = Some(sender);
-    }
-
-    fn temporal_edge_sender(&self) -> Option<&flume::Sender<TemporalEdgeEnqueue>> {
-        self.temporal_edge_tx.as_ref()
-    }
-
-    /// Install the shared `TemporalEdgeMetrics` handle. Same semantics
-    /// as [`Self::set_auto_edge_metrics`].
-    pub fn set_temporal_edge_metrics(&mut self, metrics: Arc<crate::metrics::TemporalEdgeMetrics>) {
-        self.temporal_edge_metrics = Some(metrics);
-    }
-
-    fn temporal_edge_metrics(&self) -> Option<&Arc<crate::metrics::TemporalEdgeMetrics>> {
-        self.temporal_edge_metrics.as_ref()
-    }
-
     /// Install the shard's lexical indexers. Without them the writer
     /// publishes no lexical change.
     pub fn set_lexical_updates(&mut self, lexical: crate::index::text_indexer::LexicalUpdates) {
@@ -1369,53 +1315,6 @@ fn try_enqueue_auto_edge(
             tracing::debug!(
                 memory_id = ?memory_id,
                 "auto_edge worker disconnected; encode continues"
-            );
-            false
-        }
-    }
-}
-
-/// Enqueue `(memory_id, space_id, session_id, created_at_unix_nanos)`
-/// onto the TemporalEdgeWorker channel if one is wired. Mirrors
-/// [`try_enqueue_auto_edge`] semantics — full channel drops with a
-/// counter bump; disconnected logs at debug.
-fn try_enqueue_temporal_edge(
-    writer: &RealWriterHandle,
-    memory_id: MemoryId,
-    space_id: brain_core::SpaceId,
-    session_id: brain_core::SessionId,
-    created_at_unix_nanos: u64,
-    vector: &[f32; brain_embed::VECTOR_DIM],
-) -> bool {
-    let Some(sender) = writer.temporal_edge_sender() else {
-        return false;
-    };
-    let payload: TemporalEdgeEnqueue = (
-        memory_id,
-        space_id,
-        session_id,
-        created_at_unix_nanos,
-        *vector,
-    );
-    match sender.try_send(payload) {
-        Ok(()) => {
-            tracing::trace!(memory_id = ?memory_id, "temporal_edge enqueue");
-            true
-        }
-        Err(flume::TrySendError::Full(_)) => {
-            if let Some(m) = writer.temporal_edge_metrics() {
-                m.inc_drop();
-            }
-            tracing::warn!(
-                memory_id = ?memory_id,
-                "temporal_edge channel full; dropping enqueue"
-            );
-            false
-        }
-        Err(flume::TrySendError::Disconnected(_)) => {
-            tracing::debug!(
-                memory_id = ?memory_id,
-                "temporal_edge worker disconnected; encode continues"
             );
             false
         }

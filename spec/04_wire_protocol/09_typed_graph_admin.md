@@ -1002,7 +1002,11 @@ Response (`0x01F1`):
 ```
 
 Refused when the proposal is unknown to the caller's `(namespace, space)`, and
-when it is already terminal — `AutoApplied`, `Rejected` or `Expired`. The
+when it is already terminal — `AutoApplied`, `Approved`, `Rejected`, `Expired`
+or `Dismissed`. The terminal check runs inside the write transaction before the
+merge, so a refused approve writes nothing; an unknown proposal answers as not
+found, and a terminal one as `INTERNAL_ERROR` naming the proposal and its
+status byte. The
 merged entity stays unmerge-able for the standard grace window; see
 [`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md)
 §"Entity merge".

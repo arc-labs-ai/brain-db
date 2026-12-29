@@ -50,7 +50,7 @@ pub enum GraphNodeKindWire {
 /// Kind of a graph edge.
 ///
 /// The first four variants are the typed-graph projections. The next
-/// nine are the stored memory↔memory edge kinds, one variant each, so a
+/// ten are the stored memory↔memory edge kinds, one variant each, so a
 /// `SimilarTo` link is distinguishable from a `FollowedBy` link by the
 /// single `kind` byte alone — no companion field. Their discriminants are
 /// `4 + brain_core::EdgeKind as u8`, i.e. they preserve `EdgeKind`'s own
@@ -102,6 +102,10 @@ pub enum GraphEdgeKindWire {
     /// Memory→memory: the source states a newer value of a fact the target
     /// stated. `label` is `"supersedes"`.
     Supersedes = 12,
+    /// Memory→memory: the target is the next memory of the source's thread
+    /// (the same subject's events, the same fact, or the same relation
+    /// between the same two entities). `label` is `"continued_by"`.
+    ContinuedBy = 13,
 }
 
 /// One graph node. `id` is the 16-byte entity / statement / memory id; the

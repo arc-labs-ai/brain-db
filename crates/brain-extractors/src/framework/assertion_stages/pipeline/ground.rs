@@ -4,7 +4,9 @@ use brain_core::nodes::assertion_derivation::{
     CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateRole, CandidateSlot,
     CitationRef, DetectionLabelId, NamedMention, RoleValueKind,
 };
-use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StateProperty, StructuralSlot};
+use brain_core::nodes::{
+    AssertionEntityType, EntityTypeResolution, RoleIdentity, StateProperty, StructuralSlot,
+};
 
 use super::*;
 
@@ -15,7 +17,7 @@ pub const EMBEDDED_REFERENT: &str = "referent";
 
 /// One span that may name an entity: a detector finding, or a proper name the
 /// compose call marked where no finding covers the same span.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Referent {
     reference: CandidateEntityRef,
     span: Span,
@@ -67,7 +69,7 @@ impl<'a> Deixis<'a> {
 /// Grounds role values and referents in detector findings and compose-marked
 /// names. A value whose cited surface is a referent's name becomes that
 /// referent's entity. A role the composer named becomes the referent inside
-/// its quote that spells the name (taking that referent's label), else the
+/// its quote that spells the name (keeping the composer's kind), else the
 /// source identity of that name, else stays the named referent, and a
 /// referent spanning exactly its quote as a part of that name ("Priya" named
 /// Priya Raman) is that same referent. Every other
@@ -166,6 +168,14 @@ pub fn bind(
         let Ok(evidence) = parts.span.verify(findings, text) else {
             continue;
         };
+        // Words the composer declared to mean no individual.
+        let generic: HashSet<Span> = candidate
+            .labelled_references()
+            .filter(|reference| {
+                reference.agent.is_none() && reference.identity == RoleIdentity::Generic
+            })
+            .filter_map(|reference| reference.span)
+            .collect();
         let mut used = HashSet::new();
         for step in &mut parts.attribution {
             let (CandidateAttributionAgent::Literal(agent), Some(CitationRef::Text(span))) =
@@ -187,26 +197,29 @@ pub fn bind(
                 continue;
             };
             used.insert(index);
-            step.agent = CandidateAttributionAgent::Entity(referents[index].reference);
+            step.agent = CandidateAttributionAgent::Entity(referents[index].reference.clone());
         }
         let mut embedded = Vec::new();
         let mut unnamed_heads = HashSet::new();
+        // A detected span proposes no type: its label is a hint, never the
+        // referent's kind. A name the composer listed proposes the kind it
+        // listed.
         let entity = |referent: &Referent, alias: Option<&str>| {
-            let proposed_type =
-                referent
-                    .label
-                    .and_then(|label| labels.get(label))
-                    .and_then(|label| {
-                        AssertionEntityType::new(
-                            label.key.clone(),
-                            label.prompt.clone(),
-                            label
-                                .entity_type
-                                .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared),
-                        )
-                        .ok()
-                    });
-            let mut named = CandidateEntity::new(referent.reference, proposed_type, false);
+            let proposed_type = matches!(referent.reference, CandidateEntityRef::Named(_))
+                .then_some(referent.label)
+                .flatten()
+                .and_then(|label| labels.get(label))
+                .and_then(|label| {
+                    AssertionEntityType::new(
+                        label.key.clone(),
+                        label.prompt.clone(),
+                        label
+                            .entity_type
+                            .map_or(EntityTypeResolution::Open, EntityTypeResolution::Declared),
+                    )
+                    .ok()
+                });
+            let mut named = CandidateEntity::new(referent.reference.clone(), proposed_type, false);
             if let Some(alias) = alias {
                 let _ = named.record_resolved_name(alias);
             }
@@ -301,13 +314,38 @@ pub fn bind(
                     })
             };
             if let CandidateSlot::Entity(named) = value {
+                // A described or open referent is identified by no detected
+                // name: a finding spanning exactly its words, or heading them,
+                // is its own words; any other finding inside them is a
+                // referent of its own.
+                let unnamed_words = match &named.reference {
+                    CandidateEntityRef::Described(described) => Some(described.span()),
+                    CandidateEntityRef::Open(open) => open.span(),
+                    // The speaker's group is the speaker's reference to
+                    // it: its words name no referent of their own.
+                    CandidateEntityRef::Finding(_)
+                    | CandidateEntityRef::Source(_)
+                    | CandidateEntityRef::Named(_)
+                    | CandidateEntityRef::Group(_) => None,
+                };
+                if let Some(quote) = unnamed_words {
+                    for index in inside(&referents, quote).collect::<Vec<_>>() {
+                        let span = referents[index].span;
+                        if span == quote || heads(text, quote, span) {
+                            used.insert(index);
+                        } else if used.insert(index) {
+                            embedded.push(index);
+                        }
+                    }
+                    continue;
+                }
                 let (
-                    CandidateEntityRef::Named(NamedMention {
+                    &CandidateEntityRef::Named(NamedMention {
                         span: quote,
                         label: composer_kind,
                     }),
                     Some(spelling),
-                ) = (named.reference, named.resolved_name())
+                ) = (&named.reference, named.resolved_name())
                 else {
                     continue;
                 };
@@ -406,12 +444,26 @@ pub fn bind(
                 _ => None,
             };
             let witnessed = cited_surface.unwrap_or(literal);
-            let exact = spelling_hit(&matched, witnessed).or_else(|| match citation {
-                CandidateCitation::Quote(CitationRef::Text(span)) => {
-                    identified_by(&referents, text, *span, literal)
+            // A literal declared generic stays a literal: a referent its
+            // words spell is a referent of the fact beside it, never its
+            // value.
+            let declared_generic = match citation {
+                CandidateCitation::Quote(CitationRef::Text(span))
+                | CandidateCitation::ResolvedQuote(CitationRef::Text(span)) => {
+                    generic.contains(span)
                 }
-                _ => None,
-            });
+                _ => false,
+            };
+            let exact = if declared_generic {
+                None
+            } else {
+                spelling_hit(&matched, witnessed).or_else(|| match citation {
+                    CandidateCitation::Quote(CitationRef::Text(span)) => {
+                        identified_by(&referents, text, *span, literal)
+                    }
+                    _ => None,
+                })
+            };
             let head_quote = match citation {
                 CandidateCitation::Quote(CitationRef::Text(quote))
                 | CandidateCitation::ResolvedQuote(CitationRef::Text(quote))

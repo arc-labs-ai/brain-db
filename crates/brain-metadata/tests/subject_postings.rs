@@ -309,6 +309,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
                 1.0,
                 "fixture merge".into(),
                 actor,
+                brain_metadata::entity::merge::MergeAuthority::Reviewer,
                 60,
                 at,
             )

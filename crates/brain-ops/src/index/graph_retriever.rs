@@ -331,12 +331,16 @@ fn walk(
             if scanned >= MAX_SCAN_PER_NODE {
                 break;
             }
-            // Temporal edges record session order, not relevance — they
-            // are a filter signal, never candidate-producing. Skip them
-            // (without consuming the per-hop branching budget) so the
-            // graph lane can't propagate the query-independent
-            // FollowedBy session chain into retrieval.
-            if matches!(kind, EdgeKindRef::Builtin(EdgeKind::FollowedBy)) {
+            // Time-order edges — timeline succession and thread
+            // continuation — order memories, they do not relate them by
+            // relevance: a filter signal, never candidate-producing. Skip
+            // them (without consuming the per-hop branching budget) so the
+            // graph lane can't propagate a query-independent chain into
+            // retrieval.
+            if matches!(
+                kind,
+                EdgeKindRef::Builtin(EdgeKind::FollowedBy | EdgeKind::ContinuedBy)
+            ) {
                 continue;
             }
             // An edge the similarity worker derived from the vector index is

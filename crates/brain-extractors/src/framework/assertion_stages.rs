@@ -12,9 +12,9 @@ use brain_core::nodes::assertion_derivation::{
     CandidateEntityRef, CandidateOutcome, CandidatePredicate, CandidateQuantity,
     CandidateQuantityOf, CandidateRef, CandidateSlot, CitationRef, ComposeFailure, ComposeLimits,
     ComposeReason, ComposeRefusal, ComposedAssertions, ComposedCandidate, DerivationAttemptContext,
-    DerivationError, DetectFailure, DetectedMatch, DetectedSpan, DetectedSpans, DetectionLabels,
-    FactField, FactFieldPath, LabelGroupKind, SchemaGenerationId, VerifiedCitation,
-    MAX_DERIVATION_CANDIDATES,
+    DerivationError, DetectFailure, DetectedMatch, DetectedSpan, DetectedSpans, DetectionLabelId,
+    DetectionLabels, FactField, FactFieldPath, LabelGroupKind, LinkFailure, RefusalDetail,
+    RefusedLink, RefusedWords, SchemaGenerationId, VerifiedCitation, MAX_DERIVATION_CANDIDATES,
 };
 use brain_core::nodes::{IngestedAt, PredicateResolution, ReferenceTime, SourceContext};
 use brain_core::time::Span;
@@ -370,9 +370,9 @@ impl<'a> ComposeInput<'a> {
         self.unresolved
     }
 
-    /// Records a role this composition cannot place, whose fact it refuses,
-    /// so a first composition is composed once more asking for its referent;
-    /// an input without a record records nothing.
+    /// Records a role this composition cannot place and keeps open, so a
+    /// first composition is composed once more asking for its referent; an
+    /// input without a record records nothing.
     pub fn record_unresolved(&self, reference: UnresolvedReference) {
         if let Some(record) = self.unresolved_record {
             record.record(reference);
@@ -552,7 +552,7 @@ impl<'a> ComposeInput<'a> {
                 let value = field.value();
                 match value {
                     CandidateSlot::Entity(entity) => self
-                        .check_entity(entity.reference)
+                        .check_entity(&entity.reference)
                         .map_err(|reason| slot_path.refuse_at(FactField::Quote, reason))?,
                     CandidateSlot::Time(time) => {
                         let malformed = || match path.field(FactField::Time) {
@@ -601,34 +601,49 @@ impl<'a> ComposeInput<'a> {
                     .map_err(|reason| source.refuse(reason))?;
             }
             if let CandidateAttributionAgent::Entity(reference) = &step.agent {
-                self.check_entity(*reference)
+                self.check_entity(reference)
                     .map_err(|reason| source.refuse(reason))?;
             }
         }
         for target in candidate.references() {
-            match target {
-                CandidateRef::Local(0) => {
-                    return Err(path.refuse_at(FactField::Links, ComposeReason::InvalidReference))
-                }
+            let failure = match target {
+                CandidateRef::Local(0) => LinkFailure::NoWindowFact,
                 CandidateRef::Carried(id)
                     if !self.followup.is_some_and(|followup| {
                         followup.prior.iter().any(|row| row.ordinal == id)
                     }) =>
                 {
-                    return Err(path.refuse_at(FactField::Links, ComposeReason::InvalidReference));
+                    LinkFailure::NoPriorFact
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let relation = parts
+                .predicate
+                .as_ref()
+                .and_then(|predicate| RefusedWords::new(predicate.sense.base_form()));
+            return Err(ComposeRefusal::unresolved(
+                path.field(FactField::Links)?,
+                RefusalDetail::Link(RefusedLink::new(relation, failure)),
+            ));
         }
         Ok(())
     }
 
-    /// A finding must be a referent finding; a named referent must cite text
-    /// of the memory and carry only a referent label.
-    fn check_entity(&self, entity: CandidateEntityRef) -> Result<(), ComposeReason> {
+    /// A finding must be a referent finding; a named or described referent
+    /// must cite text of the memory and carry only a referent label, and an
+    /// open referent likewise when it cites words.
+    fn check_entity(&self, entity: &CandidateEntityRef) -> Result<(), ComposeReason> {
+        let referent_label = |label: Option<DetectionLabelId>| {
+            if label.is_some_and(|label| {
+                self.schema.detection_labels().kind(label) != Some(LabelGroupKind::Entity)
+            }) {
+                return Err(ComposeReason::MalformedCitation);
+            }
+            Ok(())
+        };
         match entity {
             CandidateEntityRef::Finding(id) => {
-                let citation = self.verify_citation(CitationRef::Finding(id))?;
+                let citation = self.verify_citation(CitationRef::Finding(*id))?;
                 if !citation.finding().is_some_and(|finding| {
                     self.schema.detection_labels().kind(finding.label)
                         == Some(LabelGroupKind::Entity)
@@ -639,10 +654,21 @@ impl<'a> ComposeInput<'a> {
             }
             CandidateEntityRef::Named(named) => {
                 self.verify_citation(CitationRef::Text(named.span))?;
-                if named.label.is_some_and(|label| {
-                    self.schema.detection_labels().kind(label) != Some(LabelGroupKind::Entity)
-                }) {
-                    return Err(ComposeReason::MalformedCitation);
+                referent_label(named.label)
+            }
+            CandidateEntityRef::Described(described) => {
+                self.verify_citation(CitationRef::Text(described.span()))?;
+                referent_label(described.kind())
+            }
+            CandidateEntityRef::Open(open) => {
+                if let Some(span) = open.span() {
+                    self.verify_citation(CitationRef::Text(span))?;
+                }
+                referent_label(open.kind())
+            }
+            CandidateEntityRef::Group(group) => {
+                if let Some(span) = group.span() {
+                    self.verify_citation(CitationRef::Text(span))?;
                 }
                 Ok(())
             }
@@ -681,7 +707,7 @@ impl<'a> ComposeInput<'a> {
             }
         }
         if let Some(CandidateQuantityOf::Entity(entity)) = &parts.of {
-            self.check_entity(*entity)?;
+            self.check_entity(entity)?;
         }
         Ok(())
     }

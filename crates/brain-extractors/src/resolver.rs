@@ -1916,6 +1916,7 @@ mod tests {
             1.0,
             "duplicate".into(),
             MergeActor::Space(test_scope().space_id_bytes),
+            brain_metadata::entity::merge::MergeAuthority::Reviewer,
             60,
             NOW + 1,
         )

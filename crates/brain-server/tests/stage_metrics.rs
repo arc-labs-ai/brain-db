@@ -646,12 +646,7 @@ async fn idle_process_has_no_short_timer_wakeups() {
     let cycles = shard.scheduler_snapshot().await.expect("worker metrics");
     let edge_cycles: Vec<_> = cycles
         .into_iter()
-        .filter(|(name, _, _)| {
-            matches!(
-                *name,
-                "auto_edge" | "temporal_edge" | "causal_edge" | "space_link"
-            )
-        })
+        .filter(|(name, _, _)| matches!(*name, "auto_edge" | "causal_edge" | "space_link"))
         .map(|(name, _, snapshot)| (name, snapshot.cycles_total))
         .collect();
 
@@ -660,7 +655,7 @@ async fn idle_process_has_no_short_timer_wakeups() {
     server.stop().await;
 
     assert_eq!(span_cycles, 0, "trace drain cycles without traffic");
-    assert_eq!(edge_cycles.len(), 4, "every edge worker is registered");
+    assert_eq!(edge_cycles.len(), 3, "every edge worker is registered");
     assert!(
         edge_cycles.iter().all(|(_, cycles)| *cycles == 0),
         "edge cycles without traffic: {edge_cycles:?}"

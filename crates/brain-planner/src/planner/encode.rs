@@ -51,8 +51,8 @@ pub fn plan_encode_inner(
 ) -> Result<EncodePlan, PlanError> {
     validate_text(&req.text)?;
 
-    // Edges are a server concern now (auto/temporal-edge workers wire
-    // them post-commit); a text encode never carries client edges.
+    // Edges are a server concern: the auto-edge and succession stages wire
+    // them post-commit, so a text encode never carries client edges.
     let estimated = cost::cost_encode(/* cache_hit */ false, /* edges */ 0);
     cost::check_budget(estimated, ctx)?;
 

@@ -24,8 +24,8 @@ const UNLABELLED_WHEN_ABSENT: [&str; 3] = ["ref", "speech_act", "approximate"];
 /// fact citing nothing keeps its own relation and property; a referring role
 /// left with no identity is unplaced by the placement gate, which refuses its
 /// fact.
-pub const HINTS: [&str; 7] = [
-    "holder", "class", "holding", "text", "known", "identity", "members",
+pub const HINTS: [&str; 8] = [
+    "holder", "class", "holding", "text", "known", "identity", "members", "same_as",
 ];
 
 /// Labels checked whole against their schema, whose inner fields have no fact

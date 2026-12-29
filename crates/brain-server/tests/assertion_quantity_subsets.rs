@@ -102,7 +102,7 @@ async fn quantity_preserves_n_of_m() {
                 {"kind": "quantity_referent", "quote": "Rotor R4"},
             ]),
         );
-        range["roles"] = json!([{"role": "subject", "quote": "Rotor R4"}]);
+        range["roles"] = json!([{"role": "subject", "quote": "Rotor R4", "description": null}]);
         vec![
             total,
             subset,

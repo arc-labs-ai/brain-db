@@ -52,6 +52,14 @@ struct Space {
 }
 
 impl SlotInventory for Space {
+    fn standing(
+        &self,
+        _entity: EntityId,
+        _budget: &mut InventoryBudget,
+    ) -> Result<brain_metadata::EntityStanding, InventoryLookupError> {
+        Ok(brain_metadata::EntityStanding::Confirmed)
+    }
+
     fn subjects(
         &self,
         span: &str,

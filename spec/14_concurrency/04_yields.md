@@ -46,7 +46,7 @@ for item in large_collection {
 Where the call sites actually are:
 
 - **Every worker's loop**, once per cycle, in the shared `Worker` driver.
-- **Inside the scans that can be long**: decay, the confidence sweep, edge scrub, slot reclamation, idempotency cleanup, entity GC, WAL retention, and the auto-edge, temporal-edge and extractor drains.
+- **Inside the scans that can be long**: decay, the confidence sweep, edge scrub, slot reclamation, idempotency cleanup, entity GC, WAL retention, and the auto-edge, space-link (similarity and succession) and extractor drains.
 - **Two loops on the shard's own path**, in the recovery and fanout code.
 
 **Not in the index search.** Nothing in the vector-index or planner crates yields: an HNSW search runs to completion as one unit of work. §5 is about that.

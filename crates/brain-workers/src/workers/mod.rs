@@ -45,7 +45,6 @@ pub mod space_memory_vectors;
 pub mod space_statement_vectors;
 pub mod statement_reclaim;
 pub mod supersession_sweeper;
-pub mod temporal_edge;
 pub mod wal_retention;
 
 pub use residency::{

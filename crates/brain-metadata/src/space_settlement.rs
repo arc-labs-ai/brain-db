@@ -10,9 +10,12 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
 use rkyv::{Archive, Deserialize, Serialize};
 
+pub mod memory_resolution;
 pub mod observations;
+mod resolution;
 
 use observations::{register, Observation};
+pub use resolution::{ResolutionCountError, ResolutionCounter, ResolutionCounts, ResolutionEvent};
 
 use crate::space_history::HistoryForgetMode;
 use crate::{PublishedSpaceRecords, SpaceRecordsError};
@@ -932,6 +935,9 @@ struct Summary {
     queued: [u64; Stage::PROJECTED.len()],
     running: [u64; Stage::PROJECTED.len()],
     failed_writes: u64,
+    /// Resolution states reported beside `failed_writes`, never folded into
+    /// it and never holding settlement.
+    resolution: ResolutionCounts,
     tail: u64,
     retained_events: NonZeroU64,
 }
@@ -1098,6 +1104,50 @@ impl SpaceSettlement {
         self.summary.failed_writes
     }
 
+    /// Open, ambiguous and unkeyed references and refused facts. None of
+    /// them is a failed write, and none holds `settled`.
+    pub fn resolution(&self) -> ResolutionCounts {
+        self.summary.resolution
+    }
+
+    /// Apply `events` in order to the space's resolution counts, in the
+    /// caller's transaction, and return the counts they leave. Call it in the
+    /// transaction that applies the change being counted, so a replay that
+    /// skips that change skips its events too. An event that would take a
+    /// count below zero refuses the whole call and writes nothing; the caller
+    /// aborts the transaction.
+    ///
+    /// # Errors
+    /// As [`Self::record_resolution_repeated`].
+    pub fn record_resolution(
+        txn: &WriteTransaction,
+        events: &[ResolutionEvent],
+    ) -> Result<ResolutionCounts, SettlementError> {
+        update_resolution(txn, |counts| {
+            events
+                .iter()
+                .try_fold(counts, |counts, &event| counts.after(event))
+        })
+    }
+
+    /// As [`Self::record_resolution`], each event applied the number of
+    /// times beside it in one step: the work is proportional to the events
+    /// named, never to the size of the change.
+    ///
+    /// # Errors
+    /// [`SettlementError::ResolutionCount`] for a change past either end of
+    /// a count, or the storage error redb reports.
+    pub fn record_resolution_repeated(
+        txn: &WriteTransaction,
+        events: &[(ResolutionEvent, u64)],
+    ) -> Result<ResolutionCounts, SettlementError> {
+        update_resolution(txn, |counts| {
+            events.iter().try_fold(counts, |counts, &(event, times)| {
+                counts.after_repeated(event, times)
+            })
+        })
+    }
+
     pub fn first_failure(&self) -> Option<Failure> {
         self.first_failure.map(|row| row.failure)
     }
@@ -1156,6 +1206,8 @@ pub enum SettlementError {
     Overflow,
     #[error("event cursor is ahead of this generation's journal")]
     CursorAhead,
+    #[error(transparent)]
+    ResolutionCount(#[from] ResolutionCountError),
 }
 
 /// Whether the write still has this obligation queued or running.
@@ -1192,6 +1244,26 @@ fn initialize_with_summary(
     txn.open_table(JOURNAL)?;
     txn.open_table(PIPELINES)?;
     Ok(())
+}
+
+/// Replaces the space's resolution counts with what `change` makes of them,
+/// writing the summary only when they changed.
+fn update_resolution(
+    txn: &WriteTransaction,
+    change: impl FnOnce(ResolutionCounts) -> Result<ResolutionCounts, ResolutionCountError>,
+) -> Result<ResolutionCounts, SettlementError> {
+    if txn.open_table(SUMMARY)?.get(())?.is_none() {
+        initialize_settlement(txn)?;
+    }
+    let mut table = txn.open_table(SUMMARY)?;
+    let mut summary = decode_summary(&table)?;
+    let counts = change(summary.resolution)?;
+    if counts != summary.resolution {
+        summary.resolution = counts;
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&summary)?;
+        table.insert((), bytes.as_slice())?;
+    }
+    Ok(counts)
 }
 
 fn decode_summary(
@@ -1399,6 +1471,7 @@ impl Summary {
             queued: [0; Stage::PROJECTED.len()],
             running: [0; Stage::PROJECTED.len()],
             failed_writes: 0,
+            resolution: ResolutionCounts::default(),
             tail: 0,
             retained_events,
         }
@@ -2087,6 +2160,7 @@ pub fn apply_transition(
 #[cfg(test)]
 mod tests {
     mod erased_write_isolation;
+    mod resolution_counts;
     use redb::{Database, ReadableDatabase, ReadableTableMetadata};
 
     use crate::tables::memory::MEMORIES_TABLE;

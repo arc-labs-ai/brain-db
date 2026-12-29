@@ -8,6 +8,9 @@
 //! Each such word no entity slot cites becomes a `referent` qualifier of the
 //! fact whose quote holds it, else of the nearest fact: a mention that links
 //! nothing. Its kind is the composer's listed kind for it, else `thing`.
+//! Admission binds a mention only to an entity the space holds or a role of
+//! the memory creates; a mention alone creates no entity unless its words are
+//! a role's or a holder's words.
 //!
 //! A word is not an identifier when the memory's structure makes it a value:
 //! - a number with a unit written onto it ("4K", "10am", "5mg", "3B"): digits

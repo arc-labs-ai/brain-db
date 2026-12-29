@@ -28,8 +28,13 @@ fn labelled(quote: &str, reference: &str) -> Role {
     Role::raw(serde_json::json!({"quote": quote, "ref": reference}))
 }
 
-fn thing(quote: &str, name: &str) -> Role {
-    Role::resolved(quote, name, Kind::Thing)
+/// The thing `quote` names by itself, or describes as `description`.
+fn thing(quote: &str, description: &str) -> Role {
+    if quote == description {
+        Role::named(quote, Kind::Thing)
+    } else {
+        Role::described(quote, description)
+    }
 }
 
 /// The number of `brain:holds` claims of `holder` about `held`.

@@ -700,10 +700,10 @@ impl Binder {
 
     fn cue(&mut self, slots: &RecallSlots, paths: bool) -> Result<CueProjection, RowPlanError> {
         if slots.status() != RecallSlotStatus::Complete
-            || slots
-                .subjects()
-                .iter()
-                .any(|operand| matches!(operand.entity(), SlotResolution::Ambiguous(_)))
+            || slots.subjects().iter().any(|operand| {
+                operand.only_unresolved()
+                    || matches!(operand.entity(), SlotResolution::Ambiguous(_))
+            })
         {
             return Ok(CueProjection::Ranked);
         }

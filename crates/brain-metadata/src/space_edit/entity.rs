@@ -238,6 +238,7 @@ pub fn merge(
         terms.confidence,
         terms.reason.clone(),
         cx.actor(),
+        crate::entity::merge::MergeAuthority::Reviewer,
         terms.grace_seconds,
         cx.at_unix_nanos,
     )?;

@@ -20,25 +20,27 @@ with different labels can connect the same endpoints.
 
 ## Assertion projections
 
-An assertion links its grounded entity subject (its first entity `subject`
-filler; a role the composer named holds that named referent) to every grounded
-entity filler of a participant slot: `object`, `recipient`, `participant`,
+An assertion links every pair of its distinct grounded entity fillers, in any
+role or circumstance: `subject`, `object`, `recipient`, `participant`,
 `origin`, `destination`, a labelled qualifier that names a role the entity
 plays (such as `organization` or `affiliation`), and the `location`
-circumstance. Each link has a role: its participant slot and, when one names
-it, the qualifier's label or the bound schema role. Links are distinct per role
-and entity, and the subject is never its own link. `content` (a proposition),
-`about` (unstructured topics), time, reason, manner, condition and quantity
-link nothing. A known entity merely named inside the fact's quote (a
-`referent` qualifier admission adds for it) is recorded as an entity mention
-of the memory and links nothing: "The CEO of Fabrikam resigned" mentions
-Fabrikam without relating the CEO to it. Literal and unresolved fillers, times
-and quantities remain in the assertion.
+circumstance. The subject is one endpoint among them, not the source of every
+link: two fillers that are neither subject are linked to each other as well.
+Each link carries both endpoints' roles: their participant slot and, when one
+names it, the qualifier's label or the bound schema role. Links are distinct
+per pair of roles and entities, and an entity is never linked to itself.
+`content` (a proposition), `about` (unstructured topics), time, reason, manner,
+condition and quantity link nothing. A known entity merely named inside the
+fact's quote (a `referent` qualifier admission adds for it) is recorded as an
+entity mention of the memory and links nothing: "The CEO of Fabrikam resigned"
+mentions Fabrikam without relating the CEO to it. Literal and unresolved
+fillers, times and quantities remain in the assertion.
 
-Every link of a non-nested assertion projects one typed relation from the
-subject. A declared predicate's relation type governs the pair its ordered
-endpoint roles bind. Every other link projects `brain:related_to` labelled
-with the predicate surface, definition and the link's role. The statement is
+Every link of a non-nested assertion projects one typed relation. A declared
+predicate's relation type governs the pair its ordered endpoint roles bind, in
+the schema's direction. Every other pair projects the relation type of the
+fact's predicate sense, labelled with the predicate surface, definition and
+both endpoints' roles. The statement is
 independent of the links: an entity subject projects one statement whose
 value is the value the assertion states for its subject: its `destination` (where a
 transition ends), else its `object`, else its `recipient` or `participant`,
@@ -52,21 +54,26 @@ cited words), and an assertion citing no time projects no statement. An
 predicate: the declared predicate, else the property predicate when the
 assertion sets `property`, else the space's open predicate for the sense.
 
-- Chat "Mia moved from Lima to Quito" → `related_to` Mia→Lima (`origin`) and
-  Mia→Quito (`destination`).
-- Email "Ana is the lead at Vega" → `related_to` Ana→Vega
-  (`qualifier`, `organization`) beside the statement with object "the lead".
+- Chat "Mia moved from Lima to Quito" → Mia→Lima (`subject`, `origin`),
+  Mia→Quito (`subject`, `destination`) and Lima→Quito (`origin`,
+  `destination`).
+- Email "Ana is the lead at Vega" → Ana→Vega (`subject`, `qualifier`
+  `organization`) beside the statement with object "the lead".
 - Ticket "Kai assigned INC-7 to Lee in the billing service" →
-  Kai→INC-7 (`object`), Kai→Lee (`recipient`), Kai→billing service
-  (`location`).
+  Kai→INC-7, Kai→Lee, Kai→billing service, INC-7→Lee, INC-7→billing service
+  and Lee→billing service, each with its two roles (`subject`, `object`,
+  `recipient`, `location`).
 
-**Direction.** A role link is directed from the fact's subject to the role's
-filler: it is listed from the subject and arrives at the filler, and traversal
-follows it only that way. A `participant` link (a co-participant: "Leah works
-there with Tom") reads the same from either side and is symmetric: listed from
-both endpoints, traversed either way, stored in the direction the fact was
-stated. A `brain:related_to` relation without a label is a generic
-association and is symmetric; an authored label is directed.
+**Direction.** A pair link is directed from the filler of the earlier
+structural slot (`subject`, `object`, `recipient`, `participant`, `origin`,
+`destination`, qualifiers, then circumstances), and between fillers of one
+slot from the one stated first, to the other: it is listed from its source and
+arrives at its target, and traversal follows it only that way. A link whose
+target role is `participant` (a co-participant: "Leah works there with Tom")
+reads the same from either side and is symmetric: listed from both endpoints,
+traversed either way, stored in the direction the fact was stated. A
+`brain:related_to` relation without a label is a generic association and is
+symmetric; an authored label is directed.
 
 **One relation per fact.** Two projected edges with the same endpoints, the
 same canonical predicate, the same role and the same qualification are one

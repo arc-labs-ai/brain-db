@@ -33,6 +33,9 @@ pub const NAMESPACE: &str = "scenario_lab";
 pub const SPACE: Space = Space::new(NAMESPACE, "scenario");
 /// A second space of the same namespace, for isolation scenarios.
 pub const OTHER: Space = Space::new(NAMESPACE, "neighbour");
+/// A space of the scenario space's name in another namespace, for isolation
+/// scenarios.
+pub const ELSEWHERE: Space = Space::new("scenario_lab_elsewhere", "scenario");
 pub const SUBJECT: &str = "scenario-owner";
 /// The longest a write, or a batch of writes issued together, may take from
 /// its acknowledgement to its end on the stage stream, retries of a refused
@@ -289,6 +292,8 @@ pub struct Lab {
     server: Server,
     stream: Subscription,
     other_stream: Option<Subscription>,
+    /// A connection scoped to [`ELSEWHERE`]'s namespace alone, once reached.
+    elsewhere: Option<Client>,
     hints: Hints,
     sessions: Vec<u64>,
     data: tempfile::TempDir,
@@ -318,6 +323,7 @@ impl Lab {
             server,
             stream,
             other_stream: None,
+            elsewhere: None,
             hints,
             sessions: vec![0],
             data,
@@ -394,6 +400,16 @@ impl Lab {
     pub async fn create_other_space(&mut self) {
         self.client.create_space(OTHER, SUBJECT).await;
         self.other_stream = Some(Subscription::open(&self.server, OTHER).await);
+    }
+
+    /// Connects to [`ELSEWHERE`]'s namespace with a token for it alone, and
+    /// creates [`ELSEWHERE`] when `create`.
+    pub async fn reach_elsewhere(&mut self, create: bool) {
+        let mut client = Client::connect(&self.server, &[ELSEWHERE.namespace]).await;
+        if create {
+            client.create_space(ELSEWHERE, SUBJECT).await;
+        }
+        self.elsewhere = Some(client);
     }
 
     /// Records `composition` for the memory and writes it into `space`
@@ -696,8 +712,14 @@ impl Lab {
     }
 
     pub async fn status_of(&mut self, space: Space) -> SpaceStatusResponse {
-        let (_, body) = self
-            .client
+        let client = if space.namespace == NAMESPACE {
+            &mut self.client
+        } else {
+            self.elsewhere
+                .as_mut()
+                .expect("reach_elsewhere connects to another namespace")
+        };
+        let (_, body) = client
             .call(RequestBody::SpaceStatus(SpaceStatusRequest {
                 act_as: space.act_as(SUBJECT),
             }))
@@ -729,6 +751,7 @@ impl Lab {
         );
         let other_exists = self.other_stream.is_some();
         drop(self.client);
+        drop(self.elsewhere);
         drop(self.stream);
         drop(self.other_stream);
         self.server.stop().await;
@@ -780,12 +803,18 @@ impl PausedLab {
             server,
             stream,
             other_stream,
+            elsewhere: None,
             hints: self.hints,
             sessions: self.sessions,
             data: self.data,
             turn: self.turn,
             setup: self.setup,
         }
+    }
+
+    /// The paused shard's data directory, which nothing holds open.
+    pub fn data_path(&self) -> &std::path::Path {
+        self.data.path()
     }
 
     /// Open the settled generation and its existing custody on the same read pin.
@@ -800,39 +829,101 @@ impl PausedLab {
             &dyn brain_metadata::EntityKeys,
         ) -> T,
     ) -> T {
-        use brain_metadata::{GenerationKeyState, GenerationRootKeys, MetadataDb, RowScope};
-
-        let data = self.data.path();
-        let paths = crate::support_derived::namespace_paths(data, space.namespace, None);
-        let (identity, records) = crate::support_derived::active_records(data, space, None);
-        let custody = brain_server::shard::keys::open(
-            &config::KeystoreConfig {
-                dir: Some(data.join("keystore")),
-                replica_dir: Some(data.join("destruction-log")),
-                signing_seed: None,
-            },
-            data,
-            None,
-        )
-        .expect("scenario custody opens");
-        let (_, mut keystore, ring) = custody
-            .open_generation_custody_existing(&paths)
-            .expect("scenario generation custody opens")
-            .into_parts();
-        let root = GenerationRootKeys::new(identity, &mut keystore, &ring).unwrap();
-        let GenerationKeyState::Live(snapshot) = root.lookup_existing().unwrap() else {
-            panic!("the scenario generation has live custody");
-        };
-        let keys = root.entity_keys(snapshot.binding()).unwrap();
-        let db = MetadataDb::open(records).expect("settled scenario records open");
-        let txn = db.read_txn().unwrap();
-        apply(
-            identity,
-            RowScope::new(namespace, identity.space()),
-            &txn,
-            &keys,
-        )
+        read_records(self.data.path(), space, |identity, _, txn, keys| {
+            apply(
+                identity,
+                brain_metadata::RowScope::new(namespace, identity.space()),
+                txn,
+                keys,
+            )
+        })
     }
+}
+
+impl Lab {
+    /// Read `space`'s generation and its custody, as of now, from a byte copy
+    /// of the running shard's data: the space's scope, read pin and entity
+    /// keys. `None` for the scope when the space holds no memory yet.
+    pub fn with_live_records<T>(
+        &self,
+        space: Space,
+        apply: impl FnOnce(
+            Option<brain_metadata::RowScope>,
+            &redb::ReadTransaction,
+            &dyn brain_metadata::EntityKeys,
+        ) -> T,
+    ) -> T {
+        let copy = tempfile::tempdir().expect("scratch for a copy of the shard's data");
+        copy_tree(self.data.path(), copy.path());
+        read_records(copy.path(), space, |_, scope, txn, keys| {
+            apply(scope, txn, keys)
+        })
+    }
+}
+
+/// Copies every file under `from` to the same path under `to`.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(from).expect("read the shard's data") {
+        let entry = entry.expect("a data entry");
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().expect("a data entry's type");
+        if kind.is_dir() {
+            std::fs::create_dir_all(&target).expect("copy a data directory");
+            copy_tree(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target).expect("copy a data file");
+        }
+    }
+}
+
+/// Opens `space`'s active generation under `data` with its existing custody,
+/// and applies `apply` to its identity, its row scope (read from its first
+/// memory; `None` when it holds none), one read pin and its entity keys.
+fn read_records<T>(
+    data: &std::path::Path,
+    space: Space,
+    apply: impl FnOnce(
+        brain_storage::SpaceIdentity,
+        Option<brain_metadata::RowScope>,
+        &redb::ReadTransaction,
+        &dyn brain_metadata::EntityKeys,
+    ) -> T,
+) -> T {
+    use brain_metadata::{GenerationKeyState, GenerationRootKeys, MetadataDb, RowScope};
+    use redb::ReadableTable;
+
+    let paths = crate::support_derived::namespace_paths(data, space.namespace, None);
+    let (identity, records) = crate::support_derived::active_records(data, space, None);
+    let custody = brain_server::shard::keys::open(
+        &config::KeystoreConfig {
+            dir: Some(data.join("keystore")),
+            replica_dir: Some(data.join("destruction-log")),
+            signing_seed: None,
+        },
+        data,
+        None,
+    )
+    .expect("scenario custody opens");
+    let (_, mut keystore, ring) = custody
+        .open_generation_custody_existing(&paths)
+        .expect("scenario generation custody opens")
+        .into_parts();
+    let root = GenerationRootKeys::new(identity, &mut keystore, &ring).unwrap();
+    let GenerationKeyState::Live(snapshot) = root.lookup_existing().unwrap() else {
+        panic!("the scenario generation has live custody");
+    };
+    let keys = root.entity_keys(snapshot.binding()).unwrap();
+    let db = MetadataDb::open(records).expect("settled scenario records open");
+    let txn = db.read_txn().unwrap();
+    let scope = match txn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) {
+        Ok(memories) => memories
+            .first()
+            .expect("read the first memory")
+            .map(|(_, row)| RowScope::new(row.value().namespace(), identity.space())),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => panic!("open the memories table: {error}"),
+    };
+    apply(identity, scope, &txn, &keys)
 }
 
 async fn start(
@@ -861,7 +952,7 @@ async fn start(
             cfg.workers.extractor.max_apply_attempts_per_memory = attempts;
             if !generated_links {
                 cfg.workers.auto_edge.enabled = false;
-                cfg.workers.temporal_edge.enabled = false;
+                cfg.workers.succession.enabled = false;
             }
         },
         move |spawn| match &detector {

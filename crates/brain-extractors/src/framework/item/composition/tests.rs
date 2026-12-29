@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
     AssertionRole, AssertionRoleBinding, AssertionSchema, ComposeLimits, DetectedMatch,
-    DetectionLabel, DetectionLabelGroup, DetectionLabelId, SchemaGenerationId, SchemaViewLimits,
+    DetectionLabel, DetectionLabelGroup, DetectionLabelId, ReferentKeyKind, SchemaGenerationId,
+    SchemaViewLimits,
 };
 use brain_core::nodes::{
     AssertionTime, CreatedAt, ReferenceBasis, SourceContext, SourceContextParts, Zone,
@@ -17,6 +18,10 @@ use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, Detect
 mod antecedent_words;
 mod asked;
 mod attachment_source;
+mod open_referents;
+mod refusal_detail;
+mod same_as;
+mod speaker_groups;
 mod typed_values;
 
 fn fact(quote: &str) -> Value {
@@ -255,7 +260,8 @@ fn rejections(output: &ComposedAssertions) -> Vec<ComposeReason> {
 #[test]
 fn repair_and_partial_rejection_keep_the_admitted_fact_and_receipts() {
     let mut row = fact("Ana arrived");
-    row["roles"] = json!(json!([{"role": "subject", "quote": "Ana"}]).to_string());
+    row["roles"] =
+        json!(json!([{"role": "subject", "quote": "Ana", "description": null}]).to_string());
     let payload = json!({"assertions": json!({"assertions": [row, fact("missing"), {"extra": 1}]}).to_string()});
     let output = fixture("Ana arrived. Lee departed.", payload);
     assert_eq!(
@@ -277,7 +283,7 @@ fn repair_and_partial_rejection_keep_the_admitted_fact_and_receipts() {
 #[test]
 fn a_repeated_fact_quote_is_ambiguous_but_its_slot_can_be_scoped() {
     let mut row = fact("Ana arrived");
-    row["roles"] = json!([{"role": "subject", "quote": "Ana"}]);
+    row["roles"] = json!([{"role": "subject", "quote": "Ana", "description": null}]);
     let output = fixture(
         "Ana arrived. Ana left. Ana left.",
         json!({"assertions": [fact("Ana left"), row]}),
@@ -669,7 +675,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
         Case {
             text: "Acme Corp agreed to renew the contract; Neria Chen signed it on March 3.",
             quote: "Neria Chen signed it on March 3",
-            roles: json!([{"role": "subject", "quote": "Neria Chen"}, {"role": "object", "quote": "it"}]),
+            roles: json!([{"role": "subject", "quote": "Neria Chen", "description": null}, {"role": "object", "quote": "it", "description": null}]),
             time: json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null}),
             path: "facts[0].time.value",
             kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
@@ -678,7 +684,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
         Case {
             text: "Patient reports chest pain since Tuesday.",
             quote: "Patient reports chest pain since Tuesday",
-            roles: json!([{"role": "subject", "quote": "Patient"}, {"role": "object", "quote": "chest pain"}]),
+            roles: json!([{"role": "subject", "quote": "Patient", "description": null}, {"role": "object", "quote": "chest pain", "description": null}]),
             time: json!({"value": "Tuesday/..", "precision": "day", "anchor": "since Tuesday", "quote": "since Tuesday", "rule": null}),
             path: "facts[0].time.value",
             kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
@@ -687,7 +693,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
         Case {
             text: "2026-13-45T25:61Z ERROR disk sda1 full on host db-7",
             quote: "2026-13-45T25:61Z ERROR disk sda1 full on host db-7",
-            roles: json!([{"role": "subject", "quote": "disk sda1"}, {"role": "location", "quote": "host db-7"}]),
+            roles: json!([{"role": "subject", "quote": "disk sda1", "description": null}, {"role": "location", "quote": "host db-7", "description": null}]),
             time: json!({"value": "2026-13-45T25:61Z", "precision": "minute", "anchor": null, "quote": "2026-13-45T25:61Z", "rule": null}),
             path: "facts[0].time.value",
             kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
@@ -696,7 +702,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
         Case {
             text: "Lee closed ticket T-12 sometime.",
             quote: "Lee closed ticket T-12",
-            roles: json!([{"role": "subject", "quote": "Lee"}, {"role": "object", "quote": "ticket T-12"}]),
+            roles: json!([{"role": "subject", "quote": "Lee", "description": null}, {"role": "object", "quote": "ticket T-12", "description": null}]),
             time: json!({"value": null, "precision": "day", "anchor": "unstated", "quote": "sometime", "rule": null}),
             path: "facts[0].time.precision",
             kind: AdmissionDiagnosticKind::TimePrecisionMismatch,
@@ -741,7 +747,7 @@ fn a_yearless_date_without_a_said_at_takes_its_year_from_the_ingestion_time() {
     let text = "Acme Corp agreed to renew the contract; Neria Chen signed it on March 3.";
     let row = timed_fact(
         "Neria Chen signed it on March 3",
-        json!([{"role": "subject", "quote": "Neria Chen"}, {"role": "object", "quote": "it"}]),
+        json!([{"role": "subject", "quote": "Neria Chen", "description": null}, {"role": "object", "quote": "it", "description": null}]),
         json!({"value": "XXXX-03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null}),
         "actual",
     );
@@ -924,7 +930,12 @@ fn a_required_slot_cannot_lose_its_only_filler() {
         ),
     ] {
         let mut row = fact(text);
-        row[field] = json!([{(label_field): label, "quote": "elsewhere"}]);
+        let mut filler = json!({(label_field): label, "quote": "elsewhere"});
+        if field == "roles" {
+            // A quoted role states its description, as words or null.
+            filler["description"] = Value::Null;
+        }
+        row[field] = json!([filler]);
         let output = fixture_with_roles(
             text,
             json!({"assertions": [row]}),
@@ -953,7 +964,7 @@ fn role_quote_fixture(quote: &str, multiplicity: RoleMultiplicity) -> ComposedAs
     let mut row = fact("Ana and Ana waited.");
     row["roles"] = json!([
         {"role": "subject", "value": "Ana"},
-        {"role": "object", "quote": quote}
+        {"role": "object", "quote": quote, "description": null}
     ]);
     fixture_with_roles(
         "Ana and Ana waited.",
@@ -1040,7 +1051,7 @@ fn each_stringified_layer_reports_the_same_field_path() {
 #[test]
 fn two_normalized_quotes_report_their_own_paths() {
     let mut row = fact("Ana  Lee arrived");
-    row["roles"] = json!([{"role": "subject", "quote": "Ana  Lee"}]);
+    row["roles"] = json!([{"role": "subject", "quote": "Ana  Lee", "description": null}]);
     let output = fixture("Ana Lee arrived", json!({"assertions": [row]}));
     let paths: Vec<_> = output
         .diagnostics()
@@ -1201,7 +1212,7 @@ fn compose_admits_every_nested_relation_alongside_cited_literal_content() {
     ) {
         let mut parent = fact("the technician reported a stoppage");
         parent["id"] = json!("report");
-        parent["roles"] = json!([{"role": "content", "quote": "a stoppage"}]);
+        parent["roles"] = json!([{"role": "content", "quote": "a stoppage", "description": null}]);
         let mut child = fact("the motor stopped");
         child["id"] = json!("motor");
         let mut detail = fact("the backup kicked in");
@@ -1250,7 +1261,7 @@ fn compose_repeated_role_quote_uses_the_occurrence_in_the_fact_scope() {
     let text =
         "Élan arrived. Élan\u{1c}Rao reported a stoppage. Élan  Rao left. Élan\tRao returned.";
     let mut row = fact("Élan\u{1c}Rao reported a stoppage");
-    row["roles"] = json!([{"role": "subject", "quote": "Élan Rao"}]);
+    row["roles"] = json!([{"role": "subject", "quote": "Élan Rao", "description": null}]);
     let output = fixture(text, json!({"assertions": [row]}));
     let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
         panic!("{output:?}")
@@ -1275,7 +1286,7 @@ fn compose_repeated_role_quote_outside_fact_scope_is_ambiguous() {
         "Élan\u{1c}Rao arrived; the motor stopped; Élan\u{1f}Rao left",
     ] {
         let mut row = fact("the motor stopped");
-        row["roles"] = json!([{"role": "subject", "quote": "Élan Rao"}]);
+        row["roles"] = json!([{"role": "subject", "quote": "Élan Rao", "description": null}]);
         let output = fixture(text, json!({"assertions": [row]}));
         let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
             panic!("a bad optional quote cannot refuse the fact");
@@ -1363,7 +1374,7 @@ fn predication(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
     row["predicate"] = json!({"base_form": base_form, "definition": base_form, "symmetric": false});
     row["roles"] = roles
         .iter()
-        .map(|(role, quote)| json!({"role": role, "quote": quote}))
+        .map(|(role, quote)| json!({"role": role, "quote": quote, "description": null}))
         .collect();
     row
 }
@@ -1893,8 +1904,8 @@ fn a_noun_phrase_relation_between_listed_or_role_named_referents_stays_a_fact() 
         &[("subject", "Leah"), ("object", "bakery Rise and Crumb")],
     );
     owns["roles"] = json!([
-        {"role": "subject", "quote": "Leah", "name": "Leah", "kind": ""},
-        {"role": "object", "quote": "bakery Rise and Crumb", "name": "Rise and Crumb", "kind": ""},
+        {"role": "subject", "quote": "Leah", "description": null, "name": "Leah", "kind": ""},
+        {"role": "object", "quote": "bakery Rise and Crumb", "description": null, "name": "Rise and Crumb", "kind": ""},
     ]);
     let output = fixture(
         text,
@@ -1946,7 +1957,7 @@ fn an_uncited_participant_the_memory_never_names_is_left_out_and_receipted() {
         let mut row = fact(quote);
         row["roles"] = json!([
             {"role": "subject", "value": placeholder},
-            {"role": "object", "quote": kept},
+            {"role": "object", "quote": kept, "description": null},
         ]);
         let output = fixture(text, json!({"assertions": [row]}));
         let candidate = decoded(&output, 0);
@@ -2035,7 +2046,7 @@ fn a_source_agent_or_the_resolution_of_a_quoted_role_stays_an_uncited_participan
     creator["roles"] = json!([{"role": "subject", "value": "Ana"}]);
     let mut resolved = fact("My first tournament went well");
     resolved["roles"] = json!([
-        {"role": "subject", "quote": "My first tournament"},
+        {"role": "subject", "quote": "My first tournament", "description": null},
         {"role": "subject", "value": "Ana's first tournament"},
     ]);
     let output = fixture(text, json!({"assertions": [creator, resolved]}));
@@ -2218,10 +2229,12 @@ const UPDATES: [Update; 3] = [
 fn stated_value(update: &Update, known: Value) -> Value {
     let mut row = fact(update.text.trim_end_matches('.'));
     let subject = match update.name {
-        Some(name) => json!({"role": "subject", "quote": update.subject, "name": name, "kind": ""}),
-        None => json!({"role": "subject", "quote": update.subject}),
+        Some(name) => {
+            json!({"role": "subject", "quote": update.subject, "description": null, "name": name, "kind": ""})
+        }
+        None => json!({"role": "subject", "quote": update.subject, "description": null}),
     };
-    row["roles"] = json!([subject, {"role": "object", "quote": update.value}]);
+    row["roles"] = json!([subject, {"role": "object", "quote": update.value, "description": null}]);
     row["property"] = json!({"name": update.property, "values": "one", "known": known});
     row
 }
@@ -2420,8 +2433,7 @@ fn a_time_valued_value_is_typed_beside_the_time_it_holds_from() {
         ),
     ] {
         let mut row = fact(text);
-        row["roles"] =
-            json!([{"role": "subject", "value": "Ana"}, {"role": "object", "quote": value_quote}]);
+        row["roles"] = json!([{"role": "subject", "value": "Ana"}, {"role": "object", "quote": value_quote, "description": null}]);
         row["time"] = json!({"value": time_value, "precision": if time_value.is_some() { "day" } else { "unknown" },
             "anchor": null, "quote": time_quote, "rule": null});
         row["value_time"] =
@@ -2531,8 +2543,8 @@ fn roles_citing_one_name_twice_keep_both_occurrences_in_role_order() {
     ] {
         let mut row = fact(text.trim_end_matches('.'));
         row["roles"] = json!([
-            {"role": "subject", "quote": quote},
-            {"role": second_role, "quote": quote}
+            {"role": "subject", "quote": quote, "description": null},
+            {"role": second_role, "quote": quote, "description": null}
         ]);
         let output = fixture(text, json!({"assertions": [row]}));
         let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
@@ -2690,8 +2702,8 @@ fn a_repeating_value_is_stated_as_its_rule_never_as_a_date() {
     let text = "Our design review now happens on the first Monday of each month.";
     let mut row = fact(text.trim_end_matches('.'));
     row["roles"] = json!([
-        {"role": "subject", "quote": "design review"},
-        {"role": "object", "quote": "the first Monday of each month"}
+        {"role": "subject", "quote": "design review", "description": null},
+        {"role": "object", "quote": "the first Monday of each month", "description": null}
     ]);
     row["recurrence"] = json!("recurring");
     row["property"] = json!({"name": "schedule", "values": "one", "known": null});
@@ -2700,8 +2712,8 @@ fn a_repeating_value_is_stated_as_its_rule_never_as_a_date() {
     let lease = "Rent is due on the 1st of every month.";
     let mut due = fact(lease.trim_end_matches('.'));
     due["roles"] = json!([
-        {"role": "subject", "quote": "Rent"},
-        {"role": "object", "quote": "the 1st of every month"}
+        {"role": "subject", "quote": "Rent", "description": null},
+        {"role": "object", "quote": "the 1st of every month", "description": null}
     ]);
     due["recurrence"] = json!("recurring");
     due["value_time"] = json!({"value": "2025-07-01", "precision": "day",
@@ -2833,6 +2845,27 @@ fn compose_after_turns(
     )
 }
 
+/// The roles the decoded fact at `index` keeps open: the role's words and
+/// the kind of key its referent waits under.
+fn opened_roles(
+    output: &ComposedAssertions,
+    index: usize,
+) -> Vec<(String, Option<ReferentKeyKind>)> {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
+        panic!("fact {index} is decoded: {output:?}")
+    };
+    candidate
+        .fields()
+        .filter_map(|field| match field.value() {
+            CandidateSlot::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Open(open),
+                ..
+            }) => Some((open.words().to_owned(), open.key().map(ReferentKey::kind))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The referent names the decoded fact at `index` holds in its roles.
 fn role_names(output: &ComposedAssertions, index: usize) -> Vec<String> {
     let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
@@ -2854,22 +2887,18 @@ fn a_pro_form_takes_the_name_an_earlier_turn_of_its_session_spells() {
         text,
         "I've kept them for 3 years",
         json!([
-            {"role": "subject", "quote": "I", "ref": "speaker"},
-            {"role": "object", "quote": "them", "name": "ferrets", "kind": "thing", "ref": "pro_form", "identity": "known"}
+            {"role": "subject", "quote": "I", "description": null, "ref": "speaker"},
+            {"role": "object", "quote": "them", "description": null, "name": "ferrets", "kind": "thing", "ref": "pro_form", "identity": "known"}
         ]),
         &["Here is a sketch of my ferrets!"],
     );
     assert!(rejections(&output).is_empty());
     assert_eq!(role_names(&output, 0), ["ferrets"]);
-    assert!(!has_diagnostic(
-        &output,
-        AdmissionDiagnosticKind::UnresolvedReference,
-        "facts[0].roles[1]"
-    ));
+    assert!(opened_roles(&output, 0).is_empty());
 }
 
 #[test]
-fn a_pro_form_no_turn_names_refuses_its_fact_and_is_never_kept_as_its_words() {
+fn a_pro_form_no_turn_names_keeps_its_fact_open_under_its_words_never_under_the_unspelled_name() {
     let text = "I've kept them for 3 years.";
     // No earlier turn, and a name neither this memory nor any turn spells.
     for (turns, name) in [
@@ -2880,34 +2909,28 @@ fn a_pro_form_no_turn_names_refuses_its_fact_and_is_never_kept_as_its_words() {
             text,
             "I've kept them for 3 years",
             json!([
-                {"role": "subject", "quote": "I", "ref": "speaker"},
-                {"role": "object", "quote": "them", "name": name, "kind": "thing", "ref": "pro_form", "identity": "known"}
+                {"role": "subject", "quote": "I", "description": null, "ref": "speaker"},
+                {"role": "object", "quote": "them", "description": null, "name": name, "kind": "thing", "ref": "pro_form", "identity": "known"}
             ]),
             turns,
         );
+        assert!(rejections(&output).is_empty(), "{name}");
+        assert!(role_names(&output, 0).is_empty(), "{name}");
         assert_eq!(
-            rejections(&output),
-            [ComposeReason::InvalidReference],
-            "{name}"
-        );
-        assert!(
-            has_diagnostic(
-                &output,
-                AdmissionDiagnosticKind::UnresolvedReference,
-                "facts[0].roles[1]"
-            ),
+            opened_roles(&output, 0),
+            [("them".to_owned(), None)],
             "{name}"
         );
     }
 }
 
 #[test]
-fn a_pro_form_subject_named_by_its_own_words_or_unnamed_refuses_its_fact() {
+fn a_pro_form_subject_named_by_its_own_words_or_unnamed_is_kept_open_as_its_words() {
     let text = "They are so cute.";
     // Live-dumped shape: the composer named the pronoun by itself.
     for subject in [
-        json!({"role": "subject", "quote": "They", "name": "They", "kind": "person", "ref": "pro_form", "identity": "known"}),
-        json!({"role": "subject", "quote": "They", "ref": "pro_form", "identity": "known"}),
+        json!({"role": "subject", "quote": "They", "description": null, "name": "They", "kind": "person", "ref": "pro_form", "identity": "known"}),
+        json!({"role": "subject", "quote": "They", "description": null, "ref": "pro_form", "identity": "known"}),
     ] {
         let output = compose_after_turns(
             text,
@@ -2915,17 +2938,18 @@ fn a_pro_form_subject_named_by_its_own_words_or_unnamed_refuses_its_fact() {
             json!([subject]),
             &["Here is a sketch of my ferrets!"],
         );
-        assert_eq!(rejections(&output), [ComposeReason::InvalidReference]);
-        assert!(has_diagnostic(
-            &output,
-            AdmissionDiagnosticKind::UnresolvedReference,
-            "facts[0].roles[0]"
-        ));
+        assert!(rejections(&output).is_empty(), "{subject}");
+        assert!(role_names(&output, 0).is_empty(), "{subject}");
+        assert_eq!(
+            opened_roles(&output, 0),
+            [("They".to_owned(), None)],
+            "{subject}"
+        );
     }
 }
 
 #[test]
-fn a_pro_form_subject_whose_antecedent_no_memory_or_turn_spells_refuses_its_fact_in_any_domain() {
+fn a_pro_form_subject_whose_antecedent_no_memory_or_turn_spells_is_kept_open_in_any_domain() {
     // Ward note, service log and a Spanish chat: the composer names a referent
     // that neither the memory nor its earlier turns spell.
     for (text, words, name, turns) in [
@@ -2947,20 +2971,14 @@ fn a_pro_form_subject_whose_antecedent_no_memory_or_turn_spells_refuses_its_fact
         let output = compose_after_turns(
             text,
             quote,
-            json!([{"role": "subject", "quote": words, "name": name, "kind": "person", "ref": "pro_form", "identity": "known"}]),
+            json!([{"role": "subject", "quote": words, "description": null, "name": name, "kind": "person", "ref": "pro_form", "identity": "known"}]),
             turns,
         );
+        assert!(rejections(&output).is_empty(), "{text}");
+        assert!(role_names(&output, 0).is_empty(), "{text}");
         assert_eq!(
-            rejections(&output),
-            [ComposeReason::InvalidReference],
-            "{text}"
-        );
-        assert!(
-            has_diagnostic(
-                &output,
-                AdmissionDiagnosticKind::UnresolvedReference,
-                "facts[0].roles[0]"
-            ),
+            opened_roles(&output, 0),
+            [(words.to_owned(), None)],
             "{text}"
         );
     }
@@ -2986,7 +3004,7 @@ fn a_pro_form_may_name_a_referent_this_memory_spells_or_a_source_agent() {
         let output = compose_after_turns(
             text,
             quote,
-            json!([{"role": "subject", "quote": words, "name": name, "kind": "thing", "ref": "pro_form", "identity": "known"}]),
+            json!([{"role": "subject", "quote": words, "description": null, "name": name, "kind": "thing", "ref": "pro_form", "identity": "known"}]),
             &[],
         );
         assert_eq!(role_names(&output, 0), [name], "{text}");
@@ -3014,8 +3032,8 @@ fn a_possessive_holder_a_class_and_a_stated_holding_are_carried_on_the_fact() {
     let mut holding = fact_with_roles(
         "I have two kayaks",
         json!([
-            {"role": "subject", "quote": "I", "ref": "speaker", "holder": null, "class": null},
-            {"role": "object", "quote": "two kayaks", "ref": "described", "identity": "generic", "holder": null, "class": "kayak"}
+            {"role": "subject", "quote": "I", "description": null, "ref": "speaker", "holder": null, "class": null},
+            {"role": "object", "quote": "two kayaks", "description": null, "ref": "described", "identity": "generic", "holder": null, "class": "kayak"}
         ]),
     );
     holding["holding"] = json!(true);
@@ -3023,14 +3041,14 @@ fn a_possessive_holder_a_class_and_a_stated_holding_are_carried_on_the_fact() {
         text,
         json!({"assertions": [
             fact_with_roles("I took my kayaks to the lake", json!([
-                {"role": "subject", "quote": "I", "ref": "speaker", "holder": null, "class": null},
-                {"role": "object", "quote": "my kayaks", "ref": "described", "identity": "generic", "class": "kayak",
+                {"role": "subject", "quote": "I", "description": null, "ref": "speaker", "holder": null, "class": null},
+                {"role": "object", "quote": "my kayaks", "description": null, "ref": "described", "identity": "generic", "class": "kayak",
                     "holder": {"quote": "my", "ref": "speaker", "name": null}}
             ])),
             // The possessor's words lie outside the filler, inside the fact.
             fact_with_roles("The lessee's deposit was returned", json!([
-                {"role": "object", "quote": "deposit", "name": "deposit", "kind": "thing", "ref": "described", "identity": "particular", "class": "deposit",
-                    "holder": {"quote": "lessee's", "ref": "described", "name": "lessee"}}
+                {"role": "object", "quote": "deposit", "description": "deposit", "ref": "described", "identity": "particular", "class": "deposit",
+                    "holder": {"quote": "lessee's", "ref": "described", "name": null, "description": "lessee"}}
             ])),
             holding
         ]}),
@@ -3056,7 +3074,11 @@ fn a_possessive_holder_a_class_and_a_stated_holding_are_carried_on_the_fact() {
         .holder_of(span_of(text, "deposit"))
         .expect("the deposit has a holder");
     assert_eq!(holder.quote(), span_of(text, "lessee's"));
-    assert_eq!(holder.holder().resolved_name(), Some("lessee"));
+    let CandidateEntityRef::Described(described) = &holder.holder().reference else {
+        panic!("a described possessor: {holder:?}");
+    };
+    assert_eq!(described.description(), "lessee");
+    assert_eq!(holder.holder().resolved_name(), None);
 
     let had = decoded(&output, 2);
     assert!(had.holding());
@@ -3096,11 +3118,13 @@ fn a_possessor_is_carried_wherever_the_fact_places_it_in_each_language() {
         } else {
             "Velk"
         };
+        // The possessor's name is spelled in the memory it is cited from.
+        let name = holder;
         let output = fixture(
             text,
             json!({"assertions": [fact_with_roles(quote, json!([
-                {"role": "object", "quote": filler, "name": filler, "kind": "thing", "ref": "described", "identity": "particular", "class": null,
-                    "holder": {"quote": holder, "ref": "named", "name": "Velk"}}
+                {"role": "object", "quote": filler, "description": filler, "ref": "described", "identity": "particular", "class": null,
+                    "holder": {"quote": holder, "ref": "named", "name": name}}
             ]))]}),
         );
         assert!(
@@ -3112,7 +3136,7 @@ fn a_possessor_is_carried_wherever_the_fact_places_it_in_each_language() {
             .holder_of(span_of(text, filler))
             .unwrap_or_else(|| panic!("{text}: {filler} has a holder"));
         assert_eq!(marked.quote(), span_of(text, holder), "{text}");
-        assert_eq!(marked.holder().resolved_name(), Some("Velk"), "{text}");
+        assert_eq!(marked.holder().resolved_name(), Some(name), "{text}");
     }
 }
 
@@ -3143,7 +3167,7 @@ proptest::proptest! {
         let output = fixture(
             &text,
             json!({"assertions": [fact_with_roles(&quote, json!([
-                {"role": "object", "quote": held, "ref": "described", "identity": "generic", "class": null,
+                {"role": "object", "quote": held, "description": null, "ref": "described", "identity": "generic", "class": null,
                     "holder": {"quote": owner, "ref": "named", "name": owner}}
             ]))]}),
         );
@@ -3160,7 +3184,7 @@ fn a_pro_form_holder_binds_the_name_an_earlier_turn_spells() {
     let output = compose_after_turns(
         text,
         "His car conked out",
-        json!([{"role": "subject", "quote": "His car", "name": "car", "kind": "thing", "ref": "described", "identity": "particular", "class": "car",
+        json!([{"role": "subject", "quote": "His car", "description": "car", "ref": "described", "identity": "particular", "class": "car",
             "holder": {"quote": "His", "ref": "pro_form", "name": "Omar"}}]),
         &["Omar drove to work today."],
     );
@@ -3176,7 +3200,7 @@ fn a_holder_outside_its_filler_holding_itself_or_naming_no_one_is_dropped_and_th
         "Omar sold the boat. Leah waved. His car broke. Your plan worked. Omar fixed the boat.";
     let mut garbled = fact_with_roles(
         "Omar fixed the boat",
-        json!([{"role": "object", "quote": "the boat", "ref": "described", "identity": "generic",
+        json!([{"role": "object", "quote": "the boat", "description": null, "ref": "described", "identity": "generic",
             "holder": "Omar", "class": 3}]),
     );
     garbled["holding"] = json!("yes");
@@ -3185,22 +3209,22 @@ fn a_holder_outside_its_filler_holding_itself_or_naming_no_one_is_dropped_and_th
         json!({"assertions": [
             // The possessor's words lie outside the fact's quote.
             fact_with_roles("Omar sold the boat", json!([
-                {"role": "object", "quote": "the boat", "name": "boat", "kind": "thing", "ref": "described", "identity": "particular", "class": null,
+                {"role": "object", "quote": "the boat", "description": "boat", "ref": "described", "identity": "particular", "class": null,
                     "holder": {"quote": "Leah", "ref": "named", "name": "Leah"}}
             ])),
             // A referent never holds itself.
             fact_with_roles("Leah waved", json!([
-                {"role": "subject", "quote": "Leah", "name": "Leah", "kind": "person", "ref": "named", "identity": "known",
+                {"role": "subject", "quote": "Leah", "description": null, "name": "Leah", "kind": "person", "ref": "named", "identity": "known",
                     "class": null, "holder": {"quote": "Leah", "ref": "named", "name": "Leah"}}
             ])),
             // A pro-form whose name nothing spells.
             fact_with_roles("His car broke", json!([
-                {"role": "subject", "quote": "His car", "name": "car", "kind": "thing", "ref": "described", "identity": "particular", "class": null,
+                {"role": "subject", "quote": "His car", "description": "car", "ref": "described", "identity": "particular", "class": null,
                     "holder": {"quote": "His", "ref": "pro_form", "name": "Priya"}}
             ])),
             // An addressee the source does not declare.
             fact_with_roles("Your plan worked", json!([
-                {"role": "subject", "quote": "Your plan", "ref": "described", "identity": "generic", "class": null,
+                {"role": "subject", "quote": "Your plan", "description": null, "ref": "described", "identity": "generic", "class": null,
                     "holder": {"quote": "Your", "ref": "addressee", "name": null}}
             ])),
             garbled
@@ -3435,13 +3459,40 @@ fn known_entities(recalled: &Recalled) -> brain_core::nodes::KnownEntities {
 }
 
 fn citing_role(recalled: &Recalled, known: Value) -> Value {
-    let mut role = json!({"role": "subject", "quote": recalled.words,
+    let mut role = json!({"role": "subject", "quote": recalled.words, "description": null,
                           "ref": recalled.reference, "identity": "known", "known": known});
-    if recalled.reference != "pro_form" {
-        role["name"] = json!(recalled.words.trim_start_matches("The "));
-        role["kind"] = json!(recalled.known_kind);
+    let own_words = recalled.words.trim_start_matches("The ");
+    match recalled.reference {
+        "named" => {
+            role["name"] = json!(own_words);
+            role["kind"] = json!(recalled.known_kind);
+        }
+        "described" => role["description"] = json!(own_words),
+        _ => {}
     }
     json!([role])
+}
+
+/// What the subject of the decoded fact at `index` holds when it cites no
+/// offered entity: the name of a named role, the description of a described
+/// one, or the words of a pro-form kept open.
+fn uncited_subject(output: &ComposedAssertions, recalled: &Recalled) -> String {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("{}: decoded: {output:?}", recalled.text)
+    };
+    candidate
+        .fields()
+        .find_map(|field| match field.value() {
+            CandidateSlot::Entity(entity) => match &entity.reference {
+                CandidateEntityRef::Described(described) => {
+                    Some(described.description().to_owned())
+                }
+                CandidateEntityRef::Open(open) => Some(open.words().to_owned()),
+                _ => entity.resolved_name().map(str::to_owned),
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{}: a subject referent: {output:?}", recalled.text))
 }
 
 #[test]
@@ -3461,20 +3512,12 @@ fn a_role_citing_a_known_entity_is_filed_under_that_entity_in_each_domain() {
             "{}",
             recalled.text
         );
-        assert!(
-            !has_diagnostic(
-                &output,
-                AdmissionDiagnosticKind::UnresolvedReference,
-                "facts[0].roles[0]"
-            ),
-            "{}",
-            recalled.text
-        );
+        assert!(opened_roles(&output, 0).is_empty(), "{}", recalled.text);
     }
 }
 
 #[test]
-fn a_role_citing_no_offered_entity_keeps_its_own_name_and_an_unnamed_pro_form_refuses_its_fact() {
+fn a_role_citing_no_offered_entity_keeps_its_own_name_or_description_and_a_pro_form_stays_open() {
     for recalled in &RECALLED {
         let entities = known_entities(recalled);
         // Absent, null, an unknown id, another kind of key and a name instead
@@ -3501,15 +3544,15 @@ fn a_role_citing_no_offered_entity_keeps_its_own_name_and_an_unnamed_pro_form_re
             );
             if recalled.reference == "pro_form" {
                 assert_eq!(
-                    rejections(&output),
-                    [ComposeReason::InvalidReference],
+                    opened_roles(&output, 0),
+                    [(recalled.words.to_owned(), None)],
                     "{} {cited:?}",
                     recalled.text
                 );
             } else {
                 assert_eq!(
-                    role_names(&output, 0),
-                    [recalled.words.trim_start_matches("The ")],
+                    uncited_subject(&output, recalled),
+                    recalled.words.trim_start_matches("The "),
                     "{} {cited:?}",
                     recalled.text
                 );
@@ -3524,15 +3567,15 @@ fn a_role_citing_no_offered_entity_keeps_its_own_name_and_an_unnamed_pro_form_re
         );
         if recalled.reference == "pro_form" {
             assert_eq!(
-                rejections(&output),
-                [ComposeReason::InvalidReference],
+                opened_roles(&output, 0),
+                [(recalled.words.to_owned(), None)],
                 "{}",
                 recalled.text
             );
         } else {
             assert_eq!(
-                role_names(&output, 0),
-                [recalled.words.trim_start_matches("The ")],
+                uncited_subject(&output, recalled),
+                recalled.words.trim_start_matches("The "),
                 "{}",
                 recalled.text
             );

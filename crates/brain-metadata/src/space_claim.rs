@@ -2598,6 +2598,7 @@ mod tests {
             0.9,
             "the same person".to_owned(),
             MergeActor::Space(scope.space_id_bytes),
+            crate::entity::merge::MergeAuthority::Reviewer,
             60,
             5,
         )

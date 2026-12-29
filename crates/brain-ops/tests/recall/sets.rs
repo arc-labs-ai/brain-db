@@ -438,6 +438,7 @@ fn championships(merged: bool) -> (Corpus, Tournaments) {
                 0.99,
                 "same tournament".into(),
                 MergeActor::Space([1; 16]),
+                brain_metadata::entity::merge::MergeAuthority::Reviewer,
                 3_600,
                 corpus.0.ingested_at + DAY,
             )

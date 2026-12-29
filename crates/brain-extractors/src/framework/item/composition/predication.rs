@@ -29,8 +29,8 @@
 //! outside their arguments, so the text states the relation.
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionCandidate, CandidateEntity, CandidateEntityRef, CandidateOutcome, CandidateSlot,
-    CitationRef, ComposedCandidate, NounPhraseArguments,
+    AssertionCandidate, CandidateEntityRef, CandidateOutcome, CandidateSlot, CitationRef,
+    ComposedCandidate, NounPhraseArguments, ReferentKeyKind,
 };
 use brain_core::time::Span;
 
@@ -87,18 +87,27 @@ pub fn associate_noun_phrase_decompositions(
     }
 }
 
-/// The quotes of the roles the composer named as one identifiable referent.
+/// The quotes of the roles the composer named as one identifiable referent:
+/// a named referent, or a role kept open under its name. A description
+/// names no referent.
 fn named_roles(candidate: &AssertionCandidate) -> Vec<Span> {
     candidate
         .fields()
-        .filter_map(|field| match field.value() {
-            CandidateSlot::Entity(
-                entity @ CandidateEntity {
-                    reference: CandidateEntityRef::Named(named),
-                    ..
-                },
-            ) if entity.resolved_name().is_some() => Some(named.span),
-            _ => None,
+        .filter_map(|field| {
+            let CandidateSlot::Entity(entity) = field.value() else {
+                return None;
+            };
+            match &entity.reference {
+                CandidateEntityRef::Named(named) => entity.resolved_name().map(|_| named.span),
+                CandidateEntityRef::Open(open) => open
+                    .key()
+                    .filter(|key| key.kind() == ReferentKeyKind::Name)
+                    .and(open.span()),
+                CandidateEntityRef::Finding(_)
+                | CandidateEntityRef::Source(_)
+                | CandidateEntityRef::Described(_)
+                | CandidateEntityRef::Group(_) => None,
+            }
         })
         .collect()
 }

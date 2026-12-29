@@ -58,7 +58,6 @@ async fn queued_pair(
         LinkStageOutcome::Linked,
         vec![SimilarLink::new(fixture.memory(102), 0.9).unwrap()],
         LinkStageOutcome::Empty,
-        None,
     )
     .unwrap();
     let batch = SpaceLinkBatch::new(

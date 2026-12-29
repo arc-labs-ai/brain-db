@@ -244,11 +244,13 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
                 (a, EdgeKind::SimilarTo as u8, b),
                 (b, EdgeKind::SimilarTo as u8, a),
                 (b, EdgeKind::FollowedBy as u8, c),
+                // The second invoice note continues the first one's thread.
+                (a, EdgeKind::ContinuedBy as u8, b),
             ];
             expected.sort_unstable();
             expected
         },
-        "C only follows B, and D is linked to nothing"
+        "C only follows B, B continues A's thread, and D is linked to nothing"
     );
     assert_eq!(link_queue_len(&target), 0);
     for (space, memory) in [(SIBLING, e), (NAMESAKE, f)] {

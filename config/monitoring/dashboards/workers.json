@@ -51,13 +51,12 @@
     },
     {
       "id": 5,
-      "title": "Edge Writes Rate (auto / temporal / causal)",
+      "title": "Edge Writes Rate (auto / causal)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "sum(rate(brain_auto_edge_edges_written_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
-        { "expr": "sum(rate(brain_temporal_edge_edges_written_total[5m]))", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} },
         { "expr": "sum(rate(brain_causal_edge_edges_written_total[5m]))", "refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },

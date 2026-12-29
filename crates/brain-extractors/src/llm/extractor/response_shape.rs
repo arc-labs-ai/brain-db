@@ -106,7 +106,7 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
         let hints = mention_values(input, &offsets, input.window_findings());
         if !hints.is_empty() {
             task["hints"] = json!(hints);
-            instruction.push_str(" The detected mentions are a detector's guesses at spans and kinds, offered as hints: each role's ref, name and kind follow from what the memory means, so a hinted pronoun is still a pro_form and a hinted word for several people is still no person.");
+            instruction.push_str(" The detected mentions are a detector's guesses at spans and kinds, offered as hints: each role's ref, name, description and kind follow from what the memory means, so a hinted pronoun is still a pro_form and a hinted word for several people is still no person.");
         }
         let misfiled = misfiled_values(input);
         if !misfiled.is_empty() {
@@ -237,14 +237,14 @@ const KNOWN_RELATIONS_INSTRUCTION: &str = "known_relations lists relations the m
 /// Told to a composition offered the entities the space already records:
 /// a role whose referent is one of them cites it, so the referent keeps one
 /// identity whatever words the memory uses for it.
-const KNOWN_ENTITIES_INSTRUCTION: &str = "known_entities lists people, places and things the memory store already records, each with its id, name, kind and the other names it is also_called. When a role's referent is the same individual as one of them, set that role's known to its id — also when the memory calls it by a nickname, an abbreviation, the singular or plural of its name, a description of it, or a pro_form standing for it. Set known to null when the referent is none of them, and never cite an entry for a different individual of the same kind: another draft, another site or another patient is not the one listed.";
+const KNOWN_ENTITIES_INSTRUCTION: &str = "known_entities lists people, places and things the memory store already records, each with its id, name, kind and the other names it is also_called. When a role's referent is the same individual as one of them, set that role's known to its id — also when the memory calls it by a nickname, an abbreviation, the singular or plural of its name, a description of it, or a pro_form standing for it. Set known to null when the referent is none of them, and never cite an entry for a different individual of the same kind: another draft, another site or another patient is not the one listed. Cite an entry for a speaker_group role or possessor only when that entry is the very group the speaker speaks for, never the speaker's own entry.";
 
 /// Told to a composition of a memory whose earlier composition left a role
-/// standing in for a referent it named nothing for.
-const UNRESOLVED_INSTRUCTION: &str = "Each entry of unresolved_references is a role an earlier composition of this memory gave ref pro_form without naming the referent its words stand for, so that role was refused. For each, give the role the name of the referent as this memory or preceding_turns spell it, or set known to the known_entities entry it refers to; when nothing names it, leave the role out. Never give the pro_form words themselves as the name or the value.";
+/// whose referent it could not place.
+const UNRESOLVED_INSTRUCTION: &str = "Each entry of unresolved_references is a role an earlier composition of this memory could not tie to one referent, so that role was kept open under its own words. For each, give the role the name of the referent as this memory, preceding_turns or the source spell it, or a description of it in those words, or set known to the known_entities entry it refers to; when nothing names or describes it, give the role as before and it stays open. Never give the role's own words as the name.";
 
 /// The roles an earlier composition left unresolved, as the memory's words:
-/// the fact, the role, its words and why it was refused.
+/// the fact, the role, its words and what it lacked.
 fn unresolved_values(input: &ComposeInput<'_>) -> Vec<Value> {
     let text = input.memory_text();
     input
@@ -256,7 +256,7 @@ fn unresolved_values(input: &ComposeInput<'_>) -> Vec<Value> {
                 "role": unresolved.role(),
                 "words": unresolved.words(),
                 "reason": format!(
-                    "the {} quoted \u{201c}{}\u{201d} stands in for a referent but names none: give that referent's name from this memory or preceding_turns",
+                    "the {} quoted \u{201c}{}\u{201d} refers to a referent but names none: give that referent's name or description from this memory, preceding_turns or the source",
                     unresolved.role(),
                     unresolved.words()
                 ),
@@ -406,7 +406,8 @@ fn prior_fact(
     candidate: &brain_core::nodes::assertion_derivation::AssertionCandidate,
 ) -> Value {
     use brain_core::nodes::assertion_derivation::{
-        CandidateAttributionAgent, CandidateRole, CandidateSlot, CandidateSourceRole, CitationRef,
+        CandidateAttributionAgent, CandidateEntityRef, CandidateRole, CandidateSlot,
+        CandidateSourceRole, CitationRef, ReferentKey,
     };
     use brain_core::nodes::{AttributionBasis, Modality, Polarity, PropertyValues, Recurrence};
     let parts = candidate.parts();
@@ -427,9 +428,28 @@ fn prior_fact(
                         json!({"quote": quote.text()})
                     }
                     (CandidateSlot::Literal { text, .. }, None) => json!({"value": text}),
-                    (CandidateSlot::Entity(entity), Some(quote)) => match entity.resolved_name() {
-                        Some(name) => json!({"quote": quote.text(), "name": name}),
-                        None => return None,
+                    (CandidateSlot::Entity(entity), Some(quote)) => match &entity.reference {
+                        CandidateEntityRef::Described(described) => {
+                            json!({"quote": quote.text(), "description": described.description()})
+                        }
+                        CandidateEntityRef::Open(open) => match open.key() {
+                            Some(ReferentKey::Name { name, description }) => {
+                                json!({"quote": quote.text(), "name": name, "description": description})
+                            }
+                            Some(ReferentKey::Description(description)) => {
+                                json!({"quote": quote.text(), "description": description})
+                            }
+                            None => json!({"quote": quote.text()}),
+                        },
+                        CandidateEntityRef::Group(group) => {
+                            json!({"quote": quote.text(), "ref": "speaker_group", "description": group.description()})
+                        }
+                        CandidateEntityRef::Finding(_)
+                        | CandidateEntityRef::Source(_)
+                        | CandidateEntityRef::Named(_) => match entity.resolved_name() {
+                            Some(name) => json!({"quote": quote.text(), "name": name}),
+                            None => return None,
+                        },
                     },
                     (CandidateSlot::Quantity { value, .. }, None) => {
                         use brain_core::nodes::QuantityValue;
@@ -460,11 +480,15 @@ fn prior_fact(
         |step: &brain_core::nodes::assertion_derivation::CandidateAttribution| match &step.agent {
             CandidateAttributionAgent::Literal(name) => Some(name.to_string()),
             CandidateAttributionAgent::Entity(reference) => match reference {
-                brain_core::nodes::assertion_derivation::CandidateEntityRef::Finding(id) => input
+                CandidateEntityRef::Finding(id) => input
                     .verify_citation(CitationRef::Finding(*id))
                     .ok()
                     .map(|citation| citation.text().to_owned()),
-                _ => None,
+                CandidateEntityRef::Source(_)
+                | CandidateEntityRef::Named(_)
+                | CandidateEntityRef::Described(_)
+                | CandidateEntityRef::Open(_)
+                | CandidateEntityRef::Group(_) => None,
             },
             CandidateAttributionAgent::Source(role) => {
                 let source = input.source()?;
@@ -552,3 +576,7 @@ fn prior_fact(
         },
     })
 }
+
+#[cfg(test)]
+#[path = "response_shape_tests.rs"]
+mod tests;

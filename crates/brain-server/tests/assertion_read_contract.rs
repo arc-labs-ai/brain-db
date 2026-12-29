@@ -1794,6 +1794,7 @@ async fn inspect_pages_every_sealed_collection_once_in_ordinal_order() {
             used: used_page,
             unused: unused_page,
             outcomes: composed,
+            ..
         } = &receipt.compose
         else {
             panic!("missing composition: {receipt:?}");

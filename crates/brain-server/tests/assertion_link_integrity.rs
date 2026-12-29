@@ -78,8 +78,8 @@ fn reported(text: &str, predicate: &str, speaker: &str) -> Value {
 fn ownership() -> Value {
     let mut row = clause("Élan owns Rotor", "owns");
     row["roles"] = json!([
-        {"role": "owner", "quote": "Élan"},
-        {"role": "holding", "quote": "Rotor"}
+        {"role": "owner", "quote": "Élan", "description": null},
+        {"role": "holding", "quote": "Rotor", "description": null}
     ]);
     row
 }
@@ -94,8 +94,8 @@ fn linked_rows(_: &Value) -> Vec<Value> {
     movement["id"] = json!("crate-movement");
     movement["roles"] = json!([
         {"role": "mover", "value": "Élan"},
-        {"role": "movement", "quote": "moved"},
-        {"role": "patient", "quote": "the crate"}
+        {"role": "movement", "quote": "moved", "description": null},
+        {"role": "patient", "quote": "the crate", "description": null}
     ]);
     let mut idle = clause("the unit is idle", "idle");
     idle["id"] = json!("unit-idle");
@@ -115,7 +115,7 @@ fn linked_rows(_: &Value) -> Vec<Value> {
         {"relation": "exception_to", "target": "ownership"},
         {"relation": "reason", "target": "airflow-fall"}
     ]);
-    parent["roles"] = json!([{"role": "content", "quote": "pressure rose"}]);
+    parent["roles"] = json!([{"role": "content", "quote": "pressure rose", "description": null}]);
     let mut rise = reported("pressure rose", "rose", "the report");
     rise["id"] = json!("pressure-rise");
     let mut rows = vec![denied, ownership, movement, idle, calibrated, parent, rise];
@@ -563,7 +563,8 @@ fn invalid_rows(_: &Value) -> Vec<Value> {
     ]);
     let mut cycle_content = clause("A sensor reported pressure rose", "reported");
     cycle_content["id"] = json!("report");
-    cycle_content["roles"] = json!([{"role": "content", "quote": "the alarm sounded"}]);
+    cycle_content["roles"] =
+        json!([{"role": "content", "quote": "the alarm sounded", "description": null}]);
     cycle_content["links"] = json!([{"relation": "content", "target": "alarm"}]);
     let mut missing_content = clause("A sensor reported pressure rose", "reported");
     missing_content["links"] = json!([{"relation": "content", "target": "not-in-this-response"}]);
@@ -899,8 +900,8 @@ async fn a_rejected_fact_does_not_drop_its_reporting_chain_or_hide_its_orphan() 
         let mut report = clause("Lee told Vem the pump stopped", "told");
         report["id"] = json!("report");
         report["roles"] = json!([
-            {"role": "recipient", "quote": "Vem"},
-            {"role": "content", "quote": "the pump"}
+            {"role": "recipient", "quote": "Vem", "description": null},
+            {"role": "content", "quote": "the pump", "description": null}
         ]);
         report["links"] = json!([
             {"relation": "content", "target": "stoppage"},

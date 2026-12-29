@@ -93,7 +93,7 @@ const DOMAINS: [Domain; 5] = [
 
 fn fact(quote: &str, predicate: &str, subject: &str) -> Value {
     let mut fact = quote_fact(quote, predicate, "unknown creator");
-    fact["roles"] = json!([{"role": "subject", "quote": subject}]);
+    fact["roles"] = json!([{"role": "subject", "quote": subject, "description": null}]);
     fact
 }
 

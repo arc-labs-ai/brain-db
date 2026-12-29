@@ -242,11 +242,11 @@ fn fact(quote: &str, names: &[&str], remainder: Option<&str>, date: Option<(&str
                 1 => "object",
                 _ => "participant",
             };
-            json!({"role": role, "quote": name})
+            json!({"role": role, "quote": name, "description": null})
         })
         .collect();
     if let ([_], Some(remainder)) = (names, remainder) {
-        roles.push(json!({"role": "object", "quote": remainder}));
+        roles.push(json!({"role": "object", "quote": remainder, "description": null}));
     }
     let time = date.map_or_else(
         || json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null}),

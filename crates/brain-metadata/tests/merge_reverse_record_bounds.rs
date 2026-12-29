@@ -132,6 +132,7 @@ impl Fixture {
             0.99,
             "duplicate".into(),
             MergeActor::Space([1; 16]),
+            brain_metadata::entity::merge::MergeAuthority::Reviewer,
             GRACE_SECS,
             T0 + 1,
         )

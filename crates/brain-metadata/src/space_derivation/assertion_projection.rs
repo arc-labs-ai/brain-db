@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::{self, Cursor, Write},
 };
 
@@ -51,6 +51,57 @@ pub struct EntityCreation {
     /// Entities the spelling, a part of each of their names, could also
     /// designate: proposed for merging with the new entity.
     pub candidates: Vec<EntityId>,
+    /// For an open entity ([`crate::EntityStanding::Open`]), the key its
+    /// referring role carried; `None` for a confirmed entity. An open
+    /// entity's `spelling` is the role's cited words, its display name.
+    pub opening: Option<OpenCreation>,
+    /// For the group a speaker speaks for, its speaker and description; the
+    /// group's `spelling` is the memory's words for it, its display name.
+    pub group: Option<GroupCreation>,
+    /// Whether the entity is an agent of the memory's source
+    /// ([`crate::EntityRole::SourceAgent`]).
+    pub source_agent: bool,
+}
+
+/// The group a speaker speaks for ("we", "our team"): identified by the
+/// speaker and the description, never by a name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCreation {
+    pub speaker: EntityId,
+    pub description: Option<String>,
+}
+
+/// The key an open entity is created under, and the confirmed entities that
+/// already held it when admission found it ambiguous.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCreation {
+    pub key: OpenKeyWords,
+    /// Each confirmed entity holding the key: the open entity is proposed
+    /// for review with each, never merged into one.
+    pub ambiguous_with: Vec<EntityId>,
+}
+
+/// The words of the key an open entity waits under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpenKeyWords {
+    /// A name the role called its referent by.
+    Name(String),
+    /// A description of the referent ("the night nurse"), scoped to the
+    /// entity holding it when the fact marks one ("my boss" → the speaker).
+    Description {
+        words: String,
+        anchor: Option<EntityId>,
+    },
+}
+
+/// The description the composer gives an entity the fact names, held as
+/// the entity's description key ([`crate::entity::descriptions`]), scoped
+/// to the entity holding it when the fact marks one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptionEffect {
+    pub entity: EntityId,
+    pub description: String,
+    pub anchor: Option<EntityId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,16 +114,27 @@ pub struct MentionEffect<'a> {
     /// The kind this memory's evidence gives an existing entity: the memory's
     /// one vote for the entity's kind.
     pub kind: Option<Cow<'a, EntityKind>>,
+    /// Whether this memory's typed evidence confirms the existing open
+    /// entity: it is confirmed before the mention is written.
+    pub confirms: bool,
+    /// Whether the mention records the existing entity as an agent of the
+    /// memory's source ([`crate::EntityRole::SourceAgent`]).
+    pub source_agent: bool,
 }
 
-/// The entities admission staged for one memory: those it creates, and the
-/// kind this memory's evidence gives each existing entity. Each is written by
-/// the first mention citing its entity.
+/// The entities admission staged for one memory: those it creates, the
+/// kind this memory's evidence gives each existing entity, the existing
+/// open entities it confirms and the existing entities that are agents of
+/// its source. Each is written by the first mention citing its entity.
 pub struct StagedEntities<'a> {
     creations: &'a BTreeMap<EntityId, EntityCreation>,
     kinds: &'a BTreeMap<EntityId, EntityKind>,
+    confirmations: &'a BTreeSet<EntityId>,
+    source_agents: &'a BTreeSet<EntityId>,
     created: HashSet<EntityId>,
     kinded: HashSet<EntityId>,
+    confirmed: HashSet<EntityId>,
+    marked: HashSet<EntityId>,
 }
 
 impl<'a> StagedEntities<'a> {
@@ -80,13 +142,34 @@ impl<'a> StagedEntities<'a> {
     pub fn new(
         creations: &'a BTreeMap<EntityId, EntityCreation>,
         kinds: &'a BTreeMap<EntityId, EntityKind>,
+        confirmations: &'a BTreeSet<EntityId>,
+        source_agents: &'a BTreeSet<EntityId>,
     ) -> Self {
         Self {
             creations,
             kinds,
+            confirmations,
+            source_agents,
             created: HashSet::new(),
             kinded: HashSet::new(),
+            confirmed: HashSet::new(),
+            marked: HashSet::new(),
         }
+    }
+
+    /// Whether the next mention of `entity` confirms it: the first mention
+    /// of an existing open entity typed evidence named.
+    fn first_confirmation(&mut self, entity: EntityId) -> bool {
+        self.confirmations.contains(&entity) && self.confirmed.insert(entity)
+    }
+
+    /// Whether the next mention of `entity` records it as a source agent:
+    /// the first mention of an existing entity a source agent resolved to.
+    /// A created entity carries the mark in its creation.
+    fn first_source_agent(&mut self, entity: EntityId) -> bool {
+        !self.creations.contains_key(&entity)
+            && self.source_agents.contains(&entity)
+            && self.marked.insert(entity)
     }
 
     /// The creation and the kind the next mention of `entity` carries.
@@ -249,10 +332,15 @@ pub struct AssertionEffects<'a> {
     /// The class of each entity the fact names, whether or not the source
     /// asserts the fact: a class says what the referent is.
     pub classes: Vec<ClassEffect>,
+    /// The description each entity the fact names is given, whether or not
+    /// the source asserts the fact: a description says which one it is.
+    pub descriptions: Vec<DescriptionEffect>,
     /// The check that kept a fact stated under a predicate from filing a
     /// claim; none when it files one, or when it tells a self-report whose
     /// told content files the claim.
     pub refused: Option<ClaimRefusal>,
+    /// Roles the fact keeps as their words, holding no key.
+    pub unkeyed_references: u32,
 }
 
 /// The sealed assertion supplies roles, time and qualifications to each effect.
@@ -350,6 +438,8 @@ pub fn project_assertions(
                     text: Cow::Borrowed(participant.spelling.as_str()),
                     creation,
                     kind,
+                    confirms: staged.first_confirmation(participant.entity),
+                    source_agent: staged.first_source_agent(participant.entity),
                 }
             })
             .collect();
@@ -508,6 +598,8 @@ fn project_row<'a, 's: 'a>(
             text: Cow::Borrowed(text),
             creation,
             kind,
+            confirms: staged.first_confirmation(entity),
+            source_agent: staged.first_source_agent(entity),
         });
         Ok(())
     };
@@ -595,14 +687,44 @@ fn project_row<'a, 's: 'a>(
         }
         _ => Vec::new(),
     };
+    // A holder is mentioned where the memory cites it; a member of a
+    // speaker's group the memory cites nowhere is an entity the space
+    // already holds and is mentioned by nothing.
     for holding in &holdings {
         if let Some(marked) = candidate
             .holdings()
             .iter()
             .find(|marked| marked.holder() == holding.holder)
+            .filter(|marked| marked.citation() != Citation::Inferred)
         {
             mention(marked.holder(), None, marked.citation())?;
         }
+    }
+    // Words a fact states as another name of an entity mention it where
+    // they stand, unless a filler already mentions it there.
+    for alias in candidate.aliases() {
+        let (entity, span) = (alias.entity(), alias.span());
+        if mentions.iter().any(|known: &MentionEffect<'_>| {
+            known.entity == entity
+                && matches!(known.provenance, MentionCitation::Span(cited) if cited == span)
+        }) {
+            continue;
+        }
+        let text = match candidate.identity_name(span) {
+            Some(name) => name,
+            None => cited_text(span, input.text())?,
+        };
+        let (creation, kind) = staged.first_mention(entity);
+        mentions.push(MentionEffect {
+            entity,
+            role: None,
+            provenance: MentionCitation::Span(span),
+            text: Cow::Borrowed(text),
+            creation,
+            kind,
+            confirms: staged.first_confirmation(entity),
+            source_agent: staged.first_source_agent(entity),
+        });
     }
     let classes = candidate
         .classes()
@@ -610,6 +732,15 @@ fn project_row<'a, 's: 'a>(
         .map(|(entity, class)| ClassEffect {
             entity: *entity,
             class: class.as_str().to_owned(),
+        })
+        .collect();
+    let descriptions = candidate
+        .descriptions()
+        .iter()
+        .map(|described| DescriptionEffect {
+            entity: described.entity,
+            description: described.words.to_string(),
+            anchor: described.anchor,
         })
         .collect();
     let reference_unix_nanos = input
@@ -635,7 +766,9 @@ fn project_row<'a, 's: 'a>(
         edges,
         holdings,
         classes,
+        descriptions,
         refused,
+        unkeyed_references: candidate.unkeyed_references(),
     })
 }
 
@@ -1611,6 +1744,7 @@ pub fn decode_assertion_effects<'a>(
                 .iter()
                 .map(|holding| holding.holder)
                 .chain(effects.classes.iter().map(|class| class.entity))
+                .chain(effects.descriptions.iter().map(|described| described.entity))
                 .all(|entity| effects.mentions.iter().any(|mention| mention.entity == entity))
             || !projects_row_predicate(row.assertion(), &effects)
         {
@@ -2570,7 +2704,9 @@ mod tests {
             edges: Vec::new(),
             holdings: Vec::new(),
             classes: Vec::new(),
+            descriptions: Vec::new(),
             refused: None,
+            unkeyed_references: 0,
         };
         let mut rows = vec![
             // Sensor: the reading's own value is no second amount.

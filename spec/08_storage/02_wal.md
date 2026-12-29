@@ -696,10 +696,59 @@ nanoseconds or `1` for civil (`i32` LE year, five bytes for month through
 second, `u32` LE nanoseconds), followed by precision and optional zone.
 
 The complete receipt stores counted detect findings, compose used and
-unused finding IDs and typed outcomes, admission outcomes, slot downgrades,
-admission diagnostics, and compose-window failures. Admitted IDs are
-reconstructed from the set key and candidate ordinal. The owner validates
-spans against the recorded source revision. Assertion links, assertion
+unused finding IDs, typed outcomes and opened roles, admission outcomes, slot
+downgrades, admission diagnostics, and compose-window failures. A refused compose outcome
+stores its reason tag, its fact path, its withheld fact (tag `0` none, or `1` then the
+relation and subject words) and its refusal detail: tag `0` none; `1` a refused role,
+then its relation, slot byte, reference label byte (`0`–`7`: speaker, addressee,
+reader, speaker group, narrator, named, pro-form, described), words and designation
+failure byte (`0`: uncited); `2` a refused link, then its relation and link failure byte (`0` no
+window fact, `1` no prior fact). Refusal words are a length byte, `0` when absent, then
+trimmed nonblank UTF-8 of at most `MAX_REFUSED_WORDS` = 255 bytes, the most one length
+byte states. A detail is present exactly when the reason
+is the invalid reference; encoder and decoder both refuse any other pairing. After the
+outcomes, the opened roles are a `u32` LE total of every role the derivation opened,
+listed or not, and a `u32` LE count of the listed roles, then per role, ordered by ordinal and
+fact path: the compose ordinal (`u32` LE), the role's fact path, slot byte, reference
+label byte, key byte (`0` kept as its words, `1` name, `2` description), words (as
+refusal words) and placement failure byte (`0`–`4`: no agent, no identity,
+contradicted, no referent, no members). An opened role names a decoded outcome, appears
+once, counts against the receipt row limit, and carries words whenever it has a key;
+encoder and decoder refuse any other row. The admission diagnostics follow the slot
+downgrades in the same form: a `u32` LE total of every diagnostic, listed or not, a `u32`
+LE count of the listed ones, then per diagnostic its ordinal (`u32` LE), kind byte and fact
+path (`0` when absent). A total below its listed rows, or above them while fewer than
+`MAX_RECEIPT_LISTED_ROWS` are listed, is refused. Admission diagnostic kind tags are dense from
+`0` in this order: declared role mismatch, declared value mismatch, missing time anchor,
+unresolved time anchor, stringified field repaired, quote normalized, missing fact link,
+ambiguous fact link, self fact link, invalid fact link, slot quote not found, slot quote
+ambiguous, time invalid EDTF, time precision mismatch, time duration mismatch, time
+actual after created-at, time unsplit range, time year from reference, ungrounded value,
+replaced value denied, agent designation ignored, time invalid recurrence, time
+recurring point, same-as malformed, same-as no entity.
+
+The receipt's bounds follow from two policies and the row layout above. The derivation
+record is at most `MAX_DERIVATION_RECORD_BYTES` = 256 KiB, so one record never
+monopolises a group-commit batch, and a receipt takes at most `MAX_RECEIPT_BYTES`, three
+quarters of it (196 608 bytes), so the admitted assertions always keep a quarter; both are
+policies, because assertions have no widest encoding short of the record cap. Every other
+bound is derived (`crates/brain-core/src/nodes/assertion_derivation/receipt_bounds.rs`):
+
+- A word field is one length byte, so words are at most 255 bytes, and a fact path at most
+  `MAX_FACT_PATH_BYTES` = 54.
+- The receipt with no listed row, every other collection full at its widest row (4096
+  findings of 14 bytes and their IDs, 512 refusals of 68 bytes without words, 512 admission
+  outcomes, 4096 downgrades, 513 window failures, and the counts and totals), takes 151 610
+  bytes.
+- One more listed row in each listed collection at once (a refusal keeping four word fields
+  instead of none, an opened role, a diagnostic) adds 1 022 + 319 + 60 = 1 401 bytes.
+- `MAX_RECEIPT_LISTED_ROWS` is what the receipt's share holds after that:
+  ⌊(196 608 − 151 610) ÷ 1 401⌋ = 32 rows of each collection. The widest receipt is then
+  196 442 bytes; a compile-time check refuses any change to the layout or the caps that
+  makes it exceed `MAX_RECEIPT_BYTES`.
+
+Admitted IDs are reconstructed from the set key and candidate ordinal. The
+owner validates spans against the recorded source revision. Assertion links, assertion
 values, time anchors and quantity subset references must resolve to other
 rows in the same set. The admission owner checks the dependency graph and
 quantity targets. Replay preserves the committed identities even when the

@@ -607,9 +607,9 @@ fn tournament_facts() -> Vec<Value> {
         "rule": null
     });
     let tournament_roles = json!([
-        {"role": "subject", "quote": "I"},
+        {"role": "subject", "quote": "I", "description": null},
         {"role": "subject", "value": CREATOR},
-        {"role": "object", "quote": "my first table game tournament"},
+        {"role": "object", "quote": "my first table game tournament", "description": null},
         {"role": "object", "value": RESOLVED_TOURNAMENT}
     ]);
     let mut compete = tournament_fact(
@@ -646,7 +646,7 @@ fn tournament_facts() -> Vec<Value> {
             None,
             "That's neat!",
             ("be", "have a quality in the speaker’s judgment"),
-            json!([{"role": "subject", "quote": "That"}, {"role": "object", "quote": "neat"}]),
+            json!([{"role": "subject", "quote": "That", "description": null}, {"role": "object", "quote": "neat", "description": null}]),
             json!([{"kind": "coreference", "value": "The referent of “That” is not identified in this memory."}]),
             today("as of message creation"),
         ),
@@ -890,7 +890,7 @@ fn day(quote: &str) -> Value {
 /// A subject quoting `quote` and naming the referent it denotes, classified as
 /// `kind`.
 fn named_subject(quote: &str, name: &str, kind: &str) -> Value {
-    json!([{"role": "subject", "quote": quote, "name": name, "kind": kind}])
+    json!([{"role": "subject", "quote": quote, "description": null, "name": name, "kind": kind}])
 }
 
 /// The facts a model composed for each memory. [`STANDUP`] gives the four
@@ -927,15 +927,15 @@ fn evidence_facts(text: &str) -> Vec<Value> {
                     "Our team standup",
                     ("have", "have a meeting for the team"),
                     json!([
-                        {"role": "subject", "quote": "Our team"},
-                        {"role": "object", "quote": "Our team standup", "name": "team standup", "kind": "thing"}
+                        {"role": "subject", "quote": "Our team", "description": null},
+                        {"role": "object", "quote": "Our team standup", "description": null, "name": "team standup", "kind": "thing"}
                     ]),
                     unstated.clone(),
                 ),
                 cited_fact(
                     "Our team",
                     ("belong to", "be a member of a team"),
-                    json!([{"role": "subject", "quote": "Our"}, {"role": "object", "quote": "Our team"}]),
+                    json!([{"role": "subject", "quote": "Our", "description": null}, {"role": "object", "quote": "Our team", "description": null}]),
                     unstated,
                 ),
             ]
@@ -956,8 +956,8 @@ fn evidence_facts(text: &str) -> Vec<Value> {
             "Defendant Northwind Holdings filed a motion on 2026-05-14",
             ("file", "submit a document to a court"),
             json!([
-                {"role": "subject", "quote": "Defendant Northwind Holdings", "name": "Northwind Holdings", "kind": "organization"},
-                {"role": "object", "quote": "a motion"}
+                {"role": "subject", "quote": "Defendant Northwind Holdings", "description": null, "name": "Northwind Holdings", "kind": "organization"},
+                {"role": "object", "quote": "a motion", "description": null}
             ]),
             day("2026-05-14"),
         )],
@@ -1205,8 +1205,8 @@ fn value_facts(text: &str) -> Vec<Value> {
         "Our team standup is at 9:30, not 9:00." => vec![
             value_fact(
                 "Our team standup is at 9:30",
-                json!([{"role": "subject", "quote": "Our team standup"},
-                       {"role": "object", "quote": "9:30"}]),
+                json!([{"role": "subject", "quote": "Our team standup", "description": null},
+                       {"role": "object", "quote": "9:30", "description": null}]),
                 clock("T09:30", "9:30"),
             ),
             value_fact(
@@ -1217,14 +1217,14 @@ fn value_facts(text: &str) -> Vec<Value> {
         ],
         "The invoice was 420 EUR." => vec![value_fact(
             "The invoice was 420 EUR",
-            json!([{"role": "subject", "quote": "The invoice"},
+            json!([{"role": "subject", "quote": "The invoice", "description": null},
                    {"role": "object", "quote": "420 EUR", "quantity": {"value": "420", "high": null,
                        "unit": "EUR", "bound": "exact", "property": null, "duration": null}}]),
             unstated,
         )],
         "Probe T2 read 37.5 C at 06:15." => vec![value_fact(
             "Probe T2 read 37.5 C at 06:15",
-            json!([{"role": "subject", "quote": "Probe T2"},
+            json!([{"role": "subject", "quote": "Probe T2", "description": null},
                    {"role": "object", "quote": "37.5 C", "quantity": {"value": "37.5", "high": null,
                        "unit": "C", "bound": "exact", "property": null, "duration": null}}]),
             clock("T06:15", "06:15"),
@@ -1490,7 +1490,8 @@ fn role_fact(
 
 /// The fact a model composes for each role memory.
 fn role_facts(memory: &str) -> Vec<Value> {
-    let quote = |role: &str, quote: &str| json!({"role": role, "quote": quote});
+    let quote =
+        |role: &str, quote: &str| json!({"role": role, "quote": quote, "description": null});
     let fact = match memory {
         MOVE => role_fact(
             memory,

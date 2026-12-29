@@ -47,7 +47,7 @@ async fn boot(data: &Path, dispatcher: Arc<dyn Dispatcher>) -> Server {
         |config: &mut config::Config| {
             config.workers.extractor.drain_per_cycle = 0;
             config.workers.auto_edge.enabled = false;
-            config.workers.temporal_edge.enabled = false;
+            config.workers.succession.enabled = false;
         },
     )
     .await

@@ -532,7 +532,7 @@ async fn memories_reads_scale_counts_and_latency() {
     let dispatcher = KeywordDispatcher::new(&[("cedar", 1)], [0x31; 16]);
     let server = start_with_real_keystore_from_config(data.path(), dispatcher.clone(), |cfg| {
         cfg.workers.auto_edge.enabled = false;
-        cfg.workers.temporal_edge.enabled = false;
+        cfg.workers.succession.enabled = false;
     })
     .await;
     let mut client = Client::connect(&server, &[SPARSE.namespace]).await;

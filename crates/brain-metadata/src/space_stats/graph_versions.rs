@@ -5,8 +5,10 @@ use crate::entity::subject_names::SUBJECT_NAMES_TABLE;
 use crate::snapshot::{version_storage_error, GraphVersionEdits};
 use crate::tables::entity::{
     EntityVersion, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE,
+    ENTITY_DESCRIPTION_KEYS_TABLE,
 };
 use crate::tables::memory::{MemoryVersion, MEMORIES_TABLE};
+use crate::tables::open_reference::OPEN_REFERENCE_KEYS_TABLE;
 use crate::tables::relation::{RelationVersion, RELATION_METADATA_TABLE};
 use crate::{
     RecordStamp, RowScope, VersionDisposition, VersionRow, VersionStoreError, VersionWriter,
@@ -34,6 +36,12 @@ pub fn publish_graph_versions(
         .map_err(version_storage_error)?;
     let subject_names = txn
         .open_table(SUBJECT_NAMES_TABLE)
+        .map_err(version_storage_error)?;
+    let descriptions = txn
+        .open_table(ENTITY_DESCRIPTION_KEYS_TABLE)
+        .map_err(version_storage_error)?;
+    let open_references = txn
+        .open_table(OPEN_REFERENCE_KEYS_TABLE)
         .map_err(version_storage_error)?;
     let missing = || version_storage_error(VersionStoreError::Corrupt("missing graph primary row"));
     GraphVersionEdits::publish(txn, scope, writer, |writer, key| {
@@ -98,6 +106,22 @@ pub fn publish_graph_versions(
             VersionRow::SubjectName { name_tag, entity } => {
                 let present = subject_names
                     .get((ns, space, name_tag, entity.to_bytes()))?
+                    .is_some();
+                membership(present)
+            }
+            VersionRow::DescriptionKey { name_tag, entity } => {
+                let present = descriptions
+                    .get((ns, space, name_tag, entity.to_bytes()))?
+                    .is_some();
+                membership(present)
+            }
+            VersionRow::OpenReference {
+                kind,
+                name_tag,
+                entity,
+            } => {
+                let present = open_references
+                    .get((ns, space, kind, name_tag, entity.to_bytes()))?
                     .is_some();
                 membership(present)
             }

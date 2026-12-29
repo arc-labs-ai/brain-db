@@ -1,19 +1,20 @@
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionReason, AssertionCandidate, AssertionId,
     AssertionPredicateDef, AssertionRole, CandidateAttribution, CandidateAttributionAgent,
-    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateHolder, CandidatePredicate,
-    CandidateQuantity, CandidateQuantityOf, CandidateRef, CandidateReference, CandidateRole,
-    CandidateSlot, CandidateSourceRole, CitationRef, DetectedSpan, DetectionLabelId,
-    DowngradeReason, EntityClass, ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind,
-    ScalarKind, SlotDowngrade,
+    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateHolder, CandidateIdentity,
+    CandidatePredicate, CandidateQuantity, CandidateQuantityOf, CandidateRef, CandidateReference,
+    CandidateRole, CandidateSlot, CandidateSourceRole, CitationRef, DetectedSpan, DetectionLabelId,
+    DowngradeReason, EntityClass, GroupMember, GroupReferent, ProposedTime, ProposedTimeUse,
+    ReferentKey, RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade,
 };
+use brain_core::nodes::entity::AliasEvidence;
 use brain_core::nodes::statement::{StatementObject, StatementValue};
 use brain_core::nodes::{
     Assertion, AssertionEntityType, AssertionError, AssertionParts, AssertionPredicate,
-    AssertionTime, Attribution, AttributionAgent, Circumstance, Citation, CitedValue, Fallback,
-    Link, PredicateResolution, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
-    QuantityValue, ReferenceLabel, ReferenceResolution, Role, RoleIdentity, RoleReference,
-    StructuralSlot, TimeAnchor, Value, ValueError,
+    AssertionTime, Attribution, AttributionAgent, Circumstance, Citation, CitedValue,
+    DeclaredAgent, Fallback, Link, PredicateResolution, Quantity, QuantityOf, QuantityParts,
+    QuantityRef, QuantitySpans, QuantityValue, ReferenceLabel, ReferenceResolution, Role,
+    RoleIdentity, RoleReference, StructuralSlot, TimeAnchor, Value, ValueError,
 };
 use brain_core::time::{CivilDateTime, Span};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
@@ -45,6 +46,13 @@ pub enum Naming {
     /// Words the composer labels with no reference: they bind an entity the
     /// space knows, or one named with a kind.
     Unlabelled,
+    /// Words a fact merely mentions beside its roles (a `referent`
+    /// qualifier grounded inside the fact's words, never composed as a
+    /// role, whose words are neither a role's cited words nor inside a
+    /// holder's words): they bind an entity the space holds or one a role of
+    /// the same memory creates, and never create one, so a detected or
+    /// listed span no participant binds is no entity.
+    Mention,
 }
 
 impl Naming {
@@ -68,6 +76,13 @@ impl Naming {
         !matches!(self, Self::Generic)
     }
 
+    /// Whether the words may create an entity the space does not hold: a
+    /// role's words may, a mention's never.
+    #[must_use]
+    pub const fn creates_entity(self) -> bool {
+        !matches!(self, Self::Mention)
+    }
+
     /// The marking of words carrying `reference`, the composer's record of
     /// their label and declared identity; words with no record are
     /// unlabelled. Words naming an agent of the utterance are known.
@@ -85,6 +100,21 @@ impl Naming {
             RoleIdentity::Generic => Self::Generic,
         }
     }
+}
+
+/// The composer's reference record of the words the role `field` cites at
+/// `cited`. A `referent` qualifier is grounded inside a fact's words, never
+/// composed, so no composed role's record describes it, even one citing the
+/// same words.
+fn composed_reference<'c>(
+    candidate: &'c AssertionCandidate,
+    field: &CandidateRole,
+    cited: Option<Span>,
+) -> Option<&'c CandidateReference> {
+    if matches!(field, CandidateRole::Qualifier { label, .. } if &**label == REFERENT_QUALIFIER) {
+        return None;
+    }
+    candidate.reference_of(field, cited)
 }
 
 pub enum EntityEvidence<'a> {
@@ -125,6 +155,35 @@ pub trait AdmissionResolver {
     /// The live entity of the space, or one this admission already resolved,
     /// whose name or alias is `spelling`. Never creates an entity.
     fn known_entity(&self, spelling: &str) -> Option<ResolvedEntity>;
+
+    /// The entity a referent composition described or kept open under `key`
+    /// resolves to: the one entity the space holds under it, else the open
+    /// entity staged under it. `None` when nothing may be bound or staged.
+    /// `words` are the role's cited words, the display name of an open
+    /// entity staged for it. A description key is scoped to `anchor`, the
+    /// entity the fact marks as holding the referent ("my boss" → the
+    /// speaker); a name identifies on its own and ignores it.
+    fn resolve_referent(
+        &self,
+        key: &ReferentKey,
+        words: &str,
+        anchor: Option<EntityId>,
+    ) -> Option<ResolvedEntity>;
+
+    /// The group `speaker` speaks for, described by `description` (`None`
+    /// for "we" or "us" alone): the one the space holds under that speaker
+    /// and description, else one staged here whose display name is `words`.
+    /// `None` when nothing may be bound or staged.
+    fn resolve_group(
+        &self,
+        speaker: EntityId,
+        description: Option<&str>,
+        words: &str,
+    ) -> Option<ResolvedEntity>;
+
+    /// Whether the entity `id` is itself a group: a speaker's group, or an
+    /// entity of the organization kind.
+    fn is_group(&self, id: EntityId) -> bool;
 }
 
 /// Longest run of words a known name is matched over inside a fact quote.
@@ -137,16 +196,75 @@ pub struct BoundCandidate {
     diagnostics: Vec<AdmissionDiagnostic>,
     aliases: Vec<ResolvedAlias>,
     references: Vec<Reference>,
+    /// The words each identity claim states as another name, with the
+    /// mention text of the entity they name.
+    identities: Vec<Reference>,
     holdings: Vec<BoundHolding>,
     dropped_holders: Vec<MissingHolderEvidence>,
     classes: Vec<(EntityId, EntityClass)>,
+    descriptions: Vec<BoundDescription>,
     holding: bool,
+    /// Roles the fact keeps as their words, holding no key.
+    unkeyed_references: u32,
+}
+
+/// The description the composer gives an entity filler, scoped to the
+/// entity the fact marks as holding it: "my boss Dana" by Velk → Dana is
+/// described `boss`, anchored to Velk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundDescription {
+    pub entity: EntityId,
+    pub words: Box<str>,
+    pub anchor: Option<EntityId>,
+}
+
+/// The entity a composed holder binds, with the filler it marks and its own
+/// words: what scopes the description of the held referent.
+#[derive(Clone, Copy, Debug)]
+struct Anchor {
+    filler: Span,
+    quote: Span,
+    entity: EntityId,
+}
+
+/// What binding a speaker's group adds to the fact beside the group itself:
+/// each member's membership, filed as the member holding the group, and the
+/// name a group the memory does not cite is mentioned under.
+#[derive(Default)]
+struct GroupBindings {
+    memberships: Vec<BoundHolding>,
+    references: Vec<Reference>,
+}
+
+impl GroupBindings {
+    /// Adds what `other` binds, each membership and each mention span once.
+    fn absorb(&mut self, other: Self) {
+        for membership in other.memberships {
+            if !self
+                .memberships
+                .iter()
+                .any(|known| known.holder == membership.holder && known.held == membership.held)
+            {
+                self.memberships.push(membership);
+            }
+        }
+        for reference in other.references {
+            if !self
+                .references
+                .iter()
+                .any(|known| known.span == reference.span)
+            {
+                self.references.push(reference);
+            }
+        }
+    }
 }
 
 /// A referent the fact's words mark as having one of its fillers: "my
 /// ferrets" by Velk → Velk holds the ferrets; "the lessee's deposit" → the
 /// lessee holds the deposit. The holder is always a bound entity, never the
-/// held referent itself.
+/// held referent itself. A member of a speaker's group holds the group: "we
+/// won" by Velk → Velk holds the group.
 #[derive(Clone, Debug)]
 pub struct BoundHolding {
     holder: EntityId,
@@ -186,8 +304,11 @@ pub enum MissingHolderEvidence {
     /// No entity or literal filler of the fact is cited over the holder's
     /// filler.
     NoFiller,
-    /// The holder resolves to no entity: an unresolved pro-form, a source
-    /// role the memory does not name, or a name with no entity evidence.
+    /// The holder resolves to no entity: a pro-form kept as its words, a
+    /// source role the memory does not name, a name with no entity evidence,
+    /// or any holder of a derived memory naming no entity its sources bound.
+    /// A speaker's group, a described holder and a keyed open holder always
+    /// bind an entity in a memory that may create one.
     NothingBound,
     /// The holder is the held referent itself.
     HoldsItself,
@@ -198,19 +319,23 @@ pub enum MissingHolderEvidence {
 /// A role's quoted words that refer to an entity without being its name: a
 /// pronoun, relative or demonstrative word, place adverb or descriptive
 /// phrase the composer resolved to the referent it named. The entity is
-/// mentioned at `span` under `name`; the quoted words never become a
-/// spelling of the entity.
+/// mentioned at `span` under `name`; the quoted words become a spelling of
+/// the entity only as a stated one ([`AliasEvidence::Stated`]), when the
+/// composer labels them a proper name.
 #[derive(Clone, Debug)]
 struct Reference {
     span: Span,
     name: Box<str>,
 }
 
+/// Another spelling of a bound entity the memory's words give it, with the
+/// evidence class that gave it.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedAlias {
     entity: EntityId,
     span: Span,
     spelling: Box<str>,
+    evidence: AliasEvidence,
 }
 
 impl ResolvedAlias {
@@ -222,6 +347,9 @@ impl ResolvedAlias {
     }
     pub fn spelling(&self) -> &str {
         &self.spelling
+    }
+    pub const fn evidence(&self) -> AliasEvidence {
+        self.evidence
     }
 }
 
@@ -238,9 +366,24 @@ impl BoundCandidate {
         &self.aliases
     }
 
+    /// Roles the fact keeps as their words, holding no key.
+    pub const fn unkeyed_references(&self) -> u32 {
+        self.unkeyed_references
+    }
+
     /// The spelling an entity mention cited at `span` is recorded under: the
     /// referent's name when the quoted words there only refer to it, `None`
     /// when the quoted words are themselves a name of the entity.
+    /// The mention text of the entity an identity claim's words at `span`
+    /// name: the words mention it under its own mention, never as a
+    /// spelling of their own.
+    pub fn identity_name(&self, span: Span) -> Option<&str> {
+        self.identities
+            .iter()
+            .find(|named| named.span == span)
+            .map(|named| &*named.name)
+    }
+
     pub fn mention_name(&self, span: Span) -> Option<&str> {
         self.references
             .iter()
@@ -264,6 +407,14 @@ impl BoundCandidate {
         &self.classes
     }
 
+    /// The description the composer gives each entity filler beside its
+    /// name or as its only identity ("attending physician", "defendant"), at
+    /// most one per entity, the first stated, scoped to the entity the fact
+    /// marks as holding the filler. Generic words carry none.
+    pub fn descriptions(&self) -> &[BoundDescription] {
+        &self.descriptions
+    }
+
     /// Whether the fact states that its subject stands in a lasting relation
     /// to its object: a possession, a kinship, a membership or a part.
     pub const fn holding(&self) -> bool {
@@ -278,6 +429,8 @@ impl BoundCandidate {
 pub struct AdmissionBindings<'a> {
     input: &'a AdmissionInput<'a>,
     resolver: &'a dyn AdmissionResolver,
+    /// The memory text's words, each folded as a name is.
+    cited_words: std::cell::OnceCell<Vec<String>>,
 }
 
 struct BoundField<'a> {
@@ -286,10 +439,30 @@ struct BoundField<'a> {
     entity_type: Option<EntityTypeId>,
 }
 
+/// What binding one role produced: the bound field, why it was downgraded,
+/// the time diagnostic it raised, what a speaker's group it binds adds to
+/// the fact, and whether it was kept as its words for holding no key.
+struct FieldBinding<'a> {
+    field: BoundField<'a>,
+    downgrade: Option<DowngradeReason>,
+    diagnostic: Option<AdmissionDiagnosticKind>,
+    groups: GroupBindings,
+    unkeyed: bool,
+}
+
 struct BoundEntity {
     value: CitedValue,
     entity_type: Option<EntityTypeId>,
     downgrade: Option<DowngradeReason>,
+    /// What a speaker's group bound here adds to the fact.
+    groups: GroupBindings,
+}
+
+/// What an entity reference binds outside a role: the entity it names, or
+/// the words it cites when it names none.
+enum BoundReferent {
+    Entity { id: EntityId, citation: Citation },
+    Words { text: Box<str>, citation: Citation },
 }
 
 struct BoundPredicate<'a> {
@@ -299,8 +472,12 @@ struct BoundPredicate<'a> {
 }
 
 impl<'a> AdmissionBindings<'a> {
-    pub const fn new(input: &'a AdmissionInput<'a>, resolver: &'a dyn AdmissionResolver) -> Self {
-        Self { input, resolver }
+    pub fn new(input: &'a AdmissionInput<'a>, resolver: &'a dyn AdmissionResolver) -> Self {
+        Self {
+            input,
+            resolver,
+            cited_words: std::cell::OnceCell::new(),
+        }
     }
 
     pub fn bind_candidate(
@@ -317,14 +494,31 @@ impl<'a> AdmissionBindings<'a> {
         }
         let quote = self.input.citation(parts.span)?;
         let span = quote.span();
+        let (anchors, mut groups) = self.holder_anchors(candidate, span);
+        let mut unkeyed_references = 0_u32;
         let mut diagnostics = Vec::new();
         let mut downgrades = Vec::new();
         let mut aliases = Vec::new();
         let mut references = Vec::new();
+        let mut identities = Vec::new();
+        let mut descriptions: Vec<BoundDescription> = Vec::new();
         let mut fields = Vec::with_capacity(candidate.filler_count());
         for (index, field) in candidate.fields().enumerate() {
             let naming = self.role_naming(candidate, field);
-            let (mut bound, reason, time_diagnostic) = self.bind_field(field, span, naming)?;
+            let anchor = field
+                .value()
+                .citation()
+                .and_then(|citation| self.input.citation(citation).ok())
+                .and_then(|quote| anchor_of(quote.span(), &anchors));
+            let FieldBinding {
+                field: mut bound,
+                downgrade: reason,
+                diagnostic: time_diagnostic,
+                groups: field_groups,
+                unkeyed,
+            } = self.bind_field(field, span, naming, anchor)?;
+            groups.absorb(field_groups);
+            unkeyed_references = unkeyed_references.saturating_add(u32::from(unkeyed));
             bound.value.reference = self.role_reference(candidate, field, &bound.value)?;
             if let Some(reason) = reason {
                 downgrades.push(SlotDowngrade {
@@ -350,6 +544,51 @@ impl<'a> AdmissionBindings<'a> {
                 CandidateSlot::Entity(entity),
                 CitedValue {
                     value: Value::Entity { id, .. },
+                    ..
+                },
+            ) = (field.value(), &bound.value)
+            {
+                // Words declared generic describe no individual; an entity
+                // described while holding itself keeps the description
+                // unscoped.
+                let generic = self.role_naming(candidate, field) == Naming::Generic;
+                if let Some(description) = described_as(entity).filter(|_| !generic) {
+                    if !descriptions.iter().any(|known| known.entity == *id) {
+                        descriptions.push(BoundDescription {
+                            entity: *id,
+                            words: description.into(),
+                            anchor: anchor.filter(|anchor| anchor != id),
+                        });
+                    }
+                }
+            }
+            // A described or open referent's mention is recorded under the
+            // key's words, never under the role's own words.
+            if let (
+                CandidateSlot::Entity(entity),
+                CitedValue {
+                    value: Value::Entity { .. },
+                    citation: Citation::Span(span),
+                    ..
+                },
+            ) = (field.value(), &bound.value)
+            {
+                if let Some(words) = referent_key(&entity.reference).map(|key| key.words()) {
+                    if !references
+                        .iter()
+                        .any(|known: &Reference| known.span == *span)
+                    {
+                        references.push(Reference {
+                            span: *span,
+                            name: words.into(),
+                        });
+                    }
+                }
+            }
+            if let (
+                CandidateSlot::Entity(entity),
+                CitedValue {
+                    value: Value::Entity { id, .. },
                     citation: Citation::Span(span),
                     ..
                 },
@@ -362,12 +601,13 @@ impl<'a> AdmissionBindings<'a> {
                     if crate::entity::ops::normalize_name(surface)
                         != crate::entity::ops::normalize_name(name)
                     {
-                        match entity.reference {
+                        match &entity.reference {
                             CandidateEntityRef::Finding(_) if is_name_sized(name) => {
                                 aliases.push(ResolvedAlias {
                                     entity: *id,
                                     span: *span,
                                     spelling: name.into(),
+                                    evidence: AliasEvidence::Confirmed,
                                 });
                             }
                             // A detected name the composer gave the referent's
@@ -375,19 +615,89 @@ impl<'a> AdmissionBindings<'a> {
                             // its spelling ("Bobby" for Robert Mensah).
                             CandidateEntityRef::Named(_)
                                 if is_name_sized(surface) && self.detects_name_at(*span) => {}
-                            CandidateEntityRef::Named(_) => references.push(Reference {
-                                span: *span,
-                                name: name.into(),
-                            }),
-                            CandidateEntityRef::Finding(_) | CandidateEntityRef::Source(_) => {}
+                            // Undetected words the composer labels a proper
+                            // name of the referent are a stated spelling of
+                            // it; the mention is recorded under the name.
+                            CandidateEntityRef::Named(_) => {
+                                let stated = self.states_alias(
+                                    entity,
+                                    composed_reference(candidate, field, Some(*span)),
+                                    bound
+                                        .value
+                                        .reference
+                                        .as_ref()
+                                        .map(RoleReference::resolution),
+                                    surface,
+                                    name,
+                                );
+                                if stated {
+                                    aliases.push(ResolvedAlias {
+                                        entity: *id,
+                                        span: *span,
+                                        spelling: surface.into(),
+                                        evidence: AliasEvidence::Stated,
+                                    });
+                                }
+                                references.push(Reference {
+                                    span: *span,
+                                    name: name.into(),
+                                });
+                            }
+                            CandidateEntityRef::Finding(_)
+                            | CandidateEntityRef::Source(_)
+                            | CandidateEntityRef::Described(_)
+                            | CandidateEntityRef::Open(_)
+                            | CandidateEntityRef::Group(_) => {}
                         }
                     }
                 }
             }
             fields.push(bound);
         }
-        let (holdings, dropped_holders) =
-            self.bind_holdings(candidate, &fields, span, &mut references);
+        let claims = candidate.identities();
+        for (index, claim) in claims.iter().enumerate() {
+            let stated = claims[..index]
+                .iter()
+                .find(|known| known.words == claim.words);
+            let bound = match stated {
+                // Restating a claim adds nothing.
+                Some(known) if known.target == claim.target => continue,
+                Some(_) => Err(AdmissionDiagnosticKind::SameAsMalformed),
+                None => self.bind_identity(claim, &fields, &references, span),
+            };
+            match bound {
+                Ok((alias, named)) => {
+                    aliases.push(alias);
+                    identities.push(named);
+                }
+                Err(kind) => diagnostics.push(AdmissionDiagnostic {
+                    ordinal,
+                    kind,
+                    path: Some(claim.path),
+                }),
+            }
+        }
+        let (mut holdings, dropped_holders, holder_groups) = self.bind_holdings(
+            candidate,
+            &fields,
+            (span, &anchors),
+            &mut references,
+            &mut aliases,
+        );
+        groups.absorb(holder_groups);
+        for membership in groups.memberships {
+            if !holdings
+                .iter()
+                .any(|known| known.holder == membership.holder && known.held == membership.held)
+            {
+                holdings.push(membership);
+            }
+        }
+        for reference in groups.references {
+            if !references.iter().any(|known| known.span == reference.span) {
+                references.push(reference);
+            }
+        }
         let classes = classes_of(candidate, &fields);
 
         let mut roles = Vec::with_capacity(parts.roles.len());
@@ -418,6 +728,9 @@ impl<'a> AdmissionBindings<'a> {
             )
         };
 
+        if relates_a_mention_to_itself(&roles, &circumstances) {
+            return Err(AdmissionReason::SelfRelation);
+        }
         self.known_referents(span, &mut roles, &circumstances)?;
 
         let attribution = parts
@@ -463,29 +776,43 @@ impl<'a> AdmissionBindings<'a> {
             diagnostics,
             aliases,
             references,
+            identities,
             holdings,
             dropped_holders,
             classes,
+            descriptions,
             holding: candidate.holding(),
+            unkeyed_references,
         })
     }
 
     /// Binds each composed holder to the filler its quote marks and to the
     /// entity it names. A holder that fails any check files no holding and is
-    /// reported with its reason; it never fails the fact.
+    /// reported with its reason; it never fails the fact. Returns as well
+    /// what the speaker's groups the holders bind add to the fact.
     fn bind_holdings(
         &self,
         candidate: &AssertionCandidate,
         fields: &[BoundField<'_>],
-        span: Span,
+        (span, anchors): (Span, &[Anchor]),
         references: &mut Vec<Reference>,
-    ) -> (Vec<BoundHolding>, Vec<MissingHolderEvidence>) {
+        aliases: &mut Vec<ResolvedAlias>,
+    ) -> (Vec<BoundHolding>, Vec<MissingHolderEvidence>, GroupBindings) {
         let fillers = held_fillers(fields);
         let mut holdings: Vec<BoundHolding> = Vec::new();
         let mut dropped = Vec::new();
+        let mut groups = GroupBindings::default();
         for holder in candidate.holders() {
-            let naming = self.holder_naming(candidate, holder);
-            match self.bind_holding(holder, naming, fields, &fillers, span, references) {
+            let reference = holder_reference(candidate, holder);
+            let words = HolderWords {
+                naming: Naming::of(reference),
+                reference,
+                anchor: holder_anchor(holder, anchors),
+            };
+            let (bound, holder_groups) =
+                self.bind_holding(holder, words, fields, &fillers, span, (references, aliases));
+            groups.absorb(holder_groups);
+            match bound {
                 Ok(holding) => {
                     if !holdings
                         .iter()
@@ -497,18 +824,41 @@ impl<'a> AdmissionBindings<'a> {
                 Err(reason) => dropped.push(reason),
             }
         }
-        (holdings, dropped)
+        (holdings, dropped, groups)
     }
 
+    /// Binds one composed holder, returning its holding or why it files
+    /// none, beside what a speaker's group it binds adds to the fact either
+    /// way.
     fn bind_holding(
         &self,
         holder: &CandidateHolder,
-        naming: Naming,
+        words: HolderWords<'_>,
         fields: &[BoundField<'_>],
         fillers: &[(usize, Span)],
         span: Span,
-        references: &mut Vec<Reference>,
+        (references, aliases): (&mut Vec<Reference>, &mut Vec<ResolvedAlias>),
+    ) -> (Result<BoundHolding, MissingHolderEvidence>, GroupBindings) {
+        let mut groups = GroupBindings::default();
+        let holding = self.bind_holding_to(
+            holder,
+            words,
+            (fields, fillers, span),
+            (references, aliases),
+            &mut groups,
+        );
+        (holding, groups)
+    }
+
+    fn bind_holding_to(
+        &self,
+        holder: &CandidateHolder,
+        words: HolderWords<'_>,
+        (fields, fillers, span): (&[BoundField<'_>], &[(usize, Span)], Span),
+        (references, aliases): (&mut Vec<Reference>, &mut Vec<ResolvedAlias>),
+        groups: &mut GroupBindings,
     ) -> Result<BoundHolding, MissingHolderEvidence> {
+        let naming = words.naming;
         let text = self.input.text();
         let (filler, quote) = (holder.filler(), holder.quote());
         if self.input.citation(CitationRef::Text(quote)).is_err() {
@@ -516,22 +866,24 @@ impl<'a> AdmissionBindings<'a> {
         }
         let field = &fields[holder_placement(quote, span, filler, fillers, fields)?];
         let entity = holder.holder();
-        let bound = self
+        let mut bound = self
             .bind_entity(
-                entity.reference,
+                &entity.reference,
                 entity.resolved_name(),
                 span,
                 entity.proposed_type.as_ref(),
                 naming,
+                words.anchor,
             )
             .map_err(|_| MissingHolderEvidence::NothingBound)?;
+        groups.absorb(std::mem::take(&mut bound.groups));
         let named = match field.candidate.value() {
             CandidateSlot::Entity(entity) => entity.resolved_name(),
             _ => None,
         };
         let (holder_id, held) = holding_of(&bound.value.value, &field.value, named, text, quote)?;
         if let (CandidateEntityRef::Named(_), Some(name), Citation::Span(cited)) = (
-            entity.reference,
+            &entity.reference,
             entity.resolved_name(),
             bound.value.citation,
         ) {
@@ -543,6 +895,14 @@ impl<'a> AdmissionBindings<'a> {
                 && !(is_name_sized(surface) && self.detects_name_at(cited))
                 && !references.iter().any(|reference| reference.span == cited)
             {
+                if self.states_alias(entity, words.reference, None, surface, name) {
+                    aliases.push(ResolvedAlias {
+                        entity: holder_id,
+                        span: cited,
+                        spelling: surface.into(),
+                        evidence: AliasEvidence::Stated,
+                    });
+                }
                 references.push(Reference {
                     span: cited,
                     name: name.into(),
@@ -713,6 +1073,109 @@ impl<'a> AdmissionBindings<'a> {
         })
     }
 
+    /// The stated spelling an identity claim gives the entity its target
+    /// filler bound ([`AliasEvidence::Stated`]): the claim's quoted words,
+    /// recorded under the single-holder and review rules of stated
+    /// spellings whatever the fact's predicate says. The words mention the
+    /// entity under the target's own mention text, so they confirm no
+    /// spelling of it.
+    ///
+    /// - Ward note "the charge nurse, known on the floor as Sunny", the
+    ///   nurse bound to an entity → `Sunny` is its stated spelling.
+    /// - Lab note "the reading, logged as R-4", the reading kept as a value
+    ///   → [`AdmissionDiagnosticKind::SameAsNoEntity`].
+    ///
+    /// # Errors
+    ///
+    /// [`AdmissionDiagnosticKind::SameAsMalformed`] for words an earlier
+    /// claim of the fact gives another target (checked by the caller), words
+    /// that cite nothing or are no name in length, a target several fillers cite, or a
+    /// target filler citing the claim's own words;
+    /// [`AdmissionDiagnosticKind::SameAsNoEntity`] for a target no filler
+    /// holds or one that bound no cited entity.
+    fn bind_identity(
+        &self,
+        claim: &CandidateIdentity,
+        fields: &[BoundField<'_>],
+        references: &[Reference],
+        span: Span,
+    ) -> Result<(ResolvedAlias, Reference), AdmissionDiagnosticKind> {
+        let quote = self
+            .input
+            .citation(CitationRef::Text(claim.words))
+            .map_err(|_| AdmissionDiagnosticKind::SameAsMalformed)?;
+        if !is_name_sized(quote.text()) {
+            return Err(AdmissionDiagnosticKind::SameAsMalformed);
+        }
+        let mut targets = fields
+            .iter()
+            .filter(|field| field.candidate.value().identity_target() == Some(claim.target));
+        let target = match (targets.next(), targets.next()) {
+            (Some(target), None) => target,
+            (None, _) => return Err(AdmissionDiagnosticKind::SameAsNoEntity),
+            (Some(_), Some(_)) => return Err(AdmissionDiagnosticKind::SameAsMalformed),
+        };
+        // Words naming the filler that cites those very words name nothing new.
+        if target.value.citation == Citation::Span(quote.span()) {
+            return Err(AdmissionDiagnosticKind::SameAsMalformed);
+        }
+        let entity = match &target.value.value {
+            Value::Entity { id, .. } => *id,
+            Value::Literal(_) | Value::Quantity(_) | Value::Time(_) | Value::Assertion(_) => {
+                return Err(AdmissionDiagnosticKind::SameAsNoEntity)
+            }
+        };
+        let name: Box<str> = match target.value.citation {
+            Citation::Span(cited) => match references.iter().find(|known| known.span == cited) {
+                Some(known) => known.name.clone(),
+                None => cited
+                    .slice(self.input.text())
+                    .map_err(|_| AdmissionDiagnosticKind::SameAsNoEntity)?
+                    .into(),
+            },
+            Citation::Creator => self
+                .input
+                .source_identity(CandidateSourceRole::Creator, span)
+                .ok_or(AdmissionDiagnosticKind::SameAsNoEntity)?
+                .into(),
+            Citation::PrimaryAudience => self
+                .input
+                .source_identity(CandidateSourceRole::Audience, span)
+                .ok_or(AdmissionDiagnosticKind::SameAsNoEntity)?
+                .into(),
+            Citation::Inferred => return Err(AdmissionDiagnosticKind::SameAsNoEntity),
+        };
+        Ok((
+            ResolvedAlias {
+                entity,
+                span: quote.span(),
+                spelling: quote.text().into(),
+                evidence: AliasEvidence::Stated,
+            },
+            Reference {
+                span: quote.span(),
+                name,
+            },
+        ))
+    }
+
+    /// Whether the words at `span` are a participant's words in the fact: the
+    /// very words a role or circumstance cites, or words inside a composed
+    /// holder's words ("Velk" of "Velk's"). A mention of such words names
+    /// that participant's referent.
+    fn names_a_participant(&self, candidate: &AssertionCandidate, span: Span) -> bool {
+        candidate.fields().any(|field| {
+            !is_mention(field)
+                && field
+                    .value()
+                    .citation()
+                    .and_then(|citation| self.input.citation(citation).ok())
+                    .is_some_and(|quote| quote.span() == span)
+        }) || candidate
+            .holders()
+            .any(|holder| within(span, holder.quote()))
+    }
+
     /// How the composer marks the words of the role `field`: the identity
     /// its reference record declares.
     fn role_naming(&self, candidate: &AssertionCandidate, field: &CandidateRole) -> Naming {
@@ -721,18 +1184,71 @@ impl<'a> AdmissionBindings<'a> {
             .citation()
             .and_then(|citation| self.input.citation(citation).ok())
             .map(|quote| quote.span());
-        Naming::of(candidate.reference_of(field, span))
+        if is_mention(field) && !span.is_some_and(|span| self.names_a_participant(candidate, span))
+        {
+            return Naming::Mention;
+        }
+        // Words an identity claim states as another name of a filler are no
+        // referent of their own.
+        if span.is_some_and(|span| {
+            candidate
+                .identities()
+                .iter()
+                .any(|claim| claim.words == span)
+        }) {
+            return Naming::Generic;
+        }
+        Naming::of(composed_reference(candidate, field, span))
     }
 
-    /// How the composer marks the words of a composed holder: the identity
-    /// the record of the holder's quoted words declares.
-    fn holder_naming(&self, candidate: &AssertionCandidate, holder: &CandidateHolder) -> Naming {
-        let quote = holder.quote();
-        Naming::of(
-            candidate
-                .labelled_references()
-                .find(|reference| reference.agent.is_none() && reference.span == Some(quote)),
-        )
+    /// Whether `surface`, words the composer resolved to the referent it
+    /// names `name` and that no detector finds as a name, state another
+    /// spelling of the entity ([`AliasEvidence::Stated`]): the composer labels
+    /// them a proper name (never a pro-form, description or deictic word) of
+    /// one individual, its own resolution bound them (no identity rule), they
+    /// are name-sized, and the referent is one the space knows or one this
+    /// memory also cites by its name.
+    ///
+    /// - Retail chat "our supplier Lindgren Textiles, LT for short", LT →
+    ///   Lindgren Textiles → stated.
+    /// - Clinical note "she was discharged", she → Ana Ruiz (`pro_form`) → not.
+    /// - Ops ticket "a technician rebooted it" (`described`, generic) → not.
+    fn states_alias(
+        &self,
+        entity: &CandidateEntity,
+        reference: Option<&CandidateReference>,
+        resolution: Option<ReferenceResolution>,
+        surface: &str,
+        name: &str,
+    ) -> bool {
+        let Some(reference) = reference else {
+            return false;
+        };
+        reference.label == ReferenceLabel::Named
+            && entity.identity_rule().is_none()
+            && resolution
+                .is_none_or(|resolution| matches!(resolution, ReferenceResolution::Composer))
+            && is_name_sized(surface)
+            && match reference.identity {
+                RoleIdentity::Known => true,
+                RoleIdentity::Particular => self.cites_name(name),
+                RoleIdentity::Members | RoleIdentity::Generic => false,
+            }
+    }
+
+    /// Whether the memory text cites every word of `name`, in order and
+    /// adjacent, each compared under the name fold.
+    fn cites_name(&self, name: &str) -> bool {
+        let named = folded_words(name);
+        if named.is_empty() {
+            return false;
+        }
+        let cited = self
+            .cited_words
+            .get_or_init(|| folded_words(self.input.text()));
+        cited
+            .windows(named.len())
+            .any(|run| run == named.as_slice())
     }
 
     /// The reference record of the role `field` bound as `value`: the
@@ -753,7 +1269,18 @@ impl<'a> AdmissionBindings<'a> {
             .citation()
             .and_then(|citation| self.input.citation(citation).ok())
             .map(|quote| quote.span());
-        let (span, label) = match candidate.reference_of(field, cited) {
+        // A referent kept open without a key is kept as its words, resolved
+        // by no one: it carries no reference record.
+        if let CandidateSlot::Entity(CandidateEntity {
+            reference: CandidateEntityRef::Open(open),
+            ..
+        }) = field.value()
+        {
+            if open.key().is_none() {
+                return Ok(None);
+            }
+        }
+        let (span, label, declared) = match composed_reference(candidate, field, cited) {
             // Words declared to name an individual that bound none are never
             // stored: the fact is refused.
             Some(reference)
@@ -762,15 +1289,15 @@ impl<'a> AdmissionBindings<'a> {
             {
                 return Err(AdmissionReason::InvalidReference);
             }
-            Some(reference) => (reference.span, reference.label),
+            Some(reference) => (reference.span, reference.label, reference.agent),
             None if identity_rule(field.value()).is_some()
                 && matches!(value.value, Value::Entity { .. }) =>
             {
-                (cited, ReferenceLabel::Named)
+                (cited, ReferenceLabel::Named, None)
             }
             None => return Ok(None),
         };
-        let resolution = reference_resolution(label, field.value(), &value.value);
+        let resolution = reference_resolution(label, declared, field.value(), &value.value);
         RoleReference::new(span, label, resolution)
             .map(Some)
             .map_err(value_refusal)
@@ -781,28 +1308,32 @@ impl<'a> AdmissionBindings<'a> {
         field: &'b CandidateRole,
         span: Span,
         naming: Naming,
-    ) -> Result<
-        (
-            BoundField<'b>,
-            Option<DowngradeReason>,
-            Option<AdmissionDiagnosticKind>,
-        ),
-        AdmissionReason,
-    > {
+        anchor: Option<EntityId>,
+    ) -> Result<FieldBinding<'b>, AdmissionReason> {
         let mut entity_type = None;
         let mut downgrade = None;
         let mut diagnostic = None;
+        let mut groups = GroupBindings::default();
+        let mut unkeyed = false;
         let value = match field.value() {
             CandidateSlot::Entity(reference) => {
+                // A role without a key is kept as its words and never
+                // becomes an entity.
+                unkeyed = matches!(
+                    &reference.reference,
+                    CandidateEntityRef::Open(open) if open.key().is_none()
+                );
                 let bound = self.bind_entity(
-                    reference.reference,
+                    &reference.reference,
                     reference.resolved_name(),
                     span,
                     reference.proposed_type.as_ref(),
                     naming,
+                    anchor,
                 )?;
                 entity_type = bound.entity_type;
                 downgrade = bound.downgrade;
+                groups = bound.groups;
                 bound.value
             }
             CandidateSlot::Literal { text, citation } => {
@@ -845,23 +1376,9 @@ impl<'a> AdmissionBindings<'a> {
                 self.bind_citation(*citation, span)?,
             ),
             CandidateSlot::Time(time) => {
+                // A fact's time is the time it states; a fact stating none
+                // keeps its time unknown.
                 let (value, issue) = self.bind_time(time, span)?;
-                // A fact's own time is the time it states, else the memory's.
-                let fact_time = matches!(
-                    field,
-                    CandidateRole::Slot {
-                        slot: StructuralSlot::Time,
-                        ..
-                    }
-                );
-                let (value, issue) = match self.input.reference_time_for(span) {
-                    Some(reference) if fact_time && value.states_no_time() => (
-                        AssertionTime::memory_time(&reference)
-                            .map_err(|_| AdmissionReason::InvalidTimeAnchor)?,
-                        None,
-                    ),
-                    _ => (value, issue),
-                };
                 diagnostic = issue;
                 let citation = value.span().map_or(Citation::Inferred, Citation::Span);
                 cited(Value::Time(Box::new(value)), citation)
@@ -870,28 +1387,34 @@ impl<'a> AdmissionBindings<'a> {
         value
             .validate_for_text(self.input.text())
             .map_err(value_refusal)?;
-        Ok((
-            BoundField {
+        Ok(FieldBinding {
+            field: BoundField {
                 candidate: field,
                 value,
                 entity_type,
             },
             downgrade,
             diagnostic,
-        ))
+            groups,
+            unkeyed,
+        })
     }
 
+    /// Binds the entity `reference` cites. A described or keyed open
+    /// referent's description is scoped to `anchor`, the entity the fact
+    /// marks as holding it.
     fn bind_entity(
         &self,
-        reference: CandidateEntityRef,
+        reference: &CandidateEntityRef,
         name: Option<&str>,
         span: Span,
         proposed_type: Option<&AssertionEntityType>,
         naming: Naming,
+        anchor: Option<EntityId>,
     ) -> Result<BoundEntity, AdmissionReason> {
         let (evidence, spelling, citation, mention) = match reference {
             CandidateEntityRef::Finding(id) => {
-                let quote = self.input.citation(CitationRef::Finding(id))?;
+                let quote = self.input.citation(CitationRef::Finding(*id))?;
                 let citation = Citation::Span(quote.span());
                 let Some(finding) = self.input.entity_finding(quote) else {
                     if let Some(known) = self.known_named(quote.text(), name, citation) {
@@ -901,6 +1424,7 @@ impl<'a> AdmissionBindings<'a> {
                         value: cited(Value::Literal(quote.text().into()), citation),
                         entity_type: None,
                         downgrade: Some(DowngradeReason::MissingEntityEvidence),
+                        groups: GroupBindings::default(),
                     });
                 };
                 (
@@ -911,6 +1435,7 @@ impl<'a> AdmissionBindings<'a> {
                 )
             }
             CandidateEntityRef::Source(role) => {
+                let role = *role;
                 let identity = self
                     .input
                     .source_identity(role, span)
@@ -940,6 +1465,7 @@ impl<'a> AdmissionBindings<'a> {
                         value: cited(Value::Literal(quote.text().into()), citation),
                         entity_type: None,
                         downgrade: Some(DowngradeReason::MissingEntityEvidence),
+                        groups: GroupBindings::default(),
                     });
                 }
                 (
@@ -953,6 +1479,65 @@ impl<'a> AdmissionBindings<'a> {
                     Some(quote.text()),
                 )
             }
+            CandidateEntityRef::Described(described) => {
+                let quote = self.input.citation(CitationRef::Text(described.span()))?;
+                let key = ReferentKey::Description(described.description().into());
+                return Ok(self.bind_referent(
+                    &key,
+                    quote.text(),
+                    quote.text(),
+                    Citation::Span(quote.span()),
+                    naming,
+                    anchor,
+                ));
+            }
+            CandidateEntityRef::Open(open) => {
+                let (words, citation) = match open.span() {
+                    Some(cited) => {
+                        let quote = self.input.citation(CitationRef::Text(cited))?;
+                        (quote.text(), Citation::Span(quote.span()))
+                    }
+                    None => (open.words(), Citation::Inferred),
+                };
+                return Ok(match open.key() {
+                    // A keyed role the memory does not cite is mentioned at
+                    // the fact's own words. Pro-form words name nothing: an
+                    // open entity staged for them is displayed by the words
+                    // of its key, the antecedent's name or description.
+                    Some(key) => {
+                        let citation = match citation {
+                            Citation::Inferred => Citation::Span(span),
+                            cited => cited,
+                        };
+                        let display = match (open.label(), key) {
+                            (ReferenceLabel::ProForm, ReferentKey::Name { name, .. }) => name,
+                            (ReferenceLabel::ProForm, ReferentKey::Description(description)) => {
+                                description
+                            }
+                            (
+                                ReferenceLabel::Named
+                                | ReferenceLabel::Described
+                                | ReferenceLabel::Speaker
+                                | ReferenceLabel::Addressee
+                                | ReferenceLabel::Reader
+                                | ReferenceLabel::SpeakerGroup
+                                | ReferenceLabel::Narrator,
+                                _,
+                            ) => words,
+                        };
+                        self.bind_referent(key, words, display, citation, naming, anchor)
+                    }
+                    // A role without a key is kept as its words and never
+                    // becomes an entity.
+                    None => BoundEntity {
+                        value: cited(Value::Literal(words.into()), citation),
+                        entity_type: None,
+                        downgrade: None,
+                        groups: GroupBindings::default(),
+                    },
+                });
+            }
+            CandidateEntityRef::Group(group) => return self.bind_group(group, span),
         };
         if let Some(entity) =
             self.resolver
@@ -980,6 +1565,7 @@ impl<'a> AdmissionBindings<'a> {
                 ),
                 entity_type: entity.declared_type,
                 downgrade: None,
+                groups: GroupBindings::default(),
             });
         }
         if let (Some(surface), Citation::Span(_)) = (mention, citation) {
@@ -990,7 +1576,267 @@ impl<'a> AdmissionBindings<'a> {
         Ok(BoundEntity {
             value: cited(Value::Literal(spelling.into()), citation),
             entity_type: None,
+            downgrade: naming
+                .creates_entity()
+                .then_some(DowngradeReason::UnresolvedEntity),
+            groups: GroupBindings::default(),
+        })
+    }
+
+    /// Binds a referent composition described or kept open under `key`,
+    /// cited as `words` at `citation`: to the entity the resolver resolves
+    /// the key to, an open one it stages displayed by `display`, else to the
+    /// words themselves. Words declared generic name no individual: they
+    /// stay words and resolve no key.
+    fn bind_referent(
+        &self,
+        key: &ReferentKey,
+        words: &str,
+        display: &str,
+        citation: Citation,
+        naming: Naming,
+        anchor: Option<EntityId>,
+    ) -> BoundEntity {
+        let resolved = (naming.binds_individual() && naming.creates_entity())
+            .then(|| self.resolver.resolve_referent(key, display, anchor))
+            .flatten();
+        match resolved {
+            Some(entity) => BoundEntity {
+                value: cited(
+                    Value::Entity {
+                        id: entity.id,
+                        text: Some(words.into()),
+                        open_type: None,
+                    },
+                    citation,
+                ),
+                entity_type: entity.declared_type,
+                downgrade: None,
+                groups: GroupBindings::default(),
+            },
+            None => BoundEntity {
+                value: cited(Value::Literal(words.into()), citation),
+                entity_type: None,
+                downgrade: (naming.binds_individual() && naming.creates_entity())
+                    .then_some(DowngradeReason::UnresolvedEntity),
+                groups: GroupBindings::default(),
+            },
+        }
+    }
+
+    /// The entities the fact's composed holders bind, each with the filler
+    /// it marks and its own words: what scopes the description of a held
+    /// referent. Holders named by their own words bind first; a described
+    /// or open holder binds after them, scoped by the holder that holds it
+    /// in turn ("my boss's car" → the boss is scoped to the speaker). A
+    /// holder whose words lie outside the fact scopes nothing.
+    fn holder_anchors(
+        &self,
+        candidate: &AssertionCandidate,
+        span: Span,
+    ) -> (Vec<Anchor>, GroupBindings) {
+        let mut anchors: Vec<Anchor> = Vec::new();
+        let mut groups = GroupBindings::default();
+        for described_pass in [false, true] {
+            for holder in candidate.holders() {
+                let entity = holder.holder();
+                let described = matches!(
+                    entity.reference,
+                    CandidateEntityRef::Described(_) | CandidateEntityRef::Open(_)
+                );
+                if described != described_pass
+                    || self
+                        .input
+                        .citation(CitationRef::Text(holder.quote()))
+                        .is_err()
+                    || !(within(holder.quote(), span) || within(holder.quote(), holder.filler()))
+                {
+                    continue;
+                }
+                let anchor = holder_anchor(holder, &anchors);
+                let naming = Naming::of(holder_reference(candidate, holder));
+                // A holder that binds no entity scopes nothing; binding it
+                // again for its holding reports why.
+                let Ok(bound) = self.bind_entity(
+                    &entity.reference,
+                    entity.resolved_name(),
+                    span,
+                    entity.proposed_type.as_ref(),
+                    naming,
+                    anchor,
+                ) else {
+                    continue;
+                };
+                groups.absorb(bound.groups);
+                if let Value::Entity { id, .. } = bound.value.value {
+                    anchors.push(Anchor {
+                        filler: holder.filler(),
+                        quote: holder.quote(),
+                        entity: id,
+                    });
+                }
+            }
+        }
+        (anchors, groups)
+    }
+
+    /// Binds a speaker's group ("we", "our team"): the offered entity a
+    /// member names when that entity is itself a group, else the group the
+    /// speaker (the memory's or the segment's creator) speaks for under the
+    /// group's description. Each
+    /// member holds the group: the speaker always, and each other member
+    /// that binds an entity. A group whose speaker the memory does not name
+    /// stays its words.
+    ///
+    /// - Chat by Velk "we won the final" → Velk's undescribed group; Velk
+    ///   holds it.
+    /// - Clinical note by Dr. Osei "our ward is full" → Dr. Osei's group
+    ///   described `ward`.
+    /// - Ops chat by Ana "we at Northwind shipped", Northwind offered as an
+    ///   organization → Northwind itself; Ana holds it.
+    fn bind_group(
+        &self,
+        group: &GroupReferent,
+        span: Span,
+    ) -> Result<BoundEntity, AdmissionReason> {
+        let (citation, quoted) = match group.span() {
+            Some(cited) => {
+                let quote = self.input.citation(CitationRef::Text(cited))?;
+                (Citation::Span(quote.span()), Some(quote.text()))
+            }
+            None => (Citation::Span(span), None),
+        };
+        let description = group.description();
+        // The words citing the group, else, for a group only the verb
+        // implies, the fact's words. The group is displayed by its
+        // description, else by those words.
+        let cited_words = match quoted {
+            Some(words) => words,
+            None => span
+                .slice(self.input.text())
+                .map_err(|_| AdmissionReason::InvalidCitation)?,
+        };
+        let words = description.unwrap_or(cited_words);
+        let unbound = || BoundEntity {
+            value: cited(Value::Literal(words.into()), citation),
+            entity_type: None,
             downgrade: Some(DowngradeReason::UnresolvedEntity),
+            groups: GroupBindings::default(),
+        };
+        let speaker_role = group.speaker();
+        let creator = CandidateEntityRef::Source(speaker_role);
+        let agent_type = source_agent_type();
+        // A memory whose speaker its source does not name has no speaker to
+        // place the group under.
+        let speaker = match self.bind_entity(
+            &creator,
+            None,
+            span,
+            agent_type.as_ref(),
+            Naming::Known,
+            None,
+        ) {
+            Ok(BoundEntity {
+                value:
+                    CitedValue {
+                        value: Value::Entity { id, .. },
+                        ..
+                    },
+                ..
+            }) => id,
+            Ok(_) | Err(_) => return Ok(unbound()),
+        };
+        let offered = group.members().iter().find_map(|member| match member {
+            GroupMember::Known(name) => self
+                .resolver
+                .known_entity(name)
+                .filter(|known| self.resolver.is_group(known.id))
+                .map(|known| (known, &**name)),
+            GroupMember::Speaker | GroupMember::Agent(_) | GroupMember::Named(_) => None,
+        });
+        let (bound, mention) = match offered {
+            Some((known, name)) => (known, Some(name)),
+            None => match self.resolver.resolve_group(speaker, description, words) {
+                Some(bound) => (bound, None),
+                None => return Ok(unbound()),
+            },
+        };
+        let speaker_citation = member_citation(speaker_role, span);
+        let mut members = vec![(speaker, speaker_citation)];
+        for member in group.members() {
+            let member = match member {
+                GroupMember::Speaker => Some((speaker, speaker_citation)),
+                GroupMember::Agent(role) => {
+                    let agent = CandidateEntityRef::Source(*role);
+                    // A source agent the memory's source does not name is no
+                    // member the group can record.
+                    match self.bind_entity(
+                        &agent,
+                        None,
+                        span,
+                        agent_type.as_ref(),
+                        Naming::Known,
+                        None,
+                    ) {
+                        Ok(BoundEntity {
+                            value:
+                                CitedValue {
+                                    value: Value::Entity { id, .. },
+                                    ..
+                                },
+                            ..
+                        }) => Some((id, member_citation(*role, span))),
+                        Ok(_) | Err(_) => None,
+                    }
+                }
+                GroupMember::Known(name) | GroupMember::Named(name) => self
+                    .resolver
+                    .known_entity(name)
+                    .map(|known| (known.id, Citation::Inferred)),
+            };
+            if let Some((id, citation)) = member {
+                if id != bound.id && !members.iter().any(|(known, _)| *known == id) {
+                    members.push((id, citation));
+                }
+            }
+        }
+        let mut groups = GroupBindings::default();
+        for (member, citation) in members {
+            let holding = BoundHolding {
+                holder: member,
+                citation,
+                held: StatementObject::Entity(bound.id),
+            };
+            if !groups
+                .memberships
+                .iter()
+                .any(|known| known.holder == holding.holder && known.held == holding.held)
+            {
+                groups.memberships.push(holding);
+            }
+        }
+        // An offered group is mentioned under its own name, and a speaker's
+        // group under the words it is displayed by.
+        if let Citation::Span(at) = citation {
+            if !groups.references.iter().any(|known| known.span == at) {
+                groups.references.push(Reference {
+                    span: at,
+                    name: mention.unwrap_or(words).into(),
+                });
+            }
+        }
+        Ok(BoundEntity {
+            value: cited(
+                Value::Entity {
+                    id: bound.id,
+                    text: Some(cited_words.into()),
+                    open_type: None,
+                },
+                citation,
+            ),
+            entity_type: bound.declared_type,
+            downgrade: None,
+            groups,
         })
     }
 
@@ -1027,7 +1873,37 @@ impl<'a> AdmissionBindings<'a> {
             ),
             entity_type: known.declared_type,
             downgrade: None,
+            groups: GroupBindings::default(),
         })
+    }
+
+    /// Binds an entity reference wherever a referent is accepted outside a
+    /// role (an attribution agent, what an amount is of): every kind of
+    /// reference composition produces binds the entity it names, or stays
+    /// the words it cites when it names none.
+    fn bind_any_reference(
+        &self,
+        reference: &CandidateEntityRef,
+        span: Span,
+    ) -> Result<BoundReferent, AdmissionReason> {
+        let bound = self
+            .bind_entity(reference, None, span, None, Naming::Unlabelled, None)?
+            .value;
+        match bound.value {
+            Value::Entity { id, .. } => Ok(BoundReferent::Entity {
+                id,
+                citation: bound.citation,
+            }),
+            Value::Literal(text) => Ok(BoundReferent::Words {
+                text,
+                citation: bound.citation,
+            }),
+            // Binding an entity reference yields an entity or its words,
+            // never a value of another type.
+            Value::Quantity(_) | Value::Time(_) | Value::Assertion(_) => {
+                Err(AdmissionReason::IncompatibleValue)
+            }
+        }
     }
 
     fn bind_citation(
@@ -1061,14 +1937,9 @@ impl<'a> AdmissionBindings<'a> {
         let agent_span = citation.map_or(span, |quote| quote.span());
         let agent = match &step.agent {
             CandidateAttributionAgent::Entity(reference) => {
-                match self
-                    .bind_entity(*reference, None, agent_span, None, Naming::Unlabelled)?
-                    .value
-                    .value
-                {
-                    Value::Entity { id, .. } => AttributionAgent::Entity(id),
-                    Value::Literal(text) => AttributionAgent::Literal(text),
-                    _ => return Err(AdmissionReason::IncompatibleValue),
+                match self.bind_any_reference(reference, agent_span)? {
+                    BoundReferent::Entity { id, .. } => AttributionAgent::Entity(id),
+                    BoundReferent::Words { text, .. } => AttributionAgent::Literal(text),
                 }
             }
             CandidateAttributionAgent::Literal(text) => AttributionAgent::Literal(text.clone()),
@@ -1086,8 +1957,15 @@ impl<'a> AdmissionBindings<'a> {
                     CandidateSourceRole::Audience => AttributionAgent::Audience,
                     CandidateSourceRole::Source => AttributionAgent::Source,
                     CandidateSourceRole::SegmentCreator => AttributionAgent::SegmentCreator,
+                    // A source agent with no attribution of its own is the
+                    // entity the source names.
                     CandidateSourceRole::Organization | CandidateSourceRole::AudienceGroup => {
-                        return Err(AdmissionReason::IncompatibleValue)
+                        match self
+                            .bind_any_reference(&CandidateEntityRef::Source(*role), agent_span)?
+                        {
+                            BoundReferent::Entity { id, .. } => AttributionAgent::Entity(id),
+                            BoundReferent::Words { text, .. } => AttributionAgent::Literal(text),
+                        }
                     }
                 }
             }
@@ -1115,18 +1993,17 @@ impl<'a> AdmissionBindings<'a> {
         let parts = quantity.parts();
         let (of, entity_span) = match &parts.of {
             Some(CandidateQuantityOf::Entity(reference)) => {
-                let entity = self
-                    .bind_entity(*reference, None, span, None, Naming::Unlabelled)?
-                    .value;
-                match entity.value {
-                    Value::Entity { id, .. } => (
-                        Some(QuantityOf::Entity(id)),
-                        match entity.citation {
-                            Citation::Span(span) => Some(span),
-                            _ => None,
-                        },
-                    ),
-                    _ => return Err(AdmissionReason::IncompatibleValue),
+                let cited = |citation| match citation {
+                    Citation::Span(span) => Some(span),
+                    _ => None,
+                };
+                // A referent kept as its words measures no entity; its words
+                // still cite what the amount is of.
+                match self.bind_any_reference(reference, span)? {
+                    BoundReferent::Entity { id, citation } => {
+                        (Some(QuantityOf::Entity(id)), cited(citation))
+                    }
+                    BoundReferent::Words { citation, .. } => (None, cited(citation)),
                 }
             }
             Some(CandidateQuantityOf::Role(role)) => (Some(QuantityOf::Role(role.clone())), None),
@@ -1236,6 +2113,36 @@ impl<'a> AdmissionBindings<'a> {
     }
 }
 
+/// Whether two entity-valued fillers of a fact bind the same entity from the
+/// same cited words ([`AdmissionReason::SelfRelation`]). Every role and
+/// circumstance counts but the mentions a fact carries beside its roles: an
+/// unstructured record's `about` entities and `referent` qualifiers. Fillers
+/// cited by an agent of the utterance or by inference cite no words, so they
+/// are distinct mentions.
+fn relates_a_mention_to_itself(roles: &[Role], circumstances: &[Circumstance]) -> bool {
+    let mut bound: Vec<(EntityId, Span)> = Vec::new();
+    let participants = roles
+        .iter()
+        .filter(|role| match role {
+            Role::About(_) => false,
+            Role::Qualifier { label, .. } => &**label != REFERENT_QUALIFIER,
+            _ => true,
+        })
+        .map(Role::filler)
+        .chain(circumstances.iter().map(Circumstance::filler));
+    for filler in participants {
+        let (Value::Entity { id, .. }, Citation::Span(cited)) = (&filler.value, filler.citation)
+        else {
+            continue;
+        };
+        if bound.contains(&(*id, cited)) {
+            return true;
+        }
+        bound.push((*id, cited));
+    }
+    false
+}
+
 fn source_citation(role: CandidateSourceRole, span: Span) -> Result<Citation, AdmissionReason> {
     match role {
         CandidateSourceRole::Creator => Ok(Citation::Creator),
@@ -1280,6 +2187,111 @@ pub fn names_known_entity(text: &str, span: Span, resolver: &dyn AdmissionResolv
                 .is_some()
         })
     })
+}
+
+/// How the composer marks the words of a composed holder: the record of the
+/// holder's quoted words, the identity it declares, and the entity that
+/// holds the holder in turn.
+#[derive(Clone, Copy)]
+struct HolderWords<'a> {
+    naming: Naming,
+    reference: Option<&'a CandidateReference>,
+    anchor: Option<EntityId>,
+}
+
+/// The open type a source agent of the memory is proposed under, as
+/// composition proposes it for every word referring to one: admission binds
+/// it to the entity its source identity names, of whatever type that entity
+/// holds.
+fn source_agent_type() -> Option<AssertionEntityType> {
+    AssertionEntityType::new(
+        "source agent".into(),
+        "agent identified in the memory envelope".into(),
+        brain_core::nodes::EntityTypeResolution::Open,
+    )
+    .ok()
+}
+
+/// The citation a member of a speaker's group holds the group under: the
+/// citation of its source role, and no words of the memory for a role that
+/// cites none.
+fn member_citation(role: CandidateSourceRole, span: Span) -> Citation {
+    source_citation(role, span).unwrap_or(Citation::Inferred)
+}
+
+/// The entity scoping words cited at `cited`: the entity of the holder whose
+/// filler shares the most bytes with them, the first among equals. Words
+/// lying wholly inside a holder's own words are that holder, never what it
+/// holds.
+fn anchor_of(cited: Span, anchors: &[Anchor]) -> Option<EntityId> {
+    let mut best: Option<(EntityId, u32)> = None;
+    for anchor in anchors {
+        let shared = overlap(anchor.filler, cited);
+        if shared > 0 && !within(cited, anchor.quote) && best.is_none_or(|(_, most)| shared > most)
+        {
+            best = Some((anchor.entity, shared));
+        }
+    }
+    best.map(|(entity, _)| entity)
+}
+
+/// The entity holding the composed holder `holder` in turn: the anchor of
+/// its own words.
+fn holder_anchor(holder: &CandidateHolder, anchors: &[Anchor]) -> Option<EntityId> {
+    anchor_of(holder.quote(), anchors)
+}
+
+/// The composer's record of a composed holder's quoted words.
+fn holder_reference<'a>(
+    candidate: &'a AssertionCandidate,
+    holder: &CandidateHolder,
+) -> Option<&'a CandidateReference> {
+    let quote = holder.quote();
+    candidate
+        .labelled_references()
+        .find(|reference| reference.agent.is_none() && reference.span == Some(quote))
+}
+
+/// Whether `field` is a `referent` qualifier: words the fact mentions
+/// beside its roles.
+fn is_mention(field: &CandidateRole) -> bool {
+    matches!(field, CandidateRole::Qualifier { label, .. } if &**label == REFERENT_QUALIFIER)
+}
+
+/// The key a described or open referent waits under; `None` for any other
+/// reference and for an open referent kept as its words.
+fn referent_key(reference: &CandidateEntityRef) -> Option<&ReferentKey> {
+    match reference {
+        CandidateEntityRef::Open(open) => open.key(),
+        CandidateEntityRef::Finding(_)
+        | CandidateEntityRef::Source(_)
+        | CandidateEntityRef::Named(_)
+        | CandidateEntityRef::Described(_)
+        | CandidateEntityRef::Group(_) => None,
+    }
+}
+
+/// The description the composer gives `entity`: the one beside its name, a
+/// described referent's own description, or an open referent's key
+/// description.
+fn described_as(entity: &CandidateEntity) -> Option<&str> {
+    match &entity.reference {
+        CandidateEntityRef::Described(described) => Some(described.description()),
+        CandidateEntityRef::Open(open) => open.key().and_then(ReferentKey::description),
+        // A group's description is its identity, held by the group itself.
+        CandidateEntityRef::Group(_) => None,
+        CandidateEntityRef::Finding(_)
+        | CandidateEntityRef::Source(_)
+        | CandidateEntityRef::Named(_) => entity.description(),
+    }
+}
+
+/// The word runs of `text` ([`word_spans`]), each folded as a name is.
+fn folded_words(text: &str) -> Vec<String> {
+    word_spans(text)
+        .into_iter()
+        .map(|(start, end)| crate::entity::ops::normalize_name(&text[start..end]))
+        .collect()
 }
 
 /// Whether `spelling` is short enough to be a name: at most
@@ -1657,26 +2669,60 @@ fn assertion_refusal(error: AssertionError) -> AdmissionReason {
 }
 
 /// How the referent of words labelled `label` was decided, from the composed
-/// filler and the value it bound to: a deictic label by the declared agent it
-/// binds, any other label by the identity rule that bound the words, else by
-/// the composer, when it binds an entity; words that stay a literal are
-/// unresolved.
+/// filler and the value it bound to. Words that stay a literal are
+/// unresolved. A deictic label is decided by the declared agent its words
+/// are anchored to, whatever kind of entity reference they bound: a source
+/// agent by itself, a speaker's group by its speaker, any other reference by
+/// the agent its reference record declares, else by the agent the label
+/// itself speaks from. Any other label is decided by the identity rule that
+/// bound the words, else by the composer.
 fn reference_resolution(
     label: ReferenceLabel,
+    declared: Option<CandidateSourceRole>,
     composed: &CandidateSlot,
     bound: &Value,
 ) -> ReferenceResolution {
-    match (composed, bound) {
-        (
-            CandidateSlot::Entity(CandidateEntity {
-                reference: CandidateEntityRef::Source(agent),
-                ..
-            }),
-            Value::Entity { .. },
-        ) if label.is_deictic() => ReferenceResolution::Declared((*agent).into()),
-        (_, Value::Entity { .. }) if !label.is_deictic() => identity_rule(composed)
+    match bound {
+        Value::Entity { .. } => {}
+        Value::Literal(_) | Value::Quantity(_) | Value::Time(_) | Value::Assertion(_) => {
+            return ReferenceResolution::Generic
+        }
+    }
+    let anchored = match composed {
+        CandidateSlot::Entity(entity) => match &entity.reference {
+            CandidateEntityRef::Source(agent) => Some(*agent),
+            CandidateEntityRef::Group(group) => Some(group.speaker()),
+            CandidateEntityRef::Finding(_)
+            | CandidateEntityRef::Named(_)
+            | CandidateEntityRef::Described(_)
+            | CandidateEntityRef::Open(_) => None,
+        },
+        CandidateSlot::Literal { .. }
+        | CandidateSlot::Quantity { .. }
+        | CandidateSlot::Assertion { .. }
+        | CandidateSlot::Time(_) => None,
+    };
+    match label_anchor(label) {
+        Some(agent) => {
+            ReferenceResolution::Declared(anchored.or(declared).map_or(agent, DeclaredAgent::from))
+        }
+        None => identity_rule(composed)
             .map_or(ReferenceResolution::Composer, ReferenceResolution::Identity),
-        _ => ReferenceResolution::Generic,
+    }
+}
+
+/// The declared agent a deictic label speaks from: the speaker, its group
+/// and a narrator from the creator, a listener from the audience, a reader
+/// from the group the content addresses; none for a label that does not
+/// point at an agent of the utterance.
+const fn label_anchor(label: ReferenceLabel) -> Option<DeclaredAgent> {
+    match label {
+        ReferenceLabel::Speaker | ReferenceLabel::SpeakerGroup | ReferenceLabel::Narrator => {
+            Some(DeclaredAgent::Creator)
+        }
+        ReferenceLabel::Addressee => Some(DeclaredAgent::Audience),
+        ReferenceLabel::Reader => Some(DeclaredAgent::AudienceGroup),
+        ReferenceLabel::Named | ReferenceLabel::ProForm | ReferenceLabel::Described => None,
     }
 }
 
@@ -1702,7 +2748,6 @@ fn value_refusal(error: ValueError) -> AdmissionReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::nodes::DeclaredAgent;
 
     #[test]
     fn words_bind_by_the_identity_the_composer_declares_whatever_their_label() {
@@ -1787,11 +2832,11 @@ mod tests {
         };
         let he = Value::Literal("he".into());
         assert_eq!(
-            reference_resolution(ReferenceLabel::Speaker, &source, &entity(1)),
+            reference_resolution(ReferenceLabel::Speaker, None, &source, &entity(1)),
             ReferenceResolution::Declared(DeclaredAgent::Creator)
         );
         assert_eq!(
-            reference_resolution(ReferenceLabel::ProForm, &named, &entity(2)),
+            reference_resolution(ReferenceLabel::ProForm, None, &named, &entity(2)),
             ReferenceResolution::Composer
         );
         let mut short = CandidateEntity::named(span(text, "Neria"), "Neria Chen", None).unwrap();
@@ -1799,16 +2844,18 @@ mod tests {
         assert_eq!(
             reference_resolution(
                 ReferenceLabel::Named,
+                None,
                 &CandidateSlot::Entity(short),
                 &entity(2)
             ),
             ReferenceResolution::Identity(brain_core::nodes::IdentityRule::ShortForm),
             "words an identity rule bound record the rule"
         );
-        // A model label over the same binding never borrows another basis.
+        // A deictic label over a binding of any other kind is decided by the
+        // agent its label speaks from, never refused.
         assert_eq!(
-            reference_resolution(ReferenceLabel::Speaker, &named, &entity(2)),
-            ReferenceResolution::Generic
+            reference_resolution(ReferenceLabel::Speaker, None, &named, &entity(2)),
+            ReferenceResolution::Declared(DeclaredAgent::Creator)
         );
         for label in [
             ReferenceLabel::ProForm,
@@ -1816,10 +2863,76 @@ mod tests {
             ReferenceLabel::Described,
         ] {
             assert_eq!(
-                reference_resolution(label, &words, &he),
+                reference_resolution(label, None, &words, &he),
                 ReferenceResolution::Generic,
                 "{label:?}"
             );
+        }
+    }
+
+    /// Every kind of entity reference composition produces, cited at `words`
+    /// in `text`.
+    fn every_reference_kind(text: &str, words: &str) -> Vec<CandidateSlot> {
+        use brain_core::nodes::assertion_derivation::{DescribedReferent, OpenReferent};
+        let at = span(text, words);
+        let entity =
+            |reference| CandidateSlot::Entity(CandidateEntity::new(reference, None, false));
+        vec![
+            entity(CandidateEntityRef::Finding(
+                brain_core::nodes::assertion_derivation::SpanId(0),
+            )),
+            entity(CandidateEntityRef::Source(CandidateSourceRole::Creator)),
+            CandidateSlot::Entity(CandidateEntity::named(at, words, None).unwrap()),
+            entity(CandidateEntityRef::Described(
+                DescribedReferent::new(at, ReferenceLabel::Described, words, None).unwrap(),
+            )),
+            entity(CandidateEntityRef::Open(
+                OpenReferent::new(
+                    words,
+                    Some(at),
+                    ReferenceLabel::Described,
+                    ReferentKey::described(words).ok(),
+                    None,
+                )
+                .unwrap(),
+            )),
+            entity(CandidateEntityRef::Group(
+                GroupReferent::new(
+                    Some(at),
+                    ReferenceLabel::SpeakerGroup,
+                    CandidateSourceRole::Creator,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap(),
+            )),
+        ]
+    }
+
+    #[test]
+    fn every_entity_reference_kind_under_every_label_records_a_valid_role_reference() {
+        // Pharmacy, logistics and court texts: whatever kind of reference
+        // bound an entity, the label it was composed under never refuses it.
+        for (text, words) in [
+            ("our pharmacy restocked the insulin", "our pharmacy"),
+            ("the depot crew loaded the trailer", "the depot crew"),
+            (
+                "the clerk's office returned the filing",
+                "the clerk's office",
+            ),
+        ] {
+            for composed in every_reference_kind(text, words) {
+                for label in ReferenceLabel::ALL {
+                    for declared in [None, Some(CandidateSourceRole::Audience)] {
+                        let resolution =
+                            reference_resolution(label, declared, &composed, &entity(7));
+                        assert!(
+                            RoleReference::new(Some(span(text, words)), label, resolution).is_ok(),
+                            "{text}: {label:?} {declared:?} {composed:?} → {resolution:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2090,6 +3203,83 @@ mod tests {
                 place(outside),
                 Err(MissingHolderEvidence::QuoteOutsideFact)
             );
+        }
+    }
+
+    /// One filler of a generated fact: where it stands, the entity it binds
+    /// (none for a literal), and the word it cites (none for an agent of the
+    /// utterance).
+    #[derive(Clone, Copy, Debug)]
+    enum Place {
+        Subject,
+        Object,
+        Participant,
+        Qualifier,
+        Mention,
+        About,
+        Location,
+    }
+
+    fn generated_filler(
+    ) -> impl proptest::strategy::Strategy<Value = (Place, Option<u8>, Option<u8>)> {
+        use proptest::prelude::*;
+        (
+            prop_oneof![
+                Just(Place::Subject),
+                Just(Place::Object),
+                Just(Place::Participant),
+                Just(Place::Qualifier),
+                Just(Place::Mention),
+                Just(Place::About),
+                Just(Place::Location),
+            ],
+            proptest::option::of(0u8..3),
+            proptest::option::of(0u8..3),
+        )
+    }
+
+    proptest::proptest! {
+        /// A fact relates a mention to itself iff two of its participant
+        /// fillers (every role and circumstance but `about` entities and
+        /// `referent` mentions) bind one entity from one cited word,
+        /// whatever their places, order and the other fillers.
+        #[test]
+        fn a_fact_relates_a_mention_to_itself_iff_two_participants_share_entity_and_words(
+            fillers in proptest::collection::vec(generated_filler(), 0..7),
+        ) {
+            let filler = |id: Option<u8>, word: Option<u8>| CitedValue {
+                value: id.map_or_else(|| Value::Literal("words".into()), entity),
+                citation: word.map_or(Citation::Creator, |word| {
+                    Citation::Span(Span::new(u32::from(word) * 4, u32::from(word) * 4 + 3).unwrap())
+                }),
+                schema_role: None,
+                reference: None,
+            };
+            let mut roles = Vec::new();
+            let mut circumstances = Vec::new();
+            let mut participants = Vec::new();
+            for &(place, id, word) in &fillers {
+                let value = filler(id, word);
+                match place {
+                    Place::Subject => roles.push(Role::Subject(value)),
+                    Place::Object => roles.push(Role::Object(value)),
+                    Place::Participant => roles.push(Role::Participant(value)),
+                    Place::Qualifier => roles.push(Role::Qualifier { label: "instrument".into(), value }),
+                    Place::Mention => roles.push(Role::Qualifier { label: REFERENT_QUALIFIER.into(), value }),
+                    Place::About => roles.push(Role::About(value)),
+                    Place::Location => circumstances.push(Circumstance::Location(value)),
+                }
+                if !matches!(place, Place::Mention | Place::About) {
+                    if let (Some(id), Some(word)) = (id, word) {
+                        participants.push((id, word));
+                    }
+                }
+            }
+            let shared = participants
+                .iter()
+                .enumerate()
+                .any(|(index, left)| participants[index + 1..].contains(left));
+            proptest::prop_assert_eq!(relates_a_mention_to_itself(&roles, &circumstances), shared);
         }
     }
 }

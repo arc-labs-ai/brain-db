@@ -45,6 +45,7 @@ pub mod merge;
 pub mod merge_review_queue;
 pub mod namespace;
 pub mod next_lsn;
+pub mod open_reference;
 pub mod predicate;
 pub mod relation;
 pub mod relation_type;
@@ -303,6 +304,8 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
     let _ = wtxn.open_table(crate::entity::subject_names::SUBJECT_NAMES_TABLE)?;
     let _ = wtxn.open_table(crate::entity::subject_names::SUBJECT_NAMES_BY_ENTITY_TABLE)?;
+    open_reference::materialize(wtxn)?;
+    crate::entity::distinct::materialize(wtxn)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?;
@@ -393,6 +396,9 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(SPACE_SCHEMA_REBUILD_STATE_TABLE)?;
     let _ = wtxn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
     let _ = wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?;
+    let _ = wtxn.open_table(crate::space_settlement::memory_resolution::MEMORY_RESOLUTION_TABLE)?;
+    let _ = wtxn.open_table(crate::tables::entity::ENTITY_DESCRIPTION_ANCHORS_TABLE)?;
+    let _ = wtxn.open_table(crate::tables::entity::ENTITY_DESCRIPTION_WORDS_TABLE)?;
     crate::space_usage::materialize_space_usage_tables(wtxn)?;
     crate::space_link::materialize_space_link_tables(wtxn)?;
     crate::space_work_hint::materialize_work_pending_table(wtxn)?;

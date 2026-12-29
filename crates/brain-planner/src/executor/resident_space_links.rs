@@ -5,6 +5,12 @@
 //! index. Apply rechecks edges against generation state. Only memories of
 //! the same subject are ever linked.
 //!
+//! Succession is not searched here: the plan marks each active source for
+//! placement and carries the temporal policy, and apply places the source on
+//! its subject's event-time timeline in the transaction that commits the
+//! record (`brain_metadata`'s succession index), so adjacency follows event
+//! time whatever order memories were written or planned in.
+//!
 //! A similarity peer is linked only when the generation's
 //! [`SimilarityPopulation::MemoryText`] calibration of the source's embedding
 //! model judges its cosine related; while that calibration is cold no
@@ -16,15 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brain_core::similarity_calibration::{pair_key, SimilarityCalibration, SimilarityPopulation};
 use brain_core::{MemoryId, VECTOR_DIM};
-use brain_metadata::tables::memory::{
-    space_timeline_created_at, space_timeline_key, space_timeline_memory_id,
-    space_timeline_prefix_space, space_timeline_session_id, MemoryMetadata,
-    MEMORIES_BY_SPACE_TIMELINE_TABLE, SPACE_TIMELINE_KEY_LEN,
-};
+use brain_metadata::tables::memory::MemoryMetadata;
 use brain_metadata::{read_calibration, tables::memory::MEMORIES_TABLE};
 use brain_metadata::{
-    AutoEdgePolicy, FollowedLink, LinkFailure, LinkStageOutcome, SimilarLink, SourceLinks,
-    SpaceLinkBatch, SpaceLinkPolicy, SubjectDataKeys, TemporalEdgePolicy,
+    AutoEdgePolicy, LinkFailure, LinkStageOutcome, SimilarLink, SourceLinks, SpaceLinkBatch,
+    SpaceLinkPolicy, SubjectDataKeys,
 };
 use redb::ReadableTable;
 
@@ -33,9 +35,6 @@ use super::resident_space_vectors::{
     SpaceRows, SpaceVectorSnapshot, SpaceVectorsError, WarmStep, WarmVector,
 };
 use super::ResidentSpaceRead;
-
-/// Timeline rows one temporal predecessor search reads at most.
-pub const TEMPORAL_PROBE_ROWS: usize = 64;
 
 /// Neighbour queries one source's similarity search makes at most; each
 /// later query follows retired memories dropped from the index.
@@ -85,7 +84,7 @@ struct ReadSource {
     at: usize,
     source: Source,
     unrelated: Vec<f32>,
-    temporal: (LinkStageOutcome, Option<FollowedLink>),
+    temporal: LinkStageOutcome,
 }
 
 /// A batch's sources as read under the frame reader, before any warm index
@@ -103,7 +102,9 @@ struct ReadBatch {
 /// snapshot's generation, as batch `batch` derived at `derived_at`.
 ///
 /// A source absent or inactive in the snapshot settles `Empty` for both
-/// stages. For active sources, a disabled stage settles `Disabled`.
+/// stages. For active sources, a disabled stage settles `Disabled`, and an
+/// enabled temporal stage marks the source for placement on its subject's
+/// timeline at apply.
 /// Similarity needs the warm memory
 /// index: while it warms, one warming step runs and the plan is
 /// [`SpaceLinkPlan::Warming`]; a generation too large for it fails
@@ -155,9 +156,9 @@ fn settle_at_revision(
     result
 }
 
-/// Read the batch's sources, vectors, calibrations, unrelated pairs and
-/// temporal predecessors, and admit the sources into the warm index; the
-/// plan when the index is still warming.
+/// Read the batch's sources, vectors, calibrations and unrelated pairs, and
+/// admit the sources into the warm index; the plan when the index is still
+/// warming.
 fn read_batch(
     snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
     vectors: &ResidentSpaceVectors,
@@ -227,11 +228,8 @@ fn read_batch(
         };
         let unrelated = unrelated_pairs(snapshot, &source, batch, draws)?;
         let temporal = match policy.temporal() {
-            None => (LinkStageOutcome::Failed(LinkFailure::Disabled), None),
-            Some(temporal) => match predecessor(&snapshot.rows(), temporal, &source)? {
-                Some(link) => (LinkStageOutcome::Linked, Some(link)),
-                None => (LinkStageOutcome::Empty, None),
-            },
+            None => LinkStageOutcome::Failed(LinkFailure::Disabled),
+            Some(_) => LinkStageOutcome::Linked,
         };
         read.push(ReadSource {
             at,
@@ -283,9 +281,8 @@ fn search_batch(
                 &live.source,
             )?,
         };
-        let (temporal, followed) = live.temporal;
         planned[live.at] = Some(
-            SourceLinks::new(live.source.id, auto, similar, temporal, followed)?
+            SourceLinks::new(live.source.id, auto, similar, live.temporal)?
                 .with_unrelated(live.unrelated)?,
         );
     }
@@ -295,11 +292,12 @@ fn search_batch(
         .zip(planned)
         .map(|(id, links)| links.map_or_else(|| SourceLinks::empty(*id), Ok))
         .collect::<Result<Vec<_>, _>>()?;
-    let batch = SpaceLinkBatch::new(
+    let batch = SpaceLinkBatch::planned(
         rows.identity(),
         rows.scope().namespace(),
         batch,
         derived_at_unix_nanos,
+        policy.temporal().copied(),
         sources,
     )?;
     Ok(SpaceLinkPlan::Planned(PlannedSpaceLinks::new(
@@ -458,73 +456,12 @@ fn similar_links(
     Ok((outcome, links))
 }
 
-/// The source's nearest earlier active memory of the same subject (and
-/// session, unless the policy links across sessions) within the window,
-/// found by walking the snapshot's timeline backwards from the source for at
-/// most [`TEMPORAL_PROBE_ROWS`] rows.
-fn predecessor(
-    snapshot: &SpaceRows<'_>,
-    policy: &TemporalEdgePolicy,
-    source: &Source,
-) -> Result<Option<FollowedLink>, SpaceVectorsError> {
-    let scope = snapshot.scope();
-    let created_at = source.row.ingested_at;
-    let upper = space_timeline_key(
-        scope.namespace_id,
-        scope.space_id_bytes,
-        created_at,
-        source.row.session_id,
-        source.id.to_be_bytes(),
-    );
-    let lower = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
-    let mut candidates = Vec::with_capacity(TEMPORAL_PROBE_ROWS);
-    {
-        let timeline = snapshot
-            .txn()
-            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
-        for entry in timeline
-            .range(lower.as_slice()..upper.as_slice())?
-            .rev()
-            .take(TEMPORAL_PROBE_ROWS)
-        {
-            let (key, _) = entry?;
-            let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key.value()) else {
-                continue;
-            };
-            let at = space_timeline_created_at(key);
-            let gap = created_at.saturating_sub(at);
-            if gap > policy.window_nanos() {
-                break;
-            }
-            let session = space_timeline_session_id(key);
-            if !policy.cross_session() && session != source.row.session_id {
-                continue;
-            }
-            let id = MemoryId::from_be_bytes(space_timeline_memory_id(key));
-            candidates.push((id, gap));
-        }
-    }
-    for (id, gap) in candidates {
-        let Some(row) = snapshot.memory(id)? else {
-            continue;
-        };
-        if id == source.id || !row.is_active() || row.subject() != source.row.subject() {
-            continue;
-        }
-        return Ok(match policy.weight_at(gap) {
-            Some(weight) => Some(FollowedLink::new(id, weight)?),
-            None => None,
-        });
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use brain_core::bounds::{MachineBounds, SlotStoreBounds};
-    use brain_metadata::{AutoEdgePolicy, LinkFailure, SourceLinks, TemporalEdgePolicy};
+    use brain_metadata::{AutoEdgePolicy, LinkFailure, SourceLinks, SuccessionPolicy};
 
     use super::super::resident_space_vectors::fixture::*;
     use super::super::resident_space_vectors::{WarmState, WARM_ROWS_PER_STEP};
@@ -621,8 +558,8 @@ mod tests {
         AutoEdgePolicy::new(top_k).unwrap()
     }
 
-    fn temporal(window_secs: u64, cross_session: bool) -> TemporalEdgePolicy {
-        TemporalEdgePolicy::new(window_secs, 0.1, cross_session).unwrap()
+    fn temporal(window_secs: u64, cross_session: bool) -> SuccessionPolicy {
+        SuccessionPolicy::new(window_secs, 0.1, cross_session).unwrap()
     }
 
     fn both() -> SpaceLinkPolicy {
@@ -761,10 +698,7 @@ mod tests {
             source(&batch, 3).auto(),
             LinkStageOutcome::Failed(LinkFailure::NoVector)
         );
-        assert_eq!(
-            source(&batch, 3).followed().map(|f| f.predecessor()),
-            Some(id(1))
-        );
+        assert_eq!(source(&batch, 3).temporal(), LinkStageOutcome::Linked);
     }
 
     #[test]
@@ -785,7 +719,8 @@ mod tests {
         assert_eq!(v.memory_state(), WarmState::Cold);
 
         let batch = plan(&g, &v, &both(), &[id(1)]);
-        assert_eq!(source(&batch, 1), &SourceLinks::empty(id(1)).unwrap());
+        assert_eq!(source(&batch, 1).auto(), LinkStageOutcome::Empty);
+        assert_eq!(source(&batch, 1).temporal(), LinkStageOutcome::Linked);
     }
 
     #[test]
@@ -820,14 +755,15 @@ mod tests {
             links.auto(),
             LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge)
         );
-        assert_eq!(
-            links.followed().map(|f| f.predecessor()),
-            Some(id(count - 1))
-        );
+        assert_eq!(links.temporal(), LinkStageOutcome::Linked);
     }
 
+    /// Succession is placed at apply: the plan marks every active source of
+    /// the batch for placement, whatever its subject, session or neighbours,
+    /// and carries the policy apply places it under; a retired or unknown
+    /// source is not placed.
     #[test]
-    fn resident_space_links_predecessor_respects_session_and_subject() {
+    fn resident_space_links_mark_active_sources_for_placement_and_carry_the_policy() {
         let g = Generation::new(1);
         let mut other_session = Memory::new(3, axis(0));
         other_session.session = 2;
@@ -838,81 +774,22 @@ mod tests {
             Memory::new(2, axis(0)),
             other_session,
             alice,
-            Memory::new(5, axis(0)),
         ]);
         g.forget(2);
         let v = vectors(&g);
-        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, false)));
-        let batch = plan(&g, &v, &policy, &[id(5)]);
-        let followed = source(&batch, 5).followed().unwrap();
-        assert_eq!(followed.predecessor(), id(1));
-        let expected = policy.temporal().unwrap().weight_at(4 * SECOND).unwrap();
-        assert_eq!(followed.weight(), expected);
-        let across = SpaceLinkPolicy::new(None, Some(temporal(1800, true)));
-        let batch = plan(&g, &v, &across, &[id(5)]);
-        assert_eq!(
-            source(&batch, 5).followed().map(|f| f.predecessor()),
-            Some(id(3))
-        );
-    }
-
-    #[test]
-    fn resident_space_links_predecessor_walk_is_bounded() {
-        let g = Generation::new(1);
-        let mut memories = vec![Memory::new(1, axis(0))];
-        for slot in 2..=TEMPORAL_PROBE_ROWS as u64 + 1 {
-            let mut m = Memory::new(slot, axis(0));
-            m.session = 2;
-            memories.push(m);
+        for cross_session in [false, true] {
+            let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, cross_session)));
+            let batch = plan(&g, &v, &policy, &[id(1), id(2), id(3), id(4), id(9)]);
+            assert_eq!(batch.temporal(), policy.temporal());
+            for slot in [1, 3, 4] {
+                assert_eq!(source(&batch, slot).temporal(), LinkStageOutcome::Linked);
+            }
+            for slot in [2, 9] {
+                assert_eq!(source(&batch, slot), &SourceLinks::empty(id(slot)).unwrap());
+            }
         }
-        let last = TEMPORAL_PROBE_ROWS as u64 + 2;
-        memories.push(Memory::new(last, axis(0)));
-        g.add(&memories);
-        let v = vectors(&g);
-        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, false)));
-        let batch = plan(&g, &v, &policy, &[id(last)]);
-        assert_eq!(source(&batch, last).temporal(), LinkStageOutcome::Empty);
-        // One row fewer between them and the walk reaches slot 1.
-        let g = Generation::new(1);
-        memories.remove(1);
-        g.add(&memories);
-        let batch = plan(&g, &vectors(&g), &policy, &[id(last)]);
-        assert_eq!(
-            source(&batch, last).followed().map(|f| f.predecessor()),
-            Some(id(1))
-        );
-    }
-
-    #[test]
-    fn resident_space_links_predecessor_is_bounded_by_the_window_not_by_similarity() {
-        let g = Generation::new(1);
-        let mut old = Memory::new(1, axis(0));
-        old.at = AT;
-        let mut recent = Memory::new(2, axis(0));
-        recent.at = AT + 2_000 * SECOND;
-        g.add(&[old, recent]);
-        let v = vectors(&g);
-        let window = SpaceLinkPolicy::new(None, Some(temporal(1800, false)));
-        let batch = plan(&g, &v, &window, &[id(2)]);
-        assert_eq!(source(&batch, 2).temporal(), LinkStageOutcome::Empty);
-
-        let g = Generation::new(1);
-        g.add(&[
-            Memory::new(1, axis(0)),
-            Memory::new(2, toward(0, 1, 0.3)),
-            Memory::new(3, toward(0, 1, 0.5)),
-        ]);
-        g.calibrate(MODEL, 0.8);
-        let v = vectors(&g);
-        let batch = plan(&g, &v, &window, &[id(2), id(3)]);
-        assert_eq!(
-            source(&batch, 2).followed().map(|f| f.predecessor()),
-            Some(id(1))
-        );
-        assert_eq!(
-            source(&batch, 3).followed().map(|f| f.predecessor()),
-            Some(id(2))
-        );
+        let batch = plan(&g, &v, &SpaceLinkPolicy::new(None, None), &[id(1)]);
+        assert_eq!(batch.temporal(), None);
     }
 
     #[test]
@@ -924,11 +801,8 @@ mod tests {
         let batch = plan(&g, &v, &both(), &[id(4)]);
         assert!(source(&batch, 4).similar().is_empty());
         assert_eq!(source(&batch, 4).auto(), LinkStageOutcome::Empty);
-        // Structural evidence still links: the same session's predecessor.
-        assert_eq!(
-            source(&batch, 4).followed().map(|f| f.predecessor()),
-            Some(id(3))
-        );
+        // Succession, structural evidence, is still placed.
+        assert_eq!(source(&batch, 4).temporal(), LinkStageOutcome::Linked);
     }
 
     #[test]

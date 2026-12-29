@@ -62,6 +62,20 @@ pub struct SpaceStatusResponse {
     pub consolidation_pending: u64,
     /// Writes whose processing ended in a terminal failure.
     pub failed_writes: u64,
+    /// Open entities waiting under the identity keys their referring roles
+    /// carried. Each resolves whenever identity arrives for one of its keys;
+    /// neither verdict waits for them.
+    pub open_references: u64,
+    /// Open references with a review proposal pending against the
+    /// confirmed entities holding their key. Neither verdict waits for them.
+    pub ambiguous_references: u64,
+    /// Referring roles the space's current publications keep as their
+    /// words because they carry no key any identity could resolve. They
+    /// never become entities; neither verdict waits for them.
+    pub unkeyed_references: u64,
+    /// Facts refused when they were composed, or dropped at admission as
+    /// stating nothing (`self_relation`). They are not failed writes.
+    pub refused_facts: u64,
     pub first_failure: Option<SpaceStatusFailure>,
     pub latest_failure: Option<SpaceStatusFailure>,
     pub schema_rederivation: SchemaRederivationStatus,
@@ -378,6 +392,10 @@ mod tests {
             temporal_edges_pending: 0,
             consolidation_pending: 0,
             failed_writes: 1,
+            open_references: 0,
+            ambiguous_references: 0,
+            unkeyed_references: 0,
+            refused_facts: 0,
             first_failure: None,
             latest_failure: None,
             schema_rederivation: SchemaRederivationStatus::idle(SchemaGenerationId::from_bytes(
@@ -436,6 +454,50 @@ mod tests {
             ..drained_status()
         };
         assert!(!rederiving.with_quiescent_verdict().quiescent);
+    }
+
+    #[test]
+    fn open_ambiguous_and_unkeyed_references_and_refused_facts_hold_neither_verdict() {
+        let status = SpaceStatusResponse {
+            open_references: 3,
+            ambiguous_references: 2,
+            unkeyed_references: 5,
+            refused_facts: 1,
+            ..drained_status()
+        }
+        .with_quiescent_verdict();
+        assert!(status.settled);
+        assert!(status.quiescent);
+        assert_eq!(status.failed_writes, 1, "resolution counts never fold in");
+    }
+
+    #[test]
+    fn resolution_counts_round_trip_as_unsigned_status_fields() {
+        let status = SpaceStatusResponse {
+            open_references: u64::MAX,
+            ambiguous_references: 1 << 32,
+            unkeyed_references: 1 << 33,
+            refused_facts: 24,
+            ..drained_status()
+        };
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&status, &mut encoded).unwrap();
+        let fields: ciborium::Value = ciborium::from_reader(encoded.as_slice()).unwrap();
+        let field = |name: &str| {
+            fields
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.as_text() == Some(name))
+                .map(|(_, value)| value.as_integer().map(i128::from))
+                .unwrap_or_else(|| panic!("{name} is on the wire"))
+        };
+        assert_eq!(field("open_references"), Some(i128::from(u64::MAX)));
+        assert_eq!(field("ambiguous_references"), Some(1 << 32));
+        assert_eq!(field("unkeyed_references"), Some(1 << 33));
+        assert_eq!(field("refused_facts"), Some(24));
+        let decoded: SpaceStatusResponse = ciborium::from_reader(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, status);
     }
 
     #[test]

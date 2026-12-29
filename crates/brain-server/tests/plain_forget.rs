@@ -184,7 +184,7 @@ async fn start_active_space_with_caller_edges_only(
     prepare_namespace(data_dir);
     let server = start_with_real_keystore_from_config(data_dir, stub_dispatcher(), |cfg| {
         cfg.workers.auto_edge.enabled = false;
-        cfg.workers.temporal_edge.enabled = false;
+        cfg.workers.succession.enabled = false;
     })
     .await;
     let mut client = connect(&server, &server.token.clone()).await;

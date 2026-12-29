@@ -3,12 +3,12 @@
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows,
     AssertionSetRows, ComposeDisposition, ComposeRefusal, ComposedAssertions, DerivationError,
-    DerivationReceipt, DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
+    DerivationReceipt, DetectedSpans, Listed, SchemaGenerationId, SlotDowngrade, StageState,
 };
 use brain_protocol::ops::assertion_read::{
     AdmissionDiagnosticView, AdmitReceiptRowView, AdmitReceiptView, AssertionReadError,
     ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
-    DetectedSpanView, InspectCollection, ReceiptRows, SlotDowngradeView,
+    DetectedSpanView, InspectCollection, OpenedRoleView, ReceiptRows, SlotDowngradeView,
     DERIVATION_RECEIPT_MAX_ROWS,
 };
 
@@ -76,6 +76,17 @@ pub trait ReceiptProjection {
         rows: &[T],
         project: impl FnMut(&T) -> U,
     ) -> Result<Self::Rows<U>, Self::Error>;
+
+    /// The projection of a collection the receipt lists only in part, by
+    /// default the listed rows alone.
+    fn listed<T, U: serde::Serialize>(
+        &mut self,
+        collection: InspectCollection,
+        rows: &Listed<T>,
+        project: impl FnMut(&T) -> U,
+    ) -> Result<Self::Rows<U>, Self::Error> {
+        self.rows(collection, rows.as_slice(), project)
+    }
 }
 
 pub type ProjectedReceipt<P> = DerivationReceiptView<
@@ -125,6 +136,10 @@ pub fn project_receipt<P: ReceiptProjection>(
                     time_path: None,
                 }
             })?,
+            opened: ReceiptRows::<OpenedRoleView>::opened(
+                rows.opened(),
+                DERIVATION_RECEIPT_MAX_ROWS,
+            ),
         },
     };
     let admit = match receipt.admit() {
@@ -145,7 +160,7 @@ pub fn project_receipt<P: ReceiptProjection>(
                     reason: row.reason,
                 }
             })?,
-            diagnostics: projection.rows(AdmitDiagnostics, rows.diagnostics(), |row| {
+            diagnostics: projection.listed(AdmitDiagnostics, rows.diagnostics(), |row| {
                 AdmissionDiagnosticView(*row)
             })?,
         },
@@ -172,5 +187,16 @@ impl ReceiptProjection for ReceiptPrefix {
     ) -> Result<ReceiptRows<U>, AssertionReadError> {
         let returned = rows.iter().take(self.0.min(DERIVATION_RECEIPT_MAX_ROWS));
         ReceiptRows::new(returned.map(project).collect(), rows.len() as u32)
+    }
+
+    /// Reports every row the receipt counted, listed or not.
+    fn listed<T, U: serde::Serialize>(
+        &mut self,
+        _collection: InspectCollection,
+        rows: &Listed<T>,
+        project: impl FnMut(&T) -> U,
+    ) -> Result<ReceiptRows<U>, AssertionReadError> {
+        let returned = rows.iter().take(self.0.min(DERIVATION_RECEIPT_MAX_ROWS));
+        ReceiptRows::new(returned.map(project).collect(), rows.total())
     }
 }

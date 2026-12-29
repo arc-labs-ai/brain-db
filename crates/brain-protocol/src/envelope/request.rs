@@ -857,6 +857,83 @@ mod tests {
     }
 
     #[test]
+    fn encode_carries_the_declared_creator_kind_and_refuses_one_outside_the_closed_set() {
+        use brain_core::nodes::{AgentKind, UtteranceParts};
+
+        let encode = |source_context| {
+            RequestBody::Encode(EncodeRequest {
+                text: "hello".into(),
+                session_id: 1,
+                txn_id: None,
+                source_context: Some(source_context),
+                act_as: None,
+                wait: WaitMode::Ack,
+                allow_duplicates: false,
+            })
+        };
+        let declared_kind = |body: &RequestBody| match body {
+            RequestBody::Encode(request) => request
+                .source_context
+                .as_ref()
+                .unwrap()
+                .validate("hello")
+                .unwrap()
+                .creator_kind(),
+            _ => panic!("an encode body"),
+        };
+        for (kind, wire) in [
+            (AgentKind::Person, "person"),
+            (AgentKind::Device, "device"),
+            (AgentKind::Service, "service"),
+        ] {
+            let body = encode(
+                sample_source_context()
+                    .with_utterance(UtteranceParts {
+                        creator_kind: Some(kind),
+                        ..UtteranceParts::default()
+                    })
+                    .unwrap(),
+            );
+            let decoded = RequestBody::decode(body.opcode(), &body.encode()).unwrap();
+            assert_eq!(decoded, body);
+            assert_eq!(declared_kind(&decoded), Some(kind), "{wire}");
+        }
+        let undeclared = encode(sample_source_context());
+        let decoded = RequestBody::decode(undeclared.opcode(), &undeclared.encode()).unwrap();
+        assert_eq!(declared_kind(&decoded), None);
+
+        let bytes = undeclared.encode();
+        let (original, consumed) = crate::cbor::from_cbor_prefix::<Value>(&bytes).unwrap();
+        for malformed in [
+            Value::Text("robot".into()),
+            Value::Text("Person".into()),
+            Value::Text(String::new()),
+            Value::Integer(1.into()),
+        ] {
+            let mut value = original.clone();
+            value
+                .as_map_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|(name, _)| name.as_text() == Some("source_context"))
+                .unwrap()
+                .1
+                .as_map_mut()
+                .unwrap()
+                .push((Value::Text("creator_kind".into()), malformed.clone()));
+            let mut payload = crate::cbor::to_cbor_bytes(&value);
+            payload.extend_from_slice(&bytes[consumed..]);
+            assert!(
+                matches!(
+                    RequestBody::decode(undeclared.opcode(), &payload),
+                    Err(ProtocolError::MalformedPayload(_))
+                ),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn encode_round_trips() {
         round_trip(RequestBody::Encode(EncodeRequest {
             text: "hello brain".into(),

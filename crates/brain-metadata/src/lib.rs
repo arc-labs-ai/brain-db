@@ -52,6 +52,7 @@ pub mod memory_frames;
 pub mod memory_ivf;
 mod memory_kind_byte;
 pub mod namespace;
+pub mod open_reference;
 pub mod page_cache;
 pub mod query_access;
 pub mod receipt_store;
@@ -252,7 +253,7 @@ pub use relation::ops::{
 pub use space_assertion::{
     AssertionProjection, AssertionProjectionRow, AssertionTableError, SpaceAssertionTable,
 };
-pub use tables::entity::{EntityMetadata, RenderedName};
+pub use tables::entity::{EntityMetadata, EntityStanding, RenderedName};
 pub use tables::entity_mention::{
     EntityKeys, EntityMentionRow, InMemoryEntityKeys, MentionKeyError, MentionPayload, NameTag,
     NameTagKey, RowAad, SubjectDataKeys, SubjectId, SubjectKeyState, NAME_TAG_LEN,
@@ -405,14 +406,15 @@ pub use space_link::{
     apply_space_link_in_txn, check_consolidation_sources, check_space_link,
     commit_space_consolidation, commit_space_link, consolidation_applied_through,
     consolidation_queue, consolidation_queue_len, consolidation_queue_remove, link_queue,
-    link_queue_enqueue, link_queue_len, read_space_link_receipt, AutoEdgePolicy,
-    ConsolidationCommitted, ConsolidationSources, ConsolidationStep, FollowedLink, LinkFailure,
-    LinkStageOutcome, MemoryWrite, SimilarLink, SourceLinks, SourceSettlement, SpaceConsolidation,
-    SpaceConsolidationError, SpaceConsolidationInvalid, SpaceConsolidationOutcome,
-    SpaceLinkApplied, SpaceLinkBatch, SpaceLinkCorruption, SpaceLinkError, SpaceLinkInvalid,
-    SpaceLinkOutcome, SpaceLinkPolicy, SpaceLinkReceipt, TemporalEdgePolicy,
-    MAX_CONSOLIDATION_SETTLED, MAX_CONSOLIDATION_SOURCES, MAX_FOLLOWED_BY_OUT, MAX_LINK_SOURCES,
-    MAX_SIMILAR_PER_SOURCE, MAX_SIMILAR_TO_DEGREE, MIN_CONSOLIDATION_SOURCES,
+    link_queue_enqueue, link_queue_len, purge_succession, read_space_link_receipt,
+    withdraw_from_succession, AutoEdgePolicy, ConsolidationCommitted, ConsolidationSources,
+    ConsolidationStep, FollowedLink, FollowedOrdering, LinkFailure, LinkStageOutcome, MemoryWrite,
+    SimilarLink, SourceLinks, SourceSettlement, SpaceConsolidation, SpaceConsolidationError,
+    SpaceConsolidationInvalid, SpaceConsolidationOutcome, SpaceLinkApplied, SpaceLinkBatch,
+    SpaceLinkCorruption, SpaceLinkError, SpaceLinkInvalid, SpaceLinkOutcome, SpaceLinkPolicy,
+    SpaceLinkReceipt, SuccessionMember, SuccessionPolicy, SuccessionWithdrawal,
+    MAX_CONSOLIDATION_SETTLED, MAX_CONSOLIDATION_SOURCES, MAX_LINK_SOURCES, MAX_SIMILAR_PER_SOURCE,
+    MAX_SIMILAR_TO_DEGREE, MEMORY_SUCCESSION_TABLE, MIN_CONSOLIDATION_SOURCES,
 };
 pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementRemoval, PlacementState,
@@ -437,8 +439,9 @@ pub use space_settlement::{
     read_write_settlement, DerivationUsage, EventPage, ExtractionYield, Failure, FailureCause,
     JournalItem, MemoryPipeline, MissedEvents, Obligation, OperationKey, OperationKind,
     PipelineStage, PipelineStageState, PipelineSummary, ProgressChange, ReportedStage,
-    SettlementError, SpaceSettlement, Stage, StageCounts, StatusFailure, Transition, WriteEvent,
-    WriteKey, WriteSettlement,
+    ResolutionCountError, ResolutionCounter, ResolutionCounts, ResolutionEvent, SettlementError,
+    SpaceSettlement, Stage, StageCounts, StatusFailure, Transition, WriteEvent, WriteKey,
+    WriteSettlement,
 };
 pub use space_similarity::{
     materialize_similarity_tables, observe_calibration, read_calibration, read_calibration_in_txn,

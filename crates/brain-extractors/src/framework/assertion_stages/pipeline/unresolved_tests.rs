@@ -1,7 +1,7 @@
-//! A pro-form the composition names nothing for is refused, the memory is
+//! A pro-form the composition names nothing for is recorded, the memory is
 //! composed once more asking for its referent, and a role still unresolved
-//! after that is dropped — with its fact, when it was the subject. The
-//! pro-form's words are never stored as a value.
+//! after that is kept open in its fact under its own words. The pro-form's
+//! words are never stored as a value or as a name.
 
 use std::cell::RefCell;
 use std::future::pending;
@@ -197,8 +197,7 @@ const CASES: [Case; 2] = [
 
 impl Case {
     fn reply(&self, name: Option<&str>) -> Value {
-        let mut role =
-            json!({"role": self.role, "quote": self.words, "ref": "pro_form", "identity": "known"});
+        let mut role = json!({"role": self.role, "quote": self.words, "description": null, "ref": "pro_form", "identity": "known"});
         if let Some(name) = name {
             role["name"] = json!(name);
             role["kind"] = json!(self.kind);
@@ -206,7 +205,7 @@ impl Case {
         let mut roles: Vec<Value> = self
             .named
             .map(|(name, kind)| {
-                json!({"role": "subject", "quote": name, "name": name, "kind": kind, "ref": "named", "identity": "known"})
+                json!({"role": "subject", "quote": name, "name": name, "description": null, "kind": kind, "ref": "named", "identity": "known"})
             })
             .into_iter()
             .collect();
@@ -244,8 +243,20 @@ fn an_unresolved_pro_form_is_asked_for_once_and_the_answer_names_its_referent_in
     }
 }
 
+/// Whether a decoded fact holds `words` as a role kept open under no key.
+fn keeps_open(output: &ComposedAssertions, text: &str, words: &str) -> bool {
+    decoded(output).iter().any(|candidate| {
+        candidate.fields().any(|field| {
+            matches!(field.value(), CandidateSlot::Entity(entity)
+                if matches!(&entity.reference, CandidateEntityRef::Open(open)
+                    if open.key().is_none()
+                        && open.span().and_then(|span| span.slice(text).ok()) == Some(words)))
+        })
+    })
+}
+
 #[test]
-fn a_pro_form_still_unplaced_after_its_one_reask_refuses_its_fact_in_each_domain() {
+fn a_pro_form_still_unplaced_after_its_one_reask_is_kept_open_in_its_fact_in_each_domain() {
     for case in &CASES {
         // The second answer names the pro-form by its own words.
         let composer = ReaskedComposer {
@@ -261,9 +272,10 @@ fn a_pro_form_still_unplaced_after_its_one_reask_refuses_its_fact_in_each_domain
             case.text
         );
         assert!(!stores_words(&output, case.words), "{}", case.text);
+        assert_eq!(decoded(&output).len(), 1, "{}: the fact stands", case.text);
         assert!(
-            decoded(&output).is_empty(),
-            "{}: a fact with an unplaced {} is refused, whatever the role",
+            keeps_open(&output, case.text, case.words),
+            "{}: the unplaced {} is kept open under its words: {output:?}",
             case.text,
             case.role
         );

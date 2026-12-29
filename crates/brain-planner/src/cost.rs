@@ -956,7 +956,7 @@ mod tests {
                     AnnState::Absent,
                     Duration::from_millis(2),
                     VectorPath::ExactBounded,
-                    Duration::from_millis(2) * 3 / 4,
+                    Duration::from_millis(2) - rest,
                 ),
                 (
                     AnnState::Ready {

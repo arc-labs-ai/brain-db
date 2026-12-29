@@ -624,8 +624,8 @@ define predicate traveled_to {
             "id": null, "quote": TURN,
             "predicate": {"base_form": "travel", "definition": "Go to a place.", "symmetric": false},
             "roles": [
-                {"role": "subject", "quote": "Frank Brown"},
-                {"role": "object", "quote": "the planetarium"}
+                {"role": "subject", "quote": "Frank Brown", "description": null},
+                {"role": "object", "quote": "the planetarium", "description": null}
             ],
             "circumstances": [], "polarity": "positive", "modality": "actual",
             "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
@@ -918,8 +918,8 @@ fn domain_reply(request: &str) -> String {
         "id": null, "quote": quote,
         "predicate": {"base_form": "concern", "definition": "Be the state of a referent.", "symmetric": false},
         "roles": [
-            {"role": "subject", "quote": domain.referent},
-            {"role": "object", "quote": domain.matter}
+            {"role": "subject", "quote": domain.referent, "description": null},
+            {"role": "object", "quote": domain.matter, "description": null}
         ],
         "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,

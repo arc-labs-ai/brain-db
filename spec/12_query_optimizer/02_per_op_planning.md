@@ -330,7 +330,7 @@ the space comes from the authenticated connection's scope. There is no `kind`
 and no `salience_initial`: both are router policy, not client input, and the
 planner fills `DEFAULT_ENCODE_KIND` / `DEFAULT_ENCODE_SALIENCE`. There is no
 user-metadata map. And there are **no edges**: edges are a server concern,
-wired post-commit by the auto-edge and temporal-edge workers, so a text ENCODE
+wired post-commit by the auto-edge and succession stages, so a text ENCODE
 never carries them.
 
 The admin/bulk-import vector-direct path is the one encode that still takes an
@@ -465,7 +465,7 @@ Each sub-step happens after the durability barrier:
 ### 10. Phase 7: Edges
 
 `EncodePlan.edges` is always empty on this path. Edges arrive after the ack,
-from the auto-edge and temporal-edge derivation stages, each of which runs as a
+from the auto-edge and succession derivation stages, each of which runs as a
 post-ack stage and is observable through `SUBSCRIBE` or the encode trace. A
 client that wants an explicit edge issues `LINK`.
 
@@ -580,7 +580,7 @@ Embedding dominates the no-cache case.
 
 There is no in-encode edge path to compare against. A client that wants an
 explicit edge issues `LINK` after the ack; everything else is derived
-post-commit by the auto-edge and temporal-edge stages.
+post-commit by the auto-edge and succession stages.
 
 ## PLAN and REASON Planning
 

@@ -7,14 +7,17 @@
 //!   ("from Monday the standup is at 10:00" after "the standup is at 9:30"):
 //!   the earlier value ends where the scheduled one starts. The edge runs from
 //!   the newer memory to the older one.
-//! - **Thread succession.** Two memories continue one thread when each states
-//!   an event of the same subject entity (whatever each event's action), when
-//!   a fact of each states the same predicate of the same subject entity (one
-//!   statement cell), or when a fact of each relates the same two entities
-//!   under the same relation type. Within a thread a memory is `FollowedBy`
-//!   its nearest later memory and follows its nearest earlier one, ordered by
-//!   the time each memory's fact holds (event time, then validity start, then
-//!   the memory's ingestion time), ties broken by memory id.
+//! - **Thread continuation.** Two memories continue one thread when each
+//!   states an event of the same subject entity (whatever each event's
+//!   action), when a fact of each states the same predicate of the same
+//!   subject entity (one statement cell), or when a fact of each relates the
+//!   same two entities under the same relation type. Within a thread a memory
+//!   is `ContinuedBy` its nearest later memory and continues its nearest
+//!   earlier one, ordered by the time each memory's fact holds (event time,
+//!   then validity start, then the memory's ingestion time), ties broken by
+//!   memory id. A thread spans sessions and time gaps; timeline adjacency
+//!   (`FollowedBy`) is the succession stage's alone, so the two never share
+//!   an edge.
 //! - **Summaries stay outside threads.** A `Consolidated` memory only restates
 //!   its sources, so it is never a member of a thread: it derives no thread
 //!   link and no other memory's thread places it.
@@ -221,12 +224,12 @@ pub fn publish_memory_links(
             .min();
         if let Some(&(_, predecessor)) = earlier {
             if linked.insert((predecessor, memory)) {
-                link(predecessor, EdgeKind::FollowedBy, memory)?;
+                link(predecessor, EdgeKind::ContinuedBy, memory)?;
             }
         }
         if let Some(&(_, successor)) = later {
             if linked.insert((memory, successor)) {
-                link(memory, EdgeKind::FollowedBy, successor)?;
+                link(memory, EdgeKind::ContinuedBy, successor)?;
             }
         }
     }

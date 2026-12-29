@@ -94,12 +94,24 @@ pub fn merge_entity(
     confidence: f32,                  // [0.7, 1.0], finite
     reason: String,                   // for audit
     actor: MergeActor,                // Space or System
+    authority: MergeAuthority,        // Reviewer or Automatic
     grace_seconds: u64,               // the unmerge window
     now_unix_nanos: u64,              // server clock at op start
 ) -> Result<MergeOutcome, EntityMergeOpError>;
 ```
 
 `MergeActor::Space(space_bytes)` for caller-initiated merges (via the `ENTITY_MERGE` opcode). `MergeActor::System` for merges a worker applies — see §"Confidence-banded behavior". The stored row keeps the actor as an `actor_kind` byte plus the actor's space bytes, all-zero for `System`. An `ENTITY_MERGE` request's grace is the 7-day maximum and its reason is at most 512 bytes.
+
+#### Merge authority
+
+`MergeAuthority` states whose decision a merge carries, and decides how a distinct verdict (§"Distinct verdict") applies:
+
+| Authority | Who passes it | Against a judged-distinct pair |
+|---|---|---|
+| `Reviewer` | a human decision: the `ENTITY_MERGE` edit and space-edit API, `ADMIN_APPROVE_MERGE`, and WAL replay of a merge record | the merge applies and clears the verdict |
+| `Automatic` | a worker acting on its own evidence: the ambiguity resolver's similarity auto-promote and its stated-facts acceptance of reference proposals | refused with `JudgedDistinct` before anything is written |
+
+Late resolution of an open entity (§"Open references") merges without passing through this check; it is automatic, and it never reaches a judged-distinct holder because it merges only into holders `candidate_holders` admits.
 
 ### Pre-conditions
 
@@ -111,13 +123,14 @@ The merge is rejected (returning a structured error) if any pre-condition fails.
 | `confidence` is finite and in `[0.7, 1.0]` | low confidence | `INVALID_ARGUMENT` on the request; `ENTITY_MERGE_CONFLICT` inside the merge |
 | `reason` is at most 512 bytes | oversized reason | `INVALID_ARGUMENT` on the request |
 | both entities exist in the caller's `(namespace, space)` | one missing, or owned by another scope | `ENTITY_NOT_FOUND` |
-| both `entity_type` are equal | cross-type merge | `ENTITY_TYPE_MISMATCH` |
+| both `entity_type` are equal, unless `merged` has Open standing | cross-type merge of a confirmed entity | `ENTITY_TYPE_MISMATCH` |
 | neither is already `merged_into = Some(_)` | double-merge | `ENTITY_MERGE_CONFLICT` |
 | neither is tombstoned | merge of tombstoned | `ENTITY_MERGE_CONFLICT` |
+| an `Automatic` merge's pair is not judged distinct (§"Distinct verdict") | judged distinct | `ENTITY_MERGE_CONFLICT` (`JudgedDistinct`) |
 | the survivor's merged-from set stays within 64 entities and 16 redirect levels | fan-in or depth bound | `ENTITY_MERGE_CONFLICT` |
 | the merge reroutes at most 4096 statement records | reroute bound | `ENTITY_MERGE_CONFLICT` |
 
-Cross-type merges are forbidden. A merge refused on a bound writes nothing. An `ENTITY_MERGE` request never reaches the in-transaction self-merge and confidence checks, because the request check refuses those first; a merge started elsewhere does reach them — an approved review proposal is applied at the proposal's last re-check confidence (its proposal-time confidence when no re-check has run), and one below 0.7 is refused as `ENTITY_MERGE_CONFLICT`.
+Two confirmed entities merge only when their types are equal. An open entity (`EntityStanding::Open`) holds the open type until identity arrives, so as `merged` it merges into a survivor of any type: its open-reference keys are retired and the space counts the reference resolved. The judged-distinct check runs before every other pre-condition but the survivor's existence, so a refused merge writes nothing; a `Reviewer` merge skips it and clears the pair's verdict in the same transaction. A merge refused on a bound writes nothing. An `ENTITY_MERGE` request never reaches the in-transaction self-merge and confidence checks, because the request check refuses those first; a merge started elsewhere does reach them — an approved review proposal is applied at the proposal's last re-check confidence (its proposal-time confidence when no re-check has run), and one below 0.7 is refused as `ENTITY_MERGE_CONFLICT`.
 
 ### Confidence-banded behavior
 
@@ -134,7 +147,7 @@ An `ENTITY_MERGE` request with `confidence < 0.7` is refused as `INVALID_ARGUMEN
 When `actor = MergeActor::System` — the merge came from an internal worker (the LLM-tier resolver):
 
 - `confidence >= 0.95`: **autonomous merge.** Audit row written; `MERGED` event emitted. Operators see the merge after the fact through the audit query on the admin listener.
-- Below that, in the resolver's **partial-match band** `[0.7, 0.78)`: **review required.** No merge is applied. The resolver writes the surface form as a fresh entity *and* enqueues a proposal in `merge_review_queue` linking it to the close candidate, with status `Pending`. The queue is read and decided over the wire by three `ADMIN`-gated verbs: `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`) returns the caller's Pending proposals, `ADMIN_APPROVE_MERGE` (`0x0171`) applies one — the entity merge and the proposal's terminal stamp land in a single transaction, so a proposal is never marked decided without its merge — and `ADMIN_REJECT_MERGE` (`0x0172`) stamps it `Rejected` and leaves both entities separate. All three are scoped to the caller's `(namespace, space)`: a proposal is listable and decidable only inside the scope the resolver parked it under, and approve and reject each refuse a proposal unknown to that scope and one that is already terminal. **A reader who remembers this section calling the three review handlers unreachable — no wire op, no admin route, the audit log a proposal's only caller-visible trace — should stop treating the operator-facing half as unbuilt.** Body schemas are in [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §"Admin frames".
+- Below that, in the resolver's **partial-match band** `[0.7, 0.78)`: **review required.** No merge is applied. The resolver writes the surface form as a fresh entity *and* enqueues a proposal in `merge_review_queue` linking it to the close candidate, with status `Pending`. The queue is read and decided over the wire by three `ADMIN`-gated verbs: `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`) returns the caller's Pending proposals, `ADMIN_APPROVE_MERGE` (`0x0171`) applies one — the entity merge and the proposal's terminal stamp land in a single transaction, so a proposal is never marked decided without its merge — and `ADMIN_REJECT_MERGE` (`0x0172`) stamps it `Rejected` and leaves both entities separate; rejecting a `REFERENCE`-tier proposal also records the distinct verdict between its source and candidate (§"Distinct verdict"), in the same transaction. All three are scoped to the caller's `(namespace, space)`: a proposal is listable and decidable only inside the scope the resolver parked it under, and approve and reject each refuse a proposal unknown to that scope and one that is already terminal. **A reader who remembers this section calling the three review handlers unreachable — no wire op, no admin route, the audit log a proposal's only caller-visible trace — should stop treating the operator-facing half as unbuilt.** Body schemas are in [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §"Admin frames".
 - `confidence < 0.7`: not a merge candidate; the resolver does not surface it.
 
 The `0.78` floor is `[extractors.resolver] embed_threshold`; the band's lower edge is 0.7.
@@ -154,7 +167,7 @@ pub struct MergeReviewProposal {
     pub confidence: f32,              // cosine at proposal time, in [0, 1]
     pub tier_that_proposed: u8,
     pub proposed_at_unix_nanos: u64,
-    pub status: u8,                   // Pending / AutoApplied / Rejected / Expired
+    pub status: u8,                   // Pending / AutoApplied / Approved / Rejected / Expired / Dismissed
     pub resolved_at_unix_nanos: u64,  // 0 while pending
     pub last_recheck_confidence: f32, // 0.0 until the first sweep visits it
     pub last_recheck_unix_nanos: u64, // 0 until the first sweep visits it
@@ -172,10 +185,13 @@ A periodic sweeper walks the pending set and re-scores each proposal: it re-embe
 - **Promote** — recomputed cosine clears the auto-apply threshold (default 0.95): it executes the merge and stamps the proposal `AutoApplied`.
 - **Reject** — the cosine has dropped below the partial-match floor (default 0.7): the entities diverged, so the proposal is stamped `Rejected` and both stay separate.
 - **Expire** — a proposal still `Pending` past `expire_after_secs` (default 30 days) is stamped `Expired`.
+- **Accept by data** — a `REFERENCE`-tier proposal is not re-scored and never expires here: it is merged and stamped `AutoApplied` once the data states its pair alike (`stated_alike`: a current claim of each with the same predicate, polarity, modality and object, no memory evidencing both, and neither naming the other as an object); otherwise it stays `Pending` for an operator.
+
+Every merge the worker applies is `MergeAuthority::Automatic`. A promotion whose pair is judged distinct is refused (`JudgedDistinct`) and the proposal is stamped `Rejected`, in the promotion's transaction, so no later tick retries it. A promotion that finds one side already merged (`AlreadyMerged`) is stamped `Rejected` the same way.
 
 A terminal proposal is **stamped, not deleted**; the status index keeps it out of later scans.
 
-Cadence default: hourly, in bounded batches (64 proposals per tick by default). Re-running is safe: an `AutoApplied` row is filtered out by the pending-status scan, and a promotion that crashed between the merge committing and the status update is retried — the merge refuses the double-merge, so the worker logs it and stamps the status alone.
+Cadence default: hourly, in bounded batches (64 proposals per tick by default). Re-running is safe: an `AutoApplied` or `Rejected` row is filtered out by the pending-status scan, and the merge and the status stamp commit in one transaction.
 
 This worker is what lets a borderline pair resolve without an operator in the loop for every case: it is the path that needs none. The three admin review verbs — `ADMIN_LIST_MERGE_PROPOSALS`, `ADMIN_APPROVE_MERGE` and `ADMIN_REJECT_MERGE` — are the path that puts an operator there, and whichever of the two reaches a `Pending` proposal first is the one that decides it; the status index keeps the terminal row out of the other's scan.
 
@@ -334,6 +350,8 @@ Merges are wrong sometimes. The resolver can over-merge ("Priya Patel" and "Priy
 - Returning every claim the merge's cell re-resolution moved to the currency it had.
 - Re-routing statements / relations / contests whose audit trail attributes them to the original merged entity, and restoring the relations the merge settled off a doubled slot.
 - Returning the merged entity's class tags and the per-memory entity counts.
+- Returning the descriptions the merge carried to the survivor.
+- Recording review's verdict that the merged entity is not its survivor (§"Distinct verdict").
 
 ### Inputs
 
@@ -403,8 +421,17 @@ Single redb write transaction.
        audit.unmerged_by_actor_kind, audit.unmerged_by_space_bytes = actor
        audit.finalized = 1
    and remove the `active_merge_by_entity` entry.
-10. Commit redb txn.
-11. After an ENTITY_UNMERGE edit applies: publish an EntityUnmerged event,
+10. Return the descriptions: every description the merge re-anchored from
+    merged to the survivor is held, and waited under, scoped to merged
+    again; every description merged handed the survivor is released by the
+    survivor and returns to merged.
+11. Record the distinct verdict between merged and the survivor, and
+    between merged and the current holder (see "Distinct verdict").
+12. A restored open entity takes the standing its citations support (see
+    "Open references"); the keys it waits under again are not settled
+    against their holders.
+13. Commit redb txn.
+14. After an ENTITY_UNMERGE edit applies: publish an EntityUnmerged event,
     whose audit id is nil, on the space's subscriptions.
 ```
 
@@ -458,6 +485,53 @@ The same `(survivor, merged)` pair can be re-merged after an unmerge. Each merge
 - A re-merge after an unmerge is permitted, and writes a fresh audit row.
 - A crash mid-transaction leaves either the whole unmerge applied or none of it.
 - An audit row's inlined re-route lists round-trip exactly, at the mention counts a real entity reaches.
+- After an unmerge, no automatic path merges the restored entity back into its survivor or holder, or proposes the pair for review.
+
+## Distinct verdict
+
+A distinct verdict is review's decision that two entities are not the same referent. It is stored in `entity_distinct` (owner `crate::entity::distinct`) as two rows, one led by each entity, under the pair's `(namespace, space)`.
+
+**Recorded by.**
+
+- An unmerge: between the restored entity and its direct survivor, and between it and the end of the survivor's redirect chain (the current holder) when the two differ.
+- Rejecting a `REFERENCE`-tier review proposal (`ADMIN_REJECT_MERGE`): between the proposal's source and candidate.
+
+An entity is never distinct from itself, and recording a pair already judged changes nothing.
+
+**Scope: merge classes.** A merge class is a canonical root plus every entity merged into it, transitively. Two entities are judged distinct when some member of one's class holds a verdict row whose other entity's canonical root is the other's root. So a later reviewer merge of either entity into a third entity carries the separation to the third entity's class without moving any row, and unmerging that merge restores exactly the classes, and the separations, that held before it.
+
+**What it blocks.** Every automatic path:
+
+- an `Automatic` merge of the pair is refused with `JudgedDistinct` before anything is written, and the ambiguity resolver stamps such a proposal `Rejected`;
+- `candidate_holders`, the one eligibility decision for late resolution and for every review-proposal producer, leaves every holder judged distinct from the entity out of the candidates; `park_reference_proposal` parks no proposal for such a pair. A key whose only holder is judged distinct leaves an open entity open, on arrival, on restore and on every other path.
+
+**Cleared by** a `Reviewer` merge of the pair, in the merge's transaction: it removes every verdict row linking the two merge classes. Nothing else clears it. Unmerging that merge records only the merged entity against its direct survivor and its current holder; the cleared rows between other members of the two classes are not recorded again.
+
+**Lifetime.** Collecting an entity removes the rows it leads and the rows that name it; a space purge removes every row of the space. A soft FORGET removes neither entity, so a restore finds the verdict where review left it.
+
+**Durability.** An unmerge's verdict is written by `unmerge_entity` itself, so replaying the WAL `EntityUnmerge` record re-records it. A rejection's verdict is not WAL-logged: `RejectMerge` writes no WAL record, and the verdict is durable through the metadata commit of the rejection.
+
+## Open references
+
+An open entity (`EntityStanding::Open`) holds the facts of a referring role no identity resolved yet, and waits in `open_reference_keys` under the keyed, type-free name and description tags its role carried. Identity arrives when a confirmed entity is created, a spelling or description is bound to one, an open entity is confirmed, or two entities merge; the writer then reads only the open entities holding an arriving key, in the same transaction.
+
+**Settling a key.** Automatic resolution considers only live confirmed holders — not merged, not tombstoned — admitted by `candidate_holders` (§"Distinct verdict"):
+
+- exactly one holder: the open entity is merged into it, its keys are retired and the space counts the reference resolved;
+- several holders: a `REFERENCE`-tier proposal is parked with each, the open entity is recorded in `open_reference_ambiguity`, and the space counts the ambiguity once;
+- more open entities on one key than `MAX_LATE_RESOLUTIONS_PER_KEY`: none is merged, and those found are proposed for review.
+
+While a `REFERENCE` proposal of an open entity is pending, automatic resolution — an arriving key, or a restore settling its keys — does not settle it: review decides. The ambiguity is settled once, when review decides the last pending proposal, or when the open entity is merged, confirmed or discarded first.
+
+**The support decision.** An open entity waits, and is counted open, only while an active memory cites it. `settle_open_support` is the one decision every forget, restore and unmerge applies to a live open entity, reading `citation_support` over the entity and every entity merged into it:
+
+| `CitationSupport` | Meaning | Standing |
+|---|---|---|
+| `Active` | an active memory cites it | it waits under its keys; keys it begins waiting under again are settled against their current holders (an unmerge settles none) |
+| `Restorable` | only archived citations of memories a restore can bring back | discarded: keys retired, pending proposals kept, so a restore counts it open again and ambiguous while a proposal is pending |
+| `Unsupported` | nothing live or restorable cites it | discarded and its pending proposals dismissed |
+
+**Proposal dismissal.** `dismiss_proposals` stamps every pending proposal an open entity awaits `Dismissed` — withdrawn without a decision, recording no verdict on the pair — and clears its `open_reference_ambiguity` rows. It runs when the entity is finally discarded, and when it is resolved by any path — a late merge, a merge by hand or a confirmation. A dismissal records no distinct verdict.
 
 ## What follows in this section
 

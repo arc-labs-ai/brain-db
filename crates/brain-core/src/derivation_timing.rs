@@ -441,20 +441,16 @@ pub enum UnresolvedProForm {
     Reasked,
     /// The further composition committed and names the role's referent.
     Resolved,
-    /// The committed composition still cannot place the role; its fact is
-    /// refused.
-    FactRefused,
 }
 
 impl UnresolvedProForm {
-    pub const ALL: [Self; 3] = [Self::Reasked, Self::Resolved, Self::FactRefused];
+    pub const ALL: [Self; 2] = [Self::Reasked, Self::Resolved];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Reasked => "reasked",
             Self::Resolved => "resolved",
-            Self::FactRefused => "fact_refused",
         }
     }
 }

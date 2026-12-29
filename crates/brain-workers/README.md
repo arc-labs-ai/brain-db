@@ -13,7 +13,7 @@ workers. It defines the `Worker` trait, scheduler, per-worker config, context
 (handle bag + shutdown signal), and metrics, then ships the workers that keep
 each shard healthy: salience decay, consolidation, HNSW maintenance,
 idempotency cleanup, slot reclamation, WAL retention, snapshotting,
-plus the typed-graph workers (auto-edge, temporal-edge, causal-edge,
+plus the typed-graph workers (auto-edge, space-link succession, causal-edge,
 statement-embed, extractor, HyPE question generation, entity/ambiguity
 resolution, confidence sweep, forget cascade, …). The
 scheduler runs on Glommio with a per-worker run-now wakeup channel.
@@ -26,7 +26,7 @@ scheduler runs on Glommio with a per-worker run-now wakeup channel.
 | `scheduler` | `WorkerScheduler` + `WorkerHandle` (Glommio per-shard scheduling). |
 | `config` | `WorkerConfig`, `WorkerKind`, per-worker knobs/defaults. |
 | `context` / `metrics` / `error` | `WorkerContext`, `WorkerMetrics`, `WorkerError`. |
-| `workers` | The concrete workers: `decay`, `consolidation`, `auto_edge`, `temporal_edge`, `causal_edge`, `statement_embed`, `extractor`, `hype`, `hnsw_maint`, `slot_reclaim`, `statement_reclaim`, `wal_retention`, `snapshot`, `idempotency_cleanup`, `ambiguity_resolver`, `confidence_sweep`, `forget_cascade`, `entity_gc`, `predicate_gc`, `backfill`, `access_boost`, `edge_scrub`, and the cache/log sweepers. |
+| `workers` | The concrete workers: `decay`, `consolidation`, `auto_edge`, `space_link`, `causal_edge`, `statement_embed`, `extractor`, `hype`, `hnsw_maint`, `slot_reclaim`, `statement_reclaim`, `wal_retention`, `snapshot`, `idempotency_cleanup`, `ambiguity_resolver`, `confidence_sweep`, `forget_cascade`, `entity_gc`, `predicate_gc`, `backfill`, `access_boost`, `edge_scrub`, and the cache/log sweepers. |
 
 ## Where it fits
 

@@ -65,7 +65,7 @@ pub use resident_read_page::{
     ReadContinuation, ReadPage,
 };
 pub use resident_space_links::{
-    plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
+    plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan,
 };
 #[cfg(feature = "proof-test-observer")]
 pub use resident_space_records::install_required_cue_proof_observer;

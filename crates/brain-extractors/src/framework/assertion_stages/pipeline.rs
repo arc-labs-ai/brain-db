@@ -399,32 +399,30 @@ async fn compose_windows_until<F: Future<Output = ()>>(
 struct UnresolvedTally {
     reasked: usize,
     resolved: usize,
-    refused_facts: usize,
+    opened: usize,
 }
 
 impl UnresolvedTally {
     /// The tally of a memory whose first composition left `first` roles
     /// unplaced, and whose further composition, when it commits, left
     /// `committed_again`. Every role the committed composition leaves
-    /// unplaced refused its fact.
+    /// unplaced is kept open; none refuses its fact.
     fn of(first: usize, committed_again: Option<usize>) -> Self {
         Self {
             reasked: first,
             resolved: committed_again.map_or(0, |again| first.saturating_sub(again)),
-            refused_facts: committed_again.unwrap_or(first),
+            opened: committed_again.unwrap_or(first),
         }
     }
 
+    /// Counts the re-asked and resolved roles; the receipt records each
+    /// opened role.
     fn emit(self) {
         for (outcome, count) in [
             (derivation_timing::UnresolvedProForm::Reasked, self.reasked),
             (
                 derivation_timing::UnresolvedProForm::Resolved,
                 self.resolved,
-            ),
-            (
-                derivation_timing::UnresolvedProForm::FactRefused,
-                self.refused_facts,
             ),
         ] {
             if count > 0 {
@@ -436,7 +434,7 @@ impl UnresolvedTally {
                 target: "brain_extractors::compose_audit",
                 reasked = self.reasked,
                 resolved = self.resolved,
-                refused_facts = self.refused_facts,
+                opened = self.opened,
                 "unresolved pro-forms settled",
             );
         }
@@ -446,7 +444,7 @@ impl UnresolvedTally {
 /// Which composition of a memory composed again for its unresolved
 /// references commits: the second when it decodes at least one fact and no
 /// fewer than the first, else the first. Either way, a role still unplaced
-/// refused its fact when its composition decoded.
+/// is kept open in its decoded fact.
 fn settle_unresolved<E>(
     first: StageOutput<ComposedAssertions>,
     second: Result<StageOutput<ComposedAssertions>, E>,

@@ -81,6 +81,17 @@ pub enum VersionRow {
         name_tag: NameTag,
         entity: EntityId,
     },
+    /// An entity held under a description key.
+    DescriptionKey {
+        name_tag: NameTag,
+        entity: EntityId,
+    },
+    /// An open entity waiting under an identity key of `kind`.
+    OpenReference {
+        kind: u8,
+        name_tag: NameTag,
+        entity: EntityId,
+    },
 }
 
 impl VersionRow {
@@ -103,6 +114,14 @@ impl VersionRow {
             } => (5, Some((name_tag, entity_type.raw())), entity.to_bytes()),
             Self::SubjectName { name_tag, entity } => (6, Some((name_tag, 0)), entity.to_bytes()),
             Self::EntityRedirect(id) => (7, None, id.to_bytes()),
+            Self::DescriptionKey { name_tag, entity } => {
+                (8, Some((name_tag, 0)), entity.to_bytes())
+            }
+            Self::OpenReference {
+                kind,
+                name_tag,
+                entity,
+            } => (9, Some((name_tag, u32::from(kind))), entity.to_bytes()),
         }
     }
 
@@ -113,6 +132,8 @@ impl VersionRow {
                 | Self::EntityName { .. }
                 | Self::SubjectName { .. }
                 | Self::EntityRedirect(_)
+                | Self::DescriptionKey { .. }
+                | Self::OpenReference { .. }
         )
     }
 
@@ -137,6 +158,16 @@ impl VersionRow {
                 entity: EntityId::from_bytes(id),
             }),
             (7, None) => Ok(Self::EntityRedirect(EntityId::from_bytes(id))),
+            (8, Some((name_tag, 0))) => Ok(Self::DescriptionKey {
+                name_tag,
+                entity: EntityId::from_bytes(id),
+            }),
+            (9, Some((name_tag, kind))) => Ok(Self::OpenReference {
+                kind: u8::try_from(kind)
+                    .map_err(|_| VersionStoreError::Corrupt("invalid row key"))?,
+                name_tag,
+                entity: EntityId::from_bytes(id),
+            }),
             _ => Err(VersionStoreError::Corrupt("invalid row key")),
         }
     }

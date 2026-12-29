@@ -38,10 +38,10 @@
 //!   and a thing in another) is one referent; its kind is decided as below,
 //!   and the space records every kind its memories gave it.
 //! - **Kind.** The kind the composer lists for a proper name of the referent
-//!   outranks the kind it gives a role's name, which outranks detector labels,
-//!   since the composer classifies the referent against the whole memory;
-//!   otherwise the highest-scoring detector label of any of the referent's
-//!   spellings gives it.
+//!   outranks the kind it gives a role's name or a detected span; otherwise
+//!   the referent has no kind. A detector label is evidence that a span
+//!   names an individual, never of what kind it is, so it never gives a
+//!   referent a kind.
 //! - **Evidence.** A referent with no kind — no listed name, no kind beside
 //!   the role's name, no detector span — is a description the text does not
 //!   mark as an individual (an event, a change, an abstract noun), and
@@ -65,7 +65,10 @@
 //!   the memory, not a referent: its `referent` qualifier keeps the cited
 //!   words as a literal and mints no entity. A possessor the composer marks
 //!   as a role's holder ("Velk's dog", "el perro de Velk") is cited and stays
-//!   a referent. An identifier ([`super::floor`]) stays a referent.
+//!   a referent. An identifier ([`super::floor`]) stays a referent. A
+//!   `referent` qualifier that stays a referent is still a mention: admission
+//!   binds it only to an entity the space holds or a role of the memory
+//!   creates, and creates none for it.
 //! - **Persons.** A person kind, whoever gave it, stands only for a name the
 //!   writing grounds as a person's (a proper name written as one, a declared
 //!   source agent, an earlier turn's speaker) or for a definite description
@@ -116,7 +119,8 @@ struct Spelling {
     /// The kind the composer gave a role it named by this spelling, at its
     /// earliest use.
     described: Option<(u32, DetectionLabelId)>,
-    /// The highest-scoring detector label on this spelling.
+    /// The highest-scoring detector label on this spelling: evidence the
+    /// spelling names an individual, never its kind.
     detected: Option<(f32, DetectionLabelId)>,
 }
 
@@ -188,7 +192,11 @@ struct Occurrence {
     slot: StructuralSlot,
     spelling: usize,
     span: Span,
+    /// The slot's referent label: a detected span's detector label, else the
+    /// kind its name was given.
     label: Option<DetectionLabelId>,
+    /// The kind the composer gave the slot's referent, when it gave one.
+    kind: Option<DetectionLabelId>,
     /// The composer's name for a role's quoted words, when it named them.
     named: Option<Box<str>>,
     /// Whether the slot is a `referent` qualifier grounding added for a
@@ -538,16 +546,17 @@ fn occurrences(
             let CandidateSlot::Entity(entity) = role.value() else {
                 continue;
             };
-            let (span, label, named, described) = match entity.reference {
-                CandidateEntityRef::Finding(id) => {
+            let (span, label, named, described) = match &entity.reference {
+                &CandidateEntityRef::Finding(id) => {
                     let Some(hit) = findings.get(id) else {
                         continue;
                     };
+                    // A detected span carries only the type the composer
+                    // proposed for it ([`super::ground`]).
                     let described = entity
                         .proposed_type
                         .as_ref()
-                        .and_then(|kind| referent_label_keyed(labels, kind.base_form()))
-                        .filter(|&kind| kind != hit.label);
+                        .and_then(|kind| labels.referent_keyed(kind.base_form()));
                     (hit.span, Some(hit.label), None, described)
                 }
                 CandidateEntityRef::Named(mention) => {
@@ -555,7 +564,14 @@ fn occurrences(
                     let described = mention.label;
                     (mention.span, mention.label, named, described)
                 }
-                CandidateEntityRef::Source(_) => continue,
+                // An agent of the utterance and the speaker's group are
+                // resolved from the source; a described or open referent is
+                // identified by no name, so its words never join a spelling
+                // of one.
+                CandidateEntityRef::Source(_)
+                | CandidateEntityRef::Group(_)
+                | CandidateEntityRef::Described(_)
+                | CandidateEntityRef::Open(_) => continue,
             };
             let spelling = match named {
                 Some(name) => spellings.offer(name, span.start(), Standing::Description),
@@ -579,6 +595,7 @@ fn occurrences(
                 spelling,
                 span,
                 label,
+                kind: described,
                 named: named.map(Into::into),
                 embedded: is_embedded(role),
             });
@@ -792,7 +809,6 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
         spellings: usize,
         listed: Option<(u32, DetectionLabelId)>,
         described: Option<(u32, DetectionLabelId)>,
-        detected: Option<(f32, DetectionLabelId)>,
     }
     let count = spellings.rows.len();
     let roots: Vec<usize> = (0..count).map(|index| spellings.root(index)).collect();
@@ -808,7 +824,6 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
             spellings: 0,
             listed: None,
             described: None,
-            detected: None,
         });
         group.spellings += 1;
         if rank(index) < rank(group.canonical) {
@@ -824,11 +839,6 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
                 group.described = Some(described);
             }
         }
-        if let Some(detected) = row.detected {
-            if group.detected.is_none_or(|(score, _)| detected.0 > score) {
-                group.detected = Some(detected);
-            }
-        }
     }
     roots
         .iter()
@@ -842,8 +852,7 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
                 label: group
                     .listed
                     .map(|(_, label)| label)
-                    .or(group.described.map(|(_, label)| label))
-                    .or(group.detected.map(|(_, label)| label)),
+                    .or(group.described.map(|(_, label)| label)),
                 spellings: group.spellings,
             }
         })
@@ -871,9 +880,7 @@ fn rewrite(
             .iter()
             .filter_map(|occurrence| {
                 let referent = &referent_of[occurrence.spelling];
-                (referent.spellings > 1
-                    || !referent.evidenced
-                    || referent.label != occurrence.label)
+                (referent.spellings > 1 || !referent.evidenced || referent.label != occurrence.kind)
                     .then_some((occurrence.field, referent, occurrence))
             })
             .collect();
@@ -971,13 +978,15 @@ fn keep_uncited_as_mentions(
         let holders = candidate.holders().flat_map(|holder| {
             [
                 Some(CitationRef::Text(holder.quote())),
-                reference_citation(holder.holder().reference),
+                reference_citation(&holder.holder().reference),
             ]
         });
         let attribution = candidate.parts().attribution.iter().flat_map(|step| {
-            let agent = match step.agent {
+            let agent = match &step.agent {
                 CandidateAttributionAgent::Entity(reference) => reference_citation(reference),
-                _ => None,
+                CandidateAttributionAgent::Literal(_) | CandidateAttributionAgent::Source(_) => {
+                    None
+                }
             };
             [step.span, agent]
         });
@@ -1026,24 +1035,15 @@ fn keep_uncited_as_mentions(
 }
 
 /// The words a referent cites in the memory text, when it cites any.
-fn reference_citation(reference: CandidateEntityRef) -> Option<CitationRef> {
+fn reference_citation(reference: &CandidateEntityRef) -> Option<CitationRef> {
     match reference {
-        CandidateEntityRef::Finding(id) => Some(CitationRef::Finding(id)),
+        CandidateEntityRef::Finding(id) => Some(CitationRef::Finding(*id)),
         CandidateEntityRef::Named(named) => Some(CitationRef::Text(named.span)),
+        CandidateEntityRef::Described(described) => Some(CitationRef::Text(described.span())),
+        CandidateEntityRef::Open(open) => open.span().map(CitationRef::Text),
+        CandidateEntityRef::Group(group) => group.span().map(CitationRef::Text),
         CandidateEntityRef::Source(_) => None,
     }
-}
-
-/// The referent label whose key, without its schema namespace, is `key`.
-fn referent_label_keyed(labels: &DetectionLabels, key: &str) -> Option<DetectionLabelId> {
-    let key = key.rsplit(':').next().unwrap_or(key);
-    labels
-        .groups()
-        .iter()
-        .filter(|group| group.kind == LabelGroupKind::Entity)
-        .flat_map(|group| group.labels.iter())
-        .find(|label| label.key.rsplit(':').next() == Some(key))
-        .map(|label| label.id)
 }
 
 /// The referents wholly inside `span`; `referents` is sorted by span.

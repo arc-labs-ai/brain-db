@@ -662,8 +662,18 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .iter()
         .any(|role| role["required"]
             == serde_json::json!([
-                "role", "quote", "name", "kind", "ref", "known", "identity", "members", "holder",
-                "class"
+                "role",
+                "quote",
+                "name",
+                "kind",
+                "description",
+                "ref",
+                "known",
+                "identity",
+                "members",
+                "holder",
+                "class",
+                "same_as"
             ])));
     for variant in &schema["$defs"]["role"]["anyOf"].as_array().unwrap()[..3] {
         for field in ["known", "identity", "members"] {
@@ -686,7 +696,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
     }
     assert_eq!(
         schema["$defs"]["holder"]["required"],
-        serde_json::json!(["quote", "ref", "name"])
+        serde_json::json!(["quote", "ref", "name", "description", "known"])
     );
     assert_eq!(assertion["holding"]["type"], "boolean");
     let rules: Vec<u32> = super::INSTRUCTION
@@ -825,7 +835,7 @@ fn compose_rules_resolve_pronouns_in_every_role_and_read_ability_as_actual() {
     for clause in [
         "A pronoun or other pro-form in any role, not only a possessive, is never a value",
         "give the role ref pro_form and the name of the referent it refers to",
-        "a pro_form role with neither a name nor known is unplaced, its fact is refused, and its words are never kept as a value",
+        "a pro_form role with no name, no description and no known is unplaced: its fact is kept with the role held open under its own words, never as a name",
     ] {
         assert!(predication.contains(clause), "{clause}");
     }
@@ -2401,7 +2411,13 @@ fn compose_outcomes_separate_a_provider_refusing_service_from_a_declined_reply()
             reason: "schema violation",
             billed: Box::new(billed),
         }),
-        ComposeFailure::Declined
+        ComposeFailure::InvalidOutput
+    );
+    assert_eq!(
+        compose_provider_failure(LlmError::OutputDecodeFailed {
+            reason: "not json".into(),
+        }),
+        ComposeFailure::InvalidOutput
     );
 }
 

@@ -49,21 +49,25 @@ pub struct Role {
 impl Role {
     /// Words quoted verbatim that name the referent `kind` by themselves.
     pub fn named(quote: &str, kind: Kind) -> Self {
-        Self::resolved(quote, quote, kind)
+        Self::called(quote, quote, kind)
     }
 
-    /// Words quoted verbatim that the composer resolves to the referent
-    /// `name` (a first name, a pronoun, an alias). A proper name states its
-    /// own identity; other words are declared to mean the known referent the
-    /// memory names.
-    pub fn resolved(quote: &str, name: &str, kind: Kind) -> Self {
-        if quote == name || name.contains(quote) {
-            return Self {
-                value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "named"}),
-            };
-        }
+    /// Words quoted verbatim that name the referent `name` of `kind`: part of
+    /// the name ("Priya" for `Priya Raman`), the name with the words around
+    /// it ("the Harbor Clinic"), or another name the memory states beside it
+    /// ("Bobby" for `Robert Mensah`).
+    pub fn called(quote: &str, name: &str, kind: Kind) -> Self {
         Self {
-            value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "described",
+            value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "named"}),
+        }
+    }
+
+    /// Words quoted verbatim that describe a known referent no name
+    /// identifies ("the boat", "two ferrets"), by `description`, words of the
+    /// memory text.
+    pub fn described(quote: &str, description: &str) -> Self {
+        Self {
+            value: json!({"quote": quote, "description": description, "ref": "described",
                           "identity": "known"}),
         }
     }
@@ -105,6 +109,20 @@ impl Role {
         self
     }
 
+    /// What kind of thing the named referent is, in words of the memory
+    /// text ("ferries" for "the Fjordline ferries").
+    pub fn describe(mut self, description: &str) -> Self {
+        self.value["description"] = json!(description);
+        self
+    }
+
+    /// Cites the known entity the compose call offered under `name`, as a
+    /// composer reading the offer would; null when the call offered none.
+    pub fn citing(mut self, name: &str) -> Self {
+        self.value["known"] = json!(format!("cite:{name}"));
+        self
+    }
+
     /// The plainest generic noun for what the referent is ("ferret",
     /// "subsidiary").
     pub fn class(mut self, class: &str) -> Self {
@@ -121,6 +139,12 @@ impl Role {
     fn in_slot(&self, slot: &str) -> Value {
         let mut value = self.value.clone();
         value["role"] = json!(slot);
+        // A quoted referring role states its description, null when it gives
+        // none; a typed amount carries none.
+        let referring = value.get("quote").is_some() && value.get("quantity").is_none();
+        if referring && value.get("description").is_none() {
+            value["description"] = json!(null);
+        }
         value
     }
 }

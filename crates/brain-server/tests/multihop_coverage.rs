@@ -66,7 +66,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
             vec![json!({
                 "id": null, "quote": EVENT_TEXT,
                 "predicate": {"base_form": "record", "definition": "Capture an item in a record.", "symmetric": false},
-                "roles": [{"role": "subject", "quote": "Iris"}, {"role": "object", "quote": "amber"}],
+                "roles": [{"role": "subject", "quote": "Iris", "description": null}, {"role": "object", "quote": "amber", "description": null}],
                 "circumstances": [], "polarity": "positive", "modality": "actual",
                 "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
                 "time": {"value": EVENT_TIMESTAMP, "precision": "second", "anchor": "explicit UTC timestamp", "quote": EVENT_TIMESTAMP, "rule": null},

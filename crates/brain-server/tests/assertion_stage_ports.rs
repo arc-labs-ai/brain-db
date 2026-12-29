@@ -570,7 +570,7 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
         }
         let findings = owner.detect_input().complete(matches).unwrap();
         let mut candidate = wire_fact(TURN);
-        candidate["roles"] = json!([{"role": "subject", "quote": "Lúna"}]);
+        candidate["roles"] = json!([{"role": "subject", "quote": "Lúna", "description": null}]);
         let composed = compose_fixture(&owner, &findings, vec![candidate]);
         let set = owner
             .prepare(
@@ -797,8 +797,7 @@ fn quote_compose_grounds_ordered_roles_and_degrades_an_invalid_time() {
     owner.seed_source();
     let findings = owner.detect_input().complete(owner.matches()).unwrap();
     let mut relation = wire_fact(TURN);
-    relation["roles"] =
-        json!([{"role": "subject", "quote": "Lúna"}, {"role": "object", "quote": "R7"}]);
+    relation["roles"] = json!([{"role": "subject", "quote": "Lúna", "description": null}, {"role": "object", "quote": "R7", "description": null}]);
     relation["time"] = json!({"value": "2040-03-10", "precision": "day", "anchor": null, "quote": "2040-03-10", "rule": null});
     // A supply dated after the memory's reference time is scheduled, not actual.
     relation["modality"] = json!("scheduled");
@@ -875,10 +874,10 @@ fn bad_role_quotes_keep_a_valid_fact_and_refuse_one_that_loses_a_required_role()
     let findings = owner.detect_input().complete(owner.matches()).unwrap();
     let mut kept = wire_fact(TURN);
     kept["roles"] = json!([
-        {"role": "subject", "quote": "Lúna"},
-        {"role": "object", "quote": "R7"},
-        {"role": "manner", "quote": "0"},
-        {"role": "origin", "quote": "absent"}
+        {"role": "subject", "quote": "Lúna", "description": null},
+        {"role": "object", "quote": "R7", "description": null},
+        {"role": "manner", "quote": "0", "description": null},
+        {"role": "origin", "quote": "absent", "description": null}
     ]);
     let mut refused = kept.clone();
     refused["roles"][1]["quote"] = json!("0");
@@ -923,9 +922,9 @@ fn publish_supplier_alias(
     let findings = owner.detect_input().complete(owner.matches()).unwrap();
     let mut fact = wire_fact(TURN);
     fact["roles"] = json!([
-        {"role": "subject", "quote": "Lúna"},
+        {"role": "subject", "quote": "Lúna", "description": null},
         {"role": "subject", "value": alias},
-        {"role": "object", "quote": "R7"}
+        {"role": "object", "quote": "R7", "description": null}
     ]);
     let output = compose_fixture(owner, &findings, vec![fact]);
     let set = owner

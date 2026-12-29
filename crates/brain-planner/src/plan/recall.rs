@@ -18,6 +18,7 @@ mod evidence_need;
 mod modality;
 mod said_at_window;
 mod slots;
+mod subject_standing;
 pub use aggregate::{AggregateOperator, SetIntent, SetProjection};
 pub use bind::{
     bind_cell, bind_cell_intent, bind_members, event_fields, member_field, AnswerBranch,
@@ -34,12 +35,13 @@ pub use modality::{bindable_label, claim_modality_label, ModalitySlot, CLAIM_MOD
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
     text_subjects, AnswerSlot, AnswerTypeCandidate, BindingCandidates, BindingStop,
-    BindingUnavailable, EndpointBindings, GroundedCell, LinkEnd, ReadInstant, RecallSlotInput,
-    RecallSlotStatus, RecallSlots, RecallTimeConstraint, RelationLink, RelationSlot, RelationSpan,
-    ScopedRecallInventory, SlotBindingPlan, SlotIntent, SlotInventory, SlotRequest, SlotResolution,
-    SlotStage, SlotStop, SpelledRelation, StepEnds, StoredEntityClass, StoredValue, SubjectOperand,
-    TraversalDirection, MAX_RELATION_SENSES,
+    BindingUnavailable, EndpointBindings, EntityStanding, GroundedCell, LinkEnd, ReadInstant,
+    RecallInventory, RecallSlotInput, RecallSlotStatus, RecallSlots, RecallTimeConstraint,
+    RelationLink, RelationSlot, RelationSpan, ScopedRecallInventory, SlotBindingPlan, SlotIntent,
+    SlotInventory, SlotRequest, SlotResolution, SlotStage, SlotStop, SpelledRelation, StepEnds,
+    StoredEntityClass, StoredValue, SubjectOperand, TraversalDirection, MAX_RELATION_SENSES,
 };
+pub use subject_standing::{NamedEntity, Reach};
 
 pub use crate::recall_limits::{
     ReverseWorkBudget, StatementBucket, StatementKindBudgets, StatementWork,

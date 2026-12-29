@@ -283,7 +283,7 @@ flowchart TB
     ACK -->|durable ack| C
 
     ACK -.->|queued| BG["per-shard background workers"]
-    BG --> B1["auto-edge · temporal-edge · causal-edge"]
+    BG --> B1["auto-edge · space-link · causal-edge"]
     BG --> B2["extractors · HyPE questions · statement-embed"]
     BG --> B3["lexical index commit"]
     S4 -.-> P["background HNSW publication"]

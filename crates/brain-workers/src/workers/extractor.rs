@@ -3165,7 +3165,7 @@ async fn derive_space_member(
         let retries = worker.space_retries.lock();
         match retries.get(target, input.memory_id()) {
             Some(SpaceRetry::PendingAbandonment { receipt, .. }) => {
-                Some(SpaceDerivationMember::failed(input, receipt.clone()))
+                Some(SpaceDerivationMember::failed(input, (**receipt).clone()))
             }
             _ => None,
         }
@@ -5058,7 +5058,7 @@ enum SpaceRetry {
     },
     PendingAbandonment {
         fence: AttemptFence,
-        receipt: DerivationReceipt,
+        receipt: Box<DerivationReceipt>,
         attempts: u32,
         due: u64,
     },
@@ -5160,7 +5160,7 @@ impl SpaceRetries {
         let member = SpaceDerivationMember::failed(input, receipt.clone())?;
         *self.member_mut(target, input.memory_id()) = SpaceRetry::PendingAbandonment {
             fence: AttemptFence::of(input),
-            receipt,
+            receipt: Box::new(receipt),
             attempts: 0,
             due: now,
         };

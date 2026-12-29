@@ -60,7 +60,8 @@ pub fn index_subject_name(
         track(wtxn, scope, tag, EntityId::from_bytes(entity))?;
     }
     reverse.insert((ns, space, entity, tag), ())?;
-    Ok(())
+    drop((forward, reverse));
+    super::stated_aliases::confirm_spelling(wtxn, scope, EntityId::from_bytes(entity), tag)
 }
 
 pub fn unindex_subject_names(

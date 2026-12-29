@@ -31,7 +31,6 @@ pub mod llm_cache;
 pub mod query;
 pub mod read_degrade;
 pub mod retriever;
-pub mod temporal_edge;
 pub mod write_stage;
 pub mod writer;
 
@@ -61,7 +60,6 @@ pub use retriever::{
     RetrieverKind, RetrieverMetrics, RetrieverMetricsSnapshot, RETRIEVER_LABELS,
     RETRIEVER_LATENCY_MS_BUCKETS,
 };
-pub use temporal_edge::{TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason};
 pub use write_stage::{
     WriteStage, WriteStageMetrics, WriteStageMetricsSnapshot, HNSW_INSERT_MS_BUCKETS,
     REDB_COMMIT_MS_BUCKETS, TANTIVY_INDEX_MS_BUCKETS, WAL_APPEND_MS_BUCKETS, WRITE_STAGE_LABELS,

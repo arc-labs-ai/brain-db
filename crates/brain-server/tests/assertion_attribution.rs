@@ -162,7 +162,7 @@ async fn questions_remain_nested() {
         whether["polarity"] = json!("negative");
         let mut opened = quote_fact(WHETHER_CONTENT, "opened", CREATOR);
         opened["id"] = json!("bypass-open");
-        opened["roles"] = json!([{"role": "subject", "quote": "the bypass"}]);
+        opened["roles"] = json!([{"role": "subject", "quote": "the bypass", "description": null}]);
 
         let which = question_parent(WHICH_PARENT, "asked", "valve-close", "which_subject");
         let mut closed = quote_fact(WHICH_CONTENT, "close", CREATOR);

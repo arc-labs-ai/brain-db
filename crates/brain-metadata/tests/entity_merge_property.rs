@@ -412,6 +412,7 @@ fn commit_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> (u32, 
         0.99,
         "duplicate".into(),
         MergeActor::Space([1; 16]),
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         GRACE_SECS,
         MERGE_AT,
     )
@@ -659,7 +660,7 @@ proptest! {
                 merged,
                 0.99,
                 "crash".into(),
-                MergeActor::Space([1; 16]),
+                MergeActor::Space([1; 16]), brain_metadata::entity::merge::MergeAuthority::Reviewer,
                 GRACE_SECS,
                 MERGE_AT,
             )

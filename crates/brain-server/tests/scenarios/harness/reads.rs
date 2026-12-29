@@ -5,7 +5,15 @@
 
 use std::collections::BTreeSet;
 
+use brain_core::nodes::assertion_derivation::OpenedRole;
 use brain_core::nodes::Polarity;
+use brain_metadata::open_reference::{OpenReferenceKey, OpenReferences};
+use brain_metadata::tables::entity::{ENTITIES_TABLE, ENTITY_DESCRIPTION_KEYS_TABLE};
+use brain_metadata::tables::entity_mention::{
+    InventoryBudget, InventoryMatch, ScopedRecallInventory,
+};
+use brain_metadata::{EntityKeys, EntityStanding, RowScope};
+use brain_protocol::ops::assertion_read::{AssertionInspectView, ComposeReceiptView};
 use brain_protocol::ops::memory::{
     EventOperatorWire, EventResultWire, PremiseWire, RecallRelevanceWire, RecallTraceLane,
 };
@@ -16,6 +24,7 @@ use brain_protocol::{
     ResolvedCell, ResponseBody, StatementHistoryRequest, StatementListRequest, StatementObjectWire,
     StatementView, ValidityFilterWire, WantWire,
 };
+use redb::ReadableTable;
 use serde_json::Value;
 
 use super::lab::{Lab, SPACE, SUBJECT};
@@ -199,6 +208,68 @@ pub fn is_named(entity: &EntityView, name: &str) -> bool {
 }
 
 /// The entity a statement's object names, if it names one.
+/// The product's subject lookup of `words` on one read pin.
+fn findable_on(
+    scope: RowScope,
+    txn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    words: &str,
+) -> InventoryMatch<brain_core::EntityId> {
+    let inventory = ScopedRecallInventory::new(txn, scope, keys, &|_, _| true, &|_| true);
+    let mut budget = InventoryBudget::new(256, 16_384, 128);
+    inventory
+        .lookup_subjects(words, &mut budget)
+        .expect("recall's subject lookup reads")
+}
+
+/// The live entities holding the description `words` scoped to a live
+/// entity, and the open entities waiting under it, unscoped or scoped to a
+/// live entity.
+fn described_on(
+    scope: RowScope,
+    txn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    words: &str,
+    live: &BTreeSet<EntityId>,
+) -> BTreeSet<EntityId> {
+    let open = OpenReferences::open(txn).ok();
+    let holders = match txn.open_table(ENTITY_DESCRIPTION_KEYS_TABLE) {
+        Ok(table) => Some(table),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => panic!("open the description keys: {error}"),
+    };
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    let mut found = BTreeSet::new();
+    let anchors = std::iter::once(None).chain(
+        live.iter()
+            .map(|anchor| Some(brain_core::EntityId::from_bytes(*anchor))),
+    );
+    for anchor in anchors {
+        let Some(key) = OpenReferenceKey::anchored_description(keys, words, anchor)
+            .expect("the space key is loaded")
+        else {
+            return found;
+        };
+        if let Some(open) = &open {
+            let waiting = open
+                .matching(scope, key, 64)
+                .expect("read the open references");
+            found.extend(waiting.entities().iter().map(|id| id.to_bytes()));
+        }
+        if let (Some(table), Some(_)) = (&holders, anchor) {
+            let tag = key.tag();
+            for entry in table
+                .range((ns, space, tag, [0; 16])..=(ns, space, tag, [0xFF; 16]))
+                .expect("read the description keys")
+            {
+                found.insert(entry.expect("a description key").0.value().3);
+            }
+        }
+    }
+    found.retain(|id| live.contains(id));
+    found
+}
+
 pub fn object_entity(statement: &StatementView) -> Option<EntityId> {
     match &statement.object {
         StatementObjectWire::EntityRef(entity) => Some(*entity),
@@ -255,7 +326,9 @@ impl Lab {
         }
     }
 
-    /// The live entities named `name`.
+    /// The live entities whose canonical name or an alias is `name`, ignoring
+    /// case: the labels the entity list shows, an open entity's display
+    /// label included.
     pub async fn entities_named(&mut self, name: &str) -> Vec<EntityView> {
         self.entities()
             .await
@@ -264,20 +337,84 @@ impl Lab {
             .collect()
     }
 
-    /// The one live entity named `name`; panics on none or several.
-    pub async fn entity(&mut self, name: &str) -> EntityView {
-        let named = self.entities_named(name).await;
+    /// The one live entity `words` refer to, as recall's subject lookup
+    /// finds it ([`Self::referents`]); panics on none or several.
+    pub async fn entity(&mut self, words: &str) -> EntityView {
+        let found = self.referents(words).await;
+        let all = self.entities().await;
+        let referred: Vec<EntityView> = all
+            .iter()
+            .filter(|entity| found.contains(&entity.entity_id))
+            .cloned()
+            .collect();
         assert_eq!(
-            named.len(),
+            referred.len(),
             1,
-            "exactly one entity is named {name:?}: {named:?}\nall: {:?}",
-            self.entities()
-                .await
-                .iter()
+            "exactly one entity is referred to as {words:?}: {referred:?}\nall: {:?}",
+            all.iter()
                 .map(|entity| (&entity.canonical_name, &entity.aliases, &entity.kind))
                 .collect::<Vec<_>>()
         );
-        named.into_iter().next().expect("one entity")
+        referred.into_iter().next().expect("one entity")
+    }
+
+    /// The live entities `words` refer to, the way the product finds a
+    /// referent: by the canonical name or an alias the entity list shows,
+    /// else by name, confirmed alias, the one entity a memory stated the
+    /// spelling for, or the one confirmed entity holding the description
+    /// ([`brain_metadata::tables::entity_mention::ScopedRecallInventory::lookup_subjects`]);
+    /// else the entities holding the description scoped to a live entity
+    /// (its holder), and the open entities waiting under the description,
+    /// unscoped or scoped to a live entity. Empty when nothing is referred to.
+    pub async fn referents(&mut self, words: &str) -> BTreeSet<EntityId> {
+        let entities = self.entities().await;
+        let named: BTreeSet<EntityId> = entities
+            .iter()
+            .filter(|entity| is_named(entity, words))
+            .map(|entity| entity.entity_id)
+            .collect();
+        if !named.is_empty() {
+            return named;
+        }
+        let live: BTreeSet<EntityId> = entities.iter().map(|entity| entity.entity_id).collect();
+        let words = words.to_owned();
+        self.with_live_records(SPACE, move |scope, txn, keys| {
+            let Some(scope) = scope else {
+                return BTreeSet::new();
+            };
+            match findable_on(scope, txn, keys, &words) {
+                InventoryMatch::Unique(id) => return [id.to_bytes()].into(),
+                InventoryMatch::Ambiguous(ids) => {
+                    return ids.into_iter().map(|id| id.to_bytes()).collect();
+                }
+                InventoryMatch::Unknown | InventoryMatch::Exhausted => {}
+            }
+            described_on(scope, txn, keys, &words, &live)
+        })
+    }
+
+    /// What the product's name lookup finds for `words`: a name, a
+    /// confirmed alias, a stated spelling or a confirmed description holder.
+    pub fn findable(&self, words: &str) -> InventoryMatch<brain_core::EntityId> {
+        let words = words.to_owned();
+        self.with_live_records(SPACE, move |scope, txn, keys| match scope {
+            Some(scope) => findable_on(scope, txn, keys, &words),
+            None => InventoryMatch::Unknown,
+        })
+    }
+
+    /// The standing of the live entity `entity`.
+    pub fn standing(&self, entity: EntityId) -> EntityStanding {
+        self.with_live_records(SPACE, move |_, txn, _| {
+            let rows = txn
+                .open_table(ENTITIES_TABLE)
+                .expect("open the entities table");
+            let row = rows
+                .get(&entity)
+                .expect("read an entity row")
+                .map(|row| row.value());
+            EntityStanding::of_row(row.as_ref())
+        })
     }
 
     /// Every claim of the space, superseded, contested and retracted ones
@@ -439,6 +576,37 @@ impl Lab {
 
     /// The stored assertions of `memory` written into `space`.
     pub async fn assertions_in(&mut self, space: Space, memory: u128) -> Vec<Value> {
+        self.inspected(space, memory)
+            .await
+            .as_ref()
+            .map(|view| {
+                view.assertions()
+                    .iter()
+                    .map(|row| {
+                        // Assertion ids hold u128 memory ids, which a JSON
+                        // value holds only as text read back as a float.
+                        let text = serde_json::to_string(row).expect("an assertion row serializes");
+                        serde_json::from_str(&text).expect("an assertion row reads back")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The roles the facts of `memory` kept open, as its receipt lists them.
+    pub async fn opened_roles(&mut self, memory: u128) -> Vec<OpenedRole> {
+        let Some(view) = self.inspected(SPACE, memory).await else {
+            return Vec::new();
+        };
+        match view.receipt.map(|receipt| receipt.compose) {
+            Some(ComposeReceiptView::Completed { opened, .. }) => {
+                opened.rows().iter().map(|row| row.0.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    async fn inspected(&mut self, space: Space, memory: u128) -> Option<AssertionInspectView> {
         let (_, body) = self
             .client
             .call(RequestBody::MemoryInspect(MemoryInspectRequest {
@@ -455,21 +623,7 @@ impl Lab {
         let ResponseBody::MemoryInspect(inspected) = body else {
             panic!("MEMORY_INSPECT {memory} failed: {body:?}");
         };
-        inspected
-            .assertion_inspect
-            .as_ref()
-            .map(|view| {
-                view.assertions()
-                    .iter()
-                    .map(|row| {
-                        // Assertion ids hold u128 memory ids, which a JSON
-                        // value holds only as text read back as a float.
-                        let text = serde_json::to_string(row).expect("an assertion row serializes");
-                        serde_json::from_str(&text).expect("an assertion row reads back")
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        inspected.assertion_inspect
     }
 
     pub async fn retract_claim(&mut self, claim: [u8; 16]) {

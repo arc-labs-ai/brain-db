@@ -7,8 +7,9 @@
 //! ladder contests or supersedes the second claim, and an entity merge
 //! re-resolves the cell it re-keys. The state is built here by writing the
 //! rows directly with `write_statement_rows`, the row writer every statement
-//! write shares, so every secondary index (subject, cell, predicate, chain,
-//! sets) holds what it would hold for such rows. Every row cites one live
+//! write shares, and publishing them as one graph version, so every
+//! secondary index (subject, cell, predicate, chain, sets) holds what it
+//! would hold for such rows. Every row cites one live
 //! memory in its scope, as every row a listing returns must.
 //!
 //! Each chain is a root at version 1, superseded by a head at version 2; both
@@ -234,7 +235,8 @@ fn two_chains(higher: HigherHead) -> TwoChains {
         ),
     };
 
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = crate::test_support::FixtureGraphWrite::begin(&db, scope(), T0);
+    wtxn.track_memory(source_id());
     for (chain, old, new) in [(a, "berlin", "lisbon"), (b, "paris", "madrid")] {
         let root = chain_row(subject, predicate, chain, 1, old);
         let head = chain_row(subject, predicate, chain, 2, new);
@@ -252,7 +254,7 @@ fn two_chains(higher: HigherHead) -> TwoChains {
             rows.put_graph_row(&id_bytes, &row).unwrap();
         }
     }
-    wtxn.commit().unwrap();
+    wtxn.publish();
 
     TwoChains {
         _dir: dir,
@@ -570,10 +572,10 @@ mod win {
             1,
         );
         incoming.is_stateful = true;
-        let wtxn = fx.db.statement_write_txn().unwrap();
+        let wtxn = crate::test_support::FixtureGraphWrite::begin(&fx.db, scope(), at);
         let ending =
             statement_create_resolved(&wtxn, scope(), SessionId::NONE, &incoming, at).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         (incoming, ending)
     }
 

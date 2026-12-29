@@ -18,7 +18,8 @@ use crate::statement::{
     read_evidence_ids, statement_list, StatementListFilter, StatementOpError, DEFAULT_LIST_LIMIT,
 };
 use crate::tables::merge_review_queue::{
-    proposal_status, MergeReviewProposal, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
+    proposal_status, proposal_tier, MergeReviewProposal, MERGE_REVIEW_BY_STATUS_TABLE,
+    MERGE_REVIEW_QUEUE_TABLE,
 };
 use crate::tables::scope::RowScope;
 
@@ -42,6 +43,10 @@ pub enum MergeReviewError {
 
     #[error("proposal {id:?} is in terminal state {status} — already resolved")]
     AlreadyResolved { id: MergeId, status: u8 },
+
+    /// The ambiguity bookkeeping of a decided reference proposal failed.
+    #[error("settling the ambiguity of a reference proposal: {0}")]
+    Settlement(#[from] crate::entity::ops::EntityOpError),
 }
 
 /// Enqueue a fresh `Pending` merge proposal. The caller mints the
@@ -372,6 +377,10 @@ pub fn list_proposals_by_status_in_scope(
 /// Idempotency: writing the same terminal status twice produces the
 /// same row contents, so re-runs of a worker tick that already promoted
 /// a proposal are safe.
+///
+/// A reference proposal leaving pending is decided: when it was the open
+/// entity's last pending proposal, the space counts its ambiguity settled
+/// (an open entity merged or discarded first was settled then).
 #[allow(clippy::too_many_arguments)]
 pub fn update_proposal_status(
     wtxn: &WriteTransaction,
@@ -420,7 +429,95 @@ pub fn update_proposal_status(
             &(),
         )?;
     }
+    if old_status == proposal_status::PENDING
+        && new_status != proposal_status::PENDING
+        && next.tier_that_proposed == proposal_tier::REFERENCE
+        && crate::open_reference::review_decided(
+            wtxn,
+            scope,
+            EntityId::from_bytes(next.source_entity),
+            EntityId::from_bytes(next.candidate_entity),
+        )
+        .map_err(crate::entity::ops::EntityOpError::from)?
+    {
+        crate::space_settlement::SpaceSettlement::record_resolution(
+            wtxn,
+            &[crate::space_settlement::ResolutionEvent::AmbiguitySettled],
+        )
+        .map_err(crate::entity::ops::EntityOpError::from)?;
+    }
     Ok(next)
+}
+
+/// Dismisses the proposal `proposal_id` while it is pending: it is stamped
+/// [`proposal_status::DISMISSED`], withdrawn without a decision because one
+/// of its pair can no longer become the other, and records no verdict. A
+/// missing or decided proposal changes nothing. Returns whether it was
+/// pending.
+pub fn dismiss_pending_proposal(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    proposal_id: MergeId,
+    now_unix_nanos: u64,
+) -> Result<bool, MergeReviewError> {
+    let pending = wtxn
+        .open_table(MERGE_REVIEW_QUEUE_TABLE)?
+        .get(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            proposal_id.to_bytes(),
+        ))?
+        .map(|row| row.value())
+        .filter(|row| row.status == proposal_status::PENDING);
+    let Some(row) = pending else {
+        return Ok(false);
+    };
+    update_proposal_status(
+        wtxn,
+        scope,
+        proposal_id,
+        proposal_status::DISMISSED,
+        row.last_recheck_confidence,
+        now_unix_nanos,
+    )?;
+    Ok(true)
+}
+
+/// Review rejects the proposal `proposal_id` at `now_unix_nanos`: it is
+/// stamped [`proposal_status::REJECTED`] and its source and candidate are
+/// left as they are. A rejected
+/// [`proposal_tier::REFERENCE`] proposal is review's verdict that its source
+/// and candidate are distinct ([`crate::entity::distinct`]): automatic
+/// resolution never merges the one into the other.
+///
+/// # Errors
+/// [`MergeReviewError::NotFound`] for a missing proposal, or the storage
+/// error the store reports.
+pub fn reject_proposal(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    proposal_id: MergeId,
+    now_unix_nanos: u64,
+) -> Result<MergeReviewProposal, MergeReviewError> {
+    let current = proposal_get_inside_wtxn(wtxn, scope, proposal_id)?
+        .ok_or(MergeReviewError::NotFound(proposal_id))?;
+    let rejected = update_proposal_status(
+        wtxn,
+        scope,
+        proposal_id,
+        proposal_status::REJECTED,
+        current.last_recheck_confidence,
+        now_unix_nanos,
+    )?;
+    if rejected.tier_that_proposed == proposal_tier::REFERENCE {
+        crate::entity::distinct::judge_distinct(
+            wtxn,
+            scope,
+            EntityId::from_bytes(rejected.source_entity),
+            EntityId::from_bytes(rejected.candidate_entity),
+        )?;
+    }
+    Ok(rejected)
 }
 
 /// Variant for the worker's "no transition — just re-checked, still

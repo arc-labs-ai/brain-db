@@ -65,6 +65,11 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
             let label = slot["label"].as_str().or_else(|| slot["slot"].as_str())?;
             let mut value = surface(prompt, text, &slot["value"])?;
             value["role"] = json!(label);
+            // A quoted referring role states its description, null when it
+            // gives none; a typed amount carries none.
+            if value.get("quote").is_some() && value.get("quantity").is_none() {
+                value["description"] = json!(null);
+            }
             Some(value)
         }).collect();
         let mut circumstances = Vec::new();

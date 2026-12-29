@@ -74,7 +74,7 @@ async fn boot(data: &Path, knobs: Knobs) -> Server {
         move |config: &mut config::Config| {
             config.workers.extractor.drain_per_cycle = 0;
             config.workers.auto_edge.enabled = false;
-            config.workers.temporal_edge.enabled = false;
+            config.workers.succession.enabled = false;
             if let Some(secs) = knobs.grace_secs {
                 config.memory =
                     toml::from_str(&format!("forget_grace = {secs}")).expect("memory section");

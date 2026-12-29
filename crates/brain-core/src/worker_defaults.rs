@@ -40,13 +40,12 @@ pub const SUPERSESSION_PERIOD_SECONDS: u64 = 86_400;
 /// `[workers.auto_edge] similarity_threshold`.
 pub const AUTO_EDGE_SIMILARITY_THRESHOLD: f32 = 0.85;
 
-/// Largest gap, in seconds, between two memories for the later to be linked
-/// `FollowedBy` the earlier: one conversational sitting with its pauses.
-pub const TEMPORAL_EDGE_WINDOW_SECONDS: u64 = 1800;
-/// Lowest weight a temporal edge is written with.
-pub const TEMPORAL_EDGE_WEIGHT_MIN: f32 = 0.1;
-/// Cosine floor below which two memories in one window are not linked.
-pub const TEMPORAL_EDGE_TOPICAL_THRESHOLD: f32 = 0.4;
+/// Largest event-time gap, in seconds, between two timeline neighbours for
+/// the later to be linked `FollowedBy` the earlier: one conversational
+/// sitting with its pauses.
+pub const SUCCESSION_WINDOW_SECONDS: u64 = 1800;
+/// Lowest weight a succession link is written with.
+pub const SUCCESSION_WEIGHT_MIN: f32 = 0.1;
 
 /// Statement confidence below which the causal worker derives no edge.
 pub const CAUSAL_MIN_CONFIDENCE: f32 = 0.6;

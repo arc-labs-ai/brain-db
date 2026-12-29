@@ -42,6 +42,14 @@ const APP: u32 = 40;
 struct Inventory;
 
 impl SlotInventory for Inventory {
+    fn standing(
+        &self,
+        _entity: EntityId,
+        _budget: &mut InventoryBudget,
+    ) -> Result<brain_metadata::EntityStanding, InventoryLookupError> {
+        Ok(brain_metadata::EntityStanding::Confirmed)
+    }
+
     fn subjects(
         &self,
         span: &str,
@@ -548,6 +556,73 @@ fn a_relation_span_and_a_class_span_conjoin() {
     let set = &sets.sets()[0];
     assert!(set.relaxed().is_empty());
     assert_eq!(set.total(), 2);
+}
+
+/// Records `entity` in the space, open when `open`: found, its identity not
+/// yet known.
+fn put_entity(store: &Store, entity: EntityId, open: bool) {
+    use brain_metadata::tables::entity::{OpenIdentity, ENTITIES_TABLE};
+    use redb::ReadableTable as _;
+    let name = format!("entity-{}", entity.to_bytes()[0]);
+    let wtxn = store.db.write_txn().expect("write txn");
+    let entity_type =
+        brain_metadata::test_support::fixture_entity_type(&wtxn, scope().namespace_id, "Concept");
+    let row = brain_core::Entity::new_active(entity, entity_type, name.clone(), name, 0);
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        scope(),
+        &row,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        SessionId::NONE,
+        memory(1),
+        1,
+    )
+    .expect("put entity");
+    if open {
+        let mut table = wtxn.open_table(ENTITIES_TABLE).expect("entities");
+        let stored = table
+            .get(&entity.to_bytes())
+            .expect("entity read")
+            .expect("entity row")
+            .value();
+        table
+            .insert(&entity.to_bytes(), stored.opened(OpenIdentity::Described))
+            .expect("open entity");
+    }
+    wtxn.commit().expect("commit entity");
+}
+
+#[test]
+fn a_set_with_an_open_member_has_unknown_completeness() {
+    // Ledger confirmed, open, or a row the reader cannot read: an entity
+    // whose row is absent is not known either.
+    for ledger in [Some(false), Some(true), None] {
+        let open = ledger != Some(false);
+        let store = store(
+            &[
+                claim(ATLAS, DEPLOY, StatementObject::Entity(BILLING), &[(1, 1)]),
+                claim(ATLAS, DEPLOY, StatementObject::Entity(LEDGER), &[(2, 3)]),
+            ],
+            &[(BILLING, APP), (LEDGER, APP)],
+        );
+        put_entity(&store, BILLING, false);
+        if let Some(opened) = ledger {
+            put_entity(&store, LEDGER, opened);
+        }
+        let mut sources = Sources::with(&[
+            (1, Some("Deployed billing")),
+            (2, Some("Deployed the ledger")),
+        ]);
+        let sets = read(&store, "Which apps has Atlas deployed?", None, &mut sources);
+        let set = &sets.sets()[0];
+        assert_eq!(set.total(), 2, "the open member is still listed");
+        assert_eq!(
+            set.has_open_member(),
+            open,
+            "an open member leaves the set's completeness unknown"
+        );
+    }
 }
 
 #[test]

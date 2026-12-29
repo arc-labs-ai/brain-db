@@ -46,7 +46,9 @@ pub fn single_body(outcome: DispatchOutcome) -> ResponseBody {
     }
 }
 
-/// Commit a fixture's graph rows and their retained images at one scoped position.
+/// Commit a fixture's graph rows and their retained images at one scoped
+/// position, sealing statement images under the store's entity keys, or the
+/// fixture keys for a store holding none.
 #[cfg(test)]
 pub fn publish_graph_fixture<T>(
     db: &MetadataDb,
@@ -54,12 +56,23 @@ pub fn publish_graph_fixture<T>(
     position: u64,
     apply: impl FnOnce(&brain_metadata::StatementWriteTransaction) -> T,
 ) -> T {
+    let fixture = brain_metadata::tables::entity_mention::fixture_entity_keys();
+    let keys: &dyn brain_metadata::SubjectDataKeys = match db.entity_keys() {
+        Ok(keys) => keys,
+        Err(_) => &fixture,
+    };
     let txn = db.statement_write_txn().expect("fixture graph transaction");
     let result = txn
         .with_graph_versions(scope, std::convert::identity, |txn| Ok(apply(txn)))
         .expect("fixture graph edits");
-    txn.stage_record_publication(scope, brain_storage::wal::Lsn(position), 0, position)
-        .expect("fixture graph publication");
+    txn.stage_statement_publication(
+        scope,
+        brain_storage::wal::Lsn(position),
+        0,
+        position,
+        Some(keys),
+    )
+    .expect("fixture graph publication");
     txn.commit().expect("commit fixture graph");
     result
 }

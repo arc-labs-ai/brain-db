@@ -89,7 +89,6 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_auto_edge_metrics(&mut s, snap.shards);
     emit_extractor_metrics(&mut s, snap.shards);
     snap.request_metrics.expose_extraction_worker(&mut s);
-    emit_temporal_edge_metrics(&mut s, snap.shards);
     emit_causal_edge_metrics(&mut s, snap.shards);
     emit_space_consolidation_metrics(&mut s, snap.shards);
     emit_cue_cache_metrics(&mut s, snap.shards);
@@ -447,7 +446,7 @@ fn emit_derivation_timing(out: &mut String) {
     emit_header(
         out,
         UNRESOLVED,
-        "Pro-form roles a first composition left naming nothing: re-asked, then resolved, dropped or refusing their fact in the committed composition.",
+        "Pro-form roles a first composition left naming nothing: re-asked, then resolved in the committed composition or kept open with their fact.",
         "counter",
     );
     for outcome in derivation_timing::UnresolvedProForm::ALL {
@@ -1448,106 +1447,6 @@ fn emit_auto_edge_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
-/// Per-shard TemporalEdgeWorker metric family. Mirrors the
-/// AutoEdge emitter's shape.
-fn emit_temporal_edge_metrics(out: &mut String, shards: &[ShardHandle]) {
-    emit_header(
-        out,
-        "brain_temporal_edge_drops_total",
-        "Encode-side enqueues dropped because the temporal-edge channel was full.",
-        "counter",
-    );
-    for shard in shards {
-        if let Some(m) = shard.temporal_edge_metrics() {
-            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-            let _ = writeln!(
-                out,
-                "brain_temporal_edge_drops_total{labels} {}",
-                m.snapshot().drops_total
-            );
-        }
-    }
-
-    emit_header(
-        out,
-        "brain_temporal_edge_edges_written_total",
-        "Logical FollowedBy edges persisted by the TemporalEdgeWorker.",
-        "counter",
-    );
-    for shard in shards {
-        if let Some(m) = shard.temporal_edge_metrics() {
-            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-            let _ = writeln!(
-                out,
-                "brain_temporal_edge_edges_written_total{labels} {}",
-                m.snapshot().edges_written_total
-            );
-        }
-    }
-
-    emit_header(
-        out,
-        "brain_temporal_edge_skipped_total",
-        "TemporalEdgeWorker enqueues that produced no edge, broken out by reason.",
-        "counter",
-    );
-    for shard in shards {
-        if let Some(m) = shard.temporal_edge_metrics() {
-            let snap = m.snapshot();
-            for (reason, value) in [
-                ("no_prev", snap.skipped_no_prev),
-                ("out_of_order", snap.skipped_out_of_order),
-                ("tombstoned", snap.skipped_tombstoned),
-                ("cross_session", snap.skipped_cross_session),
-                ("window_exceeded", snap.skipped_window_exceeded),
-            ] {
-                let labels = format!("{{shard=\"{}\",reason=\"{reason}\"}}", shard.shard_id());
-                let _ = writeln!(out, "brain_temporal_edge_skipped_total{labels} {value}");
-            }
-        }
-    }
-
-    emit_header(
-        out,
-        "brain_temporal_edge_cycle_duration_seconds",
-        "Wall-clock duration of one TemporalEdgeWorker cycle.",
-        "histogram",
-    );
-    for shard in shards {
-        if let Some(m) = shard.temporal_edge_metrics() {
-            let inner = format!("shard=\"{}\"", shard.shard_id());
-            emit_worker_histogram(
-                out,
-                "brain_temporal_edge_cycle_duration_seconds",
-                &inner,
-                &m.snapshot().cycle_duration_seconds,
-            );
-        }
-    }
-
-    emit_header(
-        out,
-        "brain_temporal_edge_gap_seconds",
-        "Observed predecessor→memory gap distribution for FollowedBy edges.",
-        "histogram",
-    );
-    for shard in shards {
-        if let Some(m) = shard.temporal_edge_metrics() {
-            let inner = format!("shard=\"{}\"", shard.shard_id());
-            emit_worker_histogram(
-                out,
-                "brain_temporal_edge_gap_seconds",
-                &inner,
-                &m.snapshot().gap_seconds,
-            );
-        }
-    }
-}
-
-/// Per-shard CausalEdgeWorker metric family. Mirrors the
-/// temporal-edge emitter; adds a `predicate_whitelist_resolved` gauge
-/// for operator triage on no-schema deployments where the worker
-/// runs but never finds a causal predicate.
 /// The space consolidation worker's failed attempts and given-up clusters,
 /// by reason.
 fn emit_space_consolidation_metrics(out: &mut String, shards: &[ShardHandle]) {
@@ -1597,6 +1496,10 @@ fn emit_space_consolidation_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
+/// Per-shard CausalEdgeWorker metric family. Mirrors the auto-edge
+/// emitter; adds a `predicate_whitelist_resolved` gauge for operator
+/// triage on no-schema deployments where the worker runs but never
+/// finds a causal predicate.
 fn emit_causal_edge_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,

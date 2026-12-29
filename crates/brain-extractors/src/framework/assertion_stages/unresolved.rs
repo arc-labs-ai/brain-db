@@ -1,10 +1,10 @@
-//! A role whose words stand in for a referent (its `ref` is `pro_form`) is
-//! resolved only by a name the memory, its earlier turns or its source spell,
-//! or by citing one of the space's known entities. A composition that leaves
-//! one unresolved never keeps the words as a value: the role is dropped, and a
-//! fact whose subject it was is refused. The memory is composed once more,
-//! told which roles were left unresolved and asked for each referent's name;
-//! what that composition still leaves unresolved is dropped the same way.
+//! A referring role the placement gate cannot place — a pro-form whose
+//! antecedent the memory, its earlier turns and its source neither name nor
+//! describe, a description with no declared identity — is recorded here. The
+//! memory is composed once more, told which roles were left unresolved and
+//! asked for each referent's name; a role the committed composition still
+//! leaves unplaced is kept open in its fact under the name or description it
+//! gives, or as its words, and never refuses the fact.
 //!
 //! The decision reads the composer's `ref` label alone, never the words.
 
@@ -52,8 +52,8 @@ impl UnresolvedReference {
 }
 
 /// The unplaced references one composition of a memory leaves, distinct,
-/// in decode order, at most one per fact the composition may hold. Every one
-/// refused its fact.
+/// in decode order, at most [`Self::MAX`]. Every one is kept open in its
+/// fact.
 #[derive(Debug, Default)]
 pub struct UnresolvedReferences(RefCell<Vec<UnresolvedReference>>);
 
@@ -70,7 +70,7 @@ impl UnresolvedReferences {
         }
     }
 
-    /// How many references are recorded; each refused its fact.
+    /// How many references are recorded; each is kept open in its fact.
     #[must_use]
     pub fn count(&self) -> usize {
         self.0.borrow().len()

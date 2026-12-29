@@ -405,7 +405,10 @@ pub enum Phase {
 
     /// Reject a Pending merge proposal. Apply stamps the proposal row
     /// `Rejected` without invoking `merge_entity` — the source and
-    /// candidate entities stay independent.
+    /// candidate entities stay independent — through
+    /// `brain_metadata::entity::review::reject_proposal`, which also records
+    /// review's verdict that the pair of a reference proposal is distinct, so
+    /// no automatic path merges their merge classes.
     RejectMerge {
         proposal_id: MergeId,
         at_unix_nanos: u64,

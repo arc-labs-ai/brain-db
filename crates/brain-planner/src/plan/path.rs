@@ -85,10 +85,15 @@ pub struct EvidenceResponseStep {
     pub include_metadata: bool,
 }
 
-/// Default edge kinds for the PLAN traversal names
-/// `[CAUSED, FOLLOWED_BY]`. The wire `PlanRequest` doesn't yet carry
-/// an explicit list; this is what the planner uses.
+/// Default edge kinds for the PLAN traversal: `[CAUSED, FOLLOWED_BY,
+/// CONTINUED_BY]` — cause, timeline succession, and the next memory of a
+/// subject's thread. The wire `PlanRequest` doesn't yet carry an explicit
+/// list; this is what the planner uses.
 #[must_use]
 pub fn default_plan_edge_kinds() -> Vec<EdgeKind> {
-    vec![EdgeKind::Caused, EdgeKind::FollowedBy]
+    vec![
+        EdgeKind::Caused,
+        EdgeKind::FollowedBy,
+        EdgeKind::ContinuedBy,
+    ]
 }

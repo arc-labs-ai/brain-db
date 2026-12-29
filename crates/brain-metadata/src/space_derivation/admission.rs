@@ -6,29 +6,36 @@ use std::cell::{Cell, RefCell};
 
 use brain_core::conflict_key::{ConflictKey, ResolutionTrace};
 use brain_core::derivation_timing::{IdentityPath, IdentityPaths};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use brain_core::nodes::assertion_derivation::{
     nested_ordinals, AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition,
     AdmitReceiptRow, AssertionCandidate, AssertionSetRows, CandidateOutcome, CandidateRef,
     CandidateSourceRole, ComposeReason, ComposeRefusal, DerivationError, DetectionLabelId,
-    FactField, FactFieldPath, FactLinkKind, FactPathSegment, LabelGroupKind,
+    FactField, FactFieldPath, FactLinkKind, FactPathSegment, LabelGroupKind, ReferentKey,
 };
 use brain_core::nodes::{AssertionEntityType, AssertionTimeBound, AssertionTimeBounds, EntityKind};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
 
 use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
+use crate::entity::descriptions::{description_holder, DescriptionHolder};
+use crate::entity::duplicates::live_survivor;
+use crate::entity::merge::{confirmed_name_holders, NameHolders};
 use crate::entity::ops::{
-    entity_identity_get_inside_wtxn, kind_qualified_tag, name_tag_of, normalize_name,
-    resolve_assertion_entity, resolve_assertion_spelling, AssertionEntityEvidence,
-    AssertionEntityResolution, NamedBy, OPEN_ASSERTION_ENTITY_TYPE,
+    described_tag, entity_identity_get_inside_wtxn, kind_qualified_tag, name_tag_of,
+    normalize_name, resolve_assertion_entity, resolve_assertion_spelling, speaker_group_tag,
+    AssertionEntityEvidence, AssertionEntityResolution, NamedBy, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::partial_names::{entity_named_in_part, PartialName};
+use crate::entity::stated_aliases::{stated_holder, StatedHolder};
+use crate::open_reference::OpenReferenceKey;
 use crate::schema::declared::{ActiveVocabulary, PredicateMatch};
 use crate::sets::HoldsPredicate;
+use crate::tables::entity::{EntityRole, EntityStanding, ENTITY_BY_NAME_TAG_TABLE};
 use crate::tables::entity_mention::{EntityKeys, NameTag, SubjectId};
 use crate::StatementWriteTransaction;
+use redb::ReadableTable;
 
 use super::admission_bind::{
     names_known_entity, AdmissionBindings, AdmissionResolver, EntityEvidence, Naming,
@@ -36,7 +43,8 @@ use super::admission_bind::{
 };
 use super::admission_graph::ValidatedCandidateGraph;
 use super::assertion_projection::{
-    project_assertions, EntityCreation, ParticipantMention, StagedEntities,
+    project_assertions, EntityCreation, GroupCreation, OpenCreation, OpenKeyWords,
+    ParticipantMention, StagedEntities,
 };
 use super::conflict_keys::{
     fold_key, kind_key, name_key, spelling_keys, word_keys, MAX_RESULT_KEYS,
@@ -59,6 +67,25 @@ enum KnownName {
     Absent,
     One(KnownEntity),
     Several,
+}
+
+/// What an unscoped description names among the confirmed entities holding
+/// its words as a name.
+enum ConfirmedName {
+    Absent,
+    One(EntityId, Option<EntityTypeId>),
+    Several(Vec<EntityId>),
+}
+
+/// What a spelling binds through the spellings memories stated.
+#[derive(Clone, Copy)]
+enum Stated {
+    /// No binding stated spelling holds it.
+    Absent,
+    /// The one live entity holding it.
+    Bound(KnownEntity),
+    /// Several live entities hold it: it binds none and creates none.
+    Ambiguous,
 }
 
 /// Entities an admission staged per name, each with the kind it was staged
@@ -87,6 +114,15 @@ struct OwnerAdmission<'a> {
     folds: RefCell<StagedFolds>,
     /// Known-name lookups by normalised spelling; cleared when a name is staged.
     known: RefCell<HashMap<String, KnownName>>,
+    /// The declared type of each entity a stated spelling bound, which may
+    /// differ from the type the mention proposed.
+    stated: RefCell<BTreeMap<EntityId, Option<EntityTypeId>>>,
+    /// Existing open entities this memory's typed evidence named: each is
+    /// confirmed when its mention is written.
+    confirmations: RefCell<BTreeSet<EntityId>>,
+    /// The entities agents of the memory's source resolved to: each is
+    /// recorded as a source agent when its mention is written.
+    source_agents: RefCell<BTreeSet<EntityId>>,
     /// For a derived memory, the entities its sources bound: it refers to
     /// these alone and creates none.
     restating: Option<restatement::RestatedEntities>,
@@ -122,28 +158,21 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                 .flatten()
                 .and_then(|label| EntityKind::of_label(&label.key))
         };
+        // The kind of the entity a fact's words name: the kind the source
+        // declares, else the kind a typed fact gives it, else none. A
+        // detector label is never a kind: a detected span carries the kind
+        // the composer proposed for it, and a source agent the kind its
+        // source declares for the creator, so a source agent is never
+        // presumed a person.
         let kind = match &evidence {
-            EntityEvidence::Finding(finding) => kind_of(finding.label),
+            EntityEvidence::Finding(_) => proposed_type
+                .and_then(|proposed| labels.referent_keyed(proposed.base_form()))
+                .and_then(kind_of),
             EntityEvidence::Named { label, .. } => label.and_then(kind_of),
-            // The creator takes the kind its source declares; a source agent
-            // otherwise takes the kind every referent finding spelling its
-            // name agrees on.
-            EntityEvidence::Source { role, identity } => {
-                let declared = (*role == CandidateSourceRole::Creator)
-                    .then(|| input.source_context()?.utterance().creator_kind())
-                    .flatten()
-                    .and_then(|kind| EntityKind::new(kind.as_str()));
-                declared.or_else(|| {
-                    let mut kinds = input.findings().as_slice().iter().filter_map(|finding| {
-                        (finding.span.slice(input.text()).ok()? == *identity)
-                            .then(|| kind_of(finding.label))
-                            .flatten()
-                    });
-                    kinds
-                        .next()
-                        .filter(|first| kinds.all(|other| other == *first))
-                })
-            }
+            EntityEvidence::Source { role, .. } => (*role == CandidateSourceRole::Creator)
+                .then(|| input.source_context()?.creator_kind())
+                .flatten()
+                .and_then(|kind| EntityKind::new(kind.as_str())),
         };
         let (id, entity_type) = match evidence {
             EntityEvidence::Named { span, label, name } => {
@@ -215,7 +244,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                 }
             }
             EntityEvidence::Source { role, identity } => {
-                let entity_type = (self.source_types)(role)
+                let source_type = (self.source_types)(role)
                     .or_else(|| {
                         let labels = input.schema().detection_labels();
                         let mut types = input.findings().as_slice().iter().filter_map(|finding| {
@@ -237,17 +266,201 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                         _ => None,
                     })
                     .or_else(proposed_declaration)
-                    .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
-                (
-                    self.resolve_spelling(entity_type, identity, kind, true, naming),
-                    entity_type,
-                )
+                    .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE));
+                let entity_type = source_type?;
+                let id = self.resolve_spelling(entity_type, identity, kind, true, naming);
+                if let Some(id) = id {
+                    self.source_agents.borrow_mut().insert(id);
+                }
+                (id, entity_type)
             }
         };
+        let id = id?;
+        let declared_type = match self.stated.borrow().get(&id) {
+            Some(held) => *held,
+            None => (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
+        };
+        Some(ResolvedEntity { id, declared_type })
+    }
+
+    /// The entity a described or open referent resolves to. A name key
+    /// resolves by name, confirmed alias or single-holder stated alias; a
+    /// description key, scoped to `anchor`, resolves to the one live
+    /// confirmed entity holding it, and an unscoped description no confirmed
+    /// entity holds resolves to the one confirmed entity holding its words
+    /// as a name, several such entities leaving it open for review with
+    /// them ([`Self::confirmed_name`]). Otherwise the referent is the open
+    /// entity under its key: the one the space already holds, or one staged
+    /// here, displayed by `words`. A key several confirmed entities
+    /// hold stages the open entity with them for review: a name several
+    /// entities hold as a name, a confirmed alias or a single-holder stated
+    /// alias, or a description several entities hold for the same anchor. A
+    /// derived memory stages none.
+    fn resolve_referent(
+        &self,
+        key: &ReferentKey,
+        words: &str,
+        anchor: Option<EntityId>,
+    ) -> Option<ResolvedEntity> {
+        self.subject?;
+        if words.len() > MAX_SLOT_SPAN_BYTES {
+            return None;
+        }
+        let (opening, ambiguous_with) = match key {
+            ReferentKey::Name { name, .. } => match self.known_name(name)? {
+                KnownName::One((id, declared_type)) => {
+                    return self
+                        .restating
+                        .as_ref()
+                        .is_none_or(|bound| bound.contains(id))
+                        .then_some(ResolvedEntity { id, declared_type });
+                }
+                KnownName::Absent => (OpenKeyWords::Name(name.to_string()), Vec::new()),
+                KnownName::Several => (
+                    OpenKeyWords::Name(name.to_string()),
+                    self.name_holders(name)?,
+                ),
+            },
+            ReferentKey::Description(description) => {
+                let tag =
+                    match OpenReferenceKey::anchored_description(self.keys, description, anchor) {
+                        Ok(Some(key)) => key.tag(),
+                        Ok(None) => return None,
+                        Err(error) => {
+                            self.error.set(Some(SpaceDerivationError::from(
+                                crate::entity::ops::EntityOpError::from(error),
+                            )));
+                            return None;
+                        }
+                    };
+                match description_holder(self.txn, self.input.scope(), tag) {
+                    Ok(DescriptionHolder::One(id)) => {
+                        return self
+                            .restating
+                            .as_ref()
+                            .is_none_or(|bound| bound.contains(id))
+                            .then(|| ResolvedEntity {
+                                id,
+                                declared_type: self.declared_type_of(id),
+                            });
+                    }
+                    Ok(DescriptionHolder::Several(holders)) => {
+                        self.note(IdentityPath::Ambiguous, []);
+                        (
+                            OpenKeyWords::Description {
+                                words: description.to_string(),
+                                anchor,
+                            },
+                            holders,
+                        )
+                    }
+                    Ok(DescriptionHolder::Absent) if anchor.is_none() => {
+                        match self.confirmed_name(description)? {
+                            ConfirmedName::One(id, declared_type) => {
+                                return self
+                                    .restating
+                                    .as_ref()
+                                    .is_none_or(|bound| bound.contains(id))
+                                    .then_some(ResolvedEntity { id, declared_type });
+                            }
+                            ConfirmedName::Several(holders) => (
+                                OpenKeyWords::Description {
+                                    words: description.to_string(),
+                                    anchor,
+                                },
+                                holders,
+                            ),
+                            ConfirmedName::Absent => (
+                                OpenKeyWords::Description {
+                                    words: description.to_string(),
+                                    anchor,
+                                },
+                                Vec::new(),
+                            ),
+                        }
+                    }
+                    Ok(DescriptionHolder::Absent | DescriptionHolder::Crowded) => (
+                        OpenKeyWords::Description {
+                            words: description.to_string(),
+                            anchor,
+                        },
+                        Vec::new(),
+                    ),
+                    Err(error) => {
+                        self.error.set(Some(error.into()));
+                        return None;
+                    }
+                }
+            }
+        };
+        let id = self.stage_open(opening, words, ambiguous_with)?;
         Some(ResolvedEntity {
-            id: id?,
-            declared_type: (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
+            id,
+            declared_type: None,
         })
+    }
+
+    /// The group `speaker` speaks for under `description`: the live entity
+    /// the space holds under its identity tag (or the survivor it merged
+    /// into), else the one this admission staged, else a new confirmed group,
+    /// of no kind, staged with `words` as its display name. A derived memory
+    /// stages none.
+    fn resolve_group(
+        &self,
+        speaker: EntityId,
+        description: Option<&str>,
+        words: &str,
+    ) -> Option<ResolvedEntity> {
+        self.subject?;
+        if words.len() > MAX_SLOT_SPAN_BYTES {
+            return None;
+        }
+        let tag = match speaker_group_tag(self.keys, speaker, description) {
+            Ok(tag) => tag,
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                return None;
+            }
+        };
+        let id = self.stage_tagged(tag, |_| EntityCreation {
+            entity_type: OPEN_ASSERTION_ENTITY_TYPE,
+            spelling: words.to_owned(),
+            kind: None,
+            qualified_by: None,
+            candidates: Vec::new(),
+            opening: None,
+            group: Some(GroupCreation {
+                speaker,
+                description: description.map(str::to_owned),
+            }),
+            source_agent: false,
+        })?;
+        Some(ResolvedEntity {
+            id,
+            declared_type: None,
+        })
+    }
+
+    /// Whether `id` is a group: staged or held as a speaker's group, which
+    /// carries no kind, or a declared organization.
+    fn is_group(&self, id: EntityId) -> bool {
+        if let Some(creation) = self.creations.borrow().get(&id) {
+            return creation.group.is_some()
+                || creation
+                    .kind
+                    .as_ref()
+                    .is_some_and(EntityKind::is_organization);
+        }
+        match entity_identity_get_inside_wtxn(self.txn, id) {
+            Ok(row) => row.is_some_and(|row| {
+                matches!(row.role(), EntityRole::SpeakerGroup(_))
+                    || row.kind().is_some_and(|kind| kind.is_organization())
+            }),
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                false
+            }
+        }
     }
 
     /// The entity `spelling` names. A derived memory names only an entity
@@ -278,6 +491,215 @@ impl AdmissionResolver for OwnerAdmission<'_> {
 }
 
 impl OwnerAdmission<'_> {
+    /// The open entity under `key`: the live entity the space holds under
+    /// its open identity tag (or the survivor it merged into), else the one
+    /// this admission staged, else a new one staged and displayed by
+    /// `words`. A derived memory stages none.
+    fn stage_open(
+        &self,
+        key: OpenKeyWords,
+        words: &str,
+        ambiguous_with: Vec<EntityId>,
+    ) -> Option<EntityId> {
+        let tag = match &key {
+            OpenKeyWords::Name(name) => name_tag_of(self.keys, OPEN_ASSERTION_ENTITY_TYPE, name),
+            OpenKeyWords::Description { words, anchor } => {
+                described_tag(self.keys, OPEN_ASSERTION_ENTITY_TYPE, words, *anchor)
+            }
+        };
+        let tag = match tag {
+            Ok(tag) => tag,
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                return None;
+            }
+        };
+        self.stage_tagged(tag, |_| EntityCreation {
+            entity_type: OPEN_ASSERTION_ENTITY_TYPE,
+            spelling: words.into(),
+            kind: None,
+            qualified_by: None,
+            candidates: Vec::new(),
+            opening: Some(OpenCreation {
+                key,
+                ambiguous_with,
+            }),
+            group: None,
+            source_agent: false,
+        })
+    }
+
+    /// The entity of the open type holding the identity tag `tag`: the live
+    /// entity the space holds under it (or the survivor it merged into),
+    /// else the one this admission staged, else a new one staged as
+    /// `creation` describes. A derived memory stages none and binds only an
+    /// entity its sources bound.
+    fn stage_tagged(
+        &self,
+        tag: NameTag,
+        creation: impl FnOnce(EntityId) -> EntityCreation,
+    ) -> Option<EntityId> {
+        self.read([name_key(OPEN_ASSERTION_ENTITY_TYPE, tag)]);
+        let scope = self.input.scope();
+        let held = self
+            .txn
+            .open_table(ENTITY_BY_NAME_TAG_TABLE)
+            .and_then(|table| {
+                Ok(table
+                    .get((
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        OPEN_ASSERTION_ENTITY_TYPE.raw(),
+                        tag,
+                    ))?
+                    .map(|held| EntityId::from(held.value())))
+            });
+        let held = match held {
+            Ok(held) => held,
+            Err(error) => {
+                self.error.set(Some(SpaceDerivationError::from(
+                    crate::entity::ops::EntityOpError::from(error),
+                )));
+                return None;
+            }
+        };
+        if let Some(held) = held {
+            return match live_survivor(self.txn, scope, held) {
+                Ok(Some(live)) => self
+                    .restating
+                    .as_ref()
+                    .is_none_or(|bound| bound.contains(live))
+                    .then_some(live),
+                Ok(None) => None,
+                Err(error) => {
+                    self.error.set(Some(error.into()));
+                    None
+                }
+            };
+        }
+        if self.restating.is_some() {
+            return None;
+        }
+        if let Some(&(_, id)) = self
+            .names
+            .borrow()
+            .get(&(OPEN_ASSERTION_ENTITY_TYPE, tag))
+            .and_then(|staged| staged.first())
+        {
+            return Some(id);
+        }
+        let mut hash = blake3::Hasher::new_derive_key("brain:assertion-entity");
+        hash.update(self.input.identity().generation().as_bytes());
+        hash.update(&OPEN_ASSERTION_ENTITY_TYPE.raw().to_le_bytes());
+        hash.update(&tag);
+        let mut bytes = [0; 16];
+        hash.finalize_xof().fill(&mut bytes);
+        let id = EntityId::from_bytes(bytes);
+        self.known.borrow_mut().clear();
+        self.creations.borrow_mut().insert(id, creation(id));
+        self.names
+            .borrow_mut()
+            .entry((OPEN_ASSERTION_ENTITY_TYPE, tag))
+            .or_default()
+            .push((None, id));
+        Some(id)
+    }
+
+    /// What the unscoped description `words` names as a name: the one
+    /// confirmed entity, live or staged here, holding the words as a name, a
+    /// confirmed alias or a single-holder stated alias; the confirmed
+    /// holders when several hold them; none when no confirmed entity does.
+    /// An open entity holding the words is no holder. `None` for a store
+    /// fault, which is kept for the admission to return.
+    fn confirmed_name(&self, words: &str) -> Option<ConfirmedName> {
+        Some(match self.known_name(words)? {
+            KnownName::One((id, declared_type)) => {
+                let confirmed = match self.creations.borrow().get(&id) {
+                    Some(creation) => creation.opening.is_none(),
+                    None => match entity_identity_get_inside_wtxn(self.txn, id) {
+                        Ok(row) => {
+                            row.is_some_and(|row| row.standing() == EntityStanding::Confirmed)
+                        }
+                        Err(error) => {
+                            self.error.set(Some(error.into()));
+                            return None;
+                        }
+                    },
+                };
+                if confirmed {
+                    ConfirmedName::One(id, declared_type)
+                } else {
+                    ConfirmedName::Absent
+                }
+            }
+            KnownName::Several => match self.name_holders(words)?.as_slice() {
+                [] => ConfirmedName::Absent,
+                holders => ConfirmedName::Several(holders.to_vec()),
+            },
+            KnownName::Absent => ConfirmedName::Absent,
+        })
+    }
+
+    /// The live confirmed entities holding `name` as a name, a confirmed
+    /// alias or a single-holder stated alias, each proposed for review with
+    /// an open entity the name keeps; none when more hold it than a lookup
+    /// reads. `None` for a store fault, which is kept for the admission to
+    /// return.
+    fn name_holders(&self, name: &str) -> Option<Vec<EntityId>> {
+        let key = match OpenReferenceKey::name(self.keys, name) {
+            Ok(Some(key)) => key,
+            Ok(None) => return Some(Vec::new()),
+            Err(error) => {
+                self.error.set(Some(SpaceDerivationError::from(
+                    crate::entity::ops::EntityOpError::from(error),
+                )));
+                return None;
+            }
+        };
+        match confirmed_name_holders(self.txn, self.input.scope(), key) {
+            Ok(NameHolders::Holders(holders)) => Some(
+                holders
+                    .into_iter()
+                    .filter(|id| {
+                        self.restating
+                            .as_ref()
+                            .is_none_or(|bound| bound.contains(*id))
+                    })
+                    .collect(),
+            ),
+            Ok(NameHolders::Crowded) => Some(Vec::new()),
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                None
+            }
+        }
+    }
+
+    /// Marks the existing entity `id` for confirmation when it is open.
+    fn confirm_if_open(&self, id: EntityId) {
+        match entity_identity_get_inside_wtxn(self.txn, id) {
+            Ok(Some(row)) if row.standing() == EntityStanding::Open => {
+                self.confirmations.borrow_mut().insert(id);
+            }
+            Ok(_) => {}
+            Err(error) => self.error.set(Some(error.into())),
+        }
+    }
+
+    /// The declared type of the existing entity `id`; `None` for the open
+    /// type or an absent row.
+    fn declared_type_of(&self, id: EntityId) -> Option<EntityTypeId> {
+        match entity_identity_get_inside_wtxn(self.txn, id) {
+            Ok(row) => row
+                .map(|row| row.entity_type())
+                .filter(|entity_type| *entity_type != OPEN_ASSERTION_ENTITY_TYPE),
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                None
+            }
+        }
+    }
+
     /// The live entity of the space, or one this admission already
     /// resolved, whose name or alias is `spelling`.
     fn known_spelling(&self, spelling: &str) -> Option<ResolvedEntity> {
@@ -367,11 +789,58 @@ impl OwnerAdmission<'_> {
             }
             None => {
                 self.read(read);
-                KnownName::Absent
+                match self.stated_alias(spelling) {
+                    Stated::Bound(found) => KnownName::One(found),
+                    Stated::Ambiguous => KnownName::Several,
+                    Stated::Absent => KnownName::Absent,
+                }
             }
         };
         self.known.borrow_mut().insert(key, known);
         Some(known)
+    }
+
+    /// What `spelling` binds through the spellings memories stated
+    /// ([`crate::entity::stated_aliases`]) under the single-holder rule: the
+    /// one live entity holding it, with its declared type, or none when
+    /// several hold it. A derived memory binds only an entity its sources
+    /// bound. A store fault binds none and is kept for the admission to
+    /// return.
+    fn stated_alias(&self, spelling: &str) -> Stated {
+        let scope = self.input.scope();
+        let id = match stated_holder(self.txn, self.keys, scope, spelling) {
+            Ok(StatedHolder::One(id)) => id,
+            Ok(StatedHolder::Absent) => return Stated::Absent,
+            Ok(StatedHolder::Several) => {
+                self.note(IdentityPath::Ambiguous, []);
+                return Stated::Ambiguous;
+            }
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                return Stated::Ambiguous;
+            }
+        };
+        if self
+            .restating
+            .as_ref()
+            .is_some_and(|bound| !bound.contains(id))
+        {
+            return Stated::Absent;
+        }
+        let declared_type = match entity_identity_get_inside_wtxn(self.txn, id) {
+            Ok(Some(row)) => {
+                let entity_type = row.entity_type();
+                (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type)
+            }
+            Ok(None) => return Stated::Absent,
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                return Stated::Ambiguous;
+            }
+        };
+        self.note(IdentityPath::Alias, []);
+        self.stated.borrow_mut().insert(id, declared_type);
+        Stated::Bound((id, declared_type))
     }
 
     /// The entities of the individuals the memory's source context declares
@@ -390,6 +859,7 @@ impl OwnerAdmission<'_> {
             let spelling = identity.name();
             let kind = agent_kind.and_then(|kind| EntityKind::new(kind.as_str()));
             if let Some(entity) = self.declared_actor(spelling, kind) {
+                self.source_agents.borrow_mut().insert(entity);
                 if !mentions.iter().any(|mention| mention.entity == entity) {
                     mentions.push(ParticipantMention {
                         entity,
@@ -719,6 +1189,11 @@ impl OwnerAdmission<'_> {
     /// whose name or alias folds alike ([`FoldedName`]): "turtles" binds the
     /// `turtle` thing. Words declared generic ([`Naming::Generic`]) create no
     /// person.
+    ///
+    /// A new entity exists only where a role of an admitted fact binds it: a
+    /// mention ([`Naming::Mention`]) binds the entity the space holds under
+    /// its spelling or the one a role of this memory staged, gives neither a
+    /// kind nor confirmation, and creates none.
     fn stage_identity(
         &self,
         entity_type: EntityTypeId,
@@ -735,8 +1210,11 @@ impl OwnerAdmission<'_> {
                     .as_ref()
                     .is_none_or(|bound| bound.contains(id))
                     .then_some(id);
-                if bound.is_some() {
+                if bound.is_some() && naming.creates_entity() {
                     self.settle_kind(id, kind.as_ref());
+                    if sourced || kind.is_some() || entity_type != OPEN_ASSERTION_ENTITY_TYPE {
+                        self.confirm_if_open(id);
+                    }
                 }
                 bound
             }
@@ -753,6 +1231,13 @@ impl OwnerAdmission<'_> {
                 }
                 None
             }
+            // A mention binds only an entity a role of this memory staged; it
+            // creates none and adds nothing to the staged creation.
+            Ok(AssertionEntityResolution::Vacant { tag, .. }) if !naming.creates_entity() => self
+                .names
+                .borrow()
+                .get(&(entity_type, tag))
+                .and_then(|staged| staged.first().map(|&(_, id)| id)),
             Ok(AssertionEntityResolution::Vacant { .. })
                 if self.restating.is_some()
                     || !(sourced
@@ -768,6 +1253,11 @@ impl OwnerAdmission<'_> {
                     .get(&(entity_type, tag))
                     .and_then(|staged| staged.first().map(|&(_, id)| id));
                 if let Some(id) = staged {
+                    // Typed evidence naming an entity this admission staged
+                    // open creates it confirmed.
+                    if let Some(creation) = self.creations.borrow_mut().get_mut(&id) {
+                        creation.opening = None;
+                    }
                     if let Some(kind) = &kind {
                         if let Some(creation) = self.creations.borrow_mut().get_mut(&id) {
                             creation.kind.get_or_insert_with(|| kind.clone());
@@ -782,6 +1272,18 @@ impl OwnerAdmission<'_> {
                         }
                     }
                     return Some(id);
+                }
+                // A spelling a memory stated for one live entity binds it,
+                // whatever entity type the mention proposed.
+                if naming.binds_individual() && qualified_by.is_none() {
+                    match self.stated_alias(spelling) {
+                        Stated::Bound((id, _)) => {
+                            self.settle_kind(id, kind.as_ref());
+                            return Some(id);
+                        }
+                        Stated::Ambiguous => return None,
+                        Stated::Absent => {}
+                    }
                 }
                 let folded = kind
                     .as_ref()
@@ -857,6 +1359,9 @@ impl OwnerAdmission<'_> {
                         kind: kind.clone(),
                         qualified_by,
                         candidates,
+                        opening: None,
+                        group: None,
+                        source_agent: false,
                     },
                 );
                 if let Some((kind, folded)) = folded {
@@ -973,6 +1478,9 @@ impl SpaceDerivation {
             names: RefCell::default(),
             folds: RefCell::default(),
             known: RefCell::default(),
+            stated: RefCell::default(),
+            confirmations: RefCell::default(),
+            source_agents: RefCell::default(),
             restating: source_claims
                 .as_ref()
                 .map(restatement::SourceClaims::entities),
@@ -1221,12 +1729,25 @@ impl SpaceDerivation {
         if let Some(error) = resolver.error.take() {
             return Err(error);
         }
+        // A source agent this memory creates carries the mark in its
+        // creation; an existing one is marked by its first mention.
+        {
+            let agents = resolver.source_agents.borrow();
+            for (id, creation) in resolver.creations.borrow_mut().iter_mut() {
+                creation.source_agent |= agents.contains(id);
+            }
+        }
         let effects = project_assertions(
             &input,
             HoldsPredicate::resolve_for_write(txn)?,
             &candidates,
             &participants,
-            StagedEntities::new(&resolver.creations.borrow(), &resolver.settled.borrow()),
+            StagedEntities::new(
+                &resolver.creations.borrow(),
+                &resolver.settled.borrow(),
+                &resolver.confirmations.borrow(),
+                &resolver.source_agents.borrow(),
+            ),
             ASSERTION_LIMITS.max_bytes,
         )?;
         let mut assertions = Vec::with_capacity(candidates.len());

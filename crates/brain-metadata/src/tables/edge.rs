@@ -152,19 +152,25 @@ pub mod derived_by {
     pub const CLIENT: u8 = 0;
     pub const CONSOLIDATION_WORKER: u8 = 1;
     pub const SIMILARITY_WORKER: u8 = 2;
-    /// TemporalEdgeWorker — writes `FollowedBy` edges keyed on
-    /// `(space_id, session_id, created_at)` adjacency.
-    pub const TEMPORAL_WORKER: u8 = 3;
+    /// The link pipeline's succession stage — a `FollowedBy` edge between
+    /// two neighbours of one subject's event-time timeline whose times are
+    /// ordered: the source happened before the target.
+    pub const TEMPORAL_LINKS: u8 = 3;
     /// CausalEdgeWorker — writes `Caused` edges from extractor-
     /// derived causal statements.
     pub const CAUSAL_WORKER: u8 = 4;
     /// ExtractorWorker — writes `Mentions` edges from a memory to each
     /// entity its text resolved to.
     pub const EXTRACTOR_WORKER: u8 = 5;
-    /// Assertion publication — writes the `Supersedes` and thread
-    /// `FollowedBy` edges a memory's published facts imply.
+    /// Assertion publication — writes the `Supersedes` and `ContinuedBy`
+    /// edges a memory's published facts imply.
     pub const ASSERTION_LINKS: u8 = 6;
-    // 7..=255 reserved for future workers.
+    /// The link pipeline's succession stage — a `FollowedBy` edge between
+    /// two neighbours of one subject's event-time timeline whose times are
+    /// equal at the coarser of their precisions: adjacent, ordered only by
+    /// write position, never "the source happened before the target".
+    pub const TEMPORAL_LINKS_WITHIN_PRECISION: u8 = 7;
+    // 8..=255 reserved for future workers.
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,7 +1018,7 @@ fn range_scan(
 // Memory-only edge convenience.
 // ---------------------------------------------------------------------------
 
-const BUILTIN_LINK_KINDS: [EdgeKind; 9] = [
+const BUILTIN_LINK_KINDS: [EdgeKind; 10] = [
     EdgeKind::Caused,
     EdgeKind::FollowedBy,
     EdgeKind::DerivedFrom,
@@ -1022,6 +1028,7 @@ const BUILTIN_LINK_KINDS: [EdgeKind; 9] = [
     EdgeKind::References,
     EdgeKind::PartOf,
     EdgeKind::Supersedes,
+    EdgeKind::ContinuedBy,
 ];
 
 const _: () = {
@@ -1036,6 +1043,7 @@ const _: () = {
             EdgeKind::References => 6,
             EdgeKind::PartOf => 7,
             EdgeKind::Supersedes => 8,
+            EdgeKind::ContinuedBy => 9,
         }
     }
 
@@ -3301,7 +3309,7 @@ mod tests {
         );
     }
 
-    /// All eight `Builtin` kinds round-trip codec-only (no DB).
+    /// Every `Builtin` kind round-trips codec-only (no DB).
     /// Catches a future `EdgeKind` renumbering / bit-pattern bug
     /// even when the higher-level link/walk tests don't exercise
     /// every kind.
@@ -3316,6 +3324,8 @@ mod tests {
             EdgeKind::Supports,
             EdgeKind::References,
             EdgeKind::PartOf,
+            EdgeKind::Supersedes,
+            EdgeKind::ContinuedBy,
         ] {
             for disamb in [zero_disambiguator(), [0xFFu8; 16], {
                 let mut b = [0u8; 16];

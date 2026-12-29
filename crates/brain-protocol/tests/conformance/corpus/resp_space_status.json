@@ -81,6 +81,10 @@
     "temporal_edges_pending": 0,
     "consolidation_pending": 3,
     "failed_writes": 2,
+    "open_references": 5,
+    "ambiguous_references": 1,
+    "unkeyed_references": 3,
+    "refused_facts": 4,
     "first_failure": {
       "write_lsn": 41,
       "member": 0,

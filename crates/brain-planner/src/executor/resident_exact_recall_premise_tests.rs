@@ -4,6 +4,7 @@ use brain_metadata::attribution::{
     BoundSubject, ClaimBinding, ClaimTime, ExtractionState, HoldingClaim, Literal, MemoryEvidence,
     Quantity, SubjectBasis, SubjectReferences, UnresolvedFact, UnresolvedRelation,
 };
+use brain_metadata::EntityStanding;
 use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
 use brain_protocol::ops::memory::{
     PremiseBasisWire, PremiseContradictionWire, PremiseExtractionWire, PremiseStateWire,
@@ -850,6 +851,14 @@ impl PremiseLexicon for Unrecorded {
         None
     }
 
+    fn standing(&self, _: EntityId) -> EntityStanding {
+        EntityStanding::Confirmed
+    }
+
+    fn asked(&self, _: EntityId) -> bool {
+        false
+    }
+
     fn claims_about(&self, _: EntityId, _: usize) -> Vec<Claim> {
         Vec::new()
     }
@@ -861,7 +870,9 @@ impl PremiseLexicon for Unrecorded {
 
 /// A space holding `claims` and the holdings `held` of each thing, whose
 /// `properties` file property values, whose `exclusive` predicates hold for
-/// one subject per object, and whose entities have the recorded `kinds`.
+/// one subject per object, whose entities have the recorded `kinds`, whose
+/// `open` entities are Open (every other entity is Confirmed), and whose cue
+/// decides the `asked` entities.
 #[derive(Default)]
 struct Recorded {
     claims: Vec<Claim>,
@@ -869,6 +880,8 @@ struct Recorded {
     properties: Vec<u32>,
     exclusive: Vec<u32>,
     kinds: Vec<(u8, &'static str)>,
+    open: Vec<u8>,
+    asked: Vec<u8>,
 }
 
 impl PremiseLexicon for Recorded {
@@ -897,6 +910,18 @@ impl PremiseLexicon for Recorded {
             .iter()
             .find(|(byte, _)| entity(*byte) == id)
             .map(|(_, kind)| (*kind).to_owned())
+    }
+
+    fn standing(&self, id: EntityId) -> EntityStanding {
+        if self.open.iter().any(|byte| entity(*byte) == id) {
+            EntityStanding::Open
+        } else {
+            EntityStanding::Confirmed
+        }
+    }
+
+    fn asked(&self, id: EntityId) -> bool {
+        self.asked.iter().any(|byte| entity(*byte) == id)
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
@@ -1489,6 +1514,8 @@ fn a_possessions_ties_hold_by_a_property_a_holding_or_a_relation_held_once_per_t
             (BOB, PERSON),
             (MANUAL, "thing"),
         ],
+        open: Vec::new(),
+        asked: Vec::new(),
     };
     let ties = Possession::ties(entity(PUMP), &lexicon);
     assert_eq!(
@@ -1585,6 +1612,14 @@ impl PremiseLexicon for Spelling {
 
     fn kind(&self, _: EntityId) -> Option<String> {
         None
+    }
+
+    fn standing(&self, _: EntityId) -> EntityStanding {
+        EntityStanding::Confirmed
+    }
+
+    fn asked(&self, _: EntityId) -> bool {
+        false
     }
 
     fn claims_about(&self, _: EntityId, _: usize) -> Vec<Claim> {
@@ -2808,4 +2843,212 @@ fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
         );
         assert_eq!(over_page.state(), PremiseState::Supported);
     }
+}
+
+// An Open entity — created from a name or description nothing matched — the
+// cue does not decide is an unresolved reference: its claims are facts whose
+// subject no reference resolved. One the cue decides is asked like a
+// Confirmed entity.
+
+const NEW_WORKER: u8 = 61;
+
+#[test]
+fn an_open_subjects_exclusive_claim_never_contradicts_a_premise() {
+    // Clinical note: "Is Dr. Lee Bob's primary physician?" over "the new
+    // doctor is Bob's primary physician", the new doctor an Open entity.
+    let read = |open: Vec<u8>| {
+        Evidence::read(
+            Ok(settled(vec![about(DR_KIM, PRIMARY_PHYSICIAN_OF, BOB)])),
+            &Recorded {
+                exclusive: vec![PRIMARY_PHYSICIAN_OF],
+                open,
+                ..Recorded::default()
+            },
+        )
+    };
+    let premise = cue(&[DR_LEE, BOB]);
+    let elements = role(&[DR_LEE], &[BOB], Some(PRIMARY_PHYSICIAN_OF));
+
+    let open = read(vec![DR_KIM]);
+    assert!(open.claims.is_empty());
+    assert_eq!(
+        open.unresolved,
+        [Unresolved {
+            predicate: Some(PredicateId::from(PRIMARY_PHYSICIAN_OF)),
+            spelled: false,
+            about: UnresolvedAbout::Stored(Some(entity(BOB))),
+        }]
+    );
+    let check = judged(&premise, &elements, &[open]);
+    assert!(!contradicted(&check));
+    assert_eq!(check.state(), PremiseState::Unknown(Unknown::Unresolved));
+    assert!(check.found().is_empty());
+    assert!(check.claims().is_empty());
+
+    let confirmed = judged(&premise, &elements, &[read(Vec::new())]);
+    assert_eq!(
+        confirmed.state(),
+        PremiseState::Contradicted(Contradiction::OtherSubject)
+    );
+    assert_eq!(confirmed.found(), [entity(DR_KIM)]);
+}
+
+#[test]
+fn an_open_subject_is_never_found_as_another_holder() {
+    // Code review: "Did payments-api leak connections?" over two memories of
+    // "the new worker leaked connections", the new worker an Open entity.
+    let read = |open: Vec<u8>| {
+        let lexicon = Recorded {
+            open,
+            ..Recorded::default()
+        };
+        vec![
+            Evidence::read(
+                Ok(settled(vec![about(NEW_WORKER, LEAK, CONNECTIONS)])),
+                &lexicon,
+            ),
+            Evidence::read(
+                Ok(settled(vec![about(NEW_WORKER, LEAK, CONNECTIONS)])),
+                &lexicon,
+            ),
+        ]
+    };
+    let premise = cue(&[PAYMENTS_API]);
+    let elements = recorded_role(
+        &[PAYMENTS_API],
+        &[],
+        LEAK,
+        &[(PAYMENTS_API, "service"), (NEW_WORKER, "service")],
+    );
+
+    let open = judged(&premise, &elements, &read(vec![NEW_WORKER]));
+    assert_eq!(open.state(), PremiseState::Unknown(Unknown::Unresolved));
+    assert!(open.found().is_empty());
+    assert!(open.claims().is_empty());
+
+    let confirmed = judged(&premise, &elements, &read(Vec::new()));
+    assert_eq!(
+        confirmed.state(),
+        PremiseState::Unknown(Unknown::OtherHolder)
+    );
+    assert_eq!(confirmed.found(), [entity(NEW_WORKER)]);
+}
+
+#[test]
+fn a_confirmed_holders_claim_decides_beside_an_open_subjects_claim() {
+    // Pharmacy: "Did Alice receive warfarin?" over one memory holding
+    // "Alice received warfarin" and "the walk-in patient received
+    // warfarin", the walk-in patient an Open entity.
+    let evidence = Evidence::read(
+        Ok(settled(vec![
+            about(ALICE, RECEIVE, WARFARIN),
+            denied(about(DARO, RECEIVE, WARFARIN)),
+        ])),
+        &Recorded {
+            open: vec![DARO],
+            ..Recorded::default()
+        },
+    );
+    assert_eq!(
+        evidence
+            .claims
+            .iter()
+            .map(|claim| claim.subject)
+            .collect::<Vec<_>>(),
+        [entity(ALICE)]
+    );
+    let check = judged(
+        &cue(&[ALICE, WARFARIN]),
+        &role(&[ALICE], &[WARFARIN], Some(RECEIVE)),
+        &[evidence],
+    );
+    assert_eq!(check.state(), PremiseState::Supported);
+    assert!(check.found().contains(&entity(ALICE)));
+    assert!(!check.found().contains(&entity(DARO)));
+    assert!(check
+        .claims()
+        .iter()
+        .all(|claim| claim.subject == entity(ALICE)));
+}
+
+#[test]
+fn an_open_entity_is_never_a_possessors_rival() {
+    // Household: "Are these Velk's ferrets?" over "the neighbour's kid
+    // keeps the ferrets", a relation of one keeper per animal, the kid an
+    // Open entity.
+    let ties = |open: Vec<u8>| {
+        Possession::ties(
+            entity(FERRETS),
+            &Recorded {
+                claims: vec![about(YARA, HAVE, FERRETS)],
+                exclusive: vec![HAVE],
+                open,
+                ..Recorded::default()
+            },
+        )
+        .into_iter()
+        .map(|tie| tie.entity)
+        .collect::<Vec<_>>()
+    };
+    assert!(ties(vec![YARA]).is_empty());
+    assert_eq!(ties(Vec::new()), [entity(YARA)]);
+}
+
+#[test]
+fn an_open_entity_the_cue_decides_is_evidence_like_a_confirmed_one() {
+    // Clinical note: "Is the new doctor Bob's primary physician?", the new
+    // doctor an Open entity the cue reaches through a description only it
+    // holds; Ops: "Did the standby generator trip?"; Household: "Does the
+    // neighbour's kid keep the ferrets?".
+    for (domain, subject, relation, object) in [
+        ("medical", DR_KIM, PRIMARY_PHYSICIAN_OF, BOB),
+        ("ops", NEW_WORKER, LEAK, CONNECTIONS),
+        ("household", YARA, HAVE, FERRETS),
+    ] {
+        let evidence = Evidence::read(
+            Ok(settled(vec![about(subject, relation, object)])),
+            &Recorded {
+                open: vec![subject],
+                asked: vec![subject],
+                ..Recorded::default()
+            },
+        );
+        assert_eq!(
+            evidence
+                .claims
+                .iter()
+                .map(|claim| claim.subject)
+                .collect::<Vec<_>>(),
+            [entity(subject)],
+            "{domain}"
+        );
+        assert!(evidence.unresolved.is_empty(), "{domain}");
+        let check = judged(
+            &cue(&[subject, object]),
+            &role(&[subject], &[object], Some(relation)),
+            &[evidence],
+        );
+        assert_eq!(check.state(), PremiseState::Supported, "{domain}");
+        assert!(check.found().contains(&entity(subject)), "{domain}");
+    }
+}
+
+#[test]
+fn an_open_holder_the_cue_decides_ties_a_possessed_thing() {
+    // Household: "Are these the neighbour's kid's ferrets?", the kid an Open
+    // entity the cue decides.
+    let ties = Possession::ties(
+        entity(FERRETS),
+        &Recorded {
+            claims: vec![about(YARA, HAVE, FERRETS)],
+            exclusive: vec![HAVE],
+            open: vec![YARA],
+            asked: vec![YARA],
+            ..Recorded::default()
+        },
+    );
+    assert_eq!(
+        ties.into_iter().map(|tie| tie.entity).collect::<Vec<_>>(),
+        [entity(YARA)]
+    );
 }

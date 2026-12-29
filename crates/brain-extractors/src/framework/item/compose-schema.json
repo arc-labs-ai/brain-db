@@ -433,11 +433,22 @@
             },
             "name": {
               "type": "string",
-              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, document or recurring occasion known by its role or kind — the plainest noun phrase for that individual, without determiners and without its possessor, which goes in holder, but keeping the words that single it out from others of its kind — an ordinal, a distinguishing modifier or a title — and spelled the same way every time the same individual recurs. For pro_form words, the name of the referent they stand for, as this memory or preceding_turns name it. A thing first mentioned by an indefinite description (some brackets, a pair of gloves) that the memory then refers back to or says more about is one particular referent named by its plainest noun (brackets, gloves); a description meaning a different individual from one named before, such as a replacement (the new pair), is a referent of its own. Two individuals of one kind keep distinct names: contract file “the second contract draft” → name “second contract draft”, never “contract draft”; ops log “the backup generator tripped while the main generator ran” → names “backup generator” and “main generator”. A generic, plural or indefinite description of people (a colleague, some nurses, a customer) is no particular person: give it no name and no person kind. Omit it for an event or change (a deploy, a renewal, a move), for generic or abstract descriptions (a discount, a delay), for a plural or generic description whose members the memory does not identify, and for properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
+              "description": "What the referent is called, in words of the memory text, preceding_turns or the memory's metadata without the words around them: a proper name, a nickname, a codename, an identifier or initials, the most specific one the memory gives that referent anywhere. A name is the referent's identity: give one only when the memory calls the referent by it, and spell it the same way every time the referent recurs. A common noun, a title or a phrase saying what the referent is never is its name: that is its description. For pro_form words, the name of the referent they stand for, as this memory, preceding_turns or the metadata spell it. Omit it for a referent the memory only describes, for an event or change, an abstraction, a plural or generic description, and for properties and values. Examples: lab note “Neria Lopez started metformin” → name “Neria Lopez”; log “service auth-gateway restarted” → name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → name “Northwind Holdings”; retail ticket “order R-2207 shipped late” → name “R-2207”."
             },
             "kind": {
               "type": "string",
               "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization; person is one individual human, so several people are no person and take no name unless the group has a proper name of its own, which makes it an organization. A referent no kind in name_kinds fits is not a referent to name: give it no name and keep its words as a literal."
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What kind of thing the referent is or which role it holds, in words copied from the memory text, preceding_turns or the memory's metadata, without determiners and without its possessor, which goes in holder, but keeping the words that single it out from others of its kind — an ordinal, a distinguishing modifier or a title; null when the memory says nothing of it, never an empty string. A description never identifies the referent: two referents may share one, and one referent may be described in other words. Give it beside the name when the memory both names and describes the referent — an apposition, a title before a name, or a sentence saying what a named referent is or what it is called — and alone for a referent the memory only describes. A role whose ref is named carries its name and may carry a description; described carries a description and never a name, and a generic description may carry none; pro_form carries the description of the referent it stands for only when nothing names that referent; speaker, addressee, reader and narrator carry neither, and one given for them is ignored; speaker_group carries no name and may carry a description: the memory's own words for what kind of group it is, such as team, family, ward or lab. Examples: clinical note “Dr. Imre Hal, the attending physician, signed” → name “Imre Hal”, description “attending physician”; ops log “the solid-state cell for the Aria drone” → the role quoting “the Aria drone” has name “Aria” and description “drone”, one referent, and the role quoting “the solid-state cell” has description “solid-state cell” and no name; court record “The defendant appealed” → description “defendant”, no name; contract file “the second contract draft” → description “second contract draft”."
             },
             "ref": {
               "type": "string",
@@ -451,7 +462,7 @@
                 "pro_form",
                 "described"
               ],
-              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for; list its other members in members. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, or known cites the known_entities entry they stand for; a pro_form with neither is unplaced, and its fact is refused. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for, always counting the speaker and never the speaker alone; list its other members in members, cite it in known only when a known_entities entry is that very group, and give its description when the memory says what kind of group it is. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun; the role carries its name and may carry a description. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, or known cites the known_entities entry they stand for, or — when nothing names that referent — description describes it; a pro_form with none of these is unplaced and is held open under its own words, its fact kept; it cites its antecedent whenever this memory, preceding_turns or the metadata names or describes it, is held open only when none of them does, and never takes a guessed antecedent. described: any other description of a referent; the role carries its description and never a name. Give no name and no description for speaker, addressee, reader or narrator: Brain resolves them from the memory's metadata and ignores either. Give speaker_group no name; give it a description only when the memory's own words say what kind of group it is (“our ward”, “our store team”)."
             },
             "known": {
               "anyOf": [
@@ -462,7 +473,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known."
+              "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. For speaker_group words, cite an entry only when it is the very group the speaker speaks for, never the speaker's own entry. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known. A definite description referring back to an entry without quoting its name (“the supplier”, “the array”) cites that entry."
             },
             "identity": {
               "type": "string",
@@ -472,7 +483,7 @@
                 "particular",
                 "generic"
               ],
-              "description": "Which individual the role's referent is, judged by meaning in any language, one of four. known: one individual the space already holds — an entry of known_entities (cite it in known), or a referent named in this memory, in preceding_turns or in the memory's metadata (give its name); a pro_form is known. members: several individuals referred to together, whatever words name them (a plural pronoun, a group noun, coordinated names) — list each member in members. particular: one particular individual new to the space, a definite or possessed description of one person, place, thing, document or occasion — give its name and kind, and its possessor in holder. generic: no individual is meant — a kind, a generic statement, an indefinite mention of any one of a kind, an abstraction or an amount. For speaker, addressee, reader, narrator and speaker_group the identity follows from ref. Examples: clinical note “she was discharged”, she → known patient → known; ops log “both replicas lagged” → members; court record “the defendant's car” → particular; retail chat “customers love this blend” → generic."
+              "description": "Which individual the role's referent is, judged by meaning in any language, one of four. known: one individual the space already holds — an entry of known_entities (cite it in known), or a referent named in this memory, in preceding_turns or in the memory's metadata (give its name); a pro_form is known. members: several individuals referred to together, whatever words name them (a plural pronoun, a group noun, coordinated names) — list each member in members. particular: one particular individual new to the space, a definite or possessed description of one person, place, thing, document or occasion — give its description, its name and kind when the memory names it, and its possessor in holder. generic: no individual is meant — a kind, a generic statement, an indefinite mention of any one of a kind, an abstraction or an amount. For speaker, addressee, reader, narrator and speaker_group the identity follows from ref. Examples: clinical note “she was discharged”, she → known patient → known; ops log “both replicas lagged” → members; court record “the defendant's car” → particular; retail chat “customers love this blend” → generic."
             },
             "members": {
               "anyOf": [
@@ -486,7 +497,7 @@
                   "type": "null"
                 }
               ],
-              "description": "For a members referent and for speaker_group: every member the memory, preceding_turns or the metadata identify, each as the id of a known_entities entry (e1, e2, …), or as speaker or addressee for an agent of the utterance. A speaker_group always counts the speaker; list the others it includes, such as addressee when the listener is part of the group. null for any other identity. Examples: chat “we should hike again” to the listener → [\"addressee\"]; ops log “Priya and I rolled it back”, Priya offered as e2 → [\"e2\", \"speaker\"]."
+              "description": "For a members referent and for speaker_group: every member the memory, preceding_turns or the metadata identify, each as the id of a known_entities entry (e1, e2, …), or as speaker or addressee for an agent of the utterance; a speaker_group member may also be a name the memory, preceding_turns or the metadata spell. A speaker_group always counts the speaker; list the others it includes, such as addressee when the listener is part of the group, and leave it empty when the memory identifies no other member. null for any other identity. Examples: chat “we should hike again” to the listener → [\"addressee\"]; ops log “Priya and I rolled it back”, Priya offered as e2 → [\"e2\", \"speaker\"]."
             },
             "holder": {
               "anyOf": [
@@ -500,6 +511,17 @@
             },
             "class": {
               "$ref": "#/$defs/class"
+            },
+            "same_as": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The role label of another role of this same fact whose referent this role's quoted words are another name of — a nickname, a short name, a codename, a handle or an identifier the memory says that referent goes by; null otherwise. Use it whenever the memory states that a referent is called, known as, nicknamed, codenamed or listed under some words, whatever verb or construction says so: keep the fact as it is, quote the naming words in their own role with no ref, name and description, and set same_as on that role to the label of the role holding the referent they name. The naming words are then never a referent of their own. Examples: staff note “the charge nurse, whom the ward calls Sunny, signed off” → the role quoting “Sunny” has same_as \"subject\" when the subject quotes “the charge nurse”; ops log “host db-7, known on call as Bluebird, failed over” → the role quoting “Bluebird” has same_as naming the role quoting “db-7”; project chat “our migration effort is codenamed Juniper” → the role quoting “Juniper” has same_as naming the role quoting “our migration effort”; forum post “I post as quietfern” → the role quoting “quietfern” has same_as naming the speaker's role. The same holds inside one noun phrase: words naming the very thing the phrase describes — a proper name used as a modifier, a codename or a handle — are another name of that referent, never a separate referent; when they fill a role of their own, set same_as on that role to the label of the role they name. Examples: ship log “the trawler Halvard Moen reached port” → the role quoting “Halvard Moen” has same_as naming the role quoting “the trawler”; observatory note “the Vesta-9 probe lost lock” → the role quoting “Vesta-9” has same_as naming the role quoting “the probe”."
             }
           },
           "required": [
@@ -507,12 +529,14 @@
             "quote",
             "name",
             "kind",
+            "description",
             "ref",
             "known",
             "identity",
             "members",
             "holder",
-            "class"
+            "class",
+            "same_as"
           ],
           "additionalProperties": false
         },
@@ -526,6 +550,17 @@
             "quote": {
               "type": "string"
             },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What kind of thing the referent is or which role it holds, in words copied from the memory text, preceding_turns or the memory's metadata, without determiners and without its possessor, which goes in holder, but keeping the words that single it out from others of its kind — an ordinal, a distinguishing modifier or a title; null when the memory says nothing of it, never an empty string. A description never identifies the referent: two referents may share one, and one referent may be described in other words. Give it beside the name when the memory both names and describes the referent — an apposition, a title before a name, or a sentence saying what a named referent is or what it is called — and alone for a referent the memory only describes. A role whose ref is named carries its name and may carry a description; described carries a description and never a name, and a generic description may carry none; pro_form carries the description of the referent it stands for only when nothing names that referent; speaker, addressee, reader and narrator carry neither, and one given for them is ignored; speaker_group carries no name and may carry a description: the memory's own words for what kind of group it is, such as team, family, ward or lab. Examples: clinical note “Dr. Imre Hal, the attending physician, signed” → name “Imre Hal”, description “attending physician”; ops log “the solid-state cell for the Aria drone” → the role quoting “the Aria drone” has name “Aria” and description “drone”, one referent, and the role quoting “the solid-state cell” has description “solid-state cell” and no name; court record “The defendant appealed” → description “defendant”, no name; contract file “the second contract draft” → description “second contract draft”."
+            },
             "ref": {
               "type": "string",
               "enum": [
@@ -538,7 +573,7 @@
                 "pro_form",
                 "described"
               ],
-              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for; list its other members in members. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, or known cites the known_entities entry they stand for; a pro_form with neither is unplaced, and its fact is refused. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for, always counting the speaker and never the speaker alone; list its other members in members, cite it in known only when a known_entities entry is that very group, and give its description when the memory says what kind of group it is. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun; the role carries its name and may carry a description. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, or known cites the known_entities entry they stand for, or — when nothing names that referent — description describes it; a pro_form with none of these is unplaced and is held open under its own words, its fact kept; it cites its antecedent whenever this memory, preceding_turns or the metadata names or describes it, is held open only when none of them does, and never takes a guessed antecedent. described: any other description of a referent; the role carries its description and never a name. Give no name and no description for speaker, addressee, reader or narrator: Brain resolves them from the memory's metadata and ignores either. Give speaker_group no name; give it a description only when the memory's own words say what kind of group it is (“our ward”, “our store team”)."
             },
             "known": {
               "anyOf": [
@@ -549,7 +584,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known."
+              "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. For speaker_group words, cite an entry only when it is the very group the speaker speaks for, never the speaker's own entry. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known. A definite description referring back to an entry without quoting its name (“the supplier”, “the array”) cites that entry."
             },
             "identity": {
               "type": "string",
@@ -559,7 +594,7 @@
                 "particular",
                 "generic"
               ],
-              "description": "Which individual the role's referent is, judged by meaning in any language, one of four. known: one individual the space already holds — an entry of known_entities (cite it in known), or a referent named in this memory, in preceding_turns or in the memory's metadata (give its name); a pro_form is known. members: several individuals referred to together, whatever words name them (a plural pronoun, a group noun, coordinated names) — list each member in members. particular: one particular individual new to the space, a definite or possessed description of one person, place, thing, document or occasion — give its name and kind, and its possessor in holder. generic: no individual is meant — a kind, a generic statement, an indefinite mention of any one of a kind, an abstraction or an amount. For speaker, addressee, reader, narrator and speaker_group the identity follows from ref. Examples: clinical note “she was discharged”, she → known patient → known; ops log “both replicas lagged” → members; court record “the defendant's car” → particular; retail chat “customers love this blend” → generic."
+              "description": "Which individual the role's referent is, judged by meaning in any language, one of four. known: one individual the space already holds — an entry of known_entities (cite it in known), or a referent named in this memory, in preceding_turns or in the memory's metadata (give its name); a pro_form is known. members: several individuals referred to together, whatever words name them (a plural pronoun, a group noun, coordinated names) — list each member in members. particular: one particular individual new to the space, a definite or possessed description of one person, place, thing, document or occasion — give its description, its name and kind when the memory names it, and its possessor in holder. generic: no individual is meant — a kind, a generic statement, an indefinite mention of any one of a kind, an abstraction or an amount. For speaker, addressee, reader, narrator and speaker_group the identity follows from ref. Examples: clinical note “she was discharged”, she → known patient → known; ops log “both replicas lagged” → members; court record “the defendant's car” → particular; retail chat “customers love this blend” → generic."
             },
             "members": {
               "anyOf": [
@@ -573,7 +608,7 @@
                   "type": "null"
                 }
               ],
-              "description": "For a members referent and for speaker_group: every member the memory, preceding_turns or the metadata identify, each as the id of a known_entities entry (e1, e2, …), or as speaker or addressee for an agent of the utterance. A speaker_group always counts the speaker; list the others it includes, such as addressee when the listener is part of the group. null for any other identity. Examples: chat “we should hike again” to the listener → [\"addressee\"]; ops log “Priya and I rolled it back”, Priya offered as e2 → [\"e2\", \"speaker\"]."
+              "description": "For a members referent and for speaker_group: every member the memory, preceding_turns or the metadata identify, each as the id of a known_entities entry (e1, e2, …), or as speaker or addressee for an agent of the utterance; a speaker_group member may also be a name the memory, preceding_turns or the metadata spell. A speaker_group always counts the speaker; list the others it includes, such as addressee when the listener is part of the group, and leave it empty when the memory identifies no other member. null for any other identity. Examples: chat “we should hike again” to the listener → [\"addressee\"]; ops log “Priya and I rolled it back”, Priya offered as e2 → [\"e2\", \"speaker\"]."
             },
             "holder": {
               "anyOf": [
@@ -587,17 +622,30 @@
             },
             "class": {
               "$ref": "#/$defs/class"
+            },
+            "same_as": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The role label of another role of this same fact whose referent this role's quoted words are another name of — a nickname, a short name, a codename, a handle or an identifier the memory says that referent goes by; null otherwise. Use it whenever the memory states that a referent is called, known as, nicknamed, codenamed or listed under some words, whatever verb or construction says so: keep the fact as it is, quote the naming words in their own role with no ref, name and description, and set same_as on that role to the label of the role holding the referent they name. The naming words are then never a referent of their own. Examples: staff note “the charge nurse, whom the ward calls Sunny, signed off” → the role quoting “Sunny” has same_as \"subject\" when the subject quotes “the charge nurse”; ops log “host db-7, known on call as Bluebird, failed over” → the role quoting “Bluebird” has same_as naming the role quoting “db-7”; project chat “our migration effort is codenamed Juniper” → the role quoting “Juniper” has same_as naming the role quoting “our migration effort”; forum post “I post as quietfern” → the role quoting “quietfern” has same_as naming the speaker's role. The same holds inside one noun phrase: words naming the very thing the phrase describes — a proper name used as a modifier, a codename or a handle — are another name of that referent, never a separate referent; when they fill a role of their own, set same_as on that role to the label of the role they name. Examples: ship log “the trawler Halvard Moen reached port” → the role quoting “Halvard Moen” has same_as naming the role quoting “the trawler”; observatory note “the Vesta-9 probe lost lock” → the role quoting “Vesta-9” has same_as naming the role quoting “the probe”."
             }
           },
           "required": [
             "role",
             "quote",
+            "description",
             "ref",
             "known",
             "identity",
             "members",
             "holder",
-            "class"
+            "class",
+            "same_as"
           ],
           "additionalProperties": false
         },
@@ -624,7 +672,7 @@
                 "pro_form",
                 "described"
               ],
-              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for; list its other members in members. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, or known cites the known_entities entry they stand for; a pro_form with neither is unplaced, and its fact is refused. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for, always counting the speaker and never the speaker alone; list its other members in members, cite it in known only when a known_entities entry is that very group, and give its description when the memory says what kind of group it is. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun; the role carries its name and may carry a description. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, or known cites the known_entities entry they stand for, or — when nothing names that referent — description describes it; a pro_form with none of these is unplaced and is held open under its own words, its fact kept; it cites its antecedent whenever this memory, preceding_turns or the metadata names or describes it, is held open only when none of them does, and never takes a guessed antecedent. described: any other description of a referent; the role carries its description and never a name. Give no name and no description for speaker, addressee, reader or narrator: Brain resolves them from the memory's metadata and ignores either. Give speaker_group no name; give it a description only when the memory's own words say what kind of group it is (“our ward”, “our store team”)."
             },
             "known": {
               "anyOf": [
@@ -635,7 +683,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known."
+              "description": "The id of the entry of known_entities that is the same individual as the role's referent, whatever words the memory uses for it — its full name, a nickname, an abbreviation, the singular or plural of its name, or a description of it, and the referent a pro_form stands for; null when no entry is that individual. For speaker_group words, cite an entry only when it is the very group the speaker speaks for, never the speaker's own entry. Never cite an entry for a different individual of the same kind: another meeting, another draft or another patient is not the one known. A definite description referring back to an entry without quoting its name (“the supplier”, “the array”) cites that entry."
             },
             "identity": {
               "type": "string",
@@ -645,7 +693,7 @@
                 "particular",
                 "generic"
               ],
-              "description": "Which individual the role's referent is, judged by meaning in any language, one of four. known: one individual the space already holds — an entry of known_entities (cite it in known), or a referent named in this memory, in preceding_turns or in the memory's metadata (give its name); a pro_form is known. members: several individuals referred to together, whatever words name them (a plural pronoun, a group noun, coordinated names) — list each member in members. particular: one particular individual new to the space, a definite or possessed description of one person, place, thing, document or occasion — give its name and kind, and its possessor in holder. generic: no individual is meant — a kind, a generic statement, an indefinite mention of any one of a kind, an abstraction or an amount. For speaker, addressee, reader, narrator and speaker_group the identity follows from ref. Examples: clinical note “she was discharged”, she → known patient → known; ops log “both replicas lagged” → members; court record “the defendant's car” → particular; retail chat “customers love this blend” → generic."
+              "description": "Which individual the role's referent is, judged by meaning in any language, one of four. known: one individual the space already holds — an entry of known_entities (cite it in known), or a referent named in this memory, in preceding_turns or in the memory's metadata (give its name); a pro_form is known. members: several individuals referred to together, whatever words name them (a plural pronoun, a group noun, coordinated names) — list each member in members. particular: one particular individual new to the space, a definite or possessed description of one person, place, thing, document or occasion — give its description, its name and kind when the memory names it, and its possessor in holder. generic: no individual is meant — a kind, a generic statement, an indefinite mention of any one of a kind, an abstraction or an amount. For speaker, addressee, reader, narrator and speaker_group the identity follows from ref. Examples: clinical note “she was discharged”, she → known patient → known; ops log “both replicas lagged” → members; court record “the defendant's car” → particular; retail chat “customers love this blend” → generic."
             },
             "members": {
               "anyOf": [
@@ -659,7 +707,7 @@
                   "type": "null"
                 }
               ],
-              "description": "For a members referent and for speaker_group: every member the memory, preceding_turns or the metadata identify, each as the id of a known_entities entry (e1, e2, …), or as speaker or addressee for an agent of the utterance. A speaker_group always counts the speaker; list the others it includes, such as addressee when the listener is part of the group. null for any other identity. Examples: chat “we should hike again” to the listener → [\"addressee\"]; ops log “Priya and I rolled it back”, Priya offered as e2 → [\"e2\", \"speaker\"]."
+              "description": "For a members referent and for speaker_group: every member the memory, preceding_turns or the metadata identify, each as the id of a known_entities entry (e1, e2, …), or as speaker or addressee for an agent of the utterance; a speaker_group member may also be a name the memory, preceding_turns or the metadata spell. A speaker_group always counts the speaker; list the others it includes, such as addressee when the listener is part of the group, and leave it empty when the memory identifies no other member. null for any other identity. Examples: chat “we should hike again” to the listener → [\"addressee\"]; ops log “Priya and I rolled it back”, Priya offered as e2 → [\"e2\", \"speaker\"]."
             }
           },
           "required": [
@@ -839,7 +887,7 @@
     },
     "holder": {
       "type": "object",
-      "description": "The referent the role's own words mark as having the filler: whose it is, whom it belongs to or what it is part of, as a possessive, a genitive or an of-phrase states it. quote is the possessor's words exactly as written, inside the role's quote or the one word beside it, never the whole quote; ref labels them as a role's ref does; name names the possessor as a role's name does, null for speaker, addressee, reader, speaker_group or narrator. Use null for holder when the words mark no possessor, when the possessor is only implied by the verb or the context, or when unsure.",
+      "description": "The referent the role's own words mark as having the filler: whose it is, whom it belongs to or what it is part of, as a possessive, a genitive or an of-phrase states it. quote is the possessor's words exactly as written, inside the role's quote or the one word beside it, never the whole quote; ref labels them as a role's ref does; name names the possessor as a role's name does, null for speaker, addressee, reader, speaker_group or narrator; description says what the possessor is as a role's description does, and for speaker_group what kind of group it is (“our ward's monitor” → quote “our ward”, ref speaker_group, description “ward”), else null; known cites the known_entities entry that is the possessor, as a role's known does, else null. A possessive such as “our” is a speaker_group possessor: the speaker's group holds the filler, never the speaker alone. Use null for holder when the words mark no possessor, when the possessor is only implied by the verb or the context, or when unsure.",
       "properties": {
         "quote": {
           "type": "string"
@@ -866,12 +914,34 @@
               "type": "null"
             }
           ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "known": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "quote",
         "ref",
-        "name"
+        "name",
+        "description",
+        "known"
       ],
       "additionalProperties": false
     },

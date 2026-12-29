@@ -21,7 +21,9 @@ use brain_metadata::entity::ops::{
     entity_get_inside_wtxn, entity_mention_record, entity_put, entity_rename, entity_tombstone,
     EntityOpError, MentionWrite,
 };
-use brain_metadata::entity::review::{proposal_get_inside_wtxn, update_proposal_status};
+use brain_metadata::entity::review::{
+    proposal_get_inside_wtxn, reject_proposal, update_proposal_status,
+};
 use brain_metadata::entity::trigram::TrigramOpError;
 use brain_metadata::relation::ops::RelationOpError;
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
@@ -88,6 +90,7 @@ fn entity_op_err(ctx: &'static str, e: EntityOpError) -> ApplyError {
 /// Refusal details include only caller-supplied IDs. The exhaustive match
 /// requires classification of every new metadata variant.
 fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
+    use brain_metadata::entity::review::MergeReviewError;
     use EntityMergeOpError as E;
 
     match e {
@@ -109,6 +112,7 @@ fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
             "{ctx}: entities have different types"
         ))),
         E::SelfMerge
+        | E::JudgedDistinct { .. }
         | E::Tombstoned(_)
         | E::NotMerged(_)
         | E::LowConfidence(_)
@@ -123,7 +127,14 @@ fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
         E::Table(error)
         | E::TrigramOp(TrigramOpError::Table(error))
         | E::RelationOp(RelationOpError::Table(error)) => ApplyError::storage(ctx, &error),
-        E::EdgeOp(_) | E::EdgeKey(_) | E::StatementOp(_) | E::RelationOp(_) => {
+        E::Review(MergeReviewError::Storage(error)) => ApplyError::storage(ctx, &error),
+        E::Review(MergeReviewError::Table(error)) => ApplyError::storage(ctx, &error),
+        E::Review(MergeReviewError::Settlement(inner)) => entity_op_err(ctx, inner),
+        E::EdgeOp(_)
+        | E::EdgeKey(_)
+        | E::StatementOp(_)
+        | E::RelationOp(_)
+        | E::Review(MergeReviewError::NotFound(_) | MergeReviewError::AlreadyResolved { .. }) => {
             ApplyError::Metadata(format!("{ctx}: {e}"))
         }
     }
@@ -240,6 +251,7 @@ pub fn apply_merge_entities(
         *confidence,
         reason.clone(),
         *actor,
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         *grace_seconds,
         *at_unix_nanos,
     )
@@ -427,6 +439,7 @@ pub fn apply_approve_merge_with_status(
         },
         "merge_review_queue: proposal approved".to_string(),
         actor,
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         grace_seconds,
         at_unix_nanos,
     )
@@ -447,8 +460,8 @@ pub fn apply_approve_merge_with_status(
     })
 }
 
-/// Reject a Pending merge proposal. Stamps the proposal `Rejected`;
-/// leaves the source and candidate entities untouched.
+/// Reject a Pending merge proposal
+/// ([`brain_metadata::entity::review::reject_proposal`]).
 pub fn apply_reject_merge(
     wtxn: &WriteTransaction,
     phase: &Phase,
@@ -474,15 +487,8 @@ pub fn apply_reject_merge(
             proposal.status
         )));
     }
-    update_proposal_status(
-        wtxn,
-        scope,
-        *proposal_id,
-        proposal_status::REJECTED,
-        proposal.last_recheck_confidence,
-        *at_unix_nanos,
-    )
-    .map_err(|e| ApplyError::Metadata(format!("update_proposal_status: {e}")))?;
+    reject_proposal(wtxn, scope, *proposal_id, *at_unix_nanos)
+        .map_err(|e| ApplyError::Metadata(format!("reject_proposal: {e}")))?;
     Ok(PhaseAck::MergeProposalRejected {
         proposal_id: *proposal_id,
     })

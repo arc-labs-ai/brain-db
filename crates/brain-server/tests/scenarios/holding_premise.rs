@@ -40,7 +40,7 @@ fn speaker(quote: &str) -> Role {
 /// The build server as `quote` describes it, marked the speaker's by `my`
 /// when `marked`.
 fn build_server(quote: &str, my: &str, marked: bool) -> Role {
-    let role = Role::resolved(quote, "build server", Kind::Thing).class("server");
+    let role = Role::described(quote, "build server").class("server");
     if marked {
         role.held_by(my, "speaker", None)
     } else {
@@ -55,10 +55,7 @@ fn restarted() -> (Memory, Composition) {
             .fact(
                 Fact::new("Priya restarted the build server", "restart", "start again")
                     .subject(person("Priya"))
-                    .object(
-                        Role::resolved("the build server", "build server", Kind::Thing)
-                            .class("server"),
-                    ),
+                    .object(Role::described("the build server", "build server").class("server")),
             )
             .name("Priya", Kind::Person)
             .name("build server", Kind::Thing)

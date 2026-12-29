@@ -2,8 +2,11 @@
 //! merge audit, trigram fuzzy index, bounded duplicate detection and merge
 //! proposals, type interning.
 
+pub mod descriptions;
+pub mod distinct;
 pub mod duplicates;
 pub mod erasure;
+pub mod key_words;
 pub mod keys;
 pub mod lifecycle;
 pub mod merge;
@@ -11,6 +14,7 @@ pub mod ops;
 pub mod partial_names;
 pub mod reindex;
 pub mod review;
+pub mod stated_aliases;
 pub mod subject_names;
 pub mod trigram;
 pub mod types;

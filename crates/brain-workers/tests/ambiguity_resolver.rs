@@ -106,6 +106,8 @@ struct Fixture {
     hnsw: Arc<RwLock<EntityHnswIndex>>,
     embedder: Arc<ScriptedEmbedder>,
     worker_ctx: WorkerContext,
+    /// The writer over the same stores, for writes that publish graph rows.
+    writer: Arc<brain_ops::RealWriterHandle>,
     _dir: tempfile::TempDir,
 }
 
@@ -117,13 +119,22 @@ fn fixture() -> Fixture {
     ));
     let embedder = Arc::new(ScriptedEmbedder::new());
 
-    let fx = brain_workers::test_support::shard_fixture(
-        dir.path(),
+    // The writer journals to a recording WAL, so the graph rows it files
+    // carry a record position and are visible to reads.
+    let parts = brain_workers::test_support::shard_parts(dir.path());
+    let writer = Arc::new(
+        brain_ops::RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer).with_wal_sink(
+            Arc::new(brain_ops::writer::wal_sink::RecordingWalSink::new()),
+        ),
+    );
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         embedder.clone() as Arc<dyn Dispatcher>,
+        writer.clone() as Arc<dyn brain_planner::WriterHandle>,
     );
     // The store the sweep reaches, not the shard store.
-    let metadata = fx.tenant.clone();
-    let executor = fx.executor;
+    let metadata = brain_workers::test_support::tenant_store(&executor);
 
     let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let worker_ctx = WorkerContext {
@@ -137,6 +148,7 @@ fn fixture() -> Fixture {
         hnsw,
         embedder,
         worker_ctx,
+        writer,
         _dir: dir,
     }
 }
@@ -455,4 +467,217 @@ fn a_proposal_whose_source_has_no_readable_name_stays_pending() {
 
 fn __ts() -> brain_metadata::RowScope {
     brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
+}
+
+/// A survivor and a merged entity in each of three domains, as
+/// `(survivor, merged)` names.
+const UNMERGED_PAIRS: [(&str, &str); 3] = [
+    ("Ruth Adeyemi", "R. Adeyemi"),
+    ("Kestrel Pump 4", "Kestrel Pump"),
+    ("Harlow Pike LLP", "Harlow Pike"),
+];
+
+/// Merges `merged` into `survivor` by a reviewer and has review unmerge it:
+/// review's verdict that the two are distinct.
+fn merge_then_unmerge(fx: &Fixture, survivor: EntityId, merged: EntityId) {
+    use brain_metadata::entity::merge::{merge_entity, unmerge_entity, MergeActor, MergeAuthority};
+    let now = real_now();
+    let wtxn = fx.metadata.statement_write_txn().unwrap();
+    merge_entity(
+        &wtxn,
+        survivor,
+        merged,
+        1.0,
+        "reviewed".into(),
+        MergeActor::System,
+        MergeAuthority::Reviewer,
+        3600,
+        now,
+    )
+    .unwrap();
+    unmerge_entity(&wtxn, merged, MergeActor::System, now + 1).unwrap();
+    wtxn.commit().unwrap();
+    assert!(judged_distinct(fx, merged, survivor));
+}
+
+fn judged_distinct(fx: &Fixture, a: EntityId, b: EntityId) -> bool {
+    let wtxn = fx.metadata.write_txn().unwrap();
+    let judged = brain_metadata::entity::distinct::judged_distinct(&wtxn, __ts(), a, b).unwrap();
+    wtxn.abort().unwrap();
+    judged
+}
+
+fn is_merged(fx: &Fixture, id: EntityId) -> bool {
+    entity_get(
+        &fx.metadata.read_txn().unwrap(),
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        id,
+    )
+    .unwrap()
+    .unwrap()
+    .is_merged()
+}
+
+#[test]
+fn similarity_auto_promote_never_merges_a_pair_review_unmerged() {
+    for (survivor_name, merged_name) in UNMERGED_PAIRS {
+        let fx = fixture();
+        let survivor = seed_entity(&fx, survivor_name, unit_vec(10, 11, 1.0, 0.0));
+        let merged = seed_entity(&fx, merged_name, unit_vec(10, 11, 0.75, 0.661));
+        merge_then_unmerge(&fx, survivor, merged);
+        // The recheck scores the pair far above the auto-apply threshold.
+        fx.embedder.set(merged_name, unit_vec(10, 11, 0.98, 0.199));
+        let pid = enqueue(&fx, merged, survivor, 0.75, real_now());
+
+        let metrics = Arc::new(AmbiguityResolverMetrics::new());
+        let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
+        glommio::LocalExecutor::default()
+            .run(worker.tick(&fx.worker_ctx))
+            .unwrap();
+
+        assert!(!is_merged(&fx, merged), "{merged_name}: not merged back");
+        assert!(
+            judged_distinct(&fx, merged, survivor),
+            "{merged_name}: the verdict stands"
+        );
+        let status = proposal_get(&fx.metadata.read_txn().unwrap(), __ts(), pid)
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_eq!(
+            status,
+            proposal_status::REJECTED,
+            "{merged_name}: settled, never retried"
+        );
+        let m = metrics.snapshot();
+        assert_eq!(m.proposals_promoted_to_merge_total, 0, "{merged_name}");
+        assert_eq!(m.proposals_rejected_total, 1, "{merged_name}");
+    }
+}
+
+/// Files `subject works_at employer` through the writer, evidenced by its
+/// own memory `slot`.
+fn works_at(fx: &Fixture, subject: EntityId, employer: EntityId, slot: u64) {
+    use brain_core::{EvidenceEntry, ExtractorId, SourceGroup, StatementId, StatementKind};
+    let now = real_now();
+    let scope = __ts();
+    let memory = brain_core::MemoryId::pack(scope.namespace_id, slot, 1);
+    let seed = brain_ops::Phase::UpsertMemory {
+        source_context: None,
+        id: memory,
+        text: format!("memory {slot}"),
+        vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
+        kind: brain_core::MemoryKind::Episodic,
+        salience: brain_core::Salience::default(),
+        session_id: brain_core::SessionId(1),
+        ingested_at: now,
+        arena_slot: slot,
+        embedding_model_fp: [0; 16],
+        content_hash: None,
+        deduplicate: false,
+        subject: None,
+        tier: brain_core::TrustTier::Observed,
+    };
+    glommio::LocalExecutor::default()
+        .run(fx.writer.submit(brain_ops::Write::single(
+            brain_ops::WriteId::new(),
+            scope.space(),
+            seed,
+        )))
+        .expect("the evidence memory is written");
+    let phase = brain_ops::Phase::UpsertStatement {
+        id: StatementId::new(),
+        kind: StatementKind::Fact,
+        session: brain_core::SessionId::NONE,
+        subject: brain_core::SubjectRef::Entity(subject),
+        predicate: brain_core::PredicateId::from(0),
+        object: brain_core::StatementObject::Entity(employer),
+        polarity: brain_core::Polarity::Affirmed,
+        tier: brain_core::TrustTier::Observed,
+        writer: brain_core::WriterChannel::first_party(1),
+        asserted_by: None,
+        confidence: 0.9,
+        evidence: brain_ops::EvidenceRefPhase::Inline(vec![EvidenceEntry {
+            memory_id: memory,
+            source_group: SourceGroup::from_group_id(1),
+            confidence_milli: 900,
+            timestamp_unix_nanos: now,
+            extractor_id: ExtractorId::default(),
+        }]),
+        valid_from_unix_nanos: None,
+        valid_to_unix_nanos: None,
+        extractor: ExtractorId::from(0),
+        extracted_at_unix_nanos: now,
+        schema_version: 1,
+        predicate_intern_hint: Some(("app".into(), "works_at".into())),
+    };
+    let write = brain_ops::Write::single(brain_ops::WriteId::new(), scope.space(), phase);
+    glommio::LocalExecutor::default()
+        .run(fx.writer.submit(write))
+        .expect("the claim is filed");
+}
+
+#[test]
+fn stated_fact_acceptance_never_merges_a_pair_review_unmerged() {
+    for (index, (survivor_name, merged_name)) in UNMERGED_PAIRS.into_iter().enumerate() {
+        let fx = fixture();
+        let survivor = seed_entity(&fx, survivor_name, unit_vec(40, 41, 1.0, 0.0));
+        let merged = seed_entity(&fx, merged_name, unit_vec(50, 51, 1.0, 0.0));
+        let employer = seed_entity(&fx, "Lumen Works", unit_vec(60, 61, 1.0, 0.0));
+        merge_then_unmerge(&fx, survivor, merged);
+        // Separate memories state the same fact of each: the data states
+        // the pair alike.
+        let slot = 10 + 2 * index as u64;
+        works_at(&fx, merged, employer, slot);
+        works_at(&fx, survivor, employer, slot + 1);
+        let pid = MergeId::new();
+        let wtxn = fx.metadata.write_txn().unwrap();
+        enqueue_merge_proposal(
+            &wtxn,
+            __ts(),
+            pid,
+            merged,
+            survivor,
+            1.0,
+            proposal_tier::REFERENCE,
+            real_now(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert!(brain_metadata::entity::review::stated_alike(
+            &fx.metadata.read_txn().unwrap(),
+            __ts(),
+            merged,
+            survivor
+        )
+        .unwrap());
+
+        let metrics = Arc::new(AmbiguityResolverMetrics::new());
+        let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
+        glommio::LocalExecutor::default()
+            .run(worker.tick(&fx.worker_ctx))
+            .unwrap();
+
+        assert!(!is_merged(&fx, merged), "{merged_name}: not merged back");
+        assert!(
+            judged_distinct(&fx, merged, survivor),
+            "{merged_name}: the verdict stands"
+        );
+        let status = proposal_get(&fx.metadata.read_txn().unwrap(), __ts(), pid)
+            .unwrap()
+            .unwrap()
+            .status;
+        assert_eq!(
+            status,
+            proposal_status::REJECTED,
+            "{merged_name}: settled, never retried"
+        );
+        assert_eq!(
+            metrics.snapshot().proposals_promoted_to_merge_total,
+            0,
+            "{merged_name}"
+        );
+    }
 }

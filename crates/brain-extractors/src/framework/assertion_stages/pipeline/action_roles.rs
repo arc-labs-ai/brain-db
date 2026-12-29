@@ -180,10 +180,14 @@ pub fn replaces(first: &ComposedAssertions, second: &ComposedAssertions) -> bool
 }
 
 /// A referent that is a thing: neither a person, a place nor an
-/// organization, and not an agent of the memory's source. A description's
+/// organization, and neither an agent of the memory's source nor the
+/// speaker's group. A description's
 /// head the composer left unnamed carries no kind and is a thing.
 fn is_thing(input: &ComposeInput<'_>, entity: &CandidateEntity) -> bool {
-    if matches!(entity.reference, CandidateEntityRef::Source(_)) {
+    if matches!(
+        entity.reference,
+        CandidateEntityRef::Source(_) | CandidateEntityRef::Group(_)
+    ) {
         return false;
     }
     kind_of(input, entity)
@@ -192,10 +196,12 @@ fn is_thing(input: &ComposeInput<'_>, entity: &CandidateEntity) -> bool {
 
 /// The kind of a referent: its referent label, else its proposed type.
 fn kind_of(input: &ComposeInput<'_>, entity: &CandidateEntity) -> Option<EntityKind> {
-    let label = match entity.reference {
-        CandidateEntityRef::Finding(id) => input.findings().get(id).map(|hit| hit.label),
+    let label = match &entity.reference {
+        CandidateEntityRef::Finding(id) => input.findings().get(*id).map(|hit| hit.label),
         CandidateEntityRef::Named(named) => named.label,
-        CandidateEntityRef::Source(_) => None,
+        CandidateEntityRef::Described(described) => described.kind(),
+        CandidateEntityRef::Open(open) => open.kind(),
+        CandidateEntityRef::Source(_) | CandidateEntityRef::Group(_) => None,
     };
     label
         .and_then(|label| input.schema().detection_labels().get(label))

@@ -62,9 +62,9 @@ fn speaker(quote: &str) -> Role {
     Role::raw(serde_json::json!({"quote": quote, "ref": "speaker"}))
 }
 
-/// The thing `quote` describes, named `name`, of class `class`.
-fn described(quote: &str, name: &str, class: &str) -> Role {
-    Role::resolved(quote, name, Kind::Thing).class(class)
+/// The thing `quote` describes as `description`, of class `class`.
+fn described(quote: &str, description: &str, class: &str) -> Role {
+    Role::described(quote, description).class(class)
 }
 
 /// Every `brain:holds` claim of the space.
@@ -359,7 +359,8 @@ async fn organizations_hold_their_subsidiaries_and_facilities() {
                     "announce a result",
                 )
                 .subject(
-                    Role::resolved("Acme's subsidiary Globex", "Globex", Kind::Organization)
+                    Role::called("Acme's subsidiary Globex", "Globex", Kind::Organization)
+                        .describe("subsidiary")
                         .class("subsidiary")
                         .held_by("Acme's", "named", Some("Acme")),
                 )
@@ -464,7 +465,7 @@ fn boat_fixed(
     holder: Option<serde_json::Value>,
     holding: Option<serde_json::Value>,
 ) -> Composition {
-    let mut boat = Role::resolved("the boat", "boat", Kind::Thing);
+    let mut boat = Role::described("the boat", "boat");
     if let Some(holder) = holder {
         boat = boat.with("holder", holder);
     }
@@ -544,7 +545,8 @@ async fn named_ferrets(count: usize) -> Lab {
                 Fact::new(&format!("I fed my ferret {name}"), "feed", "give food to")
                     .subject(speaker("I"))
                     .object(
-                        Role::resolved(&quote, &name, Kind::Thing)
+                        Role::called(&quote, &name, Kind::Thing)
+                            .describe("ferret")
                             .class("ferret")
                             .held_by("my", "speaker", None),
                     ),

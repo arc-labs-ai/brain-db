@@ -285,6 +285,7 @@ fn subject_names_follow_entity_lifecycle() {
         1.0,
         "fixture merge".into(),
         actor,
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         60,
         NOW + 8,
     )

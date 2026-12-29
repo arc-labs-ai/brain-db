@@ -10,7 +10,7 @@
 //!   value with fixed operation metadata where applicable, encodes it,
 //!   and compares the bytes against a committed golden file.
 //! - The `write_conformance_corpus` example generates a candidate corpus in
-//!   an explicit work-tree scratch directory.
+//!   the output directory given as its one argument; it has no default.
 //! - For every case we also decode the golden bytes and assert they round-trip
 //!   back to the original value.
 //!
@@ -44,7 +44,8 @@ use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows,
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
-    DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
+    DerivationReceipt, DetectFindings, OpenedRole, PlacementFailure, ReferentKeyKind, RefusedWords,
+    RoleOpening, SchemaGenerationId, StageState,
 };
 use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationRole};
 use brain_core::nodes::source_context::SourceIdentity;
@@ -52,7 +53,7 @@ use brain_core::nodes::{
     Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTimeBound,
     AssertionTimeBounds, Citation, CitedValue, CreatedAt, Fallback, Modality as AssertionModality,
     Polarity as AssertionPolarity, PredicateResolution, Recurrence, ReferenceLabel,
-    ReferenceResolution, Role, RoleReference, SegmentSource, Value, Zone,
+    ReferenceResolution, Role, RoleReference, SegmentSource, StructuralSlot, Value, Zone,
 };
 use brain_core::nodes::{Attachment, AudienceMember, Source, SourceContext, SourceContextParts};
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
@@ -85,7 +86,8 @@ use brain_protocol::ops::assertion_read::{
     AdmitReceiptRowView, AdmitReceiptView, AssertionInspectRow, AssertionInspectView,
     ComposeReceiptRowView, ComposeReceiptView, CreatedAtView, DerivationReceiptView,
     DetectReceiptView, InspectCollection, InspectCursor, InspectCursors, InspectPage,
-    PromotedAssertionView, PromotedTimeView, SourceContextView,
+    OpenedRoleView, PromotedAssertionView, PromotedTimeView, ReceiptRows, SourceContextView,
+    DERIVATION_RECEIPT_MAX_ROWS,
 };
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
@@ -1247,9 +1249,26 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
         ordinal: assertion.id(),
         disposition: AdmissionDisposition::Admitted(key.assertion_id(assertion.id())),
     });
+    // Ops log "the standby generator tripped": the first fact's subject is
+    // kept open under its description.
+    let opened = assertions.first().map(|assertion| OpenedRole {
+        ordinal: assertion.id(),
+        opening: RoleOpening::new(
+            "facts[0].roles[0]".parse().unwrap(),
+            StructuralSlot::Subject,
+            ReferenceLabel::Described,
+            Some(ReferentKeyKind::Description),
+            RefusedWords::exact("standby generator"),
+            PlacementFailure::NoIdentity,
+        ),
+    });
+    let compose_rows = ComposeRows::new(Vec::new(), Vec::new(), compose.collect())
+        .unwrap()
+        .with_opened(opened.into_iter().collect())
+        .unwrap();
     let receipt = DerivationReceipt::new(
         StageState::Completed(DetectFindings::new(Vec::new()).unwrap()),
-        StageState::Completed(ComposeRows::new(Vec::new(), Vec::new(), compose.collect()).unwrap()),
+        StageState::Completed(compose_rows),
         StageState::Completed(AdmitRows::new(admit.collect(), Vec::new(), Vec::new()).unwrap()),
     )
     .unwrap();
@@ -1284,6 +1303,10 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
                 None,
             )
             .unwrap(),
+            opened: ReceiptRows::<OpenedRoleView>::opened(
+                compose.opened(),
+                DERIVATION_RECEIPT_MAX_ROWS,
+            ),
         },
         admit: AdmitReceiptView::Completed {
             outcomes: InspectPage::new(
@@ -3599,6 +3622,10 @@ define predicate calibrated {
         temporal_edges_pending: 0,
         consolidation_pending: 3,
         failed_writes: 2,
+        open_references: 5,
+        ambiguous_references: 1,
+        unkeyed_references: 3,
+        refused_facts: 4,
         first_failure: Some(brain_protocol::ops::space_state::SpaceStatusFailure {
             write_lsn: 41,
             member: 0,
@@ -3699,6 +3726,10 @@ define predicate calibrated {
         temporal_edges_pending: 0,
         consolidation_pending: 0,
         failed_writes: 0,
+        open_references: 0,
+        ambiguous_references: 0,
+        unkeyed_references: 0,
+        refused_facts: 0,
         first_failure: None,
         latest_failure: None,
         schema_rederivation: SchemaRederivationStatus::new(
@@ -7028,6 +7059,11 @@ fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names()
             "facts[1].polarity",
         ),
         (
+            AdmissionDiagnosticKind::AgentDesignationIgnored,
+            "agent_designation_ignored",
+            "facts[1].roles[0].name",
+        ),
+        (
             AdmissionDiagnosticKind::TimeInvalidRecurrence,
             "time_invalid_recurrence",
             "facts[1].time.rule",
@@ -7036,6 +7072,16 @@ fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names()
             AdmissionDiagnosticKind::TimeRecurringPoint,
             "time_recurring_point",
             "facts[1].value_time.value",
+        ),
+        (
+            AdmissionDiagnosticKind::SameAsMalformed,
+            "same_as_malformed",
+            "facts[1].roles[2].same_as",
+        ),
+        (
+            AdmissionDiagnosticKind::SameAsNoEntity,
+            "same_as_no_entity",
+            "facts[1].roles[2].same_as",
         ),
     ] {
         let diagnostic = AdmissionDiagnosticView(AdmissionDiagnostic {
@@ -7056,6 +7102,125 @@ fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names()
         bytes.clear();
         ciborium::into_writer(&invalid, &mut bytes).unwrap();
         assert!(ciborium::from_reader::<AdmissionDiagnosticView, _>(bytes.as_slice()).is_err());
+    }
+}
+
+#[test]
+fn a_fact_relating_a_mention_to_itself_is_dropped_as_self_relation_on_the_wire() {
+    let row = AdmitReceiptRowView {
+        ordinal: 3,
+        disposition: AdmissionDisposition::Dropped(AdmissionReason::SelfRelation),
+    };
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&row, &mut bytes).unwrap();
+    let wire = wire_map(&bytes);
+    assert_wire_text(&wire, &["disposition", "dropped"], "self_relation");
+    assert_eq!(
+        ciborium::from_reader::<AdmitReceiptRowView, _>(bytes.as_slice()).unwrap(),
+        row
+    );
+}
+
+#[test]
+fn designation_refusals_and_opened_roles_roundtrip_with_stable_wire_names() {
+    use brain_core::nodes::assertion_derivation::{
+        ComposeRefusal, DesignationFailure, RefusalDetail, RefusedRole,
+    };
+
+    // Ops log "pump P-7 lost pressure", a described role cited nowhere.
+    let row = ComposeReceiptRowView {
+        ordinal: 4,
+        outcome: ComposeDisposition::Refused(ComposeRefusal::unresolved(
+            "facts[4].roles[0]".parse().unwrap(),
+            RefusalDetail::Role(RefusedRole::new(
+                RefusedWords::new("lose"),
+                StructuralSlot::Subject,
+                ReferenceLabel::Described,
+                RefusedWords::new("pump P-7"),
+                DesignationFailure::Uncited,
+            )),
+        )),
+        time_path: None,
+    };
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&row, &mut bytes).unwrap();
+    let wire = wire_map(&bytes);
+    assert_wire_text(
+        &wire,
+        &["outcome", "rejected", "reason"],
+        "invalid_reference",
+    );
+    let detail = wire_at(&wire, &["outcome", "rejected", "detail"]);
+    assert_wire_text(detail, &["kind"], "role");
+    assert_wire_text(detail, &["relation"], "lose");
+    assert_wire_text(detail, &["slot"], "subject");
+    assert_wire_text(detail, &["label"], "described");
+    assert_wire_text(detail, &["words"], "pump P-7");
+    assert_wire_text(detail, &["cause"], "uncited");
+    assert_eq!(
+        ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).unwrap(),
+        row
+    );
+
+    for (key, key_name, words, cause, cause_name) in [
+        // Court record "the presiding judge recused", no identity declared.
+        (
+            Some(ReferentKeyKind::Description),
+            Some("description"),
+            "presiding judge",
+            PlacementFailure::NoIdentity,
+            "no_identity",
+        ),
+        // Clinical note naming "Dr. Øyvind Sæther", whom the context contradicts.
+        (
+            Some(ReferentKeyKind::Name),
+            Some("name"),
+            "Dr. Øyvind Sæther",
+            PlacementFailure::Contradicted,
+            "contradicted",
+        ),
+        // Chat "They are so cute", kept as its words.
+        (
+            None,
+            None,
+            "They",
+            PlacementFailure::NoReferent,
+            "no_referent",
+        ),
+    ] {
+        let opened = OpenedRoleView(OpenedRole {
+            ordinal: 1,
+            opening: RoleOpening::new(
+                "facts[1].roles[1]".parse().unwrap(),
+                StructuralSlot::Object,
+                ReferenceLabel::Described,
+                key,
+                RefusedWords::exact(words),
+                cause,
+            ),
+        });
+        bytes.clear();
+        ciborium::into_writer(&opened, &mut bytes).unwrap();
+        let wire = wire_map(&bytes);
+        assert_wire_text(&wire, &["path"], "facts[1].roles[1]");
+        assert_wire_text(&wire, &["slot"], "object");
+        assert_wire_text(&wire, &["label"], "described");
+        assert_wire_text(&wire, &["words"], words);
+        assert_wire_text(&wire, &["cause"], cause_name);
+        match key_name {
+            Some(name) => assert_wire_text(&wire, &["key"], name),
+            None => assert_eq!(wire_at(&wire, &["key"]), &Cbor::Null),
+        }
+        assert_eq!(
+            ciborium::from_reader::<OpenedRoleView, _>(bytes.as_slice()).unwrap(),
+            opened
+        );
+        if key.is_some() {
+            let keyless = with_wire_field(wire, "words", Cbor::Null);
+            bytes.clear();
+            ciborium::into_writer(&keyless, &mut bytes).unwrap();
+            assert!(ciborium::from_reader::<OpenedRoleView, _>(bytes.as_slice()).is_err());
+        }
     }
 }
 

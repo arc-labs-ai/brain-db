@@ -33,7 +33,10 @@
 //! memberships so a restore lists the memory again.
 //!
 //! Memory-to-memory edges stay: reads hide an edge whose endpoint is not
-//! active, and a restore brings it back with the memory.
+//! active, and a restore brings it back with the memory. Succession links are
+//! the exception: the tombstone takes the memory off its event-time timeline,
+//! its own succession links go and its predecessor links to its successor
+//! (`space_link`'s succession), and a restore queues it to be placed again.
 //!
 //! A soft FORGET journals an undo record per changed statement and relation,
 //! and one per class tag it removed, each expiring at the FORGET's record time plus the forget grace passed by the
@@ -57,10 +60,12 @@ use crate::cascade::{
     cascade_forget_to_cited_statements, cascade_forget_to_relations, cascade_revert_forget,
     CascadeHistory, CascadeRevertError, EdgeCascadeError, ForgetGrace, UndoWriteCtx,
 };
-use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
+use crate::entity::lifecycle::{
+    citation_support, entity_archive_memory, entity_forget_revert, CitationSupport,
+};
 use crate::entity::ops::{
-    entity_identity_get_inside_wtxn, entity_merged_from_inside_wtxn, entity_withdraw_kind_votes,
-    EntityOpError, MERGE_REDIRECT_MAX_HOPS,
+    entity_identity_get_inside_wtxn, entity_withdraw_kind_votes, EntityOpError,
+    MERGE_REDIRECT_MAX_HOPS,
 };
 use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
@@ -72,7 +77,7 @@ use crate::space_derivation::{
 use crate::space_history::{HistoryRelation, HistoryStatement};
 use crate::space_related::{remove_related_memberships, RelatedIndexError};
 use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
-use crate::space_settlement::SettlementError;
+use crate::space_settlement::{memory_resolution, SettlementError};
 use crate::space_stats::GraphRowTable;
 use crate::statement::{
     pack_evidence_entries, reclaim_evidence_overflow, statement_tombstone, withdraw_origin_claims,
@@ -84,9 +89,8 @@ use crate::tables::edge::{
 };
 use crate::tables::entity_class::ClassTagWriter;
 use crate::tables::entity_mention::{
-    citation_key_of_by_memory, citations_of_entity_bounds, mentions_of_memory_bounds,
-    remove_citation, MentionCitationKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
-    ENTITY_MENTION_CITATIONS_TABLE,
+    citation_key_of_by_memory, mentions_of_memory_bounds, remove_citation, MentionCitationKey,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE,
 };
 use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE};
 use crate::tables::memory::restore_deadline;
@@ -780,6 +784,8 @@ pub enum SpaceForgetCascadeError {
     Related(#[from] RelatedIndexError),
     #[error("write-order withdrawal: {0}")]
     Order(#[from] SpaceDerivationError),
+    #[error("open reference bookkeeping: {0}")]
+    OpenReference(#[from] crate::entity::merge::EntityMergeOpError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -820,6 +826,8 @@ pub fn apply_space_forget_cascade(
             undo_discarded: discard_forget_undo(wtxn, scope, memory_id)?,
             ..SpaceForgetCascade::default()
         };
+        let cited = cited_entities(wtxn, scope, memory_id)?;
+        settle_cited_open_entities(wtxn, scope, &cited, Some(memory_id), forgot_at_unix_nanos)?;
         if let Some(origin) = memory_origin(wtxn, memory_id)? {
             withdraw_origin_votes(wtxn, scope, memory_id, origin)?;
             let ordered = withdraw_origin_order(
@@ -851,6 +859,8 @@ pub fn apply_space_forget_cascade(
     let cited = cited_entities(wtxn, scope, memory_id)?;
     let archived = entity_archive_memory(wtxn, scope, memory_id)?;
     untag_unsupported_classes(wtxn, scope, memory_id, &cited, undo.is_some())?;
+    let departing = undo.is_none().then_some(memory_id);
+    settle_cited_open_entities(wtxn, scope, &cited, departing, forgot_at_unix_nanos)?;
     let relations =
         cascade_forget_to_relations(wtxn, scope, memory_id, forgot_at_unix_nanos, undo)?;
     let ordered = match origin {
@@ -929,8 +939,10 @@ pub fn revert_space_forget(
     let mut reverted =
         cascade_revert_forget(wtxn, scope, memory_id, restored_at_unix_nanos, usize::MAX)?;
     let mentions = entity_forget_revert(wtxn, scope, memory_id)?;
+    let cited = cited_entities(wtxn, scope, memory_id)?;
     restore_classes(wtxn, scope, memory_id)?;
     restore_assertions(wtxn, scope, memory_id, restored_at_unix_nanos)?;
+    settle_cited_open_entities(wtxn, scope, &cited, None, restored_at_unix_nanos)?;
     merge_history(&mut reverted.history_events, mentions.history_events);
     Ok(SpaceForgetRevert {
         history_events: reverted.history_events,
@@ -956,6 +968,8 @@ fn archive_assertions(
             (grace_expiry, lsn, sealed),
         )?;
     }
+    drop(active);
+    memory_resolution::withdraw(wtxn, scope, memory)?;
     Ok(())
 }
 
@@ -965,17 +979,30 @@ fn restore_assertions(
     memory: MemoryId,
     restored_at: u64,
 ) -> Result<(), SpaceForgetCascadeError> {
-    let mut undo = wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?;
-    if let Some(set) = undo.remove(assertion_undo_key(scope, memory))? {
-        let (grace_expiry, lsn, sealed) = set.value();
-        if restored_at <= grace_expiry {
-            let mut active = wtxn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
-            let key = memory.to_be_bytes();
-            if active.get(key)?.is_none() {
-                active.insert(key, (lsn, sealed))?;
-            }
+    let removed = {
+        let mut undo = wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?;
+        let removed = undo.remove(assertion_undo_key(scope, memory))?;
+        removed.map(|set| {
+            let (grace_expiry, lsn, sealed) = set.value();
+            (grace_expiry, lsn, sealed.to_vec())
+        })
+    };
+    let Some((grace_expiry, lsn, sealed)) = removed else {
+        memory_resolution::remove(wtxn, scope, memory)?;
+        return Ok(());
+    };
+    if restored_at > grace_expiry {
+        memory_resolution::remove(wtxn, scope, memory)?;
+        return Ok(());
+    }
+    {
+        let mut active = wtxn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
+        let key = memory.to_be_bytes();
+        if active.get(key)?.is_none() {
+            active.insert(key, (lsn, &sealed[..]))?;
         }
     }
+    memory_resolution::restore(wtxn, scope, memory)?;
     Ok(())
 }
 
@@ -1001,6 +1028,7 @@ pub fn discard_source_assertions(
         .remove(memory.to_be_bytes())?;
     wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?
         .remove(assertion_undo_key(scope, memory))?;
+    memory_resolution::remove(wtxn, scope, memory)?;
     crate::AssertionProjection::remove_for_source(wtxn, memory)?;
     take_forgotten_class_tags(wtxn, scope, memory)?;
     AssertionProjectionSource::new(scope, memory).discard_ownership(wtxn)
@@ -1045,17 +1073,26 @@ fn cited_by_active_memory(
     scope: RowScope,
     holder: EntityId,
 ) -> Result<bool, SpaceForgetCascadeError> {
-    let tree = entity_merged_from_inside_wtxn(wtxn, scope, holder)?;
-    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
-    for entity in std::iter::once(holder).chain(tree.entities) {
-        let (lo, hi) = citations_of_entity_bounds(scope, entity);
-        for entry in citations.range(lo..=hi)? {
-            if !entry?.1.value().is_archived() {
-                return Ok(true);
-            }
+    Ok(citation_support(wtxn, scope, holder, None)? == CitationSupport::Active)
+}
+
+/// Gives every live open entity `cited` names the standing its citations
+/// support at `at_unix_nanos` ([`crate::entity::merge::settle_open_support`]),
+/// `departing` being the memory a hard FORGET removes.
+fn settle_cited_open_entities(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    cited: &BTreeSet<EntityId>,
+    departing: Option<MemoryId>,
+    at_unix_nanos: u64,
+) -> Result<(), SpaceForgetCascadeError> {
+    for &entity in cited {
+        let row = entity_identity_get_inside_wtxn(wtxn, entity)?;
+        if let Some(row) = row.filter(|row| row.scope() == scope) {
+            crate::entity::merge::settle_open_support(wtxn, &row, departing, at_unix_nanos)?;
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 /// Remove the class tags of every entity `memory` cited that no active memory

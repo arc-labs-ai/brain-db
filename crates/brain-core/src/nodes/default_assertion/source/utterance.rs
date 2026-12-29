@@ -416,6 +416,32 @@ mod tests {
     }
 
     #[test]
+    fn a_source_exposes_the_declared_creator_kind_and_an_undeclared_one_stays_unknown() {
+        // A customer's chat turn, a thermostat reading and a deploy bot's log
+        // line each declare their creator's kind; the same memories without a
+        // declaration leave it unknown.
+        for (text, creator, kind) in [
+            ("I want a refund", "Ama", AgentKind::Person),
+            ("Flow 2 L/s", "thermostat-3", AgentKind::Device),
+            ("deploy 41 finished", "deploy-bot", AgentKind::Service),
+        ] {
+            let declared = turn(text, Some(creator), &[], &[]).with_utterance(
+                Utterance::new(UtteranceParts {
+                    creator_kind: Some(kind),
+                    ..UtteranceParts::default()
+                })
+                .unwrap(),
+            );
+            assert_eq!(declared.creator_kind(), Some(kind), "{text}");
+            assert_eq!(
+                turn(text, Some(creator), &[], &[]).creator_kind(),
+                None,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn participants_collapse_repeats_and_are_bounded() {
         let repeated = Utterance::new(UtteranceParts {
             participants: vec![agent("Ana"), agent("Ana"), agent("Li")],

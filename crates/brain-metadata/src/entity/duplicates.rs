@@ -600,7 +600,7 @@ fn word_runs(cited: &str) -> Vec<String> {
 }
 
 /// The live end of `id`'s merge chain inside `scope`.
-fn live_survivor(
+pub fn live_survivor(
     wtxn: &WriteTransaction,
     scope: RowScope,
     id: EntityId,
@@ -623,7 +623,7 @@ fn live_survivor(
 
 /// The live entities of `scope` a `(namespace, space, tag, entity)` table
 /// holds under `tag`; `None` when more than [`MAX_REFERENCE_HOLDERS`] do.
-fn holders_of(
+pub fn holders_of(
     wtxn: &WriteTransaction,
     table: TableDefinition<'static, SubjectNameKey, ()>,
     scope: RowScope,
@@ -657,7 +657,7 @@ fn holders_of(
 /// The id of the review-queue proposal to merge `source` into `candidate`
 /// because of shared words: one per ordered pair, so a pair once proposed,
 /// approved or rejected is never proposed again.
-fn reference_proposal_id(source: EntityId, candidate: EntityId) -> [u8; 16] {
+pub fn reference_proposal_id(source: EntityId, candidate: EntityId) -> [u8; 16] {
     let mut hash = blake3::Hasher::new_derive_key("brain:reference-merge-proposal");
     hash.update(&source.to_bytes());
     hash.update(&candidate.to_bytes());
@@ -667,15 +667,20 @@ fn reference_proposal_id(source: EntityId, candidate: EntityId) -> [u8; 16] {
 }
 
 /// Parks a pending [`proposal_tier::REFERENCE`] proposal to merge `source`
-/// into `candidate` unless the pair is already in the queue. Returns whether
-/// one was parked.
-fn park_reference_proposal(
+/// into `candidate` unless the pair is already in the queue or `candidate`
+/// is not eligible for `source`
+/// ([`crate::entity::merge::candidate_holders`]): a pair review judged
+/// distinct is never proposed again. Returns whether one was parked.
+pub fn park_reference_proposal(
     wtxn: &WriteTransaction,
     scope: RowScope,
     source: EntityId,
     candidate: EntityId,
     at_unix_nanos: u64,
 ) -> Result<bool, EntityOpError> {
+    if crate::entity::merge::candidate_holders(wtxn, scope, source, &[candidate])?.is_empty() {
+        return Ok(false);
+    }
     let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
     let id = reference_proposal_id(source, candidate);
     let mut queue = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;

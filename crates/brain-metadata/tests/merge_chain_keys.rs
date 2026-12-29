@@ -194,6 +194,7 @@ fn reclaiming_a_chain_tail_after_a_merge_removes_its_chain_entry() {
         0.99,
         "duplicate".into(),
         MergeActor::Space([1; 16]),
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         GRACE_SECS,
         T0 + 3 * SECOND,
     )
@@ -215,6 +216,7 @@ fn merge(db: &MetadataDb, survivor: EntityId, merged: EntityId, at: u64) {
         0.99,
         "duplicate".into(),
         MergeActor::Space([1; 16]),
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         GRACE_SECS,
         at,
     )

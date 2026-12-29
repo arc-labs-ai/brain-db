@@ -53,7 +53,8 @@ fn unconnected() -> (Memory, Composition) {
             "Ingrid Holm audits the Fjordline ferries",
             "audit",
             Role::named("Ingrid Holm", Kind::Person),
-            Role::resolved("the Fjordline ferries", "Fjordline", Kind::Organization),
+            Role::called("the Fjordline ferries", "Fjordline", Kind::Organization)
+                .describe("ferries"),
         ))
         .name("Ingrid Holm", Kind::Person)
         .name("Fjordline", Kind::Organization);
@@ -428,7 +429,7 @@ async fn a_denied_fact_is_never_reported_as_an_affirmed_relation() {
                 "Kai does not own the Red Heron kayak",
                 "own",
                 Role::named("Kai", Kind::Person),
-                Role::resolved("the Red Heron kayak", "Red Heron", Kind::Thing),
+                Role::called("the Red Heron kayak", "Red Heron", Kind::Thing).describe("kayak"),
             )
             .negative(),
         )
@@ -476,11 +477,14 @@ async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its
                             "be usual treat",
                             "be the snack one likes most",
                         )
-                        .subject(Role::resolved(
-                            "Caramel Sparkle ice cream",
-                            "Caramel Sparkle",
-                            Kind::Thing,
-                        ))
+                        .subject(
+                            Role::called(
+                                "Caramel Sparkle ice cream",
+                                "Caramel Sparkle",
+                                Kind::Thing,
+                            )
+                            .describe("ice cream"),
+                        )
                         .role(
                             "experiencer",
                             Role::raw(serde_json::json!({"quote": "my", "ref": "speaker"})),
@@ -529,7 +533,10 @@ async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its
             .identity
             .open_label
             .as_ref()
-            .is_some_and(|label| label.text == "ward")),
+            .and_then(|label| label.role.as_ref())
+            .is_some_and(
+                |role| role.slot() == GenericRelationSlot::Qualifier && role.name() == Some("ward")
+            )),
         "{edges:?}"
     );
     lab.stop().await;
@@ -587,7 +594,7 @@ fn return_boots_to_store() -> Fact {
         "give merchandise back to the retailer",
     )
     .subject(speaker("I"))
-    .object(Role::resolved("some boots", "boots", Kind::Thing))
+    .object(Role::described("some boots", "boots"))
     .role("recipient", Role::named("Zara", Kind::Organization))
 }
 
@@ -621,7 +628,7 @@ fn ship_rotor_to_maker() -> Fact {
         "send by carrier",
     )
     .subject(speaker("I"))
-    .object(Role::resolved("the cracked rotor", "rotor", Kind::Thing))
+    .object(Role::described("the cracked rotor", "rotor"))
     .role(
         "recipient",
         Role::named("Kestrel Instruments", Kind::Organization),

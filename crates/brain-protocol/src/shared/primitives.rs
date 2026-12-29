@@ -26,7 +26,7 @@ pub enum MemoryKindWire {
 }
 
 /// The built-in memory-to-memory edge kinds. The set is closed: a
-/// client cannot coin an edge kind, and a wire value outside `0..=8` is
+/// client cannot coin an edge kind, and a wire value outside `0..=9` is
 /// a decode error.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
@@ -42,6 +42,7 @@ pub enum EdgeKindWire {
     References = 6,
     PartOf = 7,
     Supersedes = 8,
+    ContinuedBy = 9,
 }
 
 /// — plan-strategy hint.

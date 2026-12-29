@@ -237,6 +237,7 @@ fn merge(db: &MetadataDb, survivor: EntityId, merged: EntityId, at: u64) {
         0.99,
         "duplicate".into(),
         MergeActor::Space([1; 16]),
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         GRACE_SECS,
         at,
     )

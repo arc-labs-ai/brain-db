@@ -157,8 +157,8 @@ Panels, all labelled `(shard, worker)`:
 - **Error rate**: `sum by (worker) (rate(brain_worker_errors_total[5m]))`, with
   `brain_worker_panics_total` beside it — a panic is a bug rather than a
   retryable failure and deserves its own panel.
-- **Derivation output**: the `*_edges_written_total` counters for the auto,
-  temporal and causal edge workers, and
+- **Derivation output**: the `*_edges_written_total` counters for the auto
+  and causal edge workers, and
   `brain_extractor_items_written_total`.
 
 The `worker` label values are full snake_case names —

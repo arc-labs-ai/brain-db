@@ -237,34 +237,25 @@ max_item_attributable_failures = 5
 # window divided by that interval — 48 hours ÷ 1 hour.
 max_transient_attempts = 48
 
-# per-shard TemporalEdgeWorker. Drains the writer's post-encode
-# channel and writes `FollowedBy` edges from the space's previous memory
-# in the same session within `window_seconds`. Linear decay weight on
-# the gap; asymmetric edges (no mirror).
-[workers.temporal_edge]
+# `FollowedBy` succession links of the exact-space link pipeline: each memory
+# queued in an exact space is placed on its subject's event-time timeline (the
+# time its source states, else its arrival) and linked from its predecessor and
+# to its successor in its session's lane (the space-wide lane with
+# `cross_session`) when their event times lie within `window_seconds`. Linear
+# decay weight on the gap; asymmetric links (no mirror).
+[workers.succession]
 # Master switch.
 enabled = true
-# Scheduler tick.
-interval_ms = 100
-# Max memories drained per cycle.
-batch_size = 256
-# Temporal window: how far back a predecessor may be and still earn a
-# `FollowedBy` edge, and the span the decay weight is measured against.
+# Succession window: how far apart two neighbours' event times may lie and
+# still earn a `FollowedBy` link, and the span the decay weight is measured
+# against.
 # 30 minutes covers the natural pauses inside one conversational session,
 # so consecutive turns stay chained instead of fragmenting.
 window_seconds = 1800
 # Hard floor on the decay-weight curve.
 weight_min = 0.1
-# Writer→worker queue depth.
-channel_capacity = 1024
-# Allow FollowedBy edges across session boundaries.
+# Allow FollowedBy links across session boundaries.
 cross_session = false
-# Cosine floor for the topical gate. A candidate predecessor below this is
-# dropped, so adjacency on its own cannot chain "I had lunch" to "deployed to
-# prod". Policy, and deliberately permissive: it is here to cut unrelated pairs,
-# not to re-rank related ones, and a tighter floor severs genuine threads whose
-# consecutive turns shift topic.
-topical_threshold = 0.4
 
 # per-shard CausalEdgeWorker. Drains the ExtractorWorker's post-
 # commit channel and writes `Caused` edges from cause-side memories to

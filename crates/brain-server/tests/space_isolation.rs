@@ -72,7 +72,7 @@ async fn start_with_caller_edges_only(data_dir: &std::path::Path) -> support_har
         support_harness::stub_dispatcher(),
         |cfg| {
             cfg.workers.auto_edge.enabled = false;
-            cfg.workers.temporal_edge.enabled = false;
+            cfg.workers.succession.enabled = false;
         },
     )
     .await

@@ -142,7 +142,7 @@ Every worker's loop is a timer: sleep `interval`, run one cycle, repeat. There i
 What varies is where a cycle's work comes from:
 
 - **A scan.** Decay, counter reconciliation, the confidence sweep and every sweeper walk a redb table from a cursor and do whatever they find.
-- **A channel the write path fills.** The derivation workers (auto-edge, temporal-edge, causal-edge, extractor) and the FORGET cascade sleep on a short interval — 100 ms for the edge workers — and drain whatever the post-commit step enqueued. A fast tick is what keeps encode-to-edge latency tight; it is not a wake-up signal.
+- **A channel the write path fills.** The derivation workers (auto-edge, causal-edge, extractor) and the FORGET cascade sleep on a short interval — 100 ms for the edge workers — and drain whatever the post-commit step enqueued. A fast tick is what keeps encode-to-edge latency tight; it is not a wake-up signal.
 - **A threshold the worker evaluates itself.** HNSW maintenance reads the index's own tombstone ratio each cycle and decides on `None` / `ScheduleRebuildSoon` / `FullRebuild`. Nothing notifies it; it looks every five minutes.
 
 ## 8. Waking a worker early
@@ -204,7 +204,7 @@ A stopped worker is **paused, not torn down**. Its loop keeps ticking and it sta
 
 Three things stop a worker:
 - Operator command, `POST /v1/workers/{name}/stop`.
-- `enabled = false` in config — available only for the nine worker sections that declare the key (`auto_edge`, `temporal_edge`, `causal_edge`, `statement_reclaim`, `predicate_gc`, `supersession_sweeper`, `ambiguity_resolver`, `confidence_sweep`, `llm_cache_sweep`). No maintenance worker has one; the extractor deliberately has none, because extraction is always-on.
+- `enabled = false` in config — available only for the nine worker sections that declare the key (`auto_edge`, `succession`, `causal_edge`, `statement_reclaim`, `predicate_gc`, `supersession_sweeper`, `ambiguity_resolver`, `confidence_sweep`, `llm_cache_sweep`). `succession` names no worker: it switches the space link pipeline's succession stage. No maintenance worker has one; the extractor deliberately has none, because extraction is always-on.
 - Shard close, which ends every worker's loop.
 
 ## 14. The "resume" semantics

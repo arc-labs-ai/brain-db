@@ -127,8 +127,8 @@ what the row was attributed to so a client can verify routing.
 
 #### Kind, salience and edges are not request fields either
 
-The router stamps the kind and the salience; the auto-edge and temporal-edge
-stages wire the edges. `EncodeResponse` reports all three back
+The router stamps the kind and the salience; the auto-edge and succession
+stages of the space link pipeline wire the edges. `EncodeResponse` reports all three back
 (`kind`, `salience`, `auto_edges_added` / `edges_out_count`).
 
 `ENCODE_VECTOR_DIRECT` — the raw-vector variant for bulk import, where the
@@ -315,7 +315,7 @@ settled watermark to pass the write's LSN. No first-call visibility figure has
 been measured.
 
 What is also not yet visible is the rest of what the write **derives**: the
-auto-edge / temporal-edge / extractor stages. Those announce themselves —
+auto-edge / succession / extractor stages. Those announce themselves —
 see §17e and [`07_consistency.md`](07_consistency.md) §3.
 
 ### 7. Failure modes
@@ -529,7 +529,7 @@ below. SUBSCRIBE reports their progress through the lifecycle journal.
 | Stage | `StageKind` | What it does | Stage output (`artifact`) |
 |---|---|---|---|
 | `auto_edge` | `AutoEdge` | Nearest same-subject memories of the new vector in the generation's resident memory index, kept when the space's similarity calibration judges them related → `SimilarTo` edges. | edges (in `graph`) |
-| `temporal_edge` | `TemporalEdge` | Session adjacency → `FollowedBy` edges. | edges (in `graph`) |
+| `temporal_edge` | `TemporalEdge` | Event-time adjacency on the subject's timeline (the stated source time, else arrival) → `FollowedBy` edges, placed by the space link pipeline. | edges (in `graph`) |
 | `extractor` | `Extractor` | Detect, compose and admit a canonical assertion set. The exact-space owner commits it with receipts, projections and settlement. | the knowledge `graph` (nodes + qualified relation edges), plus the `keyword_fields` (analyzed text-index terms) |
 
 Compose locates each fact's quote in its compose window. For its role,
@@ -1170,8 +1170,8 @@ The weight is opaque to Brain beyond these uses. Agents are free to use it as th
 
 #### Derived by the write
 
-The usual case needs no call at all: the `AutoEdge` and `TemporalEdge` stages
-wire `SimilarTo` and `FollowedBy` on every write, and the extractor stage builds
+The usual case needs no call at all: the `AutoEdge` stage and the `TemporalEdge`
+stage (event-time succession) wire `SimilarTo` and `FollowedBy` on every write, and the extractor stage builds
 the typed graph. `EncodeResponse.auto_edges_added` reports how many landed.
 
 #### Post-encode LINK
@@ -1241,7 +1241,7 @@ Some edges are created by Brain, not the agent. Both of the post-ack edge stages
 run on **every** write — there is no flag to disable either:
 
 - `SimilarTo`, from a k-NN probe of the new memory's vector (`AutoEdges` obligation).
-- `FollowedBy`, from session adjacency (`TemporalEdges` obligation).
+- `FollowedBy`, from event-time succession: each memory is linked from its predecessor and to its successor on its subject's event-time timeline, `derived_by` 3 (known order) or 7 (equal within precision); thread links are `CONTINUED_BY`, from assertion links (`TemporalEdges` obligation).
 
 `DerivedFrom` links a `Consolidated` memory to its sources. The consolidation
 worker is its only producer, and it writes one only for a namespace that
@@ -1252,7 +1252,8 @@ Every derived edge carries `origin: AutoDerived`; an agent's own LINK carries
 `EdgeOrigin` has exactly those two values.
 
 UNLINK removes a derived edge like any other. The stage may write it again on a
-later write whose k-NN probe or session adjacency still finds the same pair.
+later write whose k-NN probe still finds the same pair, or whose succession
+placement still finds the two neighbours.
 
 ### 13. Latency
 
@@ -1525,14 +1526,19 @@ Each stage uses that snapshot.
    more words. Without evidence the slot carries no kind (a declared type is
    kept), so it binds an entity the space already holds by that name and
    creates none ("the contract", "the ladder").
-   An entity created from labelled evidence (a finding, a marked name, or a
-   source agent whose referent findings agree on one label) carries the
-   label key as its open kind (`person`, `organization`, `place`, `thing` or
-   a user label). The kind is not a declared type and is fixed when the
-   entity is created. It takes part in identity only to keep a person apart
+   An entity's kind comes from a declaration (the source's `creator_kind`
+   for its creator), else from the kind an admitted fact's composer gives
+   the referent (a listed name's kind, a role name's kind, or the kind it
+   proposes for a detected span), else it is unknown. A detector label is
+   never a kind: a span only the detector labels, or a source agent whose
+   name only the detector spells, carries no kind, and a new entity still
+   needs typed evidence (a kind, a declared entity type or a source agent),
+   so such a span binds an entity the space holds and creates none unless
+   its label declares an entity type. The kind is the label key
+   (`person`, `organization`, `place`, `thing` or a user label); it is not
+   a declared type. It takes part in identity only to keep a person apart
    from a non-person spelled alike: within one memory a spelling whose cited
-   spans the composer (or, on an uncited span, every detector label) gives a
-   person and a non-person kind is two referents ("Georgia moved to
+   spans the composer gives a person and a non-person kind is two referents ("Georgia moved to
    Georgia"); across memories a mention of one side never binds an entity of
    the other. The second entity's identity tag is its spelling qualified by
    its kind, and the plain spelling is an alias of both, so a mention with no
@@ -1547,10 +1553,22 @@ Each stage uses that snapshot.
    A detected name that the composer names by another referent's name
    ("Robert Mensah, whom everyone calls Bobby": the quote "Bobby" named
    Robert Mensah) is a spelling of that referent's entity.
-   Unlinked values can remain literals.
+   Unlinked values can remain literals. An entity exists only where a role
+   of an admitted fact binds it or the source context declares it: a
+   `referent` qualifier, a span merely mentioned beside a fact's roles (a
+   detected or listed name, an identifier), binds the entity the space holds
+   under its words or one a role of the same memory creates, and creates
+   none, unless its words are the very words a role cites or lie inside a
+   composed holder's words, where it names that participant.
 7. **Admit and store** checks assertion and reference invariants, binds declared
    predicates when the role shapes match, stamps the pinned schema generation
-   and publishes facts and their receipts through the owner transaction.
+   and publishes facts and their receipts through the owner transaction. A
+   fact two of whose entity-valued roles or circumstances (every filler but
+   `about` entities and `referent` mentions) bind one entity from the same
+   cited words relates a mention to itself: it is dropped as
+   `self_relation`, stores nothing and counts in `refused_facts`. Two
+   mentions of one entity cited at different words are a reflexive fact and
+   are kept.
 
 An answered question whose answer quote is not found in its window, that is
 not a bounded question, or that repeats an earlier question is dropped; it

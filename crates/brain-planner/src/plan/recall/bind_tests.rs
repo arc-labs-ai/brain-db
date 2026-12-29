@@ -48,6 +48,9 @@ struct Space {
     inverses: Vec<(PredicateId, PredicateId)>,
     answer_types: Vec<(&'static str, EntityTypeId)>,
     membership_probes: Cell<usize>,
+    /// Entities created from a name nothing matched, not yet resolved:
+    /// Open. Every other entity is Confirmed.
+    open: Vec<EntityId>,
 }
 
 impl Space {
@@ -63,6 +66,19 @@ impl Space {
 }
 
 impl SlotInventory for Space {
+    fn standing(
+        &self,
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<brain_metadata::EntityStanding, InventoryLookupError> {
+        budget.probe()?;
+        Ok(if self.open.contains(&entity) {
+            brain_metadata::EntityStanding::Open
+        } else {
+            brain_metadata::EntityStanding::Confirmed
+        })
+    }
+
     fn subjects(
         &self,
         span: &str,
@@ -642,14 +658,25 @@ fn binding_preserves_said_at_window_as_a_ranked_lane() {
         );
     }
 
+    // A claim's event time is the interval it cites: one ending where the
+    // window starts is outside it, one starting there inside, and an unknown
+    // time is kept.
     let branch = &paths(&bound)[0];
     let event = predicate_of(&branch.inputs()[0].inputs()[1]);
-    for (instant, expected) in [
-        (Scalar::Time(TimeAxis::Event, 19), Truth::False),
-        (Scalar::Time(TimeAxis::Event, 20), Truth::True),
-        (Scalar::Null(ScalarType::Time(TimeAxis::Event)), Truth::True),
+    let cited = |start, end| {
+        Scalar::Interval(
+            crate::query::TimeRange::new(TimeAxis::Event, Some(start), Some(end)).unwrap(),
+        )
+    };
+    for (interval, expected) in [
+        (cited(19, 20), Truth::False),
+        (cited(20, 21), Truth::True),
+        (
+            Scalar::Null(ScalarType::Interval(TimeAxis::Event)),
+            Truth::True,
+        ),
     ] {
-        assert_eq!(event.evaluate(|_| Some(&instant)).unwrap(), expected);
+        assert_eq!(event.evaluate(|_| Some(&interval)).unwrap(), expected);
     }
 
     let alternatives = SaidAtWindow::of_cue("on 07.05.2023", None).unwrap();
@@ -985,7 +1012,7 @@ fn checked_relationship_projection_preserves_cell_scope_time_and_citations() {
             OccurrenceTimePredicate::new(
                 fields.occurrence,
                 TimeRange::new(TimeAxis::Event, Some(from), None).unwrap(),
-                TimeForm::Point,
+                TimeForm::Interval,
             )
             .unwrap()
             .with_unknown(UnknownTime::Exclude)
@@ -1677,5 +1704,241 @@ fn evidence_need_follows_the_facts_the_intent_combines_not_the_answer_values_car
         );
         assert_eq!(EvidenceNeed::of(None, &[holder], false), EvidenceNeed::Open);
         assert_eq!(EvidenceNeed::of(None, &[], false), EvidenceNeed::Open);
+    }
+}
+
+/// One "who/what does X <relation>" cue per domain whose subject span names
+/// a stored entity, the relation's subject end declared for it.
+const OPEN_SUBJECT_DOMAINS: [(&str, &str, &str); 4] = [
+    ("medical", "neria", "prescribed"),
+    ("software", "billing", "deploys"),
+    ("travel", "jivara", "visited"),
+    ("spanish", "söl", "clasifica"),
+];
+
+/// A space where `name` names each of `named`, `open` of them Open, and
+/// `relation` is one sense whose subject end each named entity may hold.
+fn standing_space(
+    name: &'static str,
+    relation: &'static str,
+    named: &[EntityId],
+    open: &[EntityId],
+) -> Space {
+    let sense = PredicateId::from(1);
+    Space {
+        names: named.iter().map(|entity| (name, *entity, PERSON)).collect(),
+        relations: vec![(relation, sense)],
+        declarations: named
+            .iter()
+            .map(|entity| (sense, *entity, LinkEnd::Subject))
+            .collect(),
+        open: open.to_vec(),
+        ..Space::default()
+    }
+}
+
+/// What binding `cue` over `inventory` decides: the grounded intent, the
+/// required outcome, the first subject operand, and the evidence the
+/// ranked work needs.
+fn standing_binding(
+    inventory: &Space,
+    cue: &str,
+) -> (
+    crate::plan::recall::SlotIntent,
+    bool,
+    crate::plan::recall::SubjectOperand,
+    crate::plan::recall::EvidenceNeed,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let bound = BoundQuery::new(
+        scope(),
+        Some(cue),
+        None,
+        RowPredicateSummary::Unfiltered,
+        10,
+        deadline,
+    )
+    .unwrap();
+    let input = RecallSlotInput::new(
+        scope(),
+        inventory,
+        cue,
+        brain_metadata::ReadInstant::at_unix_nanos(1),
+    );
+    let intent = input.resolve_intent(&bound, deadline);
+    let required = matches!(
+        input.bind_required(&bound, 10, deadline).unwrap().outcome(),
+        super::BindingOutcome::Bound(_)
+    );
+    let slots = input.resolve(&bound).unwrap();
+    let operand = slots.subjects()[0].clone();
+    let work = RankedRecallPlan::new(
+        StatementKindBudgets::new(0),
+        ReverseReserve::None,
+        SlotBindingPlan::NoCue,
+    )
+    .bind(slots)
+    .bind_checked_rows(
+        &bound,
+        None,
+        None,
+        true,
+        10,
+        deadline,
+        CheckedProjection::Value,
+    )
+    .unwrap();
+    (intent, required, operand, work.evidence_need())
+}
+
+#[test]
+fn a_subject_naming_a_confirmed_entity_grounds_a_single_claim_lookup() {
+    use crate::plan::recall::{EvidenceNeed, SlotIntent, SlotResolution};
+    let confirmed = entity(1);
+    for (domain, name, relation) in OPEN_SUBJECT_DOMAINS {
+        let inventory = standing_space(name, relation, &[confirmed], &[]);
+        let (intent, required, operand, need) =
+            standing_binding(&inventory, &format!("{name} {relation}"));
+        let SlotIntent::Grounded(cell) = intent else {
+            panic!("{domain}: a confirmed subject grounds its cell, got {intent:?}");
+        };
+        assert_eq!(cell.endpoints().subject(), Some(confirmed), "{domain}");
+        assert!(required, "{domain}");
+        assert_eq!(
+            operand.entity(),
+            &SlotResolution::Resolved(confirmed),
+            "{domain}"
+        );
+        assert!(operand.unresolved().is_empty(), "{domain}");
+        assert_eq!(need, EvidenceNeed::Lookup, "{domain}");
+    }
+}
+
+#[test]
+fn a_subject_naming_an_open_entity_alone_holding_the_name_grounds_like_a_confirmed_one() {
+    use crate::plan::recall::{EvidenceNeed, SlotIntent, SlotResolution};
+    let open = entity(2);
+    for (domain, name, relation) in OPEN_SUBJECT_DOMAINS {
+        let inventory = standing_space(name, relation, &[open], &[open]);
+        let (intent, required, operand, need) =
+            standing_binding(&inventory, &format!("{name} {relation}"));
+        let SlotIntent::Grounded(cell) = intent else {
+            panic!("{domain}: the one holder of the name grounds its cell, got {intent:?}");
+        };
+        assert_eq!(cell.endpoints().subject(), Some(open), "{domain}");
+        assert!(required, "{domain}");
+        assert_eq!(
+            operand.entity(),
+            &SlotResolution::Resolved(open),
+            "{domain}"
+        );
+        assert!(operand.unresolved().is_empty(), "{domain}");
+        assert_eq!(need, EvidenceNeed::Lookup, "{domain}");
+    }
+}
+
+#[test]
+fn a_subject_naming_open_entities_sharing_the_name_decides_no_shape_and_stays_evidence() {
+    use crate::plan::recall::{EvidenceNeed, SlotIntent, SlotResolution};
+    let (first, second) = (entity(2), entity(3));
+    for (domain, name, relation) in OPEN_SUBJECT_DOMAINS {
+        let inventory = standing_space(name, relation, &[first, second], &[first, second]);
+        let (intent, required, operand, need) =
+            standing_binding(&inventory, &format!("{name} {relation}"));
+        assert_eq!(
+            intent,
+            SlotIntent::Discovery,
+            "{domain}: no cell is grounded"
+        );
+        assert!(
+            !required,
+            "{domain}: no required read can answer singular or empty"
+        );
+        assert_eq!(operand.entity(), &SlotResolution::Unknown, "{domain}");
+        assert_eq!(
+            operand.unresolved(),
+            [first, second],
+            "{domain}: the unresolved entities stay found"
+        );
+        assert!(operand.only_unresolved(), "{domain}");
+        assert_ne!(
+            need,
+            EvidenceNeed::Lookup,
+            "{domain}: evidence decides the shape"
+        );
+    }
+}
+
+#[test]
+fn a_subject_naming_confirmed_and_open_entities_is_decided_by_the_confirmed_one() {
+    use crate::plan::recall::{EvidenceNeed, SlotIntent, SlotResolution};
+    let confirmed = entity(1);
+    let open = entity(2);
+    for (domain, name, relation) in OPEN_SUBJECT_DOMAINS {
+        let inventory = standing_space(name, relation, &[open, confirmed], &[open]);
+        let (intent, required, operand, need) =
+            standing_binding(&inventory, &format!("{name} {relation}"));
+        let SlotIntent::Grounded(cell) = intent else {
+            panic!("{domain}: the confirmed entity grounds the cell, got {intent:?}");
+        };
+        assert_eq!(cell.endpoints().subject(), Some(confirmed), "{domain}");
+        assert!(required, "{domain}");
+        assert_eq!(
+            operand.entity(),
+            &SlotResolution::Resolved(confirmed),
+            "{domain}"
+        );
+        assert_eq!(operand.unresolved(), [open], "{domain}");
+        assert_eq!(need, EvidenceNeed::Lookup, "{domain}");
+    }
+}
+
+#[test]
+fn a_cue_also_naming_an_unresolved_entity_grounds_no_cell_from_its_confirmed_one() {
+    use crate::plan::recall::SlotIntent;
+    // "Did Neria see the locum?": Neria is confirmed, "the locum" names two
+    // Open entities; a cell read for Neria alone would answer another
+    // question.
+    let confirmed = entity(1);
+    let (first, second) = (entity(2), entity(3));
+    for (domain, name, other, relation) in [
+        ("medical", "neria", "locum", "saw"),
+        ("software", "billing", "runner", "calls"),
+        ("travel", "jivara", "guide", "met"),
+    ] {
+        let sense = PredicateId::from(1);
+        let inventory = Space {
+            names: vec![
+                (name, confirmed, PERSON),
+                (other, first, PERSON),
+                (other, second, PERSON),
+            ],
+            relations: vec![(relation, sense)],
+            declarations: vec![
+                (sense, confirmed, LinkEnd::Subject),
+                (sense, first, LinkEnd::Object),
+                (sense, second, LinkEnd::Object),
+            ],
+            open: vec![first, second],
+            ..Space::default()
+        };
+        let (intent, required, _, _) =
+            standing_binding(&inventory, &format!("{name} {relation} {other}"));
+        assert_eq!(intent, SlotIntent::Discovery, "{domain}");
+        assert!(!required, "{domain}");
+        let sole = Space {
+            names: vec![(name, confirmed, PERSON), (other, first, PERSON)],
+            declarations: vec![
+                (sense, confirmed, LinkEnd::Subject),
+                (sense, first, LinkEnd::Object),
+            ],
+            open: vec![first],
+            ..inventory
+        };
+        let (intent, _, _, _) = standing_binding(&sole, &format!("{name} {relation} {other}"));
+        assert!(
+            matches!(intent, SlotIntent::Grounded(_)),
+            "{domain}: with the one Open holder of its name the cell is grounded, got {intent:?}"
+        );
     }
 }

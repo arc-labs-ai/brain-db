@@ -344,6 +344,60 @@ fn star_depth_2_reaches_second_hop() {
     assert!(entities.contains(&c));
 }
 
+/// Turns `entity` into an open entity: found, its identity not yet known.
+fn reopen(metadata: &Arc<MetadataDb>, entity: EntityId) {
+    use brain_metadata::tables::entity::{OpenIdentity, ENTITIES_TABLE};
+    use redb::ReadableTable;
+    let wtxn = metadata.write_txn().expect("wtxn");
+    {
+        let mut table = wtxn.open_table(ENTITIES_TABLE).expect("entities");
+        let row = table
+            .get(&entity.to_bytes())
+            .expect("entity read")
+            .expect("entity row")
+            .value();
+        table
+            .insert(&entity.to_bytes(), row.opened(OpenIdentity::Described))
+            .expect("reopen");
+    }
+    wtxn.commit().expect("commit");
+}
+
+#[test]
+fn a_walk_passes_through_an_open_entity_to_what_it_links() {
+    let (_dir, stores, metadata) = fresh_with_metadata();
+    let type_id = current_person_type(&metadata);
+    let a = put_entity(&metadata, "A", type_id);
+    let b = put_entity(&metadata, "B", type_id);
+    let c = put_entity(&metadata, "C", type_id);
+    let rt = intern_relation_type(&metadata, "brain", "knows");
+    create_relation(&metadata, rt, a, b);
+    create_relation(&metadata, rt, b, c);
+    reopen(&metadata, b);
+
+    let result = make_retriever(stores)
+        .retrieve(
+            &GraphQuery::Star {
+                anchor: GraphAnchor::Entity(a),
+                depth: 2,
+                direction: Direction::Outgoing,
+                relation_types: None,
+                include_statements: false,
+            },
+            &caller_config(),
+        )
+        .expect("retrieve");
+    let entities: Vec<EntityId> = result
+        .iter()
+        .filter_map(|i| match i.id {
+            RankedItemId::Entity(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert!(entities.contains(&b), "the open entity is found");
+    assert!(entities.contains(&c), "the walk continues through it");
+}
+
 // ---------------------------------------------------------------------------
 // Path.
 // ---------------------------------------------------------------------------
@@ -715,19 +769,21 @@ mod memory_anchor {
     }
 
     #[test]
-    fn walk_excludes_followed_by_temporal_edges() {
-        // FollowedBy records session order, not relevance, so the
-        // graph walk must never traverse or emit it — otherwise the
-        // query-independent session chain floods retrieval.
+    fn walk_excludes_time_order_edges() {
+        // FollowedBy and ContinuedBy order memories, not relevance, so the
+        // graph walk must never traverse or emit them — otherwise a
+        // query-independent chain floods retrieval.
         let (_dir, stores, metadata) = fresh_with_metadata();
         let a = mid(20);
         let temporal = mid(21);
         let similar = mid(22);
-        for m in [a, temporal, similar] {
+        let thread = mid(23);
+        for m in [a, temporal, similar, thread] {
             put_memory(&metadata, m);
         }
         link_memories(&metadata, a, EdgeKind::FollowedBy, temporal, 1.0);
         link_memories(&metadata, a, EdgeKind::SimilarTo, similar, 1.0);
+        link_memories(&metadata, a, EdgeKind::ContinuedBy, thread, 1.0);
 
         let retriever = make_retriever(stores);
         let hits = retriever
@@ -753,6 +809,10 @@ mod memory_anchor {
         assert!(
             !ids.contains(&temporal),
             "FollowedBy neighbour must be excluded, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&thread),
+            "ContinuedBy neighbour must be excluded, got {ids:?}"
         );
     }
 
@@ -1301,18 +1361,16 @@ mod unified_walk {
             1_700_000_000_000_000_000,
             1,
         );
-        {
-            let wtxn = metadata.statement_write_txn().expect("wtxn");
+        crate::test_support::publish_graph_fixture(&metadata, __ts(), 1, |txn| {
             statement_create(
-                &wtxn,
+                txn,
                 __ts(),
                 brain_core::SessionId::NONE,
                 &stmt,
                 1_700_000_000_000_000_000,
             )
-            .expect("statement_create");
-            wtxn.commit().expect("commit");
-        }
+            .expect("statement_create")
+        });
 
         let retriever = make_retriever(stores);
         // Subgraph implies include_statements = true.
@@ -2775,12 +2833,15 @@ mod session_scope {
         id
     }
 
+    /// A published claim of `subject` in `session`, committed at the
+    /// scope's publication `position`.
     fn statement_with_session(
         metadata: &Arc<MetadataDb>,
         subject: EntityId,
         session: SessionId,
         predicate_id: brain_core::PredicateId,
         object: EntityId,
+        position: u64,
     ) -> brain_core::StatementId {
         let id = brain_core::StatementId::new();
         let statement = Statement::new_root(
@@ -2798,16 +2859,10 @@ mod session_scope {
             1_700_000_000_000_000_000,
             1,
         );
-        let wtxn = metadata.statement_write_txn().expect("wtxn");
-        statement_create(
-            &wtxn,
-            __ts(),
-            session,
-            &statement,
-            1_700_000_000_000_000_000,
-        )
-        .expect("statement_create");
-        wtxn.commit().expect("commit");
+        crate::test_support::publish_graph_fixture(metadata, __ts(), position, |txn| {
+            statement_create(txn, __ts(), session, &statement, 1_700_000_000_000_000_000)
+                .expect("statement_create")
+        });
         id
     }
 
@@ -2819,8 +2874,8 @@ mod session_scope {
         let bob = put_entity(&metadata, "Bob", type_id);
         let p5 = predicate(&metadata, "knows");
         let p7 = predicate(&metadata, "likes");
-        let s5 = statement_with_session(&metadata, alice, SessionId(5), p5, bob);
-        let s7 = statement_with_session(&metadata, alice, SessionId(7), p7, bob);
+        let s5 = statement_with_session(&metadata, alice, SessionId(5), p5, bob, 1);
+        let s7 = statement_with_session(&metadata, alice, SessionId(7), p7, bob, 2);
         let retriever = make_retriever(stores);
         let scoped = retriever
             .retrieve(

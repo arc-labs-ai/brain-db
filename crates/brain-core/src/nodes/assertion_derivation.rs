@@ -1,7 +1,10 @@
 mod answered_questions;
 mod candidates;
 mod field_path;
+mod group;
 mod nesting;
+mod opening;
+mod receipt_bounds;
 mod time_path;
 
 use std::num::NonZeroU64;
@@ -19,19 +22,28 @@ pub use answered_questions::{
 };
 pub use candidates::{
     AssertionCandidate, AssertionCandidateParts, CandidateAttribution, CandidateAttributionAgent,
-    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateHolder, CandidateLink,
-    CandidateOutcome, CandidatePredicate, CandidateQuantity, CandidateQuantityOf,
+    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateHolder, CandidateIdentity,
+    CandidateLink, CandidateOutcome, CandidatePredicate, CandidateQuantity, CandidateQuantityOf,
     CandidateQuantityParts, CandidateQuantityRef, CandidateQuantitySpans, CandidateRef,
     CandidateReference, CandidateRole, CandidateSlot, CandidateSourceRole, CitationError,
     CitationRef, ComposeLimits, ComposeReason, ComposedAssertions, ComposedCandidate,
     DetectFindings, DetectedMatch, DetectedSpan, DetectedSpans, EntityClass, FactLinkKind,
-    NamedMention, NounPhraseArguments, ProposedTime, SpanId, VerifiedCitation,
+    IdentityTarget, NamedMention, NounPhraseArguments, ProposedTime, SpanId, VerifiedCitation,
 };
 pub use field_path::{
-    ComposeRefusal, FactField, FactFieldPath, FactPathSegment, InvalidFactFieldPath, RefusedFact,
-    MAX_REFUSED_WORDS,
+    ComposeRefusal, DesignationFailure, FactField, FactFieldPath, FactPathSegment,
+    InvalidFactFieldPath, LinkFailure, PlacementFailure, RefusalCause, RefusalDetail, RefusedFact,
+    RefusedLink, RefusedRole, RefusedWords, MAX_FACT_PATH_BYTES,
 };
+pub use group::{GroupMember, GroupReferent, MAX_GROUP_MEMBERS};
 pub use nesting::{nested_ordinals, ContentHolder, PropositionLink};
+pub use opening::{
+    DescribedReferent, OpenReferent, OpenedRole, ReferentKey, ReferentKeyKind, RoleOpening,
+};
+pub use receipt_bounds::{
+    Listed, MAX_DERIVATION_RECORD_BYTES, MAX_RECEIPT_BYTES, MAX_RECEIPT_LISTED_ROWS,
+    MAX_REFUSED_WORDS, WORST_CASE_RECEIPT_BYTES,
+};
 pub use time_path::ProposedTimeUse;
 
 pub const MAX_DERIVATION_CANDIDATES: usize = 512;
@@ -195,6 +207,19 @@ impl DetectionLabels {
     pub fn kind(&self, id: DetectionLabelId) -> Option<LabelGroupKind> {
         let &(group, _) = self.by_ordinal.get(usize::from(id.0))?;
         Some(self.groups[group].kind)
+    }
+
+    /// The referent label whose key, without its schema namespace, is the
+    /// key `key` names: `brain:person` and `person` find the same label.
+    #[must_use]
+    pub fn referent_keyed(&self, key: &str) -> Option<DetectionLabelId> {
+        let key = key.rsplit(':').next().unwrap_or(key);
+        self.groups
+            .iter()
+            .filter(|group| group.kind == LabelGroupKind::Entity)
+            .flat_map(|group| group.labels.iter())
+            .find(|label| label.key.rsplit(':').next() == Some(key))
+            .map(|label| label.id)
     }
 }
 
@@ -575,6 +600,10 @@ pub enum DerivationError {
         count: usize,
         limit: usize,
     },
+    #[error("{0} lists rows its stored total disagrees with")]
+    ListedTotal(&'static str),
+    #[error("opened roles are not in ordinal and path order")]
+    OpenedOrder,
     #[error("duplicate candidate ordinal {0}")]
     DuplicateOrdinal(u32),
     #[error("finding {0:?} has a nonfinite score")]
@@ -648,12 +677,14 @@ pub enum ComposeFailure {
     /// The provider failed transiently: a server error, a transport fault or
     /// an interrupted stream. Another attempt may succeed.
     Unavailable,
+    /// The provider served a reply that cannot be read as a composition: it
+    /// is not a document of the response shape. The window is a pipeline
+    /// failure, distinct from a readable composition whose roles stay open.
     InvalidOutput,
     LimitExceeded,
-    /// The provider served the call, but the model's reply holds no
-    /// composition: it declined the text, or answered with nothing or with
-    /// something that is not a composition. The window is answered with no
-    /// facts and recorded as declined; its memory settles.
+    /// The provider served the call, but the model declined the text or
+    /// answered with nothing. The window is answered with no facts and
+    /// recorded as declined; its memory settles.
     Declined,
 }
 
@@ -707,6 +738,25 @@ pub enum AdmissionReason {
     InvalidLink,
     InvalidTimeAnchor,
     InvalidQuantityReference,
+    /// Two entity-valued roles of the fact bind the same entity from the
+    /// same cited words: the fact relates a mention to itself and states
+    /// nothing, so it is refused and never stored. Distinct mentions of one
+    /// entity are a reflexive fact and are kept.
+    /// - Ledger "Halvorsen Freight invoiced Halvorsen Freight", subject and
+    ///   recipient both citing the first "Halvorsen Freight" → refused; each
+    ///   citing its own mention → kept.
+    /// - Ward note "Okafor blamed herself", subject and object both citing
+    ///   "Okafor" → refused; the object citing "herself" → kept.
+    SelfRelation,
+}
+
+impl AdmissionReason {
+    /// Whether the refusal is of a well-formed fact that states nothing; such
+    /// a fact counts with the facts refused when composed.
+    #[must_use]
+    pub const fn refuses_fact(self) -> bool {
+        matches!(self, Self::SelfRelation)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -759,20 +809,18 @@ pub enum AdmissionDiagnosticKind {
     /// - Ticket "Deploy from main, not from the release branch." with the
     ///   release branch affirmed → the release branch is kept denied.
     ReplacedValueDenied,
-    /// A role the composer labelled as a reference to an agent of the
-    /// utterance (the speaker, the addressee, the reader, the speaker's group
-    /// or the narrator) names no one the source context declares; the fact
-    /// keeps its other fillers and omits this one, and no entity is created.
-    /// A role the composer labelled as a pro-form (words standing in for a
-    /// referent named elsewhere) is likewise left out when its name is the
-    /// words themselves or a name neither the memory, the earlier turns of
-    /// its session nor its source agents spell.
-    /// - Anonymous note "I paid the rent" → the payment is kept without a subject.
-    /// - Manual "You must reset the valve" with no declared audience group →
-    ///   the rule is kept without a subject.
-    /// - Chat "They are so cute" with no earlier turn naming them and `They`
-    ///   named `They` → the fact is kept without a subject.
-    UnresolvedReference,
+    /// A role's designation carried a field that canonicalization dropped
+    /// and the fact is kept: a blank field, one spelled nowhere the role may
+    /// cite it from, or one the role's label does not keep (a name or a
+    /// description on an agent of the utterance, a name on a description).
+    /// - Chat "I moved to Lisbon" by Velk, `I` labelled speaker and named
+    ///   `Velk` → the creator moved; the name is ignored.
+    /// - Manual "You must reset the valve", `You` labelled reader and
+    ///   described as `operator` → the declared audience group; the
+    ///   description is ignored.
+    /// - Chat "Priya booked it", `Priya` named `Priya Raman`, spelled
+    ///   nowhere → the role is named `Priya`; the name is ignored.
+    AgentDesignationIgnored,
     /// The proposed recurrence rule is not an RFC 5545 rule; the fact's time
     /// keeps its cited text and value without a rule.
     TimeInvalidRecurrence,
@@ -784,6 +832,19 @@ pub enum AdmissionDiagnosticKind {
     /// - Ward note "Physio every Monday" dated with one Monday → the time
     ///   keeps `FREQ=WEEKLY;BYDAY=MO` and no date.
     TimeRecurringPoint,
+    /// A role's claim that its words name another filler of its fact names
+    /// no single filler (no role of that label, several, the role itself or
+    /// a plural one), or its words are not quoted or not name-sized; the
+    /// claim is dropped and the fact kept.
+    /// - Ops ticket "db-7, which ops call Bluebird", claim naming a role the
+    ///   fact does not have → dropped.
+    SameAsMalformed,
+    /// A role's claim that its words name another filler of its fact names
+    /// a filler that bound no entity (a value, an amount, words kept open);
+    /// the claim is dropped and the fact kept.
+    /// - Lab note "the reading, logged as R-4, was high", claim naming the
+    ///   reading's value → dropped.
+    SameAsNoEntity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -809,9 +870,11 @@ impl AdmissionDiagnosticKind {
                 | Self::TimeYearFromReference
                 | Self::UngroundedValue
                 | Self::ReplacedValueDenied
-                | Self::UnresolvedReference
+                | Self::AgentDesignationIgnored
                 | Self::TimeInvalidRecurrence
                 | Self::TimeRecurringPoint
+                | Self::SameAsMalformed
+                | Self::SameAsNoEntity
         )
     }
 }
@@ -870,9 +933,20 @@ pub struct ComposeRows {
     unused: Box<[SpanId]>,
     outcomes: Box<[ComposeReceiptRow]>,
     window_failures: Box<[ComposeWindowFailure]>,
+    opened: Listed<OpenedRole>,
 }
 
 impl ComposeRows {
+    /// The compose rows: every finding partitioned into used and unused, and
+    /// one outcome per composed ordinal. The first
+    /// [`MAX_RECEIPT_LISTED_ROWS`] refusals that keep words keep them; every
+    /// later refusal keeps its reason, path and detail without words.
+    ///
+    /// # Errors
+    ///
+    /// [`DerivationError::Limit`] above [`MAX_DETECTED_SPANS`] findings or
+    /// [`MAX_DERIVATION_CANDIDATES`] outcomes, and the partition, ordinal or
+    /// disposition error the rows break.
     pub fn new(
         mut used: Vec<SpanId>,
         mut unused: Vec<SpanId>,
@@ -898,11 +972,24 @@ impl ComposeRows {
         {
             return Err(DerivationError::CandidateDisposition(row.ordinal));
         }
+        let mut worded = 0;
+        for row in &mut outcomes {
+            if let ComposeDisposition::Refused(refusal) = &mut row.outcome {
+                if refusal.has_words() {
+                    if worded < MAX_RECEIPT_LISTED_ROWS {
+                        worded += 1;
+                    } else {
+                        *refusal = refusal.clone().without_words();
+                    }
+                }
+            }
+        }
         Ok(Self {
             used: used.into_boxed_slice(),
             unused: unused.into_boxed_slice(),
             outcomes: outcomes.into_boxed_slice(),
             window_failures: Box::default(),
+            opened: Listed::default(),
         })
     }
 
@@ -941,6 +1028,70 @@ impl ComposeRows {
     pub fn window_failures(&self) -> &[ComposeWindowFailure] {
         &self.window_failures
     }
+
+    /// These rows with the referring roles their decoded facts kept open,
+    /// ordered by ordinal and role path: the first
+    /// [`MAX_RECEIPT_LISTED_ROWS`] listed, every one counted. Only a decoded
+    /// row keeps a role open, and each role is opened once.
+    ///
+    /// # Errors
+    ///
+    /// [`DerivationError::CandidateDisposition`] for a role of a row that is
+    /// not decoded, [`DerivationError::DuplicateOrdinal`] for a role opened
+    /// twice.
+    pub fn with_opened(mut self, mut opened: Vec<OpenedRole>) -> Result<Self, DerivationError> {
+        opened.sort_unstable_by_key(|role| (role.ordinal, role.opening.path()));
+        self.check_opened(&opened)?;
+        self.opened = Listed::keep(opened, "opened roles")?;
+        Ok(self)
+    }
+
+    /// These rows with the opened roles and their total exactly as a receipt
+    /// stored them.
+    ///
+    /// # Errors
+    ///
+    /// The error [`Self::with_opened`] reports for the listed roles, and the
+    /// error [`Listed::stored`] reports for their total.
+    pub fn with_stored_opened(
+        mut self,
+        opened: Vec<OpenedRole>,
+        total: u32,
+    ) -> Result<Self, DerivationError> {
+        if opened.windows(2).any(|pair| {
+            (pair[0].ordinal, pair[0].opening.path()) > (pair[1].ordinal, pair[1].opening.path())
+        }) {
+            return Err(DerivationError::OpenedOrder);
+        }
+        self.check_opened(&opened)?;
+        self.opened = Listed::stored(opened, total, "opened roles")?;
+        Ok(self)
+    }
+
+    fn check_opened(&self, opened: &[OpenedRole]) -> Result<(), DerivationError> {
+        for pair in opened.windows(2) {
+            if pair[0].ordinal == pair[1].ordinal
+                && pair[0].opening.path() == pair[1].opening.path()
+            {
+                return Err(DerivationError::DuplicateOrdinal(pair[0].ordinal));
+            }
+        }
+        if let Some(role) = opened.iter().find(|role| {
+            !self.outcomes.iter().any(|row| {
+                row.ordinal == role.ordinal && row.outcome == ComposeDisposition::Decoded
+            })
+        }) {
+            return Err(DerivationError::CandidateDisposition(role.ordinal));
+        }
+        Ok(())
+    }
+
+    /// The referring roles decoded facts kept open, by ordinal and path: the
+    /// listed ones and the count of all of them.
+    #[must_use]
+    pub fn opened(&self) -> &Listed<OpenedRole> {
+        &self.opened
+    }
 }
 
 fn check_finding_partition(used: &[SpanId], unused: &[SpanId]) -> Result<(), DerivationError> {
@@ -974,42 +1125,90 @@ pub struct AdmitReceiptRow {
 pub struct AdmitRows {
     outcomes: Box<[AdmitReceiptRow]>,
     downgrades: Box<[SlotDowngrade]>,
-    diagnostics: Box<[AdmissionDiagnostic]>,
+    diagnostics: Listed<AdmissionDiagnostic>,
 }
 
 impl AdmitRows {
+    /// The admission rows: one outcome per composed ordinal, its slot
+    /// downgrades, and its diagnostics ordered by ordinal, kind and path, the
+    /// first [`MAX_RECEIPT_LISTED_ROWS`] listed and every one counted.
+    ///
+    /// # Errors
+    ///
+    /// [`DerivationError::Limit`] above [`MAX_DERIVATION_CANDIDATES`]
+    /// outcomes or [`MAX_SLOT_DOWNGRADES`] downgrades, and the ordinal,
+    /// downgrade or diagnostic error the rows break.
     pub fn new(
         mut outcomes: Vec<AdmitReceiptRow>,
         mut downgrades: Vec<SlotDowngrade>,
         mut diagnostics: Vec<AdmissionDiagnostic>,
     ) -> Result<Self, DerivationError> {
+        diagnostics.sort_by_key(|row| (row.ordinal, row.kind, row.path));
+        Self::check(&mut outcomes, &mut downgrades, &diagnostics)?;
+        Ok(Self {
+            outcomes: outcomes.into_boxed_slice(),
+            downgrades: downgrades.into_boxed_slice(),
+            diagnostics: Listed::keep(diagnostics, "admission diagnostics")?,
+        })
+    }
+
+    /// The admission rows with the diagnostics and their total exactly as a
+    /// receipt stored them.
+    ///
+    /// # Errors
+    ///
+    /// The error [`Self::new`] reports for the rows, the error
+    /// [`Listed::stored`] reports for the diagnostics' total, and
+    /// [`DerivationError::AdmissionDiagnostic`] for diagnostics out of order.
+    pub fn stored(
+        mut outcomes: Vec<AdmitReceiptRow>,
+        mut downgrades: Vec<SlotDowngrade>,
+        diagnostics: Vec<AdmissionDiagnostic>,
+        diagnostics_total: u32,
+    ) -> Result<Self, DerivationError> {
+        let key = |row: &AdmissionDiagnostic| (row.ordinal, row.kind, row.path);
+        if let Some(pair) = diagnostics
+            .windows(2)
+            .find(|pair| key(&pair[0]) > key(&pair[1]))
+        {
+            return Err(DerivationError::AdmissionDiagnostic(pair[1].ordinal));
+        }
+        Self::check(&mut outcomes, &mut downgrades, &diagnostics)?;
+        Ok(Self {
+            outcomes: outcomes.into_boxed_slice(),
+            downgrades: downgrades.into_boxed_slice(),
+            diagnostics: Listed::stored(diagnostics, diagnostics_total, "admission diagnostics")?,
+        })
+    }
+
+    /// Sorts `outcomes` and `downgrades` and checks them and `diagnostics`
+    /// against each other.
+    fn check(
+        outcomes: &mut [AdmitReceiptRow],
+        downgrades: &mut [SlotDowngrade],
+        diagnostics: &[AdmissionDiagnostic],
+    ) -> Result<(), DerivationError> {
         check_count(
             "admission outcomes",
             outcomes.len(),
             MAX_DERIVATION_CANDIDATES,
         )?;
         check_count("slot downgrades", downgrades.len(), MAX_SLOT_DOWNGRADES)?;
-        sort_ordinals(&mut outcomes, |row| row.ordinal)?;
+        sort_ordinals(outcomes, |row| row.ordinal)?;
         downgrades.sort_unstable_by_key(|row| (row.ordinal, row.filler));
         for pair in downgrades.windows(2) {
             if pair[0].ordinal == pair[1].ordinal && pair[0].filler == pair[1].filler {
                 return Err(DerivationError::SlotDowngrade(pair[0].ordinal));
             }
         }
-        for row in &outcomes {
+        for row in outcomes.iter() {
             if let AdmissionDisposition::Admitted(id) = row.disposition {
                 if id.ordinal() != row.ordinal {
                     return Err(DerivationError::CandidateDisposition(row.ordinal));
                 }
             }
         }
-        check_count(
-            "admission diagnostics",
-            diagnostics.len(),
-            MAX_SLOT_DOWNGRADES,
-        )?;
-        diagnostics.sort_by_key(|row| (row.ordinal, row.kind, row.path));
-        for row in &diagnostics {
+        for row in diagnostics {
             if row.kind.is_repair() && row.path.is_none() {
                 return Err(DerivationError::AdmissionDiagnostic(row.ordinal));
             }
@@ -1037,11 +1236,7 @@ impl AdmitRows {
                 return Err(DerivationError::AdmissionDiagnostic(row.ordinal));
             }
         }
-        Ok(Self {
-            outcomes: outcomes.into_boxed_slice(),
-            downgrades: downgrades.into_boxed_slice(),
-            diagnostics: diagnostics.into_boxed_slice(),
-        })
+        Ok(())
     }
 
     fn check_compose(&self, compose: &ComposeRows) -> Result<(), DerivationError> {
@@ -1092,8 +1287,10 @@ impl AdmitRows {
         &self.downgrades
     }
 
+    /// The admission diagnostics: the listed ones and the count of all of
+    /// them.
     #[must_use]
-    pub fn diagnostics(&self) -> &[AdmissionDiagnostic] {
+    pub fn diagnostics(&self) -> &Listed<AdmissionDiagnostic> {
         &self.diagnostics
     }
 }

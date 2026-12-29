@@ -1,7 +1,8 @@
-//! A memory's composition fails only when the provider will not serve the
-//! call. A turn that states no fact, a turn whose every fact is refused
-//! after its re-ask, and a reply the model declines each settle the memory,
-//! with what was refused or declined on its receipt.
+//! A memory's composition fails when the provider will not serve the call or
+//! serves a reply that cannot be read as a composition. A turn that states no
+//! fact, a turn whose pro-form stays unplaced after its re-ask, and a reply
+//! the model declines or leaves empty each settle the memory, with what was
+//! opened, refused or declined on its receipt.
 
 use std::future::pending;
 use std::sync::Arc;
@@ -9,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
     AssertionSchema, ComposeDisposition, ComposeFailure, ComposeLimits, ComposeRows,
-    DetectionLabel, DetectionLabelGroup, DetectionLabelId, LabelGroupKind, SchemaGenerationId,
-    SchemaViewLimits,
+    DetectionLabel, DetectionLabelGroup, DetectionLabelId, LabelGroupKind, PlacementFailure,
+    SchemaGenerationId, SchemaViewLimits,
 };
 use brain_core::MemoryId;
 use brain_llm::client::LlmFuture;
@@ -223,16 +224,9 @@ fn a_reply_the_model_declines_settles_the_turn_with_no_facts_and_the_window_reco
                 category: None,
                 billed: Box::new(served("")),
             }),
-            Ok(served("I can't show pictures, but I can describe one.")),
-            Ok(served(r#"{"facts": "none"}"#)),
             Err(LlmError::EmptyContent {
                 reason: "empty completion".into(),
                 billed: served(""),
-            }),
-            Err(LlmError::ValidationFailed {
-                path: "/assertions".into(),
-                reason: "schema violation",
-                billed: Box::new(served("")),
             }),
         ]
     };
@@ -268,7 +262,7 @@ fn fact(quote: &str, roles: Value) -> Value {
 /// A composition whose one fact fills `role` with a pro-form that names
 /// nothing, or only its own words when `kind` is given.
 fn unplaced(quote: &str, role: &str, words: &str, kind: Option<&str>) -> String {
-    let mut filler = json!({"role": role, "quote": words, "ref": "pro_form", "identity": "known"});
+    let mut filler = json!({"role": role, "quote": words, "description": null, "ref": "pro_form", "identity": "known"});
     if let Some(kind) = kind {
         filler["name"] = json!(words);
         filler["kind"] = json!(kind);
@@ -277,7 +271,7 @@ fn unplaced(quote: &str, role: &str, words: &str, kind: Option<&str>) -> String 
 }
 
 #[test]
-fn a_turn_whose_every_fact_is_refused_after_its_reask_settles_with_its_refusals_recorded() {
+fn a_turn_whose_pro_form_stays_unplaced_after_its_reask_settles_with_the_role_recorded_opened() {
     // Ward note and service log: the pro-form stays unplaced on the re-ask.
     for (text, quote, role, words, kind) in [
         (
@@ -299,9 +293,59 @@ fn a_turn_whose_every_fact_is_refused_after_its_reask_settles_with_its_refusals_
         let again = unplaced(quote, role, words, Some(kind));
         let rows = compose(text, vec![Ok(served(&first)), Ok(served(&again))])
             .unwrap_or_else(|error| panic!("{text}: {error:?}"));
-        assert_eq!(decoded(&rows), 0, "{text}: no fact is stored");
-        assert!(refused(&rows) > 0, "{text}: the refusal is recorded");
+        assert_eq!(decoded(&rows), 1, "{text}: the fact is kept");
+        assert_eq!(refused(&rows), 0, "{text}: nothing is refused");
+        let opened: Vec<_> = rows
+            .opened()
+            .iter()
+            .map(|row| {
+                assert!(
+                    row.opening.path().to_string().ends_with(".roles[0]"),
+                    "{text}: {row:?}"
+                );
+                (
+                    row.opening.key(),
+                    row.opening.words().map(|words| words.as_str().to_owned()),
+                    row.opening.cause(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            opened,
+            [(None, Some(words.to_owned()), PlacementFailure::NoReferent)],
+            "{text}: the receipt records the role opened"
+        );
         assert!(rows.window_failures().is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_reply_that_is_not_a_composition_fails_the_composition_as_invalid_output() {
+    let unreadable = || -> Vec<Result<LlmResponse, LlmError>> {
+        vec![
+            Ok(served("I can't show pictures, but I can describe one.")),
+            Ok(served(r#"{"facts": "none"}"#)),
+            Ok(served(r#"{"names": []}"#)),
+            Err(LlmError::ValidationFailed {
+                path: "/assertions".into(),
+                reason: "schema violation",
+                billed: Box::new(served("")),
+            }),
+            Err(LlmError::OutputDecodeFailed {
+                reason: "not json".into(),
+            }),
+        ]
+    };
+    for text in NO_FACT_TURNS {
+        for reply in unreadable() {
+            let shown = format!("{reply:?}");
+            let error = compose(text, vec![reply]).expect_err(&shown);
+            assert_eq!(
+                error.reason(),
+                ComposeFailure::InvalidOutput,
+                "{text} / {shown}"
+            );
+        }
     }
 }
 

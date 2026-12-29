@@ -226,7 +226,7 @@ fn path_to_steps(path: &Path) -> Vec<PlanStep> {
 fn edge_to_transition(kind: EdgeKind) -> TransitionKind {
     match kind {
         EdgeKind::Caused => TransitionKind::Causal,
-        EdgeKind::FollowedBy => TransitionKind::Temporal,
+        EdgeKind::FollowedBy | EdgeKind::ContinuedBy => TransitionKind::Temporal,
         EdgeKind::SimilarTo => TransitionKind::Similarity,
         other => TransitionKind::Other(format!("{other:?}")),
     }

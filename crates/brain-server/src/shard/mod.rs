@@ -828,9 +828,6 @@ pub struct ShardSpawnConfig {
     /// Per-shard extractor pipeline knobs. Same shape as
     /// `auto_edge` — `enabled=false` skips registration entirely.
     extractor: ExtractorSpawnConfig,
-    /// Per-shard temporal-edge worker knobs. Same shape as
-    /// `auto_edge`; `enabled=false` skips registration entirely.
-    temporal_edge: TemporalEdgeSpawnConfig,
     /// Per-shard causal-edge worker knobs. Extractor-driven;
     /// `enabled=false` skips registration entirely (no worker, no
     /// channel, the extractor's enqueue path stays `None`).
@@ -895,7 +892,7 @@ pub struct ShardSpawnConfig {
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
     generation_custody: Option<Arc<keys::KeystoreKeySources>>,
     /// How exact-space memories are linked: the similarity and temporal
-    /// stages of `[workers.auto_edge]` and `[workers.temporal_edge]`.
+    /// stages of `[workers.auto_edge]` and `[workers.succession]`.
     space_link_policy: brain_metadata::SpaceLinkPolicy,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
@@ -1004,43 +1001,8 @@ impl Default for ExtractorSpawnConfig {
     }
 }
 
-/// Knobs ferried from `Config.workers.temporal_edge` into the spawn
-/// path. Mirrors `AutoEdgeSpawnConfig` but with temporal-specific
-/// fields.
-#[derive(Clone, Debug)]
-pub struct TemporalEdgeSpawnConfig {
-    pub enabled: bool,
-    pub interval_ms: u64,
-    pub batch_size: usize,
-    pub window_seconds: u64,
-    pub weight_min: f32,
-    pub channel_capacity: usize,
-    pub cross_session: bool,
-    /// Cosine similarity floor for the topical gate. See
-    /// [`brain_workers::TemporalEdgeKnobs::topical_threshold`].
-    /// Ferried from `[workers.temporal_edge] topical_threshold`.
-    pub topical_threshold: f32,
-}
-
-impl Default for TemporalEdgeSpawnConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            interval_ms: 100,
-            batch_size: 256,
-            // 30 minutes: a 5-minute window fragmented a single
-            // conversational session so consecutive turns never linked.
-            window_seconds: 1800,
-            weight_min: 0.1,
-            channel_capacity: 1024,
-            cross_session: false,
-            topical_threshold: brain_workers::DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD,
-        }
-    }
-}
-
 /// Knobs ferried from `Config.workers.causal_edge` into the spawn
-/// path. Mirrors `TemporalEdgeSpawnConfig` but with causal-specific
+/// path. Mirrors `AutoEdgeSpawnConfig` but with causal-specific
 /// fields (whitelist, per-statement fan-out caps, confidence floor).
 #[derive(Clone, Debug)]
 pub struct CausalEdgeSpawnConfig {
@@ -1421,7 +1383,6 @@ impl ShardSpawnConfig {
             live_worker_intervals: None,
             auto_edge: AutoEdgeSpawnConfig::default(),
             extractor: ExtractorSpawnConfig::default(),
-            temporal_edge: TemporalEdgeSpawnConfig::default(),
             causal_edge: CausalEdgeSpawnConfig::default(),
             statement_reclaim: StatementReclaimSpawnConfig::default(),
             frame_reclaim: WorkerConfig::defaults_for(WorkerKind::FrameReclaim),
@@ -1545,16 +1506,6 @@ impl ShardSpawnConfig {
                         max_attempts: cfg.workers.extractor.max_transient_attempts,
                     },
                 },
-            },
-            temporal_edge: TemporalEdgeSpawnConfig {
-                enabled: cfg.workers.temporal_edge.enabled,
-                interval_ms: cfg.workers.temporal_edge.interval_ms,
-                batch_size: cfg.workers.temporal_edge.batch_size,
-                window_seconds: cfg.workers.temporal_edge.window_seconds,
-                weight_min: cfg.workers.temporal_edge.weight_min,
-                channel_capacity: cfg.workers.temporal_edge.channel_capacity,
-                cross_session: cfg.workers.temporal_edge.cross_session,
-                topical_threshold: cfg.workers.temporal_edge.topical_threshold,
             },
             causal_edge: CausalEdgeSpawnConfig {
                 enabled: cfg.workers.causal_edge.enabled,
@@ -2010,8 +1961,6 @@ pub struct ShardHandle {
     auto_edge_metrics: Option<Arc<brain_ops::AutoEdgeMetrics>>,
     /// ExtractorWorker metrics. Same shape as [`Self::auto_edge_metrics`].
     extractor_metrics: Option<Arc<brain_ops::ExtractorMetrics>>,
-    /// TemporalEdgeWorker metrics. Same shape.
-    temporal_edge_metrics: Option<Arc<brain_ops::TemporalEdgeMetrics>>,
     /// CausalEdgeWorker metrics. Same shape.
     causal_edge_metrics: Option<Arc<brain_ops::CausalEdgeMetrics>>,
     /// Space consolidation failure counters. Wired on every shard; they stay
@@ -2076,7 +2025,6 @@ impl ShardHandle {
             shard_uuid: [0u8; 16],
             auto_edge_metrics: None,
             extractor_metrics: None,
-            temporal_edge_metrics: None,
             causal_edge_metrics: None,
             space_consolidation_metrics: Arc::default(),
             llm_cache_sweep_metrics: None,
@@ -2147,13 +2095,6 @@ impl ShardHandle {
     #[must_use]
     pub fn extractor_metrics(&self) -> Option<Arc<brain_ops::ExtractorMetrics>> {
         self.extractor_metrics.clone()
-    }
-
-    /// Read-only handle to the TemporalEdgeWorker metric
-    /// state for this shard.
-    #[must_use]
-    pub fn temporal_edge_metrics(&self) -> Option<Arc<brain_ops::TemporalEdgeMetrics>> {
-        self.temporal_edge_metrics.clone()
     }
 
     /// Read-only handle to the CausalEdgeWorker metric
@@ -5898,7 +5839,6 @@ fn spawn_shard_with_bounds(
     let total_shards_for_ops = cfg.total_shards;
     let auto_edge_spawn_cfg_for_closure = cfg.auto_edge.clone();
     let extractor_spawn_cfg_for_closure = cfg.extractor.clone();
-    let temporal_edge_spawn_cfg_for_closure = cfg.temporal_edge.clone();
     let causal_edge_spawn_cfg_for_closure = cfg.causal_edge.clone();
     let statement_reclaim_spawn_cfg = cfg.statement_reclaim;
     let frame_reclaim_spawn_cfg = cfg.frame_reclaim;
@@ -6004,12 +5944,6 @@ fn spawn_shard_with_bounds(
         } else {
             None
         };
-    let temporal_edge_metrics_for_handle: Option<Arc<brain_ops::TemporalEdgeMetrics>> =
-        if cfg.temporal_edge.enabled {
-            Some(Arc::new(brain_ops::TemporalEdgeMetrics::new()))
-        } else {
-            None
-        };
     let causal_edge_metrics_for_handle: Option<Arc<brain_ops::CausalEdgeMetrics>> =
         if cfg.causal_edge.enabled {
             Some(Arc::new(brain_ops::CausalEdgeMetrics::new()))
@@ -6018,7 +5952,6 @@ fn spawn_shard_with_bounds(
         };
     let auto_edge_metrics_for_closure = auto_edge_metrics_for_handle.clone();
     let extractor_metrics_for_closure = extractor_metrics_for_handle.clone();
-    let temporal_edge_metrics_for_closure = temporal_edge_metrics_for_handle.clone();
     let causal_edge_metrics_for_closure = causal_edge_metrics_for_handle.clone();
     let space_consolidation_metrics_for_handle =
         Arc::new(brain_workers::workers::space_consolidation::ConsolidationMetrics::new());
@@ -6179,19 +6112,6 @@ fn spawn_shard_with_bounds(
             let (extractor_sender, extractor_receiver) = if extractor_pipeline_enabled {
                 let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(
                     extractor_spawn_cfg.channel_capacity.max(1),
-                );
-                (Some(tx), Some(rx))
-            } else {
-                (None, None)
-            };
-
-            // Per-shard TemporalEdgeWorker channel. Mirrors
-            // the auto-edge shape; disabled → no channel, no worker.
-            let temporal_edge_spawn_cfg = temporal_edge_spawn_cfg_for_closure.clone();
-            let (temporal_edge_sender, temporal_edge_receiver) = if temporal_edge_spawn_cfg.enabled
-            {
-                let (tx, rx) = flume::bounded::<brain_ops::TemporalEdgeEnqueue>(
-                    temporal_edge_spawn_cfg.channel_capacity.max(1),
                 );
                 (Some(tx), Some(rx))
             } else {
@@ -6509,17 +6429,11 @@ fn spawn_shard_with_bounds(
             if let Some(tx) = extractor_sender {
                 real_writer.set_extractor_sender(tx);
             }
-            if let Some(tx) = temporal_edge_sender {
-                real_writer.set_temporal_edge_sender(tx);
-            }
             if let Some(m) = auto_edge_metrics_for_closure.clone() {
                 real_writer.set_auto_edge_metrics(m);
             }
             if let Some(m) = extractor_metrics_for_closure.clone() {
                 real_writer.set_extractor_metrics(m);
-            }
-            if let Some(m) = temporal_edge_metrics_for_closure.clone() {
-                real_writer.set_temporal_edge_metrics(m);
             }
             real_writer.set_lexical_updates(lexical_updates.clone());
             let real_writer = Arc::new(real_writer);
@@ -6998,36 +6912,6 @@ fn spawn_shard_with_bounds(
                     .expect("register AutoEdgeWorker");
             }
 
-            // Register the TemporalEdgeWorker when its
-            // channel was created above. Drains the writer's post-
-            // encode channel, looks up the space's prior memory, and
-            // writes a decay-weighted `FollowedBy` edge.
-            if let Some(rx) = temporal_edge_receiver {
-                let worker_cfg = WorkerConfig {
-                    enabled: temporal_edge_spawn_cfg.enabled,
-                    interval: std::time::Duration::from_millis(
-                        temporal_edge_spawn_cfg.interval_ms.max(1),
-                    ),
-                    batch_size: temporal_edge_spawn_cfg.batch_size,
-                    max_runtime: std::time::Duration::from_secs(5),
-                };
-                let knobs = brain_workers::TemporalEdgeKnobs {
-                    window_seconds: temporal_edge_spawn_cfg.window_seconds,
-                    weight_min: temporal_edge_spawn_cfg.weight_min,
-                    cross_session: temporal_edge_spawn_cfg.cross_session,
-                    topical_threshold: temporal_edge_spawn_cfg.topical_threshold,
-                };
-                let mut temporal_edge_worker = brain_workers::TemporalEdgeWorker::new(rx)
-                    .with_config(worker_cfg)
-                    .with_knobs(knobs);
-                if let Some(m) = temporal_edge_metrics_for_closure.clone() {
-                    temporal_edge_worker = temporal_edge_worker.with_metrics(m);
-                }
-                scheduler
-                    .register(Rc::new(temporal_edge_worker), ops.clone())
-                    .expect("register TemporalEdgeWorker");
-            }
-
             // AuditLogSweeper — enforces the extractor-audit retention
             // window (default 90d). Without it the extractor-audit table
             // grows unbounded on long-running shards.
@@ -7366,8 +7250,17 @@ fn spawn_shard_with_bounds(
         .name(&format!("brain-shard-{shard_id}"))
         .spawn(run_shard)
         .map_err(|e| ShardError::Spawn(e.to_string()))?;
-    // Publish the handle after the executor has finished initialization.
-    interpret_shard_ready(shard_ready_rx.recv())?;
+    // Publish the handle after the executor has finished initialization. An
+    // executor that exits without signalling is joined, so the refusal names
+    // what stopped it (an io_uring setup the runtime denies, a panic).
+    if let Err(error) = interpret_shard_ready(shard_ready_rx.recv()) {
+        return Err(match join_handle.join() {
+            Err(exit) => ShardError::Spawn(format!(
+                "shard executor exited before becoming ready: {exit}"
+            )),
+            Ok(()) => error,
+        });
+    }
     let handle = ShardHandle {
         namespace_stores: Some(stores),
         derivation_backlog,
@@ -7382,7 +7275,6 @@ fn spawn_shard_with_bounds(
         shard_uuid,
         auto_edge_metrics: auto_edge_metrics_for_handle,
         extractor_metrics: extractor_metrics_for_handle,
-        temporal_edge_metrics: temporal_edge_metrics_for_handle,
         causal_edge_metrics: causal_edge_metrics_for_handle,
         space_consolidation_metrics: space_consolidation_metrics_for_handle,
         llm_cache_sweep_metrics: Some(llm_cache_sweep_metrics_for_handle),

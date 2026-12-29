@@ -81,6 +81,15 @@
 //!   nothing naming her) is never evidence. When the memories read hold
 //!   such a fact bearing on the premise and nothing bound decides it, the
 //!   premise is unknown, not without evidence.
+//! - A claim whose subject is an unresolved reference is such a fact: found
+//!   but not known. Its subject is an Open entity (created from a name or
+//!   description nothing matched) that the cue's subjects do not decide
+//!   ([`crate::plan::recall::NamedEntity`]): an Open entity the cue reaches
+//!   through a key exactly one entity holds is asked like a Confirmed one,
+//!   and its claims are evidence. An unresolved subject's claim never
+//!   supports, contradicts or contests a premise, its subject is never found
+//!   or a possessor's rival, and a cue naming only unresolved entities asks
+//!   about no entity, so its premise is not judged.
 //! - A fact the write gate refused for its subject stays on its memory's
 //!   receipt by its relation and its subject's words alone. It bears on a
 //!   premise whose relation the cue binds to it, whatever things the
@@ -128,7 +137,9 @@ use brain_metadata::attribution::{
 use brain_metadata::entity::ops::entity_identity_get;
 use brain_metadata::schema::predicate::{files_property, predicate_get, predicate_surface};
 use brain_metadata::sets::HoldsPredicate;
-use brain_metadata::{declared_vocabulary, DeclScope, DeclaredVocabulary, RowScope};
+use brain_metadata::{
+    declared_vocabulary, DeclScope, DeclaredVocabulary, EntityStanding, RowScope,
+};
 use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
 use brain_protocol::ops::memory::{
     PremiseBasisWire, PremiseClaimWire, PremiseContradictionWire, PremiseExtractionWire,
@@ -136,7 +147,9 @@ use brain_protocol::ops::memory::{
 };
 use redb::ReadTransaction;
 
-use crate::plan::recall::{RecallSlots, SpelledRelation, StoredValue, TraversalDirection};
+use crate::plan::recall::{
+    NamedEntity, Reach, RecallSlots, SpelledRelation, StoredValue, TraversalDirection,
+};
 
 #[path = "resident_exact_recall_premise_required.rs"]
 mod required;
@@ -382,6 +395,23 @@ pub trait PremiseLexicon {
     /// when it records one.
     fn kind(&self, entity: EntityId) -> Option<String>;
 
+    /// Whether `entity`'s identity is known: `Confirmed`, or `Open` when it
+    /// was created from a name or description nothing matched and has not
+    /// been resolved into the entity it refers to.
+    fn standing(&self, entity: EntityId) -> EntityStanding;
+
+    /// Whether the cue's subjects decide `entity`: it is one of the
+    /// premise's asked entities ([`PremiseCue`]).
+    fn asked(&self, entity: EntityId) -> bool;
+
+    /// Whether `entity`'s claims may decide the premise: it is asked, or it
+    /// is Confirmed. Any other Open entity, reached only as a claim's subject,
+    /// is an unresolved reference: its claims are facts whose subject no
+    /// reference resolved yet.
+    fn known(&self, entity: EntityId) -> bool {
+        self.asked(entity) || NamedEntity::new(entity, self.standing(entity)).decides(Reach::NoKey)
+    }
+
     /// The space's live claims whose object is `thing`, at most `limit`.
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim>;
 
@@ -393,24 +423,32 @@ pub trait PremiseLexicon {
 /// The premise lexicon of a cue over one read transaction of the space
 /// `scope`, with holdings in force at `read_at`. A read fault reads as nothing
 /// recorded: no spelling, no property, no exclusive relation, no kind, no
-/// claim, no holding. Each predicate's exclusivity and each namespace's
-/// declared vocabulary are read once per lexicon.
+/// claim, no holding, and an entity whose identity is not known. Each
+/// predicate's exclusivity and each namespace's declared vocabulary are read
+/// once per lexicon.
 pub struct StoredLexicon<'a> {
     txn: &'a ReadTransaction,
     scope: RowScope,
     cue: &'a str,
+    premise: &'a PremiseCue,
     read: &'a super::ResidentRecallRead<'a>,
     exclusive: RefCell<Vec<(PredicateId, bool)>>,
     vocabularies: RefCell<Vec<(String, Option<DeclaredVocabulary>)>>,
 }
 
 impl<'a> StoredLexicon<'a> {
+    /// The lexicon of the cue `cue`, whose premise is `premise`.
     #[must_use]
-    pub fn new(read: &'a super::ResidentRecallRead<'a>, cue: &'a str) -> Self {
+    pub fn new(
+        read: &'a super::ResidentRecallRead<'a>,
+        cue: &'a str,
+        premise: &'a PremiseCue,
+    ) -> Self {
         Self {
             txn: read.transaction(),
             scope: read.scope(),
             cue,
+            premise,
             read,
             exclusive: RefCell::new(Vec::new()),
             vocabularies: RefCell::new(Vec::new()),
@@ -501,6 +539,17 @@ impl PremiseLexicon for StoredLexicon<'_> {
             .ok()
             .flatten()
             .and_then(|row| row.kind)
+    }
+
+    fn standing(&self, entity: EntityId) -> EntityStanding {
+        entity_identity_get(self.txn, entity)
+            .ok()
+            .flatten()
+            .map_or(EntityStanding::Open, |row| row.standing())
+    }
+
+    fn asked(&self, entity: EntityId) -> bool {
+        self.premise.asked.contains(&entity)
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
@@ -621,12 +670,21 @@ impl Evidence {
             }
         };
         let mut claims: Vec<Claim> = Vec::new();
+        let mut open: Vec<Unresolved> = Vec::new();
         let mut declared: Vec<(PredicateId, bool, bool)> = Vec::new();
         for binding in held.take_claims() {
             let basis = held.basis(binding.statement());
             let Some(mut claim) = Claim::of(binding, basis) else {
                 continue;
             };
+            if !lexicon.known(claim.subject) {
+                open.push(Unresolved {
+                    predicate: Some(claim.predicate),
+                    spelled: false,
+                    about: UnresolvedAbout::Stored(claim.object),
+                });
+                continue;
+            }
             (claim.single, claim.exclusive) =
                 match declared.iter().find(|(seen, ..)| *seen == claim.predicate) {
                     Some((_, single, exclusive)) => (*single, *exclusive),
@@ -663,6 +721,7 @@ impl Evidence {
                     },
                 }
             })
+            .chain(open)
             .collect();
         Self {
             memory: held.memory(),
@@ -874,7 +933,11 @@ impl Possession {
     fn ties(thing: EntityId, lexicon: &impl PremiseLexicon) -> Vec<Tie> {
         let mut ties: Vec<Tie> = Vec::new();
         for claim in lexicon.claims_about(thing, THING_CLAIM_READS) {
-            if claim.subject == thing || claim.denied || !may_bear(&claim) {
+            if claim.subject == thing
+                || claim.denied
+                || !may_bear(&claim)
+                || !lexicon.known(claim.subject)
+            {
                 continue;
             }
             let exclusive =
@@ -894,7 +957,11 @@ impl Possession {
             }
         }
         for holding in lexicon.holdings(thing, THING_CLAIM_READS) {
-            if holding.holder == thing || holding.denied || holding.modality.is_pending() {
+            if holding.holder == thing
+                || holding.denied
+                || holding.modality.is_pending()
+                || !lexicon.known(holding.holder)
+            {
                 continue;
             }
             match ties.iter_mut().find(|tie| tie.entity == holding.holder) {

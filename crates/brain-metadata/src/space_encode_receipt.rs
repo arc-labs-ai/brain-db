@@ -4,7 +4,8 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, ComposeReason, DerivationKey, DerivationReceipt,
+    AdmissionDisposition, AdmissionReason, ComposeReason, ComposeRefusal, DerivationKey,
+    DerivationReceipt, DesignationFailure, LinkFailure, OpenedRole, ReferentKeyKind, RefusalCause,
     SchemaGenerationId, StageState,
 };
 use brain_core::nodes::SourceContext;
@@ -66,6 +67,20 @@ impl<'a> DerivationSummary<'a> {
                 counts.record(row.disposition);
             }
         }
+        let mut refused = RefusalCauseCounts::default();
+        let mut opened = OpenedKeyCounts::default();
+        if let Some(rows) = completed(compose) {
+            for refusal in rows
+                .outcomes()
+                .iter()
+                .filter_map(|row| row.outcome.refusal())
+            {
+                refused.record(refusal);
+            }
+            for role in rows.opened() {
+                opened.record(role);
+            }
+        }
         macro_rules! summary_event {
             ($level:expr) => {
                 tracing::event!(
@@ -109,6 +124,13 @@ impl<'a> DerivationSummary<'a> {
                     invalid_link = counts.invalid_link,
                     invalid_time_anchor = counts.invalid_time_anchor,
                     invalid_quantity_reference = counts.invalid_quantity_reference,
+                    self_relation = counts.self_relation,
+                    refused_uncited = refused.uncited,
+                    refused_no_window_fact = refused.no_window_fact,
+                    refused_no_prior_fact = refused.no_prior_fact,
+                    opened_name = opened.name,
+                    opened_description = opened.description,
+                    opened_words = opened.words,
                     refusal = refusal.map(refusal_code),
                     "assertion derivation"
                 );
@@ -182,6 +204,7 @@ struct AdmissionCounts {
     invalid_link: usize,
     invalid_time_anchor: usize,
     invalid_quantity_reference: usize,
+    self_relation: usize,
 }
 
 impl AdmissionCounts {
@@ -225,6 +248,51 @@ impl AdmissionCounts {
             AdmissionReason::InvalidLink => &mut self.invalid_link,
             AdmissionReason::InvalidTimeAnchor => &mut self.invalid_time_anchor,
             AdmissionReason::InvalidQuantityReference => &mut self.invalid_quantity_reference,
+            AdmissionReason::SelfRelation => &mut self.self_relation,
+        };
+        *count += 1;
+    }
+}
+
+/// Compose refusals of one memory counted by the typed cause their detail
+/// records; a refusal without a detail counts under none.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct RefusalCauseCounts {
+    uncited: usize,
+    no_window_fact: usize,
+    no_prior_fact: usize,
+}
+
+impl RefusalCauseCounts {
+    fn record(&mut self, refusal: &ComposeRefusal) {
+        let Some(detail) = refusal.detail() else {
+            return;
+        };
+        let count = match detail.cause() {
+            RefusalCause::Designation(DesignationFailure::Uncited) => &mut self.uncited,
+            RefusalCause::Link(LinkFailure::NoWindowFact) => &mut self.no_window_fact,
+            RefusalCause::Link(LinkFailure::NoPriorFact) => &mut self.no_prior_fact,
+        };
+        *count += 1;
+    }
+}
+
+/// Referring roles one memory's decoded facts kept open, counted by the
+/// kind of key their referent waits under; `words` counts roles kept as
+/// their words under no key.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct OpenedKeyCounts {
+    name: usize,
+    description: usize,
+    words: usize,
+}
+
+impl OpenedKeyCounts {
+    fn record(&mut self, role: &OpenedRole) {
+        let count = match role.opening.key() {
+            Some(ReferentKeyKind::Name) => &mut self.name,
+            Some(ReferentKeyKind::Description) => &mut self.description,
+            None => &mut self.words,
         };
         *count += 1;
     }
@@ -1569,5 +1637,146 @@ mod tests {
             written.complete(Stage::TemporalEdges);
             assert!(written.replay().outstanding_stages().is_empty());
         }
+    }
+
+    #[test]
+    fn compose_refusals_are_counted_by_the_cause_their_detail_records() {
+        use brain_core::nodes::assertion_derivation::{
+            RefusalDetail, RefusedLink, RefusedRole, RefusedWords,
+        };
+        use brain_core::nodes::{ReferenceLabel, StructuralSlot};
+
+        let role = |path: &str, label, words: &str, cause| {
+            ComposeRefusal::unresolved(
+                path.parse().unwrap(),
+                RefusalDetail::Role(RefusedRole::new(
+                    RefusedWords::new("report"),
+                    StructuralSlot::Subject,
+                    label,
+                    RefusedWords::new(words),
+                    cause,
+                )),
+            )
+        };
+        let link = |cause| {
+            ComposeRefusal::unresolved(
+                "facts[0].links".parse().unwrap(),
+                RefusalDetail::Link(RefusedLink::new(None, cause)),
+            )
+        };
+        let refusals = [
+            // Clinical note: a named role cited nowhere, twice.
+            role(
+                "facts[0].roles[0]",
+                ReferenceLabel::Named,
+                "Ilse Varga",
+                DesignationFailure::Uncited,
+            ),
+            role(
+                "facts[1].roles[0]",
+                ReferenceLabel::Named,
+                "Ilse Varga",
+                DesignationFailure::Uncited,
+            ),
+            // Retail chat: a description cited nowhere in the memory.
+            role(
+                "facts[3].roles[0]",
+                ReferenceLabel::Described,
+                "la cliente épuisée",
+                DesignationFailure::Uncited,
+            ),
+            link(LinkFailure::NoWindowFact),
+            link(LinkFailure::NoPriorFact),
+            link(LinkFailure::NoPriorFact),
+            ComposeRefusal::new(
+                ComposeReason::QuoteNotFound,
+                "facts[6].quote".parse().unwrap(),
+            ),
+        ];
+        let mut counts = RefusalCauseCounts::default();
+        for refusal in &refusals {
+            counts.record(refusal);
+        }
+        assert_eq!(
+            counts,
+            RefusalCauseCounts {
+                uncited: 3,
+                no_window_fact: 1,
+                no_prior_fact: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn opened_roles_are_counted_by_the_kind_of_key_their_referent_waits_under() {
+        use brain_core::nodes::assertion_derivation::{
+            PlacementFailure, RefusedWords, RoleOpening,
+        };
+        use brain_core::nodes::{ReferenceLabel, StructuralSlot};
+
+        let opened = |ordinal, label, key, words: Option<&str>, cause| OpenedRole {
+            ordinal,
+            opening: RoleOpening::new(
+                "facts[0].roles[0]".parse().unwrap(),
+                StructuralSlot::Subject,
+                label,
+                key,
+                words.and_then(RefusedWords::new),
+                cause,
+            ),
+        };
+        let roles = [
+            // Ops log "the standby generator tripped", no identity declared.
+            opened(
+                0,
+                ReferenceLabel::Described,
+                Some(ReferentKeyKind::Description),
+                Some("standby generator"),
+                PlacementFailure::NoIdentity,
+            ),
+            // Court record "the presiding judge recused".
+            opened(
+                1,
+                ReferenceLabel::Described,
+                Some(ReferentKeyKind::Description),
+                Some("presiding judge"),
+                PlacementFailure::NoIdentity,
+            ),
+            // Lab note naming "Neria Lopez", whom the context contradicts.
+            opened(
+                2,
+                ReferenceLabel::Named,
+                Some(ReferentKeyKind::Name),
+                Some("Neria Lopez"),
+                PlacementFailure::Contradicted,
+            ),
+            // Chat "They are so cute", kept as its words; and a wordless role.
+            opened(
+                3,
+                ReferenceLabel::ProForm,
+                None,
+                Some("They"),
+                PlacementFailure::NoReferent,
+            ),
+            opened(
+                4,
+                ReferenceLabel::ProForm,
+                None,
+                None,
+                PlacementFailure::NoMembers,
+            ),
+        ];
+        let mut counts = OpenedKeyCounts::default();
+        for role in &roles {
+            counts.record(role);
+        }
+        assert_eq!(
+            counts,
+            OpenedKeyCounts {
+                name: 1,
+                description: 2,
+                words: 2,
+            }
+        );
     }
 }

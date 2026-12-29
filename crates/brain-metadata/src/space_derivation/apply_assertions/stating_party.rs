@@ -150,6 +150,8 @@ mod tests {
             text: Cow::Borrowed(name),
             creation: None,
             kind: None,
+            confirms: false,
+            source_agent: false,
         }
     }
 

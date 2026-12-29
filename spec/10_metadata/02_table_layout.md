@@ -12,7 +12,9 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `memory_artifact_sections` | memory ID + section byte | `MemoryPayload` | Independently sealed write artifacts (§9a) |
 | `edges` | `(from, kind, to, disambiguator)` (§3) | `EdgeData` | Forward edges — every edge in Brain, not just memory→memory |
 | `edges_reverse` | `(to, kind, from, disambiguator)` | `EdgeData` | The same edges keyed by target |
-| `memories_by_space_timeline` | scope-prefixed composite (§4) | `()` | Per-tenant memory timeline for temporal-edge derivation |
+| `memories_by_space_timeline` | scope-prefixed composite (§4) | `()` | Per-tenant memory timeline in arrival order, for session turns, listing and recall |
+| `__memory_succession` | `(namespace, space, subject, lane, session, event instant, encode LSN, memory)` | precision span `[from, until)` | Event-time succession index: the order `FollowedBy` succession links follow |
+| `__memory_succession_policy` | `()` (singleton) | `[u8; 13]`: window nanos (u64 BE), minimum weight (f32 bits BE), cross-session byte | The temporal policy the space's succession links were last placed under; a FORGET re-links its neighbours under it. Owner `space_link/succession.rs`. Materialized with the generation's records database and overwritten by each link batch that carries a temporal policy; a scope purge leaves it (it removes `__memory_succession` rows only) |
 | `spaces` | `(namespace_id, space_id)` (20 B) | `SpaceMetadata` | Space registry |
 | `sessions` | `(namespace_id, space_id, session_id)` (28 B) | `SessionMetadata` | Session registry |
 | `session_by_scope` | `(namespace_id, space_id, last_active, session_id)` (36 B) | `()` | Activity ordering index for `SESSION_LIST` |
@@ -353,6 +355,26 @@ A store with no row seeds its mark from the highest id still witnessed **anywher
 There are no `relations_by_from` / `relations_by_to` tables. A typed relation is an edge, and every edge in Brain lives in the unified `edges` / `edges_reverse` pair (§3) — directional relation queries are prefix scans there, disambiguated by the trailing `RelationId`. The relation's non-edge fields (properties, evidence, validity window, supersession chain) live in `relation_metadata`.
 
 The same composite-key + rkyv-value conventions apply (§4, §5).
+
+### 15.2 Entity resolution and review-verdict tables
+
+Each key leads with `(namespace_id: u32, space_id_bytes: [u8; 16])`, so one space's rows are one contiguous range. `NameTag` is a keyed tag under the space key, never text. A space purge removes every row of these tables for the purged scope. Lifecycle detail is in [`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md) §"Distinct verdict" and §"Open references".
+
+| Table | Key | Value | Purpose | Owner | Lifetime |
+|---|---|---|---|---|---|
+| `entity_distinct` | `(u32, [u8; 16], [u8; 16] entity, [u8; 16] other entity)` | `()` | Review's verdict that two entities are distinct; two rows per pair, one led by each entity | `entity/distinct.rs` | Written by an unmerge and by rejecting a `REFERENCE` proposal; cleared by a `Reviewer` merge of the pair; removed when either entity is collected; kept across soft FORGET |
+| `open_reference_keys` | `(u32, [u8; 16], u8 key kind, NameTag, [u8; 16] open EntityId)` | `()` | Key → the open entities waiting under it (multi-valued), read when identity arrives | `open_reference.rs` (definition `tables/open_reference.rs`) | Written when an open entity waits; retired when it is resolved, confirmed or discarded |
+| `open_reference_keys_by_entity` | `(u32, [u8; 16], [u8; 16] open EntityId, u8 key kind, NameTag)` | `()` | Reverse of `open_reference_keys`, row for row, so retiring an open entity reads only its keys | `open_reference.rs` | Written and retired with its mirror row |
+| `open_reference_ambiguity` | `(u32, [u8; 16], [u8; 16] open EntityId, [u8; 16] candidate EntityId)` | `()` | One row per pending `REFERENCE` proposal of an open entity with a confirmed holder of its key; an entity with a row is an ambiguous reference | `open_reference.rs` | Removed when review decides the proposal or the proposals are dismissed; the last row removed settles the ambiguity |
+| `entity_description_keys` | `(u32, [u8; 16], NameTag description tag, [u8; 16] EntityId)` | `()` | The descriptions entities are held under; binds only while one live confirmed entity holds it | `entity/descriptions.rs` (definition `tables/entity.rs`) | Keyed by the described entity: a merge carries it through the redirect, an unmerge returns it; removed on release |
+| `entity_description_keys_by_entity` | `(u32, [u8; 16], [u8; 16] EntityId, NameTag description tag)` | `NameTag` (words tag) | Reverse of `entity_description_keys`; the value is the row's key in `entity_description_words` | `entity/descriptions.rs` | Written and released with its mirror row |
+| `entity_description_anchors` | `(u32, [u8; 16], [u8; 16] anchor EntityId, [u8; 16] holder EntityId)` | `()` | Holders of descriptions scoped to an anchor entity ("my boss" → the speaker) | `entity/descriptions.rs` | A merge of the anchor re-anchors to the survivor, an unmerge returns it; a row whose holder keeps no such description is dropped when read |
+| `entity_description_words` | `(u32, [u8; 16], NameTag words tag, [u8; 16] EntityId, NameTag description tag)` | `()` | Every held description again under its words scoped to no anchor; read only by recall, never by a binding | `entity/descriptions.rs` | Written, re-keyed and released with the description row it mirrors |
+| `entity_key_words` | `(u32, [u8; 16], [u8; 16] EntityId, u8 KeyWordsUse, NameTag)` | `KeyWords` | Sealed words behind each keyed tag no mention re-derives: open-entity name keys, description keys, identity tags | `entity/key_words.rs` (definition `tables/entity.rs`) | A space-key rotation re-keys each row; a row whose subject was erased is removed with its tag |
+| `entity_stated_aliases` | `(u32, [u8; 16], NameTag subject-name tag, [u8; 16] EntityId)` | `StatedAlias` | Spellings a memory gave an entity on the composer's word alone, with their standing (`Binding` or demoted) | `entity/stated_aliases.rs` (definition `tables/entity.rs`) | Keyed by the resolved entity, redirected by merge and returned by unmerge; removed when promoted to a confirmed alias; re-keyed on rotation |
+| `memory_resolution_counts` | `(u32, [u8; 16], [u8; 16] MemoryId)` | `(u32 unkeyed references, u32 refused facts, bool counted)` | What each memory's current publication adds to the space's resolution counts | `space_settlement/memory_resolution.rs` | Written on publish; uncounted on soft FORGET and counted again on restore; removed on hard FORGET, expired restore or discarded source |
+
+`__memory_succession_policy` (§1) is a singleton of the space's records database, outside this scope-keyed set.
 
 ## 16. Per-shard non-redb storage
 

@@ -2,9 +2,8 @@
 //!
 //! A memory's write produces derived artifacts across several stages — the
 //! embedding vector (sync), the stored metadata row (sync), the typed-graph
-//! rows (async extractor), the derived `SimilarTo` / `FollowedBy` edges
-//! (async auto_edge / temporal_edge), and the analyzed lexical terms (async
-//! text-indexer). Only the vector's *embedding* and the graph/edge *rows*
+//! rows (async extractor), the derived `SimilarTo` edges (async auto_edge),
+//! and the analyzed lexical terms (async text-indexer). Only the vector's *embedding* and the graph/edge *rows*
 //! survive in their native tables; the analyzed terms are otherwise discarded
 //! once indexed. This module keeps a friendly, denormalized copy of that set
 //! as individually sealed artifact sections so `MEMORY_INSPECT` can show any memory's full
@@ -23,13 +22,13 @@
 //!   piggybacked on the memory-row write so it costs no extra transaction on
 //!   the ack path.
 //! - **async** (background workers, off the ack path): the extractor merges
-//!   the graph, `auto_edge` / `temporal_edge` merge the derived edges.
+//!   the graph, `auto_edge` merges the derived edges.
 //!
 //! Every async producer uses [`merge_memory_artifact`] — a read-modify-write
 //! inside a single redb write txn. redb's exclusive write lock serializes
 //! concurrent producers on the shard, so a later merge never clobbers an
 //! earlier one's fields; each touches only its own portion of the bundle. The
-//! extractor and the two edge workers additionally share one field (`graph`)
+//! extractor and the auto-edge worker additionally share one field (`graph`)
 //! rather than each getting their own — see [`merge_edge_links`] for how they
 //! avoid clobbering each other there. The sync producer is the exception: it
 //! writes the row outright, because it runs under a freshly reserved memory id
@@ -1139,8 +1138,8 @@ impl RedbFault for ArtifactError {
 /// current committed entity/statement/relation graph on every call (via
 /// [`crate::graph_enrichment::fetch_enrichment_for`]), so its merge fully
 /// replaces edges of these kinds — but must leave edges of every other kind
-/// (the `auto_edge` / `temporal_edge` derived edges, which share the same
-/// bundle field) untouched.
+/// (the `auto_edge` derived edges, which share the same bundle field)
+/// untouched.
 const EXTRACTOR_EDGE_KINDS: [&str; 2] = ["statement", "relation"];
 
 /// Read-modify-write one memory's artifact bundle inside `wtxn`. Reads the
@@ -1321,20 +1320,18 @@ pub fn merge_graph_from_committed(
     Ok(unresolved)
 }
 
-/// Merge derived memory↔memory edges (`SimilarTo` from `auto_edge`,
-/// `FollowedBy` from `temporal_edge`) into the bundle's shared `graph`
-/// field, resolving each linked memory's text into a `"memory"`-kind
+/// Merge derived memory↔memory edges (`SimilarTo` from `auto_edge`) into
+/// the bundle's shared `graph` field, resolving each linked memory's text into a `"memory"`-kind
 /// [`EncodeGraphNode`] so the bundle is self-contained (matching how
 /// [`merge_graph_from_committed`] resolves canonical entity names inline
 /// rather than deferring to a later read-time enrichment call). `memory_id`
-/// is the memory this bundle belongs to (the source for `auto_edge`, the
-/// successor for `temporal_edge`); `links` are `(from, to, weight)`
-/// triples oriented to match the real edge direction the cycle wrote, and
-/// `edge_kind` is `"similar_to"` or `"followed_by"`.
+/// is the memory this bundle belongs to (the edge source); `links` are
+/// `(from, to, weight)` triples oriented to match the real edge direction
+/// the cycle wrote, and `edge_kind` names the edge kind (`"similar_to"`).
 ///
 /// Unlike `merge_graph_from_committed` (which recomputes and replaces the
 /// *entire* entity/statement/relation graph on every call, since it always
-/// re-reads the full committed set), an `auto_edge`/`temporal_edge` cycle
+/// re-reads the full committed set), an `auto_edge` cycle
 /// only ever sees one cycle's worth of new links — a memory's out-edge
 /// budget accumulates across many cycles — so this merge **appends**
 /// rather than replaces, deduping on `(source, target, kind)` so a retried
@@ -2925,8 +2922,8 @@ mod tests {
 
     #[test]
     fn memory_to_memory_edges_are_not_stale_extraction() {
-        // `similar_to` / `followed_by` are written by the auto-edge and
-        // temporal workers, not the extractor. A memory carrying only those
+        // `similar_to` / `followed_by` are memory-to-memory links, not
+        // extractor output. A memory carrying only those
         // has nothing for a re-extraction to clear, so the gate must still
         // skip the write txn — otherwise every derived-edge memory pays for
         // a no-op merge on every failed extraction cycle.

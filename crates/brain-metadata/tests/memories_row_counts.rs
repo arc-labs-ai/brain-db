@@ -584,6 +584,7 @@ fn people_count_tracks_person_entities() {
         1.0,
         "same person".into(),
         MergeActor::System,
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         60,
         10,
     )

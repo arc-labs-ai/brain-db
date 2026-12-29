@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, AssertionSchema, CandidateEntityRef, CandidateOutcome, CandidateReference,
-    CandidateSlot, CandidateSourceRole, ComposeLimits, ComposedCandidate, SchemaGenerationId,
-    SchemaViewLimits,
+    CandidateSlot, CandidateSourceRole, ComposeLimits, ComposedCandidate, GroupMember,
+    OpenReferent, SchemaGenerationId, SchemaViewLimits,
 };
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     AudienceMember, KnownProperties, PrecedingTurns, ReferenceLabel, RoleIdentity, SourceContext,
-    SourceContextParts,
+    SourceContextParts, StructuralSlot,
 };
 use brain_core::time::Span;
 use brain_core::MemoryId;
@@ -183,7 +183,7 @@ fn pro_form_facts(case: &ProForm, name: Option<&str>) -> Vec<Value> {
         fact(
             case.first,
             json!({"base_form": "be", "definition": "exist", "text": null, "symmetric": false}),
-            json!([{"role": "subject", "quote": case.name.split(' ').next().unwrap(),
+            json!([{"role": "subject", "quote": case.name.split(' ').next().unwrap(), "description": null,
                     "name": case.name, "kind": "person", "ref": "named", "identity": "known"}]),
         ),
         fact(
@@ -199,11 +199,11 @@ fn pro_form_facts(case: &ProForm, name: Option<&str>) -> Vec<Value> {
 fn pro_form_role(words: &str, name: Option<&str>) -> Value {
     match name {
         Some(name) => {
-            json!([{"role": "subject", "quote": words, "name": name, "kind": "person",
+            json!([{"role": "subject", "quote": words, "description": null, "name": name, "kind": "person",
                     "ref": "pro_form", "identity": "known"}])
         }
         None => {
-            json!([{"role": "subject", "quote": words, "ref": "pro_form", "identity": "known"}])
+            json!([{"role": "subject", "quote": words, "description": null, "ref": "pro_form", "identity": "known"}])
         }
     }
 }
@@ -244,8 +244,21 @@ fn a_pro_form_keeps_its_words_and_label_in_every_domain_and_language() {
     }
 }
 
+/// The open referent the subject of `candidate` waits as, if any.
+fn open_subject(candidate: &AssertionCandidate) -> Option<&OpenReferent> {
+    candidate.fields().find_map(|field| match field.value() {
+        CandidateSlot::Entity(entity) if field.slot() == StructuralSlot::Subject => {
+            match &entity.reference {
+                CandidateEntityRef::Open(open) => Some(open),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
 #[test]
-fn an_unresolved_pro_form_subject_refuses_its_fact_and_is_never_kept_as_its_words() {
+fn an_unresolved_pro_form_subject_keeps_its_fact_open_and_never_names_its_words() {
     for case in &PRO_FORMS {
         let rows = compose_rows(case.text, "Ana", &[], pro_form_facts(case, None));
         assert!(
@@ -253,21 +266,19 @@ fn an_unresolved_pro_form_subject_refuses_its_fact_and_is_never_kept_as_its_word
             "{}: the antecedent's own fact decodes",
             case.domain
         );
-        let CandidateOutcome::Rejected(refusal) = &rows[1].outcome else {
+        let CandidateOutcome::Decoded(candidate) = &rows[1].outcome else {
             panic!(
-                "{}: a fact whose subject names nothing is refused: {:?}",
+                "{}: a fact whose subject names nothing is kept: {:?}",
                 case.domain, rows[1].outcome
             );
         };
+        let open = open_subject(candidate)
+            .unwrap_or_else(|| panic!("{}: the subject is open: {candidate:?}", case.domain));
+        assert_eq!(open.key(), None, "{}", case.domain);
+        assert_eq!(open.label(), ReferenceLabel::ProForm, "{}", case.domain);
         assert_eq!(
-            refusal.reason(),
-            brain_core::nodes::assertion_derivation::ComposeReason::InvalidReference,
-            "{}",
-            case.domain
-        );
-        assert_eq!(
-            refusal.path().to_string(),
-            "facts[1].roles[0]",
+            open.span(),
+            Some(span(case.text, case.words)),
             "{}",
             case.domain
         );
@@ -298,7 +309,7 @@ fn a_predicate_keeps_the_words_its_quote_writes() {
         vec![fact(
             text,
             json!({"base_form": "win", "definition": "be victorious", "text": null, "symmetric": false}),
-            json!([{"role": "subject", "quote": "I", "ref": "speaker"}]),
+            json!([{"role": "subject", "quote": "I", "description": null, "ref": "speaker"}]),
         )],
     );
     let predicate = &candidate.parts().predicate.as_ref().unwrap().sense;
@@ -306,11 +317,11 @@ fn a_predicate_keeps_the_words_its_quote_writes() {
 }
 
 #[test]
-fn a_deictic_role_records_the_declared_agent_or_refuses_its_fact() {
+fn a_deictic_role_records_the_declared_agent_or_stays_open() {
     let text = "I told you the valve failed";
     let roles = json!([
-        {"role": "subject", "quote": "I", "ref": "speaker"},
-        {"role": "recipient", "quote": "you", "ref": "addressee"},
+        {"role": "subject", "quote": "I", "description": null, "ref": "speaker"},
+        {"role": "recipient", "quote": "you", "description": null, "ref": "addressee"},
     ]);
     let tell =
         json!({"base_form": "tell", "definition": "inform", "text": "told", "symmetric": false});
@@ -338,17 +349,23 @@ fn a_deictic_role_records_the_declared_agent_or_refuses_its_fact() {
         ]
     );
 
-    // No audience is declared: "you" names no one, so the fact is refused
-    // and its words are never stored.
+    // No audience is declared: "you" names no one, so the listener is kept
+    // open as its words under no key, and the fact stands.
     let rows = compose_rows(text, "Velk", &[], vec![fact(text, tell, roles)]);
-    let CandidateOutcome::Rejected(refusal) = &rows[0].outcome else {
-        panic!("an unplaced listener refuses its fact: {rows:?}");
+    let CandidateOutcome::Decoded(candidate) = &rows[0].outcome else {
+        panic!("an unplaced listener keeps its fact: {rows:?}");
     };
-    assert_eq!(
-        refusal.reason(),
-        brain_core::nodes::assertion_derivation::ComposeReason::InvalidReference
-    );
-    assert_eq!(refusal.path().to_string(), "facts[0].roles[1]");
+    let opened: Vec<_> = candidate
+        .fields()
+        .filter_map(|field| match field.value() {
+            CandidateSlot::Entity(entity) => match &entity.reference {
+                CandidateEntityRef::Open(open) => Some((open.words(), open.label(), open.key())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, [("you", ReferenceLabel::Addressee, None)]);
 }
 
 #[test]
@@ -358,7 +375,7 @@ fn a_role_keeps_the_identity_the_composer_declares_in_each_domain() {
             "clinical",
             "a nurse checked the drip",
             "a nurse",
-            json!({"role": "subject", "quote": "a nurse", "name": "nurse", "kind": "person",
+            json!({"role": "subject", "quote": "a nurse", "description": "nurse",
                    "ref": "described", "identity": "generic"}),
             ReferenceLabel::Described,
             RoleIdentity::Generic,
@@ -368,8 +385,8 @@ fn a_role_keeps_the_identity_the_composer_declares_in_each_domain() {
             "legal",
             "The defendant appealed",
             "The defendant",
-            json!({"role": "subject", "quote": "The defendant", "name": "defendant",
-                   "kind": "person", "ref": "described", "identity": "particular"}),
+            json!({"role": "subject", "quote": "The defendant", "description": "defendant",
+                   "ref": "described", "identity": "particular"}),
             ReferenceLabel::Described,
             RoleIdentity::Particular,
             Some("defendant"),
@@ -379,7 +396,7 @@ fn a_role_keeps_the_identity_the_composer_declares_in_each_domain() {
             "the replica database failed over",
             "the replica database",
             json!({"role": "subject", "quote": "the replica database",
-                   "name": "replica database", "kind": "thing", "ref": "described",
+                   "description": "replica database", "ref": "described",
                    "identity": "particular"}),
             ReferenceLabel::Described,
             RoleIdentity::Particular,
@@ -389,7 +406,7 @@ fn a_role_keeps_the_identity_the_composer_declares_in_each_domain() {
             "retail",
             "Mara restocked the shelf",
             "Mara",
-            json!({"role": "subject", "quote": "Mara", "name": "Mara", "kind": "person",
+            json!({"role": "subject", "quote": "Mara", "description": null, "name": "Mara", "kind": "person",
                    "ref": "named", "identity": "known"}),
             ReferenceLabel::Named,
             RoleIdentity::Known,
@@ -417,12 +434,17 @@ fn a_role_keeps_the_identity_the_composer_declares_in_each_domain() {
             }],
             "{domain}"
         );
-        // A generic mention names no individual, whatever name it carries.
+        // A generic mention names no individual; a particular one is held
+        // by its description, a named one by its name.
         let subject = candidate.parts().roles[0].value();
         match (entity, subject) {
-            (Some(name), CandidateSlot::Entity(entity)) => {
-                assert_eq!(entity.resolved_name(), Some(name), "{domain}");
-            }
+            (Some(held), CandidateSlot::Entity(entity)) => match &entity.reference {
+                CandidateEntityRef::Described(described) => {
+                    assert_eq!(described.description(), held, "{domain}");
+                    assert_eq!(entity.resolved_name(), None, "{domain}");
+                }
+                _ => assert_eq!(entity.resolved_name(), Some(held), "{domain}"),
+            },
             (None, CandidateSlot::Literal { text, .. }) => {
                 assert_eq!(text.as_ref(), words, "{domain}");
             }
@@ -443,7 +465,7 @@ fn a_deictic_role_is_known_whatever_identity_the_composer_marks() {
                 text,
                 json!({"base_form": "act", "definition": "fixture sense", "text": null,
                        "symmetric": false}),
-                json!([{"role": "subject", "quote": "I", "ref": "speaker",
+                json!([{"role": "subject", "quote": "I", "description": null, "ref": "speaker",
                         "identity": "generic"}]),
             )],
         );
@@ -458,21 +480,34 @@ fn a_deictic_role_is_known_whatever_identity_the_composer_marks() {
 }
 
 #[test]
-fn a_group_the_speaker_speaks_for_is_stored_as_its_members_in_each_domain() {
+fn a_group_the_speaker_speaks_for_is_stored_as_one_group_entity_in_each_domain() {
     // Chat to a listener the group includes; clinical handover by a ward
-    // nurse whose group names no other member.
-    for (text, words, members, agents) in [
+    // nurse whose group names no other member; retail chat describing the
+    // group as a store team.
+    for (text, words, description, members, expected) in [
         (
             "we hiked the ridge",
             "we",
+            json!(null),
             json!(["addressee"]),
-            vec![CandidateSourceRole::Creator, CandidateSourceRole::Audience],
+            vec![
+                GroupMember::Speaker,
+                GroupMember::Agent(CandidateSourceRole::Audience),
+            ],
         ),
         (
-            "We discharged the patient",
-            "We",
+            "They told us the ward closes",
+            "us",
             json!(null),
-            vec![CandidateSourceRole::Creator],
+            json!(null),
+            vec![GroupMember::Speaker],
+        ),
+        (
+            "our store team restocked the shelf",
+            "our store team",
+            json!("store team"),
+            json!(null),
+            vec![GroupMember::Speaker],
         ),
     ] {
         let candidate = compose(
@@ -483,30 +518,45 @@ fn a_group_the_speaker_speaks_for_is_stored_as_its_members_in_each_domain() {
                 text,
                 json!({"base_form": "act", "definition": "fixture sense", "text": null,
                        "symmetric": false}),
-                json!([{"role": "subject", "quote": words, "ref": "speaker_group",
+                json!([{"role": "subject", "quote": words, "description": description, "ref": "speaker_group",
                         "members": members}]),
             )],
         );
-        let subjects: Vec<_> = candidate
+        let groups: Vec<_> = candidate
             .parts()
             .roles
             .iter()
             .filter_map(|role| match role.value() {
-                CandidateSlot::Entity(entity) => match entity.reference {
-                    CandidateEntityRef::Source(agent) => Some(agent),
+                CandidateSlot::Entity(entity) => match &entity.reference {
+                    CandidateEntityRef::Group(group) => Some(group.clone()),
                     _ => None,
                 },
                 _ => None,
             })
             .collect();
-        assert_eq!(subjects, agents, "{text}");
+        let [group] = groups.as_slice() else {
+            panic!("{text}: one group subject: {:?}", candidate.parts().roles);
+        };
+        assert_eq!(group.members(), expected.as_slice(), "{text}");
+        assert_eq!(group.speaker(), CandidateSourceRole::Creator, "{text}");
+        assert_eq!(group.description(), description.as_str(), "{text}");
+        assert_eq!(group.span(), Some(span(text, words)), "{text}");
         assert!(
-            records(&candidate)
-                .iter()
-                .all(|record| record.identity == RoleIdentity::Members
-                    && record.label == ReferenceLabel::SpeakerGroup),
-            "{text}: {:?}",
-            records(&candidate)
+            !candidate.parts().roles.iter().any(|role| matches!(
+                role.value(),
+                CandidateSlot::Entity(entity) if matches!(entity.reference, CandidateEntityRef::Source(_))
+            )),
+            "{text}: the group is never stored as the speaker alone"
+        );
+        assert_eq!(
+            records(&candidate),
+            [CandidateReference {
+                span: Some(span(text, words)),
+                label: ReferenceLabel::SpeakerGroup,
+                agent: None,
+                identity: RoleIdentity::Members,
+            }],
+            "{text}"
         );
         assert!(
             !candidate.parts().roles.iter().any(|role| matches!(

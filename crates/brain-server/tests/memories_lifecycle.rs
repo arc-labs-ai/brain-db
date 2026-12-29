@@ -535,7 +535,7 @@ async fn memories_lifecycle_history_retention_related_and_as_of() {
         |cfg| {
             cfg.memory = toml::from_str("max_entries_per_memory = 6").unwrap();
             cfg.workers.auto_edge.enabled = false;
-            cfg.workers.temporal_edge.enabled = false;
+            cfg.workers.succession.enabled = false;
         },
     )
     .await;

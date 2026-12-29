@@ -2333,6 +2333,7 @@ mod tests {
                 0.9,
                 "duplicate".into(),
                 MergeActor::Space(test_scope().space_id_bytes),
+                crate::entity::merge::MergeAuthority::Reviewer,
                 3600,
                 T0,
             )

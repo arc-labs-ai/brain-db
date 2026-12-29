@@ -7449,13 +7449,16 @@ mod tests {
     mod batch_identity;
     mod composed_move;
     mod consolidation_time;
+    mod context_ownership;
     mod corrections;
     mod denial_in_time;
     mod derived_texts;
     mod described_subjects;
     mod description_identity;
+    mod entity_support;
     mod event_occurrences;
     mod followup_window;
+    mod kind_evidence;
     mod kinded_identity;
     mod known_properties;
     mod literal_subject;
@@ -7466,9 +7469,13 @@ mod tests {
     mod naming;
     mod occurred_time;
     mod one_fact_one_edge;
+    mod open_references;
     mod own_account;
     mod primary_type;
     mod question_rows;
+    mod same_as;
+    mod self_relation;
     mod shared_subjects;
+    mod stated_aliases;
     mod supersession;
 }

@@ -1263,9 +1263,9 @@ Opt-in structured observability. §19.
 #### What PLAN does not carry
 
 No `edge_kinds`: the traversal's edge set is the planner's, fixed at
-`[Caused, FollowedBy]` (`default_plan_edge_kinds`,
-`crates/brain-planner/src/plan/path.rs:76-82`) — **two** kinds, not four. There
-is no request field through which to change it.
+`[Caused, FollowedBy, ContinuedBy]` (`default_plan_edge_kinds`,
+`crates/brain-planner/src/plan/path.rs`) — **three** kinds. There is no request
+field through which to change it.
 
 No `max_results`: the returned-path cap is `ScoringStep::default().top_n` = 10,
 also the planner's. `max_branches_explored` bounds how many candidate paths the
@@ -1361,7 +1361,7 @@ If no memory is similar to the goal (low scores), the BFS has weak goal anchors.
 
 Edges have a defined direction (see [02.05 Edges](../02_data_model/05_edges.md)):
 
-All eight kinds are directed. PLAN traverses two of them:
+PLAN traverses three of the kinds:
 
 | Edge kind | Forward semantic | PLAN traverses |
 |---|---|---|
@@ -1374,6 +1374,7 @@ All eight kinds are directed. PLAN traverses two of them:
 | `References` | source mentions target | no |
 | `PartOf` | source is part of target | no |
 | `Supersedes` | source states a newer value of target's fact | no |
+| `ContinuedBy` | target is the next memory of source's thread | yes |
 
 PLAN's forward traversal follows edges in their forward direction; backward traversal goes against. So a path:
 
@@ -1441,13 +1442,16 @@ PLAN's internals is the `trace: bool` flag — see §19, "The PLAN trace
 directions) and every meeting point found, including ones the `max_paths`
 cap excluded from the result.
 
-### 14. Why the traversal set is `Caused` and `FollowedBy`
+### 14. Why the traversal set is `Caused`, `FollowedBy` and `ContinuedBy`
 
-Those two are the forward edges: one asserts that the source produced the
-target, the other that the source preceded it in a session. A chain of either
-reads as progression, which is what a plan is.
+Those three are the forward edges: `Caused` asserts that the source produced
+the target, `FollowedBy` that the source preceded it on the timeline, and
+`ContinuedBy` that the target is the next memory of the source's thread — the
+same subject, fact or relation, across sessions and time gaps. Thread links
+are `CONTINUED_BY` edges, never `FOLLOWED_BY`. A chain of any of them reads as
+progression, which is what a plan is.
 
-The other six are associative or structural. `DerivedFrom` and `PartOf` point at
+The others are associative or structural. `DerivedFrom` and `PartOf` point at
 provenance and composition, not at movement; `SimilarTo` and `References` say two
 memories are about the same thing; `Supports` and `Contradicts` are evidence
 relations, which is REASON's traversal, not PLAN's. Walking them would return
@@ -1796,7 +1800,7 @@ REASON: "what supports/contradicts X?" — finds evidence.
 Different goals, similar mechanics (both traverse the graph). The edge sets are
 disjoint, and both are the planner's, not the caller's:
 
-- PLAN: `[Caused, FollowedBy]`, one bidirectional frontier.
+- PLAN: `[Caused, FollowedBy, ContinuedBy]`, one bidirectional frontier.
 - REASON: `[Supports, DerivedFrom]` for the supporting walk and `[Contradicts]` for the contradicting one, each walking outward only.
 
 ### 15. The "REASON about a memory" pattern

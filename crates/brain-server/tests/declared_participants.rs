@@ -66,7 +66,7 @@ fn creator_fact(quote: &str, creator: &str, object: &str) -> Value {
     let mut fact = quote_fact(quote, "sign up for", creator);
     fact["roles"] = json!([
         {"role": "subject", "value": creator},
-        {"role": "object", "quote": object}
+        {"role": "object", "quote": object, "description": null}
     ]);
     fact
 }
@@ -184,8 +184,8 @@ async fn a_participant_named_first_by_a_fact_keeps_that_entity() {
     script.set(PAINTED, &[("Coravine", "person")], |_| {
         let mut fact = quote_fact(PAINTED, "paint", "Velk");
         fact["roles"] = json!([
-            {"role": "subject", "quote": "Coravine"},
-            {"role": "object", "quote": "a lake"}
+            {"role": "subject", "quote": "Coravine", "description": null},
+            {"role": "object", "quote": "a lake", "description": null}
         ]);
         vec![fact]
     });
@@ -229,7 +229,7 @@ async fn a_declared_service_creator_is_registered_under_its_kind_and_text_names_
     let script = Script::new().await;
     script.set(POSTED, &[], |_| {
         let mut fact = quote_fact(POSTED, "post", "Ledger Bot");
-        fact["roles"] = json!([{"role": "object", "quote": "Invoice 81"}]);
+        fact["roles"] = json!([{"role": "object", "quote": "Invoice 81", "description": null}]);
         vec![fact]
     });
     let dir = tempfile::tempdir().unwrap();
@@ -306,7 +306,7 @@ async fn a_question_naming_a_declared_participant_is_never_supported_without_a_c
 fn thing_fact(quote: &str, subject: &str) -> Value {
     let mut fact = quote_fact(quote, "start", "");
     fact["source"] = json!({"who": null, "relayed_by": null});
-    fact["roles"] = json!([{"role": "subject", "quote": subject}]);
+    fact["roles"] = json!([{"role": "subject", "quote": subject, "description": null}]);
     fact
 }
 

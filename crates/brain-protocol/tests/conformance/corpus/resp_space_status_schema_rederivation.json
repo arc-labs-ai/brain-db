@@ -81,6 +81,10 @@
     "temporal_edges_pending": 0,
     "consolidation_pending": 0,
     "failed_writes": 0,
+    "open_references": 0,
+    "ambiguous_references": 0,
+    "unkeyed_references": 0,
+    "refused_facts": 0,
     "first_failure": null,
     "latest_failure": null,
     "schema_rederivation": {

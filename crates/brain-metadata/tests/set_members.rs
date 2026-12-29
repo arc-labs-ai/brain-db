@@ -364,6 +364,7 @@ fn merging_two_spellings_of_a_service_unions_its_owners() {
         0.99,
         "one service".into(),
         MergeActor::Space([1; 16]),
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         7 * 24 * 60 * 60,
         T0 + DAY,
     )

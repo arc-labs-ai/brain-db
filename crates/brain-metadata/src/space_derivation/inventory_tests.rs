@@ -972,6 +972,7 @@ fn canonical_identity_and_source_admission_follow_the_selected_pin() {
                     0.9,
                     "same identity".into(),
                     actor,
+                    crate::entity::merge::MergeAuthority::Reviewer,
                     1,
                     T0 + 2,
                 )

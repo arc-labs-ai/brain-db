@@ -271,13 +271,7 @@ impl ComposePort for LlmComposer<'_> {
             if response.truncated {
                 return Err(ComposeFailure::LimitExceeded);
             }
-            let output = composition::decode(input, &response.content).map_err(|reason| {
-                if reason == ComposeFailure::InvalidOutput {
-                    ComposeFailure::Declined
-                } else {
-                    reason
-                }
-            })?;
+            let output = composition::decode(input, &response.content)?;
             remaining(deadline)?;
             Ok(output)
         })
@@ -302,9 +296,10 @@ fn audit_excerpt(text: &str) -> &str {
 }
 
 /// A provider that will not serve the call fails the composition
-/// permanently. A served call whose reply the model declined, left empty or
-/// filled with something that is not a composition is declined: the window
-/// is answered with no facts.
+/// permanently. A served call whose reply the model declined or left empty
+/// is declined: the window is answered with no facts. A served reply that
+/// cannot be read as a composition is invalid output, which fails the
+/// composition as invalid data.
 fn compose_provider_failure(error: LlmError) -> ComposeFailure {
     match error {
         LlmError::BudgetExhausted { .. } => ComposeFailure::LimitExceeded,
@@ -314,10 +309,10 @@ fn compose_provider_failure(error: LlmError) -> ComposeFailure {
         LlmError::QuotaExhausted
         | LlmError::PausedTurn { .. }
         | LlmError::SchemaTooLarge { .. } => ComposeFailure::Provider,
-        LlmError::Refused { .. }
-        | LlmError::EmptyContent { .. }
-        | LlmError::OutputDecodeFailed { .. }
-        | LlmError::ValidationFailed { .. } => ComposeFailure::Declined,
+        LlmError::Refused { .. } | LlmError::EmptyContent { .. } => ComposeFailure::Declined,
+        LlmError::OutputDecodeFailed { .. } | LlmError::ValidationFailed { .. } => {
+            ComposeFailure::InvalidOutput
+        }
         error => match error.failure_class() {
             FailureClass::Transient => ComposeFailure::Unavailable,
             FailureClass::Permanent => ComposeFailure::Provider,

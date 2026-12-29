@@ -224,7 +224,7 @@ async fn a_move_stated_only_by_origin_and_destination_ends_the_old_residence() {
                     "relocate",
                     "move from one place to another",
                 )
-                .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+                .subject(Role::named("Priya", Kind::Person).citing(PRIYA))
                 .role("origin", Role::named(BERLIN, Kind::Place))
                 .role("destination", Role::named(AMSTERDAM, Kind::Place))
                 .property(fixtures::RESIDENCE, Values::One)
@@ -261,7 +261,7 @@ async fn a_resulting_state_alone_supersedes_the_old_residence() {
         &Composition::new()
             .fact(residence(
                 "Priya now lives in Amsterdam",
-                Role::resolved("Priya", PRIYA, Kind::Person),
+                Role::named("Priya", Kind::Person).citing(PRIYA),
                 AMSTERDAM,
                 "2025-06-30",
             ))
@@ -293,15 +293,12 @@ const MARA: &str = "Mara Ilic";
 
 fn employment(text: &str, quote: &str, negative: bool) -> Composition {
     let fact = Fact::new(quote, "work at", "be employed by an organization")
-        .subject(Role::resolved(
-            if quote.starts_with("Mara Ilic") {
-                MARA
-            } else {
-                "Mara"
-            },
-            MARA,
-            Kind::Person,
-        ))
+        // A short name names the known Mara Ilic the space already holds.
+        .subject(if quote.starts_with("Mara Ilic") {
+            Role::named(MARA, Kind::Person)
+        } else {
+            Role::named("Mara", Kind::Person).citing(MARA)
+        })
         .object(Role::named(ORCHID, Kind::Organization))
         .property("employer", Values::One);
     let fact = if negative { fact.negative() } else { fact };
@@ -596,10 +593,9 @@ fn records_rule(
                 "require",
                 "impose an obligation",
             )
-            .subject(Role::resolved(
+            .subject(Role::described(
                 "The records rule for Atlas",
                 "records rule",
-                Kind::Thing,
             ))
             .role("qualifiers", Role::named("Atlas", Kind::Thing))
             .link("content", "content")
@@ -708,7 +704,7 @@ fn approval_rule(text: &str, approver: &str, as_value: bool) -> Composition {
         .modality("required")
         .at(Time::as_of("2026-12-22"));
     // A definite description of one individual ("the procurement lead").
-    let party = Role::resolved(&format!("the {approver}"), approver, Kind::Person);
+    let party = Role::described(&format!("the {approver}"), approver);
     let fact = if as_value {
         fact.subject(Role::named("Bluebird", Kind::Organization))
             .object(party)
@@ -815,7 +811,7 @@ async fn the_requester_of_a_rule_never_supersedes_its_approver() {
                     "hand in a request for a decision",
                 )
                 .subject(Role::named("Bluebird", Kind::Organization))
-                .object(Role::resolved("the team lead", "team lead", Kind::Person))
+                .object(Role::described("the team lead", "team lead"))
                 .property("submission of requests above the threshold", Values::One)
                 .modality("required")
                 .at(Time::as_of("2026-12-22")),
@@ -856,7 +852,7 @@ fn moved_filed_under(property: impl Fn(Fact) -> Fact) -> Composition {
                 "move",
                 "relocate one's residence",
             )
-            .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+            .subject(Role::named("Priya", Kind::Person).citing(PRIYA))
             .role("origin", Role::named(BERLIN, Kind::Place))
             .role("destination", Role::named(AMSTERDAM, Kind::Place))
             .at(Time::as_of("2025-06-30")),
@@ -867,7 +863,7 @@ fn moved_filed_under(property: impl Fn(Fact) -> Fact) -> Composition {
                 "live in",
                 "reside in a place",
             )
-            .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+            .subject(Role::named("Priya", Kind::Person).citing(PRIYA))
             .object(Role::named(AMSTERDAM, Kind::Place))
             .role("qualifiers", Role::named(BERLIN, Kind::Place))
             .inferred()
@@ -1162,7 +1158,7 @@ async fn another_value_of_the_holder_or_a_many_valued_fact_is_never_composed_aga
                     "lead",
                     "be in charge of",
                 )
-                .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+                .subject(Role::named("Priya", Kind::Person).citing(PRIYA))
                 .object(Role::literal("the robotics team"))
                 .property("team role", Values::One)
                 .at(Time::as_of("2025-03-01")),
@@ -1176,7 +1172,7 @@ async fn another_value_of_the_holder_or_a_many_valued_fact_is_never_composed_aga
         &Composition::new()
             .fact(
                 Fact::new("Priya often visits Berlin", "visit", "go to a place")
-                    .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+                    .subject(Role::named("Priya", Kind::Person).citing(PRIYA))
                     .object(Role::named(BERLIN, Kind::Place))
                     .property("city visited", Values::Many)
                     .at(Time::as_of("2025-03-02")),

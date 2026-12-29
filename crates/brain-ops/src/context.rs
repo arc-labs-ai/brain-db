@@ -40,7 +40,7 @@ use crate::txn::TxnStore;
 pub const DEFAULT_SUBSCRIBE_POLL_WINDOW: Duration = Duration::from_secs(5);
 
 /// Default window a traced ENCODE (`trace = true`) waits for this write's
-/// async background stages — extractor, auto-edge, temporal-edge — to
+/// async background stages — extractor, auto-edge — to
 /// publish their completion before the trace gives up and marks the
 /// stragglers `Timeout`. The wait is event-driven and returns the instant
 /// the last stage completes, so this bounds only the pathological

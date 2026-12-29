@@ -51,7 +51,7 @@ fn fact(quote: &str, base_form: &str, roles: Value, property: Option<&str>) -> V
 
 /// A role quoting `quote` whose referent the composer names `name`.
 fn role(role: &str, quote: &str, name: &str) -> Value {
-    json!({"role": role, "quote": quote, "name": name, "kind": ""})
+    json!({"role": role, "quote": quote, "description": null, "name": name, "kind": ""})
 }
 
 /// A detection of the `nth` occurrence of `surface` under the label `kind`.
@@ -224,15 +224,23 @@ fn ground_all(
             let CandidateSlot::Entity(entity) = field.value() else {
                 continue;
             };
+            // A detected span's kind is the kind the composer proposed for
+            // it; its detector label is no kind.
             let (span, name, label) = match entity.reference {
                 CandidateEntityRef::Finding(id) => {
                     let hit = findings.value().get(id).unwrap();
-                    (hit.span, None, Some(hit.label))
+                    let proposed = entity.proposed_type.as_ref().and_then(|kind| {
+                        schema.detection_labels().referent_keyed(kind.base_form())
+                    });
+                    (hit.span, None, proposed)
                 }
                 CandidateEntityRef::Named(named) => {
                     (named.span, entity.resolved_name(), named.label)
                 }
-                CandidateEntityRef::Source(_) => continue,
+                CandidateEntityRef::Source(_)
+                | CandidateEntityRef::Described(_)
+                | CandidateEntityRef::Open(_)
+                | CandidateEntityRef::Group(_) => continue,
             };
             let cited = span.slice(text).unwrap().to_owned();
             slots.push(Slot {
@@ -337,12 +345,13 @@ fn a_name_written_with_and_without_its_type_word_is_one_referent_named_without_i
             "organization",
         ),
     ];
-    for (text, detections, facts, name, kind) in cases {
+    for (text, detections, facts, name, detected_as) in cases {
         let slots = ground(text, &detections, facts, json!([]));
+        // One referent; the detector's label is no kind.
         assert_eq!(
             identities(&slots, |cited| cited.contains(name)),
-            [(name.to_owned(), Some(kind))],
-            "{text}: {slots:#?}"
+            [(name.to_owned(), None)],
+            "{text} (detected as {detected_as}): {slots:#?}"
         );
         assert!(
             slots
@@ -407,9 +416,10 @@ fn a_title_and_a_name_are_one_person() {
             ],
             json!([]),
         );
+        // One referent; only the detector labels it, so it has no kind.
         assert_eq!(
             identities(&slots, |cited| cited.contains(name)),
-            [(name.to_owned(), Some("person"))],
+            [(name.to_owned(), None)],
             "{text}: {slots:#?}"
         );
     }
@@ -461,9 +471,10 @@ fn a_referent_a_fact_names_takes_that_proper_name_over_its_description() {
         [("Rise and Crumb".to_owned(), Some("organization"))],
         "{slots:#?}"
     );
+    // Leah is labelled only by the detector, so she has no kind.
     assert_eq!(
         identities(&slots, |cited| cited == "Leah" || cited == "she"),
-        [("Leah".to_owned(), Some("person"))],
+        [("Leah".to_owned(), None)],
         "{slots:#?}"
     );
     // Without a listed kind the name still wins; no evidence gives no kind.
@@ -539,7 +550,8 @@ fn the_composers_kind_for_a_name_outranks_the_detector_label() {
             "{text}: {slots:#?}"
         );
     }
-    // With no listed kind the detector label stands.
+    // With no composer kind the referent has none: a detector label is no
+    // kind.
     let text = "Acme Corp agreed to renew the contract.";
     let slots = ground(
         text,
@@ -554,7 +566,7 @@ fn the_composers_kind_for_a_name_outranks_the_detector_label() {
     );
     assert_eq!(
         identities(&slots, |_| true),
-        [("Acme Corp".to_owned(), Some("organization"))]
+        [("Acme Corp".to_owned(), None)]
     );
 }
 
@@ -582,14 +594,15 @@ fn a_longer_name_holding_another_referent_stays_a_referent_of_its_own() {
 /// A role quoting `quote` whose referent the composer names `name` and
 /// classifies as `kind`.
 fn kinded(role: &str, quote: &str, name: &str, kind: &str) -> Value {
-    json!({"role": role, "quote": quote, "name": name, "kind": kind})
+    json!({"role": role, "quote": quote, "description": null, "name": name, "kind": kind})
 }
 
 #[test]
 fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_each_domain() {
     // Contract, deployment log and retail note: the composer names an event, a
     // change or an abstract noun but gives it no kind, and the detector spans
-    // nothing there. A described individual the detector spans keeps its kind.
+    // nothing there. An individual only the detector labels has no kind
+    // either.
     let cases = [
         (
             "Acme Corp later reduced the renewal to $45,000 per year.",
@@ -629,7 +642,7 @@ fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_e
                 .into_iter()
                 .map(|(_, kind)| kind.is_some())
                 .collect::<Vec<_>>(),
-            [true],
+            [false],
             "{text}"
         );
     }
@@ -639,7 +652,8 @@ fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_e
 fn the_composers_kind_for_a_described_referent_outranks_the_detector_label_in_each_domain() {
     // Chat, hospital roster and lab schedule: the detector labels a recurring
     // occasion an organization; the composer, reading the whole memory,
-    // classifies it as a thing. Without a composer kind the detector's stands.
+    // classifies it as a thing. Without a composer kind it has none: the
+    // detector label is no kind.
     let cases = [
         (
             "Our team standup is at 9:30.",
@@ -688,7 +702,7 @@ fn the_composers_kind_for_a_described_referent_outranks_the_detector_label_in_ea
         );
         assert_eq!(
             identities(&unclassified, |cited| cited.contains(name)),
-            [(name.to_owned(), Some("organization"))],
+            [(name.to_owned(), None)],
             "{text}"
         );
     }
@@ -737,9 +751,10 @@ fn a_code_quoted_inside_a_longer_detected_name_is_that_referent() {
             )],
             json!([]),
         );
+        // The detector's label gives the referent no kind.
         assert_eq!(
             identities(&slots, |cited| cited.contains(code)),
-            vec![(longer.to_owned(), Some(kind))],
+            vec![(longer.to_owned(), None)],
             "{text}: {slots:?}"
         );
     }
@@ -863,14 +878,15 @@ fn a_bare_numbered_cased_or_personal_referent_keeps_its_kind() {
 fn a_detected_head_of_a_description_left_unnamed_carries_no_kind() {
     // Release note: the composer keeps "The deploy freeze" a literal; the
     // detector spans its head noun. Without name evidence the head carries no
-    // kind. A cased head ("the Atlas rollout") keeps the detector's kind.
+    // kind. A cased head ("the Atlas rollout") is a referent, still with no
+    // kind: the detector's label is none.
     let slots = ground(
         "The deploy freeze starts on Friday.",
         &[detected("deploy freeze", 0, "thing", 0.8)],
         vec![fact(
             "The deploy freeze starts on Friday",
             "start",
-            json!([{"role": "subject", "quote": "The deploy freeze"}]),
+            json!([{"role": "subject", "quote": "The deploy freeze", "description": null}]),
             None,
         )],
         json!([]),
@@ -882,16 +898,12 @@ fn a_detected_head_of_a_description_left_unnamed_carries_no_kind() {
         vec![fact(
             "We paused the Atlas rollout",
             "pause",
-            json!([{"role": "object", "quote": "the Atlas rollout"}]),
+            json!([{"role": "object", "quote": "the Atlas rollout", "description": null}]),
             None,
         )],
         json!([]),
     );
-    assert_eq!(
-        kinds_of(&slots, "Atlas rollout"),
-        [Some("thing")],
-        "{slots:#?}"
-    );
+    assert_eq!(kinds_of(&slots, "Atlas rollout"), [None], "{slots:#?}");
 }
 
 #[test]
@@ -953,7 +965,7 @@ fn a_number_with_a_unit_or_a_measured_property_name_is_no_identifier() {
             fact(
                 "The patient's SpO2 was 91%",
                 "be",
-                json!([role("subject", "The patient", "patient"), {"role": "object", "quote": "91%"}]),
+                json!([role("subject", "The patient", "patient"), {"role": "object", "quote": "91%", "description": null}]),
                 Some("oxygen saturation"),
             ),
             "SpO2",
@@ -963,7 +975,7 @@ fn a_number_with_a_unit_or_a_measured_property_name_is_no_identifier() {
             fact(
                 "Ravi bought a 4K monitor",
                 "buy",
-                json!([role("subject", "Ravi", "Ravi"), {"role": "object", "quote": "a 4K monitor"}]),
+                json!([role("subject", "Ravi", "Ravi"), {"role": "object", "quote": "a 4K monitor", "description": null}]),
                 None,
             ),
             "4K",
@@ -1025,7 +1037,7 @@ fn a_code_cited_as_a_value_is_a_mention_while_a_unit_shaped_value_stays_a_quanti
             vec![fact(
                 quote,
                 "be",
-                json!([role("subject", holder, name), {"role": "object", "quote": code}]),
+                json!([role("subject", holder, name), {"role": "object", "quote": code, "description": null}]),
                 Some("identifier"),
             )],
             json!([]),
@@ -1043,7 +1055,7 @@ fn a_code_cited_as_a_value_is_a_mention_while_a_unit_shaped_value_stays_a_quanti
         vec![fact(
             "Mira's hotel room is 3B",
             "be",
-            json!([role("subject", "Mira", "Mira"), {"role": "object", "quote": "3B"}]),
+            json!([role("subject", "Mira", "Mira"), {"role": "object", "quote": "3B", "description": null}]),
             Some("room"),
         )],
         json!([]),
@@ -1073,8 +1085,8 @@ fn a_name_labelled_a_person_and_a_thing_in_one_memory_is_one_referent() {
             quote,
             "act",
             json!([
-                {"role": "subject", "quote": name, "name": name, "kind": "person"},
-                {"role": "object", "quote": name, "name": name, "kind": "thing"}
+                {"role": "subject", "quote": name, "description": null, "name": name, "kind": "person"},
+                {"role": "object", "quote": name, "description": null, "name": name, "kind": "thing"}
             ]),
             None,
         )];
@@ -1105,15 +1117,15 @@ fn a_spelling_the_roles_give_one_kind_stays_one_referent() {
             "Jordan called Vem",
             "call",
             json!([
-                {"role": "subject", "quote": "Jordan", "name": "Jordan", "kind": "person"},
-                {"role": "object", "quote": "Vem", "name": "Vem", "kind": "person"}
+                {"role": "subject", "quote": "Jordan", "description": null, "name": "Jordan", "kind": "person"},
+                {"role": "object", "quote": "Vem", "description": null, "name": "Vem", "kind": "person"}
             ]),
             None,
         ),
         fact(
             "later Jordan wrote back",
             "write",
-            json!([{"role": "subject", "quote": "Jordan", "name": "Jordan", "kind": "person"}]),
+            json!([{"role": "subject", "quote": "Jordan", "description": null, "name": "Jordan", "kind": "person"}]),
             None,
         ),
     ];
@@ -1143,7 +1155,7 @@ fn a_detected_name_the_composer_names_as_another_referent_is_that_referents_spel
             "whom everyone calls Bobby",
             "call",
             json!([
-                {"role": "object", "quote": "Bobby", "name": "Robert Mensah", "kind": "person"}
+                {"role": "object", "quote": "Bobby", "description": null, "name": "Robert Mensah", "kind": "person"}
             ]),
             None,
         ),
@@ -1151,7 +1163,7 @@ fn a_detected_name_the_composer_names_as_another_referent_is_that_referents_spel
             "Robert Mensah, whom everyone calls Bobby, coaches the swim team",
             "coach",
             json!([
-                {"role": "subject", "quote": "Robert Mensah", "name": "Robert Mensah", "kind": "person"}
+                {"role": "subject", "quote": "Robert Mensah", "description": null, "name": "Robert Mensah", "kind": "person"}
             ]),
             None,
         ),
@@ -1182,8 +1194,8 @@ fn a_listed_short_name_a_role_names_by_a_fuller_name_is_that_one_referent() {
         "Priya and Tomasz have a book club call every first Monday of the month",
         "have",
         json!([
-            {"role": "subject", "quote": "Priya", "name": "Priya Raman", "kind": "person"},
-            {"role": "participant", "quote": "Tomasz", "name": "Tomasz Novak", "kind": "person"}
+            {"role": "subject", "quote": "Priya", "description": null, "name": "Priya Raman", "kind": "person"},
+            {"role": "participant", "quote": "Tomasz", "description": null, "name": "Tomasz Novak", "kind": "person"}
         ]),
         None,
     )];
@@ -1219,15 +1231,15 @@ fn every_occurrence_of_a_short_name_the_roles_name_one_way_is_that_referent() {
             "Priya booked the boardroom",
             "book",
             json!([
-                {"role": "subject", "quote": "Priya", "name": "Priya Raman", "kind": "person"},
-                {"role": "object", "quote": "the boardroom", "name": "boardroom", "kind": "place"}
+                {"role": "subject", "quote": "Priya", "description": null, "name": "Priya Raman", "kind": "person"},
+                {"role": "object", "quote": "the boardroom", "description": null, "name": "boardroom", "kind": "place"}
             ]),
             None,
         ),
         fact(
             "Priya and Tomasz host the review",
             "host",
-            json!([{"role": "subject", "quote": "Tomasz", "name": "Tomasz", "kind": "person"}]),
+            json!([{"role": "subject", "quote": "Tomasz", "description": null, "name": "Tomasz", "kind": "person"}]),
             None,
         ),
     ];
@@ -1259,21 +1271,21 @@ fn a_short_name_the_roles_name_as_two_people_joins_neither() {
             "Neria Chen and Neria Lopez share an office",
             "share",
             json!([
-                {"role": "subject", "quote": "Neria Chen", "name": "Neria Chen", "kind": "person"},
-                {"role": "participant", "quote": "Neria Lopez", "name": "Neria Lopez", "kind": "person"}
+                {"role": "subject", "quote": "Neria Chen", "description": null, "name": "Neria Chen", "kind": "person"},
+                {"role": "participant", "quote": "Neria Lopez", "description": null, "name": "Neria Lopez", "kind": "person"}
             ]),
             None,
         ),
         fact(
             "Neria waters the plants",
             "water",
-            json!([{"role": "subject", "quote": "Neria", "name": "Neria Chen", "kind": "person"}]),
+            json!([{"role": "subject", "quote": "Neria", "description": null, "name": "Neria Chen", "kind": "person"}]),
             None,
         ),
         fact(
             "Neria orders lunch",
             "order",
-            json!([{"role": "subject", "quote": "Neria", "name": "Neria Lopez", "kind": "person"}]),
+            json!([{"role": "subject", "quote": "Neria", "description": null, "name": "Neria Lopez", "kind": "person"}]),
             None,
         ),
     ];
@@ -1471,7 +1483,7 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
             fact(
                 "both seem to have strong preferences",
                 "have",
-                json!([{"role": "subject", "quote": "both", "name": "ferrets", "kind": "thing", "ref": "pro_form", "identity": "known"}]),
+                json!([{"role": "subject", "quote": "both", "description": null, "name": "ferrets", "kind": "thing", "ref": "pro_form", "identity": "known"}]),
                 None,
             ),
         ],
@@ -1497,7 +1509,7 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
             fact(
                 "pitched it to producers",
                 "pitch",
-                json!([{"role": "object", "quote": "it", "name": "plan", "kind": "thing",
+                json!([{"role": "object", "quote": "it", "description": null, "name": "plan", "kind": "thing",
                     "ref": "pro_form", "identity": "known", "class": "plan"}]),
                 None,
             ),
@@ -1524,7 +1536,7 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
 /// A role quoting `quote` whose referent the composer names `name`, kinds a
 /// thing and classes as `class`.
 fn classed(role: &str, quote: &str, name: &str, class: &str) -> Value {
-    json!({"role": role, "quote": quote, "name": name, "kind": "thing", "class": class})
+    json!({"role": role, "quote": quote, "description": null, "name": name, "kind": "thing", "class": class})
 }
 
 #[test]
@@ -1582,31 +1594,31 @@ const SPELLING_FIXTURES: [SpellingFixture; 7] = [
         "Neria started lisinopril after the {W} review.",
         &[("{W}", 0, "person", 0.9)],
         r#"[{"id": null, "quote": "Neria started lisinopril after the {W} review", "roles":
-            [{"role": "subject", "quote": "Neria", "name": "Neria", "kind": "person"},
-             {"role": "object", "quote": "lisinopril", "name": "lisinopril", "kind": "thing"}]}]"#,
+            [{"role": "subject", "quote": "Neria", "description": null, "name": "Neria", "kind": "person"},
+             {"role": "object", "quote": "lisinopril", "description": null, "name": "lisinopril", "kind": "thing"}]}]"#,
         "[]",
     ),
     (
         "The lab sequenced {w} from the sample.",
         &[],
         r#"[{"id": null, "quote": "The lab sequenced {w} from the sample", "roles":
-            [{"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing", "class": "{w}"}]}]"#,
+            [{"role": "object", "quote": "{w}", "description": null, "name": "{w}", "kind": "thing", "class": "{w}"}]}]"#,
         "[]",
     ),
     (
         "She started {w} in March and tolerates {w} well.",
         &[("{w}", 0, "thing", 0.8), ("{w}", 1, "thing", 0.7)],
         r#"[{"id": null, "quote": "She started {w} in March", "roles":
-            [{"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing", "class": "medication"}]},
+            [{"role": "object", "quote": "{w}", "description": null, "name": "{w}", "kind": "thing", "class": "medication"}]},
            {"id": null, "quote": "tolerates {w} well", "roles":
-            [{"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing", "class": "{w}"}]}]"#,
+            [{"role": "object", "quote": "{w}", "description": null, "name": "{w}", "kind": "thing", "class": "{w}"}]}]"#,
         "[]",
     ),
     (
         "The patient's {w} was sequenced at the clinic.",
         &[("{w}", 0, "thing", 0.9)],
         r#"[{"id": null, "quote": "The patient's {w} was sequenced", "roles":
-            [{"role": "subject", "quote": "The patient's {w}", "name": "{w}", "kind": "thing",
+            [{"role": "subject", "quote": "The patient's {w}", "description": "{w}",
               "ref": "described", "identity": "generic", "class": "{w}",
               "holder": {"quote": "The patient", "ref": "described", "name": "patient"}}]}]"#,
         "[]",
@@ -1615,25 +1627,25 @@ const SPELLING_FIXTURES: [SpellingFixture; 7] = [
         "Dr. Imani prescribed {w} to Priya Shah.",
         &[("Priya Shah", 0, "person", 0.95)],
         r#"[{"id": null, "quote": "Dr. Imani prescribed {w} to Priya Shah", "roles":
-            [{"role": "subject", "quote": "Dr. Imani", "name": "Imani", "kind": "person"},
-             {"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing"},
-             {"role": "recipient", "quote": "Priya Shah", "name": "Priya Shah", "kind": "person"}]}]"#,
+            [{"role": "subject", "quote": "Dr. Imani", "description": null, "name": "Imani", "kind": "person"},
+             {"role": "object", "quote": "{w}", "description": null, "name": "{w}", "kind": "thing"},
+             {"role": "recipient", "quote": "Priya Shah", "description": null, "name": "Priya Shah", "kind": "person"}]}]"#,
         r#"[{"name": "{w}", "kind": "thing"}, {"name": "Priya Shah", "kind": "person"}]"#,
     ),
     (
         "{W} levels rose after the dose.",
         &[],
         r#"[{"id": null, "quote": "{W} levels rose", "roles":
-            [{"role": "subject", "quote": "{W} levels", "name": "{w} levels", "kind": "thing"}]}]"#,
+            [{"role": "subject", "quote": "{W} levels", "description": null, "name": "{w} levels", "kind": "thing"}]}]"#,
         "[]",
     ),
     (
         "The {WW} panel came back and the {w} sample was clean.",
         &[("{WW}", 0, "thing", 0.85)],
         r#"[{"id": null, "quote": "The {WW} panel came back", "roles":
-            [{"role": "subject", "quote": "The {WW} panel", "name": "{WW} panel", "kind": "thing"}]},
+            [{"role": "subject", "quote": "The {WW} panel", "description": null, "name": "{WW} panel", "kind": "thing"}]},
            {"id": null, "quote": "the {w} sample was clean", "roles":
-            [{"role": "subject", "quote": "the {w} sample", "name": "sample", "kind": "thing"}]}]"#,
+            [{"role": "subject", "quote": "the {w} sample", "description": null, "name": "sample", "kind": "thing"}]}]"#,
         "[]",
     ),
 ];
@@ -1741,8 +1753,8 @@ fn a_held_common_noun_is_its_holders_individual() {
         vec![fact(
             "Jivara's ferrets love the lake",
             "love",
-            json!([{"role": "subject", "quote": "Jivara's ferrets", "name": "ferrets", "kind": "thing",
-                "ref": "described", "identity": "particular", "class": "ferret",
+            json!([{"role": "subject", "quote": "Jivara's ferrets", "description": null, "name": "ferrets", "kind": "thing",
+                "ref": "named", "identity": "particular", "class": "ferret",
                 "holder": {"quote": "Jivara", "ref": "named", "name": "Jivara"}}]),
             None,
         )],
@@ -2059,8 +2071,8 @@ fn a_possessor_the_composer_marks_as_holder_is_a_referent_in_each_language() {
             detected(owner, 0, owner_kind, 0.95),
         ];
         let object = |holder: Option<Value>| {
-            let mut role = json!({"role": "object", "quote": filler, "name": held_name,
-                "kind": held_kind, "ref": "described", "identity": "particular"});
+            let mut role = json!({"role": "object", "quote": filler, "description": null, "name": held_name,
+                "kind": held_kind, "ref": "named", "identity": "particular"});
             if let Some(holder) = holder {
                 role["holder"] = holder;
             }
@@ -2073,9 +2085,10 @@ fn a_possessor_the_composer_marks_as_holder_is_a_referent_in_each_language() {
             "{text}"
         );
         let slots = ground(text, &detections, facts(marked()), json!([]));
+        // The holder carries no composer kind; the detector's label is none.
         assert_eq!(
             identities(&slots, |cited| cited == owner),
-            [(owner.to_owned(), Some(owner_kind))],
+            [(owner.to_owned(), None)],
             "{text}: {slots:?}"
         );
         // With no holder marked nothing composed cites the owner's words, so
@@ -2106,7 +2119,7 @@ fn a_detected_pronoun_never_renames_the_referent_the_composer_names() {
             fact(
                 "he is full of energy",
                 "be full of energy",
-                json!([{"role": "subject", "quote": "he", "name": "Max", "kind": "thing", "ref": "pro_form", "identity": "known"}]),
+                json!([{"role": "subject", "quote": "he", "description": null, "name": "Max", "kind": "thing", "ref": "pro_form", "identity": "known"}]),
                 None,
             ),
         ],
@@ -2167,7 +2180,7 @@ fn a_pro_form_binds_the_referent_its_memory_or_an_earlier_turn_spells_in_any_dom
             vec![fact(
                 quote,
                 base_form,
-                json!([{"role": "subject", "quote": words, "name": name, "kind": kind, "ref": "pro_form", "identity": "known"}]),
+                json!([{"role": "subject", "quote": words, "description": null, "name": name, "kind": kind, "ref": "pro_form", "identity": "known"}]),
                 None,
             )],
             json!([]),

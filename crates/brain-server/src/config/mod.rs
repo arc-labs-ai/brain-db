@@ -1149,11 +1149,10 @@ pub struct WorkersConfig {
     /// Section may be omitted; every field has a default.
     #[serde(default)]
     pub extractor: ExtractorWorkerConfig,
-    /// Substrate auto-derived `FollowedBy` edges keyed on
-    /// per-space temporal adjacency. Defaults kick in when the
-    /// section is omitted from TOML.
+    /// `FollowedBy` links of the exact-space link pipeline. Defaults
+    /// kick in when the section is omitted from TOML.
     #[serde(default)]
-    pub temporal_edge: TemporalEdgeWorkerConfig,
+    pub succession: SuccessionConfig,
     /// Substrate auto-derived `Caused` edges, sourced from
     /// extractor-asserted causal statements (`brain:caused_by` etc).
     /// No-schema deployments resolve an empty whitelist and the
@@ -1192,12 +1191,12 @@ pub struct WorkersConfig {
 
 impl WorkersConfig {
     /// The exact-space link policy of `[workers.auto_edge]` and
-    /// `[workers.temporal_edge]`. A section with `enabled = false` disables
+    /// `[workers.succession]`. A section with `enabled = false` disables
     /// its stage, which then settles every queued memory `Empty`.
     ///
     /// # Errors
     /// Refuses an enabled `auto_edge` whose `top_k` is outside
-    /// `1..=MAX_SIMILAR_PER_SOURCE`, and an enabled `temporal_edge` whose
+    /// `1..=MAX_SIMILAR_PER_SOURCE`, and an enabled `succession` whose
     /// `window_seconds` is zero or whose `weight_min` is not in `(0, 1)`. Which
     /// cosines are similar is decided by each space's own calibration, never
     /// by a configured cut.
@@ -1213,19 +1212,19 @@ impl WorkersConfig {
                     .map_err(|error| invalid("auto_edge", error))
             })
             .transpose()?;
-        let temporal = self
-            .temporal_edge
+        let succession = self
+            .succession
             .enabled
             .then(|| {
-                brain_metadata::TemporalEdgePolicy::new(
-                    self.temporal_edge.window_seconds,
-                    self.temporal_edge.weight_min,
-                    self.temporal_edge.cross_session,
+                brain_metadata::SuccessionPolicy::new(
+                    self.succession.window_seconds,
+                    self.succession.weight_min,
+                    self.succession.cross_session,
                 )
-                .map_err(|error| invalid("temporal_edge", error))
+                .map_err(|error| invalid("succession", error))
             })
             .transpose()?;
-        Ok(brain_metadata::SpaceLinkPolicy::new(auto, temporal))
+        Ok(brain_metadata::SpaceLinkPolicy::new(auto, succession))
     }
 }
 
@@ -1828,83 +1827,53 @@ fn default_auto_edge_channel_capacity() -> usize {
     1024
 }
 
-/// `[workers.temporal_edge]` TOML section. Controls the substrate
-/// `FollowedBy` derivation worker. Every field defaults
-/// so an existing `dev.toml` keeps working without edits.
+/// `[workers.succession]` TOML section. Configures the `FollowedBy`
+/// succession links of the exact-space link pipeline: each memory queued in
+/// an exact space is placed on its subject's event-time timeline and linked
+/// from its predecessor and to its successor when their event times lie
+/// within the window. Every field defaults.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct TemporalEdgeWorkerConfig {
-    /// Master switch. `false` skips registration entirely.
-    #[serde(default = "default_temporal_edge_enabled")]
+pub struct SuccessionConfig {
+    /// Master switch. `false` disables the succession stage, which then
+    /// settles every queued memory `Empty`.
+    #[serde(default = "default_succession_enabled")]
     pub enabled: bool,
-    /// Scheduler tick in milliseconds. Smaller → faster encode →
-    /// edge visibility; larger → less worker CPU.
-    #[serde(default = "default_temporal_edge_interval_ms")]
-    pub interval_ms: u64,
-    /// Max memories drained per cycle.
-    #[serde(default = "default_temporal_edge_batch_size")]
-    pub batch_size: usize,
-    /// Temporal window in seconds. Memories older than this are not
-    /// candidates for predecessor lookup.
-    #[serde(default = "default_temporal_edge_window_seconds")]
+    /// Succession window in seconds. Neighbours whose event times lie
+    /// further apart earn no link.
+    #[serde(default = "default_succession_window_seconds")]
     pub window_seconds: u64,
-    /// Hard floor on the decay-weight curve. Below this, no edge is
+    /// Hard floor on the decay-weight curve. Below this, no link is
     /// written even if the gap is within the window.
-    #[serde(default = "default_temporal_edge_weight_min")]
+    #[serde(default = "default_succession_weight_min")]
     pub weight_min: f32,
-    /// Writer → worker queue depth.
-    #[serde(default = "default_temporal_edge_channel_capacity")]
-    pub channel_capacity: usize,
-    /// Allow `FollowedBy` edges across session boundaries.
-    #[serde(default = "default_temporal_edge_cross_session")]
+    /// Allow `FollowedBy` links across session boundaries.
+    #[serde(default = "default_succession_cross_session")]
     pub cross_session: bool,
-    /// Cosine similarity floor for the topical gate. Below this, the
-    /// candidate predecessor is dropped — preserves narrative threads
-    /// without writing spurious "followed by" edges between
-    /// topically-unrelated memories ("I had lunch" → "deployed to
-    /// prod").
-    #[serde(default = "default_temporal_edge_topical_threshold")]
-    pub topical_threshold: f32,
 }
 
-impl Default for TemporalEdgeWorkerConfig {
+impl Default for SuccessionConfig {
     fn default() -> Self {
         Self {
-            enabled: default_temporal_edge_enabled(),
-            interval_ms: default_temporal_edge_interval_ms(),
-            batch_size: default_temporal_edge_batch_size(),
-            window_seconds: default_temporal_edge_window_seconds(),
-            weight_min: default_temporal_edge_weight_min(),
-            channel_capacity: default_temporal_edge_channel_capacity(),
-            cross_session: default_temporal_edge_cross_session(),
-            topical_threshold: default_temporal_edge_topical_threshold(),
+            enabled: default_succession_enabled(),
+            window_seconds: default_succession_window_seconds(),
+            weight_min: default_succession_weight_min(),
+            cross_session: default_succession_cross_session(),
         }
     }
 }
 
-fn default_temporal_edge_enabled() -> bool {
+fn default_succession_enabled() -> bool {
     true
 }
-fn default_temporal_edge_interval_ms() -> u64 {
-    100
+fn default_succession_window_seconds() -> u64 {
+    worker_defaults::SUCCESSION_WINDOW_SECONDS
 }
-fn default_temporal_edge_batch_size() -> usize {
-    256
+fn default_succession_weight_min() -> f32 {
+    worker_defaults::SUCCESSION_WEIGHT_MIN
 }
-fn default_temporal_edge_window_seconds() -> u64 {
-    worker_defaults::TEMPORAL_EDGE_WINDOW_SECONDS
-}
-fn default_temporal_edge_weight_min() -> f32 {
-    worker_defaults::TEMPORAL_EDGE_WEIGHT_MIN
-}
-fn default_temporal_edge_channel_capacity() -> usize {
-    1024
-}
-fn default_temporal_edge_cross_session() -> bool {
+fn default_succession_cross_session() -> bool {
     false
-}
-fn default_temporal_edge_topical_threshold() -> f32 {
-    worker_defaults::TEMPORAL_EDGE_TOPICAL_THRESHOLD
 }
 
 /// `[workers.causal_edge]` TOML section. Controls extractor-driven
@@ -2863,18 +2832,6 @@ impl Config {
             w.auto_edge.batch_size as u64,
         )?;
 
-        require_nonzero(
-            "workers.temporal_edge.interval_ms",
-            w.temporal_edge.interval_ms,
-        )?;
-        require_nonzero(
-            "workers.temporal_edge.channel_capacity",
-            w.temporal_edge.channel_capacity as u64,
-        )?;
-        require_nonzero(
-            "workers.temporal_edge.batch_size",
-            w.temporal_edge.batch_size as u64,
-        )?;
         w.space_link_policy()?;
 
         require_nonzero("workers.causal_edge.interval_ms", w.causal_edge.interval_ms)?;
@@ -3401,14 +3358,14 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
     fn space_link_policy_resolves_both_edge_sections() {
         let cfg: FrameReclaimTestConfig = toml::from_str(
             "[workers.auto_edge]\ntop_k = 3\n\
-             [workers.temporal_edge]\nwindow_seconds = 60\nweight_min = 0.2\n\
+             [workers.succession]\nwindow_seconds = 60\nweight_min = 0.2\n\
              cross_session = true\n",
         )
         .unwrap();
         let policy = cfg.workers.space_link_policy().unwrap();
         let auto = policy.auto().expect("auto_edge is enabled");
         assert_eq!(auto.top_k(), 3);
-        let temporal = policy.temporal().expect("temporal_edge is enabled");
+        let temporal = policy.temporal().expect("succession is enabled");
         assert_eq!(temporal.window_nanos(), 60_000_000_000);
         assert_eq!(temporal.weight_min(), 0.2);
         assert!(temporal.cross_session());
@@ -3425,7 +3382,7 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
     fn space_link_policy_disables_a_stage_and_ignores_its_knobs() {
         let cfg: FrameReclaimTestConfig = toml::from_str(
             "[workers.auto_edge]\nenabled = false\ntop_k = 0\n\
-             [workers.temporal_edge]\nenabled = false\nweight_min = 2.0\n",
+             [workers.succession]\nenabled = false\nweight_min = 2.0\n",
         )
         .unwrap();
         let policy = cfg.workers.space_link_policy().unwrap();
@@ -3438,12 +3395,12 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         for (document, section) in [
             ("[workers.auto_edge]\ntop_k = 9\n", "workers.auto_edge"),
             (
-                "[workers.temporal_edge]\nwindow_seconds = 0\n",
-                "workers.temporal_edge",
+                "[workers.succession]\nwindow_seconds = 0\n",
+                "workers.succession",
             ),
             (
-                "[workers.temporal_edge]\nweight_min = 1.0\n",
-                "workers.temporal_edge",
+                "[workers.succession]\nweight_min = 1.0\n",
+                "workers.succession",
             ),
         ] {
             let cfg: FrameReclaimTestConfig = toml::from_str(document).unwrap();
@@ -3686,7 +3643,7 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             embedder_cache_eviction_interval_sec,
             auto_edge: _,
             extractor: _,
-            temporal_edge: _,
+            succession: _,
             causal_edge: _,
             statement_reclaim: _,
             frame_reclaim: _,

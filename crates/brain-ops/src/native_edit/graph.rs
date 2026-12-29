@@ -335,6 +335,7 @@ impl GraphRequest {
 /// merge-state and scope refusals a merge conflict, a type refusal a type
 /// mismatch, storage faults internal and anything else an engine fault.
 pub fn merge_refusal(error: EntityMergeOpError) -> OpError {
+    use brain_metadata::entity::review::MergeReviewError;
     use EntityMergeOpError as E;
     match error {
         E::EntityNotFound(id) => OpError::NotFound {
@@ -349,6 +350,7 @@ pub fn merge_refusal(error: EntityMergeOpError) -> OpError {
         error @ (E::AlreadyMerged(..)
         | E::TypeMismatch { .. }
         | E::SelfMerge
+        | E::JudgedDistinct { .. }
         | E::Tombstoned(_)
         | E::NotMerged(_)
         | E::LowConfidence(_)
@@ -360,9 +362,16 @@ pub fn merge_refusal(error: EntityMergeOpError) -> OpError {
         error @ (E::Storage(_) | E::Table(_) | E::TrigramOp(_)) => {
             OpError::Internal(format!("entity merge: {error}"))
         }
-        error @ (E::EdgeOp(_) | E::EdgeKey(_) | E::StatementOp(_)) => {
-            OpError::PermanentFault(format!("entity merge: {error}"))
+        E::Review(MergeReviewError::Settlement(inner)) => OpError::from(inner),
+        error @ E::Review(MergeReviewError::Storage(_) | MergeReviewError::Table(_)) => {
+            OpError::Internal(format!("entity merge: {error}"))
         }
+        error @ (E::EdgeOp(_)
+        | E::EdgeKey(_)
+        | E::StatementOp(_)
+        | E::Review(
+            MergeReviewError::NotFound(_) | MergeReviewError::AlreadyResolved { .. },
+        )) => OpError::PermanentFault(format!("entity merge: {error}")),
     }
 }
 

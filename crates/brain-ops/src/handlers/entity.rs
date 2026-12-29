@@ -1681,6 +1681,7 @@ mod tests {
                                     1.0,
                                     "approved".into(),
                                     MergeActor::System,
+                                    brain_metadata::entity::merge::MergeAuthority::Reviewer,
                                     0,
                                     1,
                                 )

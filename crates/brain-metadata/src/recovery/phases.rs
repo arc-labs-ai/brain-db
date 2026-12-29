@@ -501,6 +501,7 @@ impl MetadataDb {
                     b.confidence,
                     b.reason.clone(),
                     actor,
+                    crate::entity::merge::MergeAuthority::Reviewer,
                     b.grace_seconds,
                     b.at_unix_nanos,
                 ) {
@@ -1219,6 +1220,7 @@ fn merge_rejection_is_replayable(e: &EntityMergeOpError) -> bool {
         | EntityMergeOpError::EntityNotFound(_)
         | EntityMergeOpError::AuditMissing(_)
         | EntityMergeOpError::SelfMerge
+        | EntityMergeOpError::JudgedDistinct { .. }
         | EntityMergeOpError::TypeMismatch { .. }
         | EntityMergeOpError::LowConfidence(_)
         | EntityMergeOpError::OutOfGracePeriod
@@ -1229,6 +1231,7 @@ fn merge_rejection_is_replayable(e: &EntityMergeOpError) -> bool {
         | EntityMergeOpError::EdgeOp(_)
         | EntityMergeOpError::EdgeKey(_)
         | EntityMergeOpError::EntityOp(_)
+        | EntityMergeOpError::Review(_)
         | EntityMergeOpError::RelationOp(_)
         | EntityMergeOpError::StatementOp(_) => false,
     }
@@ -4888,6 +4891,7 @@ define predicate admires {
                 0.95,
                 "duplicate".into(),
                 super::MergeActor::System,
+                crate::entity::merge::MergeAuthority::Reviewer,
                 7 * 24 * 60 * 60,
                 NOW + 2,
             )

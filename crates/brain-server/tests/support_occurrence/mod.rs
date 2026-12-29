@@ -86,7 +86,7 @@ pub fn fact(quote: &str, subject: &str, object: &str) -> Value {
     json!({
         "id": null, "quote": quote,
         "predicate": {"base_form": "mention", "definition": "Name the participants of a statement.", "symmetric": false},
-        "roles": [{"role": "subject", "quote": subject}, {"role": "object", "quote": object}],
+        "roles": [{"role": "subject", "quote": subject, "description": null}, {"role": "object", "quote": object, "description": null}],
         "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},

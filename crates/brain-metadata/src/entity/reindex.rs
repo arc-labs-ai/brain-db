@@ -15,6 +15,18 @@
 //! - the row's own `name_tag` field, so it stays a digest under the key
 //!   the space is actually on.
 //!
+//! Stated spellings ([`super::stated_aliases`]) keep their spelling sealed
+//! as a mention's is, so the reindex re-keys each under its new tag; a row
+//! whose subject was erased is dropped.
+//!
+//! Keyed tags derived from words rather than from mentions are re-keyed
+//! from the words kept sealed beside them ([`super::key_words`]): every
+//! description key, every open-reference key, and the identity tag of an
+//! open entity (its name or its description, scoped to its anchor) and of
+//! a speaker's group (its speaker and description). An open entity's
+//! identity therefore never drifts to the words it is displayed by, and a
+//! rotation leaves no key under the old tag key.
+//!
 //! A row with no surviving mention has no preimage: every subject that
 //! named it has been erased, so it can never be named again. It is
 //! marked `ORPHANED` and handed to collection rather than carried
@@ -152,6 +164,8 @@ impl<'a> EntityTagReindex<'a> {
             mac: new,
             subjects: self.mentions,
         };
+        super::stated_aliases::rekey_space_stated_aliases(wtxn, &under_new, self.scope)?;
+        let kept = super::key_words::rekey_space_key_words(wtxn, &under_new, self.scope)?;
         let mut rewritten = 0usize;
 
         for id in ids {
@@ -200,16 +214,22 @@ impl<'a> EntityTagReindex<'a> {
             // A declared individual keyed by its kind-qualified spelling
             // keeps that key, so it never claims the plain tag an entity of
             // another kind holds.
-            let plain = normalize_name(&name.canonical_name);
-            let canonical = row
-                .kind
-                .iter()
-                .chain(row.kind_evidence().iter().map(|evidence| &evidence.kind))
-                .map(|kind| kind_qualified_name(&plain, kind))
-                .find(|qualified| {
-                    name_tag_with(old.as_bytes(), entity_type, qualified) == row.name_tag
-                })
-                .unwrap_or(plain);
+            // An entity identified by kept words keeps the identity they
+            // derive.
+            let canonical = match kept.get(&id) {
+                Some(preimage) => preimage.clone(),
+                None => {
+                    let plain = normalize_name(&name.canonical_name);
+                    row.kind
+                        .iter()
+                        .chain(row.kind_evidence().iter().map(|evidence| &evidence.kind))
+                        .map(|kind| kind_qualified_name(&plain, kind))
+                        .find(|qualified| {
+                            name_tag_with(old.as_bytes(), entity_type, qualified) == row.name_tag
+                        })
+                        .unwrap_or(plain)
+                }
+            };
             let new_tag = under_new.name_tag(entity_type, &canonical)?;
             if name_tag_with(old.as_bytes(), entity_type, &canonical) != row.name_tag {
                 self.drifted.push(id);
@@ -234,6 +254,11 @@ impl<'a> EntityTagReindex<'a> {
 
             if resolving {
                 for spelling in spellings {
+                    // An open entity's spellings name it only once
+                    // confirmed; a speaker's group's spellings never do.
+                    if !row.names_by_spelling() {
+                        continue;
+                    }
                     let alias = under_new.name_tag(entity_type, &normalize_name(&spelling))?;
                     if alias != new_tag {
                         put_alias_binding(

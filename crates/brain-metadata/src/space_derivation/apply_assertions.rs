@@ -24,15 +24,20 @@ use brain_storage::wal::Lsn;
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::assertion_ports::OwnerRefusal;
+use crate::entity::descriptions::describe_entity;
 use crate::entity::duplicates::{
     merge_proposal_put, propose_reference_merges, propose_short_form_merges, MergeProposal,
     ProposalRule, SCORE_SCALE,
 };
+use crate::entity::key_words::{description_tag, keep_words, StatedBy, Words};
+use crate::entity::merge::{confirm_open_entity, open_entity, settle_arrivals, EntityMergeOpError};
 use crate::entity::ops::{
-    entity_identity_get_inside_wtxn, entity_mention_record_ordered, entity_record_kind_evidence,
-    entity_record_resolved_alias, put_assertion_entity_ordered, put_kind_qualified_entity,
-    EntityOpError, MentionOrder, MentionWrite,
+    entity_identity_get_inside_wtxn, entity_mark_source_agent, entity_mention_record_ordered,
+    entity_record_kind_evidence, entity_record_resolved_alias, put_assertion_entity_ordered,
+    put_kind_qualified_entity, put_open_entity_ordered, put_speaker_group_ordered, EntityOpError,
+    MentionOrder, MentionWrite,
 };
+use crate::open_reference::OpenReferenceKey;
 use crate::relation::ops::relation_create_ordered;
 use crate::relation::types::relation_type_intern_or_get;
 use crate::relation::RelationOrder;
@@ -43,7 +48,9 @@ use crate::space_forget_cascade::{
 };
 use crate::space_history::HistoryChange;
 use crate::space_schema::{SchemaRebuildState, SchemaTicketOutcome};
+use crate::space_settlement::memory_resolution::{self, MemoryResolution};
 use crate::statement::{pack_evidence_ids, StatementOpError};
+use crate::tables::entity::{EntityStanding, KeyWordsUse, OpenIdentity};
 use crate::tables::entity_mention::{EntityKeys, MentionPayload};
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::relation::RelationAttribution;
@@ -52,8 +59,8 @@ use crate::tables::statement::OpenStatementRows;
 use crate::StatementWriteTransaction;
 
 use super::assertion_projection::{
-    decode_assertion_effects, value_is_cited_time, ClassEffect, MentionEffect, ProjectedPredicate,
-    ProjectedRelation, ReplayAssertionEffects,
+    decode_assertion_effects, value_is_cited_time, ClassEffect, MentionEffect, OpenKeyWords,
+    ProjectedPredicate, ProjectedRelation, ReplayAssertionEffects,
 };
 use super::edge_ends::EdgeEnds;
 use super::{
@@ -108,7 +115,7 @@ pub fn apply_prepared_assertion_set(
     let projections = AssertionProjectionSource::new(scope, memory);
     AssertionProjection::remove_for_source(txn, memory)?;
     let source_claims = restatement::SourceClaims::load(txn, scope, memory, &source)?;
-    if let Some(previous) = previous {
+    if let Some(previous) = &previous {
         // The previous set leaves write order with its evidence: its kind
         // votes now, while its citations still name their entities, and its
         // claims and relations once its evidence is withdrawn.
@@ -196,6 +203,16 @@ pub fn apply_prepared_assertion_set(
     // A new entity's creation spelling sorts before its aliases in the same
     // publication. Sightings order spellings by accepted write and claim ordinal.
     let mut created_here = HashSet::new();
+    // Keys a confirmed entity came to hold in this publication: the open
+    // entities waiting under them are settled before it commits, once its
+    // rows are written.
+    let arrivals = std::cell::RefCell::new(Vec::<OpenReferenceKey>::new());
+    let name_arrival = |spelling: &str| -> Result<(), SpaceDerivationError> {
+        if let Some(key) = OpenReferenceKey::name(keys, spelling).map_err(EntityOpError::from)? {
+            arrivals.borrow_mut().push(key);
+        }
+        Ok(())
+    };
     let sighted = |ordinal: u32| MentionOrder::Origin {
         written_at_unix_nanos: source.ingested_at,
         claim: origin.claim(ordinal),
@@ -220,8 +237,36 @@ pub fn apply_prepared_assertion_set(
         if let Some(creation) = &mention.creation {
             let first_here = created_here.insert(mention.entity);
             let mention_spelling = mention_write(&creation.spelling);
-            let created = match &creation.qualified_by {
-                Some(kind) => put_kind_qualified_entity(
+            let opening = creation.opening.as_ref().map(|opening| match &opening.key {
+                OpenKeyWords::Name(name) => (OpenIdentity::Named, name.as_str(), None),
+                OpenKeyWords::Description { words, anchor } => {
+                    (OpenIdentity::Described, words.as_str(), *anchor)
+                }
+            });
+            let created = match (&creation.qualified_by, opening, &creation.group) {
+                (_, _, Some(group)) => put_speaker_group_ordered(
+                    txn,
+                    keys,
+                    scope,
+                    mention.entity,
+                    group.speaker,
+                    group.description.as_deref(),
+                    creation.kind.as_ref(),
+                    &mention_spelling,
+                    sighted(0),
+                ),
+                (_, Some((identity, key_words, anchor)), None) => put_open_entity_ordered(
+                    txn,
+                    keys,
+                    scope,
+                    mention.entity,
+                    identity,
+                    key_words,
+                    anchor,
+                    &mention_spelling,
+                    sighted(0),
+                ),
+                (Some(kind), None, None) => put_kind_qualified_entity(
                     txn,
                     keys,
                     scope,
@@ -231,7 +276,7 @@ pub fn apply_prepared_assertion_set(
                     &mention_spelling,
                     sighted(0),
                 ),
-                None => put_assertion_entity_ordered(
+                (None, None, None) => put_assertion_entity_ordered(
                     txn,
                     keys,
                     scope,
@@ -242,8 +287,88 @@ pub fn apply_prepared_assertion_set(
                     sighted(0),
                 ),
             };
+            let stated = StatedBy {
+                memory,
+                subject: derivation.subject,
+            };
             match created {
                 Ok(()) => {
+                    if creation.source_agent {
+                        entity_mark_source_agent(txn, mention.entity)?;
+                    }
+                    match &creation.opening {
+                        // The open entity waits under its key, its words
+                        // kept sealed for re-keying, and the space counts
+                        // the reference open.
+                        Some(opening) => {
+                            let key = match &opening.key {
+                                OpenKeyWords::Name(name) => {
+                                    let key = OpenReferenceKey::name(keys, name)
+                                        .map_err(EntityOpError::from)?
+                                        .ok_or(EntityOpError::MentionIndexCorrupt)?;
+                                    keep_words(
+                                        txn,
+                                        keys,
+                                        scope,
+                                        mention.entity,
+                                        KeyWordsUse::NameKey,
+                                        key.tag(),
+                                        Words {
+                                            text: name,
+                                            anchor: None,
+                                            shape: None,
+                                        },
+                                        stated,
+                                    )?;
+                                    key
+                                }
+                                OpenKeyWords::Description { words, anchor } => describe_entity(
+                                    txn,
+                                    keys,
+                                    scope,
+                                    mention.entity,
+                                    words,
+                                    *anchor,
+                                    stated,
+                                )?
+                                .map(|(key, _)| key)
+                                .ok_or(EntityOpError::MentionIndexCorrupt)?,
+                            };
+                            open_entity(
+                                txn,
+                                scope,
+                                mention.entity,
+                                &[key],
+                                &opening.ambiguous_with,
+                                at,
+                            )
+                            .map_err(late_error)?;
+                        }
+                        // A speaker's group is identified by its speaker and
+                        // description, never by its words: it arrives under
+                        // the description it holds for its speaker alone.
+                        None if creation.group.is_some() => {
+                            if let Some(group) = &creation.group {
+                                if let Some(description) = &group.description {
+                                    if let Some(key) = OpenReferenceKey::anchored_description(
+                                        keys,
+                                        description,
+                                        Some(group.speaker),
+                                    )
+                                    .map_err(EntityOpError::from)?
+                                    {
+                                        arrivals.borrow_mut().push(key);
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            name_arrival(&creation.spelling)?;
+                            if creation.spelling != mention.text {
+                                name_arrival(&mention.text)?;
+                            }
+                        }
+                    }
                     rows.objects.push(CommittedObject::EntityCreated {
                         id: mention.entity,
                         entity_type: creation.entity_type,
@@ -296,6 +421,15 @@ pub fn apply_prepared_assertion_set(
             }
             if let Some(kind) = &mention.kind {
                 entity_record_kind_evidence(txn, mention.entity, kind, Some((origin, memory)))?;
+            }
+            if mention.source_agent {
+                entity_mark_source_agent(txn, mention.entity)?;
+            }
+            // Typed evidence naming an open entity confirms it before its
+            // spelling is recorded, so the spelling names it from now on.
+            if mention.confirms {
+                confirm_open_entity(txn, scope, mention.entity, at).map_err(late_error)?;
+                name_arrival(&mention.text)?;
             }
             let (other, order) = other_spelling(mention.entity, &mention.text, &created_here);
             entity_mention_record_ordered(txn, keys, mention.entity, &other, order)?;
@@ -359,6 +493,90 @@ pub fn apply_prepared_assertion_set(
         origin,
         at,
     )?;
+    // A confirmed entity given a description holds it as a description key,
+    // scoped to the entity holding it in the fact. An open entity keeps the
+    // description's words and holds it once it is confirmed or merged into
+    // a confirmed entity.
+    let stated = StatedBy {
+        memory,
+        subject: derivation.subject,
+    };
+    for described in effects
+        .assertions
+        .iter()
+        .flat_map(|projected| &projected.effects.descriptions)
+    {
+        let confirmed = entity_identity_get_inside_wtxn(txn, described.entity)?
+            .is_some_and(|row| row.standing() == EntityStanding::Confirmed);
+        if confirmed {
+            if let Some((key, true)) = describe_entity(
+                txn,
+                keys,
+                scope,
+                described.entity,
+                &described.description,
+                described.anchor,
+                stated,
+            )? {
+                arrivals.borrow_mut().push(key);
+            }
+            continue;
+        }
+        let Some(tag) = description_tag(keys, &described.description, described.anchor)
+            .map_err(SpaceDerivationError::Seal)?
+        else {
+            continue;
+        };
+        keep_words(
+            txn,
+            keys,
+            scope,
+            described.entity,
+            KeyWordsUse::DescriptionKey,
+            tag,
+            Words {
+                text: &described.description,
+                anchor: described.anchor,
+                shape: None,
+            },
+            stated,
+        )?;
+    }
+    // A role kept as its words without a key is an unkeyed reference of
+    // this publication, and a fact refused when composed, or refused at
+    // admission as stating nothing, is a refused fact; both count for this
+    // publication in place of the previous one's. Unkeyed references are
+    // counted as admission bound them, so the count stays exact past the
+    // receipt's listed rows.
+    let unkeyed_references = effects.assertions.iter().fold(0_u32, |total, projected| {
+        total.saturating_add(projected.effects.unkeyed_references)
+    });
+    let refused_at_admission = match set.rows.receipt().admit() {
+        StageState::Completed(admit) => admit
+            .outcomes()
+            .iter()
+            .filter(|row| {
+                matches!(row.disposition, AdmissionDisposition::Dropped(reason) if reason.refuses_fact())
+            })
+            .count(),
+        StageState::NotRun | StageState::Failed(_) => 0,
+    };
+    let resolution = match set.rows.receipt().compose() {
+        StageState::Completed(compose) => MemoryResolution::new(
+            unkeyed_references,
+            count_u32(
+                compose
+                    .outcomes()
+                    .iter()
+                    .filter(|row| row.outcome.refusal().is_some())
+                    .count()
+                    .saturating_add(refused_at_admission),
+            ),
+        ),
+        StageState::NotRun | StageState::Failed(_) => MemoryResolution::default(),
+    };
+    memory_resolution::publish(txn, scope, memory, resolution)
+        .map_err(SpaceDerivationError::Settlement)?;
     // A memory's affirmations are applied before its denials, so a denial
     // meets the cell as the memory's own account leaves it: never a value the
     // same memory replaces in another of its facts.
@@ -1161,9 +1379,17 @@ pub fn apply_prepared_assertion_set(
             recorded_at_unix_nanos: at,
             payload: MentionPayload::named(alias.spelling()).with_resolved_from(span),
         };
-        if entity_record_resolved_alias(txn, keys, alias.entity(), &mention, sighted(0))? {
+        if entity_record_resolved_alias(
+            txn,
+            keys,
+            alias.entity(),
+            alias.evidence(),
+            &mention,
+            sighted(0),
+        )? {
             rows.counts.mentions += 1;
         }
+        name_arrival(alias.spelling())?;
     }
     ownership.record_mentions(txn)?;
     SpaceAssertionTable::new(
@@ -1197,7 +1423,25 @@ pub fn apply_prepared_assertion_set(
             "write: extracted facts filed no claim"
         );
     }
+    // Settled once every row of the publication is written, so an open
+    // entity this memory opened and a name it binds resolves like one an
+    // earlier memory opened.
+    settle_arrivals(txn, scope, &arrivals.take(), at).map_err(late_error)?;
     Ok(rows)
+}
+
+/// A late-resolution failure as a derivation error: the entity fault it
+/// carries, else the merge fault as stored-state corruption of the write.
+fn late_error(error: EntityMergeOpError) -> SpaceDerivationError {
+    match error {
+        EntityMergeOpError::EntityOp(error) => error.into(),
+        other => EntityOpError::Storage(crate::snapshot::version_storage_error(other)).into(),
+    }
+}
+
+/// A receipt's row count, bounded by the receipt's own caps.
+fn count_u32(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Counts and traces one `brain:holds` claim the fact at `ordinal` of

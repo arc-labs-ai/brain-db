@@ -43,7 +43,7 @@ async fn start(data: &Path) -> support_harness::Server {
         |config| {
             config.workers.extractor.drain_per_cycle = 0;
             config.workers.auto_edge.enabled = false;
-            config.workers.temporal_edge.enabled = false;
+            config.workers.succession.enabled = false;
         },
     )
     .await

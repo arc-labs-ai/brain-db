@@ -363,9 +363,19 @@ fn checked_recall_path(edges: impl IntoIterator<Item = Option<PathEdgeWire>>) ->
 }
 
 /// Sets share the bytes left by all other public evidence and degradation fields.
+/// A set with an open member has unknown completeness, so the frame's
+/// evidence is not complete.
 pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
     let (sets, omitted) = sets::frame_sets(evidence, frame);
     frame.sets = sets;
+    if evidence
+        .sets()
+        .sets()
+        .iter()
+        .any(brain_planner::executor::RecalledSet::has_open_member)
+    {
+        frame.evidence_complete = false;
+    }
     if let Some(trace) = &mut frame.trace {
         trace.diagnostics.omitted_evidence = omitted;
     }

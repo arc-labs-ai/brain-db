@@ -7,6 +7,7 @@ use super::{
     SchemaGenerationId, StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
 };
 use super::{AnsweredQuestions, AssertionId, ContrastQuestions, FactFieldPath, ProposedTimeUse};
+use super::{DescribedReferent, GroupReferent, OpenReferent, OpenedRole, RoleOpening};
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
@@ -298,7 +299,7 @@ impl From<CandidateSourceRole> for DeclaredAgent {
 /// - Chat "I moved" by Velk → `span("I"), label=speaker, agent=creator, identity=known`.
 /// - Ticket "it leaks", it → payments-api → `span("it"), label=pro_form, identity=known`.
 /// - Chat "we hiked" by Velk with Jivara → `span("we"), label=speaker_group,
-///   agent=creator, identity=members`.
+///   no agent, identity=members`: the speaker's group, never the speaker alone.
 /// - Clinical note "a nurse called" → `span("a nurse"), label=described, identity=generic`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CandidateReference {
@@ -388,7 +389,7 @@ impl CandidateQuantity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CandidateEntityRef {
     Finding(SpanId),
     Source(CandidateSourceRole),
@@ -403,6 +404,32 @@ pub enum CandidateEntityRef {
     ///   name `lisinopril`.
     /// - Ticket "the payments-api connection-pool leak" → listed `payments-api`, kind `thing`.
     Named(NamedMention),
+    /// One individual a role only describes, identified by no name: admission
+    /// binds it to the one referent the space holds under its description,
+    /// else holds it open under that description.
+    ///
+    /// - Court record "The defendant appealed" → described `defendant`.
+    /// - Retail ticket "the returned blender was refunded" → described
+    ///   `returned blender`.
+    Described(DescribedReferent),
+    /// A referring role composition could not place after asking once more:
+    /// its fact is kept and its referent waits open under the role's name or
+    /// description, or is kept as its words when the role gave neither.
+    ///
+    /// - Ops log "the standby generator tripped", no identity declared → open
+    ///   under the description `standby generator`.
+    /// - Chat "They are so cute", no turn naming them → open, kept as `They`.
+    Open(OpenReferent),
+    /// The group the speaker belongs to and speaks for, when the source
+    /// declares no organization and the composer cites no offered entity as
+    /// that group: admission binds or creates one group entity anchored to
+    /// the speaker, keyed by its description or none. Never the speaker
+    /// alone.
+    ///
+    /// - Chat "T told us" by Velk → the group of Velk, no description.
+    /// - Clinical handover "our ward is short-staffed" by a nurse → the
+    ///   group of the nurse described as `ward`.
+    Group(GroupReferent),
 }
 
 /// The text span a composer-named referent cites and the active referent
@@ -423,6 +450,7 @@ pub struct CandidateEntity {
     pub proposed_type: Option<AssertionEntityType>,
     pub unnamed: bool,
     resolved_name: Option<Box<str>>,
+    description: Option<Box<str>>,
     identity_rule: Option<IdentityRule>,
 }
 
@@ -437,6 +465,7 @@ impl CandidateEntity {
             proposed_type,
             unnamed,
             resolved_name: None,
+            description: None,
             identity_rule: None,
         }
     }
@@ -468,6 +497,25 @@ impl CandidateEntity {
     #[must_use]
     pub fn resolved_name(&self) -> Option<&str> {
         self.resolved_name.as_deref()
+    }
+
+    /// Records what kind of thing a named referent is or which role it
+    /// holds, as the composer describes it beside the name. The description
+    /// identifies nothing: admission keeps it as a property of the referent
+    /// the name identifies.
+    ///
+    /// - Clinical note "Dr. Imre Hal, the attending physician, signed" →
+    ///   name `Imre Hal`, description `attending physician`.
+    pub fn record_description(&mut self, description: &str) -> Result<(), ComposeReason> {
+        check_text(description, MAX_SLOT_SPAN_BYTES)?;
+        self.description = Some(description.trim().into());
+        Ok(())
+    }
+
+    /// The description the composer gives a named referent beside its name.
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
     }
 
     /// Records that an identity rule, not the composer, bound the cited words
@@ -514,11 +562,17 @@ impl EntityClass {
 /// The referent the quoted words mark as having one role's filler: whose it
 /// is, whom it belongs to or what it is part of. The filler is the role's
 /// quoted words; the holder's own words are never the whole filler, since a
-/// referent never holds itself, and an unnamed referent never holds.
+/// referent never holds itself, and an unnamed referent never holds. The
+/// holder is any referent a role may be: a declared agent, the speaker's
+/// group, an offered or named referent, one only described, or one kept
+/// open under its name.
 ///
 /// - Chat "I took my ferrets out" by Velk → filler `my ferrets`, quote `my`, holder the creator.
 /// - Chat "Velk's dog Zup" by Jivara → filler `Velk's dog Zup`, quote `Velk`, holder `Velk`.
-/// - Lease "the lessee's deposit" → filler `the lessee's deposit`, quote `lessee`, holder `lessee`.
+/// - Lease "the lessee's deposit" → filler `the lessee's deposit`, quote `lessee`, holder
+///   described as `lessee`.
+/// - Chat "our cell is charged" by Velk → filler `our cell`, quote `our`, holder the group of
+///   Velk.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateHolder {
     filler: Span,
@@ -573,6 +627,23 @@ pub enum CandidateSlot {
 }
 
 impl CandidateSlot {
+    /// Which filler this value is, for an identity claim naming it: the
+    /// source agent a deictic filler denotes, else what its citation cites;
+    /// none for a value that cites nothing.
+    #[must_use]
+    pub const fn identity_target(&self) -> Option<IdentityTarget> {
+        match self {
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Source(agent),
+                ..
+            }) => Some(IdentityTarget::Agent(*agent)),
+            value => match value.citation() {
+                Some(citation) => Some(IdentityTarget::Cited(citation)),
+                None => None,
+            },
+        }
+    }
+
     #[must_use]
     pub const fn citation(&self) -> Option<CitationRef> {
         match self {
@@ -584,6 +655,24 @@ impl CandidateSlot {
                 reference: CandidateEntityRef::Named(named),
                 ..
             }) => Some(CitationRef::Text(named.span)),
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Described(described),
+                ..
+            }) => Some(CitationRef::Text(described.span())),
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Open(open),
+                ..
+            }) => match open.span() {
+                Some(span) => Some(CitationRef::Text(span)),
+                None => None,
+            },
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Group(group),
+                ..
+            }) => match group.span() {
+                Some(span) => Some(CitationRef::Text(span)),
+                None => None,
+            },
             Self::Literal { citation, .. }
             | Self::Quantity { citation, .. }
             | Self::Assertion { citation, .. } => match citation {
@@ -593,7 +682,10 @@ impl CandidateSlot {
                 CandidateCitation::Source(_) | CandidateCitation::Inferred => None,
             },
             Self::Time(time) => time.citation(),
-            Self::Entity(_) => None,
+            Self::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Source(_),
+                ..
+            }) => None,
         }
     }
 
@@ -832,6 +924,31 @@ pub enum ComposeReason {
     SpeechAct,
 }
 
+/// Which filler of its own fact an identity claim says its words name: the
+/// filler a citation cites, or the source agent a deictic filler denotes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdentityTarget {
+    Cited(CitationRef),
+    Agent(CandidateSourceRole),
+}
+
+/// A write's statement that its quoted `words` are another name of the
+/// referent one filler of the same fact denotes, made by the role at `path`:
+/// an equality within the write, stated structurally and never read from
+/// the fact's predicate. Admission records the words as a stated spelling of
+/// the entity the target binds.
+///
+/// - Ward note "the charge nurse, known on the floor as Sunny" → `Sunny`
+///   names the filler cited at "the charge nurse".
+/// - Ops ticket "host db-7, which the on-call team calls Bluebird" →
+///   `Bluebird` names the filler cited at "db-7".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CandidateIdentity {
+    pub words: Span,
+    pub target: IdentityTarget,
+    pub path: FactFieldPath,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssertionCandidate {
     parts: Box<AssertionCandidateParts>,
@@ -844,6 +961,8 @@ pub struct AssertionCandidate {
     holders: Vec<CandidateHolder>,
     classes: Vec<(Span, EntityClass)>,
     references: Vec<CandidateReference>,
+    identities: Vec<CandidateIdentity>,
+    openings: Vec<RoleOpening>,
     holding: bool,
 }
 
@@ -988,6 +1107,8 @@ impl AssertionCandidate {
             holders: Vec::new(),
             classes: Vec::new(),
             references: Vec::new(),
+            identities: Vec::new(),
+            openings: Vec::new(),
             holding: false,
         })
     }
@@ -1143,6 +1264,49 @@ impl AssertionCandidate {
 
     pub fn labelled_references(&self) -> impl Iterator<Item = &CandidateReference> {
         self.references.iter()
+    }
+
+    /// Records that the fact's quoted words name the referent of one of its
+    /// fillers, in the order stated. Admission judges the claims.
+    ///
+    /// # Errors
+    ///
+    /// [`ComposeReason::LimitExceeded`] past one claim per filler.
+    pub fn state_identity(&mut self, claim: CandidateIdentity) -> Result<(), ComposeReason> {
+        if self.identities.len() >= MAX_SLOT_FILLERS {
+            return Err(ComposeReason::LimitExceeded);
+        }
+        self.identities.push(claim);
+        Ok(())
+    }
+
+    /// The identity claims the fact states, in the order composed.
+    pub fn identities(&self) -> &[CandidateIdentity] {
+        &self.identities
+    }
+
+    /// Records a referring role this fact keeps open, for the compose
+    /// receipt. A role is opened once: restating its record is a no-op,
+    /// another record at the same role is refused.
+    pub fn record_opening(&mut self, opening: RoleOpening) -> Result<(), ComposeReason> {
+        match self
+            .openings
+            .iter()
+            .find(|known| known.path() == opening.path())
+        {
+            Some(known) if *known == opening => Ok(()),
+            Some(_) => Err(ComposeReason::MalformedCandidate),
+            None if self.openings.len() >= MAX_SLOT_FILLERS => Err(ComposeReason::LimitExceeded),
+            None => {
+                self.openings.push(opening);
+                Ok(())
+            }
+        }
+    }
+
+    /// The referring roles this fact keeps open.
+    pub fn openings(&self) -> impl Iterator<Item = &RoleOpening> {
+        self.openings.iter()
     }
 
     /// The reference record of `field`, whose words cite `cited`: a role bound
@@ -1661,7 +1825,8 @@ impl ComposedAssertions {
     }
 
     /// The compose rows with the compose refusals admission confirmed for
-    /// decoded rows (a noun-phrase internal fact without two named referents).
+    /// decoded rows (a noun-phrase internal fact without two named referents),
+    /// and the referring roles every row still decoded keeps open.
     pub fn receipt_rows_refusing(
         &self,
         findings: &DetectedSpans,
@@ -1684,6 +1849,21 @@ impl ComposedAssertions {
             .iter()
             .map(|finding| finding.id)
             .partition(|id| used_ids[id.0 as usize]);
+        let opened = self
+            .as_slice()
+            .iter()
+            .filter(|row| !refused.iter().any(|(ordinal, _)| *ordinal == row.ordinal))
+            .flat_map(|row| match &row.outcome {
+                CandidateOutcome::Decoded(candidate) => candidate
+                    .openings()
+                    .map(|opening| OpenedRole {
+                        ordinal: row.ordinal,
+                        opening: opening.clone(),
+                    })
+                    .collect(),
+                CandidateOutcome::Rejected(_) => Vec::new(),
+            })
+            .collect();
         ComposeRows::new(
             used,
             unused,
@@ -1700,7 +1880,8 @@ impl ComposedAssertions {
                 })
                 .collect(),
         )?
-        .with_window_failures(self.window_failures.clone())
+        .with_window_failures(self.window_failures.clone())?
+        .with_opened(opened)
     }
 }
 

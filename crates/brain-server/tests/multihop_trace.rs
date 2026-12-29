@@ -308,11 +308,13 @@ fn assert_receipt_matches_encode(page: &InspectReceiptView, sample: &DerivationR
             used,
             unused,
             outcomes,
+            ..
         },
         ComposeReceiptView::Completed {
             used: sampled_used,
             unused: sampled_unused,
             outcomes: sampled_outcomes,
+            ..
         },
     ) = (&page.compose, &sample.compose)
     else {
@@ -987,7 +989,7 @@ fn aggregate_trace_budget(identity: &RecallTraceIdentity) {
 fn occurrence_candidates(evidence: &str) -> JsonValue {
     let roles: Vec<_> = NAMES
         .iter()
-        .map(|name| json!({"role": "participant", "quote": name}))
+        .map(|name| json!({"role": "participant", "quote": name, "description": null}))
         .collect();
     let mut occurrence = json!({
         "id": null, "quote": evidence,

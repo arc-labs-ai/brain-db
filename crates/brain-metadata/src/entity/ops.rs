@@ -53,6 +53,7 @@ use std::ops::Bound;
 
 use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use brain_core::nodes::assertion_derivation::SpanId;
+use brain_core::nodes::entity::AliasEvidence;
 use brain_core::{Entity, EntityId, EntityTypeId, MemoryId, SessionId, VECTOR_DIM};
 use redb::{ReadTransaction, ReadableTable, Table, WriteTransaction};
 
@@ -60,9 +61,9 @@ use crate::assertion_ports::AdmissionInput;
 use crate::tables::entity::{
     flags, kind_vote_key, merged_from_bounds, put_alias_binding, put_name_binding,
     remove_name_binding, track_alias_binding, AliasTagKey, ByNameTagKey, ByTypeKey, EntityMetadata,
-    KindEvidence, MergedFromKey, RenderedName, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
-    ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE, ENTITY_KIND_VOTES_TABLE,
-    ENTITY_MERGED_FROM_TABLE, ENTITY_VECTORS_TABLE, ENTITY_VECTOR_BYTES,
+    IdentityShape, KindEvidence, MergedFromKey, OpenIdentity, RenderedName, ENTITIES_TABLE,
+    ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
+    ENTITY_KIND_VOTES_TABLE, ENTITY_MERGED_FROM_TABLE, ENTITY_VECTORS_TABLE, ENTITY_VECTOR_BYTES,
 };
 use crate::tables::entity_mention::{
     citation_key_of_by_session, citations_for_mention_bounds, citations_of_entity_bounds,
@@ -162,6 +163,29 @@ pub enum EntityOpError {
     /// proposals naming the entity.
     #[error("merge proposal: {0}")]
     MergeProposal(#[from] super::duplicates::MergeProposalError),
+}
+
+impl From<crate::open_reference::OpenReferenceError> for EntityOpError {
+    fn from(error: crate::open_reference::OpenReferenceError) -> Self {
+        use crate::open_reference::OpenReferenceError;
+        match error {
+            OpenReferenceError::Table(error) => Self::Table(error),
+            OpenReferenceError::Storage(error) => Self::Storage(error),
+            OpenReferenceError::Version(error) => Self::from(error),
+            // A stored key of no known kind is a corrupt index row; a key
+            // count past the bound is refused before anything is written.
+            error @ (OpenReferenceError::UnknownKeyKind(_)
+            | OpenReferenceError::TooManyKeys { .. }) => {
+                Self::Storage(crate::snapshot::version_storage_error(error))
+            }
+        }
+    }
+}
+
+impl From<crate::space_settlement::SettlementError> for EntityOpError {
+    fn from(error: crate::space_settlement::SettlementError) -> Self {
+        Self::Storage(crate::snapshot::version_storage_error(error))
+    }
 }
 
 impl From<crate::VersionStoreError> for EntityOpError {
@@ -377,8 +401,30 @@ impl MentionOrder {
     }
 }
 
-/// Resolve an alternate spelling in the entity's exact space before indexing it.
+/// Records `mention`'s spelling as another spelling of `entity`, as the
+/// `evidence` class allows. A confirmed spelling is indexed as an alias
+/// unless another live entity already holds it, which raises a merge
+/// proposal instead, none for a holder review judged distinct from
+/// `entity` ([`crate::entity::distinct::judged_distinct`]); a stated one is
+/// kept with its memory ([`super::stated_aliases::record_stated_alias`]).
+/// Returns whether a mention row was written.
 pub fn entity_record_resolved_alias(
+    txn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    entity: EntityId,
+    evidence: AliasEvidence,
+    mention: &MentionWrite,
+    order: MentionOrder,
+) -> Result<bool, EntityOpError> {
+    match evidence {
+        AliasEvidence::Confirmed => record_confirmed_alias(txn, keys, entity, mention, order),
+        AliasEvidence::Stated => {
+            super::stated_aliases::record_stated_alias(txn, keys, entity, mention, order)
+        }
+    }
+}
+
+fn record_confirmed_alias(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
     entity: EntityId,
@@ -419,7 +465,9 @@ pub fn entity_record_resolved_alias(
     }
     drop(names);
     if crowded || !collisions.is_empty() {
-        for candidate in collisions {
+        let mut collisions: Vec<EntityId> = collisions.into_iter().collect();
+        collisions.sort_unstable();
+        for candidate in crate::entity::merge::candidate_holders(txn, scope, entity, &collisions)? {
             merge_proposal_put(
                 txn,
                 entity,
@@ -618,6 +666,12 @@ fn index_spelling(
     spelling: &str,
 ) -> Result<(), EntityOpError> {
     let scope = row.scope();
+    // An open entity is found only through the key it waits under, and a
+    // speaker's group only through its speaker and description: none of
+    // their cited words names them.
+    if !row.names_by_spelling() {
+        return Ok(());
+    }
     let tag = keys.name_tag(row.entity_type(), &normalize_name(spelling))?;
     if tag != row.name_tag {
         put_alias_binding(
@@ -2495,6 +2549,8 @@ pub fn put_assertion_entity_ordered(
             entity_type,
             kind,
             tag,
+            open: None,
+            speaker: None,
         },
         mention,
         order,
@@ -2530,10 +2586,234 @@ pub fn put_kind_qualified_entity(
             entity_type,
             kind: Some(kind),
             tag,
+            open: None,
+            speaker: None,
         },
         mention,
         order,
     )
+}
+
+/// Create the open entity `entity_id` of the open entity type for a
+/// referring role no identity resolved ([`EntityStanding::Open`]), under the
+/// key `identity` names, whose words are `key_words`, scoped to `anchor`: a
+/// named one holds the name's tag as its identity tag, a described one the
+/// description's own tag ([`described_tag`]) scoped to its anchor, never the
+/// tag of a name. The mention's spelling is the role's cited words and is
+/// the entity's display name; no spelling of an open entity is indexed as a
+/// name. The identity words are kept sealed for re-keying
+/// ([`super::key_words`]).
+///
+/// [`EntityStanding::Open`]: crate::tables::entity::EntityStanding::Open
+#[allow(clippy::too_many_arguments)]
+pub fn put_open_entity_ordered(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_id: EntityId,
+    identity: OpenIdentity,
+    key_words: &str,
+    anchor: Option<EntityId>,
+    mention: &MentionWrite,
+    order: MentionOrder,
+) -> Result<(), EntityOpError> {
+    let shape = match identity {
+        OpenIdentity::Named => IdentityShape::Named,
+        OpenIdentity::Described => IdentityShape::Described,
+    };
+    let tag = keys.name_tag(
+        OPEN_ASSERTION_ENTITY_TYPE,
+        &super::key_words::identity_preimage(shape, key_words, anchor)?,
+    )?;
+    put_tagged_identity(
+        wtxn,
+        keys,
+        scope,
+        TaggedIdentity {
+            entity_id,
+            entity_type: OPEN_ASSERTION_ENTITY_TYPE,
+            kind: None,
+            tag,
+            open: Some(identity),
+            speaker: None,
+        },
+        mention,
+        order,
+    )?;
+    keep_identity_words(
+        wtxn,
+        keys,
+        scope,
+        entity_id,
+        tag,
+        super::key_words::Words {
+            text: key_words,
+            anchor,
+            shape: Some(shape),
+        },
+        mention,
+    )
+}
+
+/// The identity tag of the group `speaker` speaks for, described by
+/// `description` (`None` for "we" or "us" alone).
+///
+/// # Errors
+/// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed.
+pub fn speaker_group_tag(
+    keys: &dyn EntityKeys,
+    speaker: EntityId,
+    description: Option<&str>,
+) -> Result<NameTag, EntityOpError> {
+    Ok(keys.name_tag(
+        OPEN_ASSERTION_ENTITY_TYPE,
+        &super::key_words::identity_preimage(
+            IdentityShape::SpeakerGroup,
+            description.unwrap_or_default(),
+            Some(speaker),
+        )?,
+    )?)
+}
+
+/// Create the group `speaker` speaks for ([`EntityRole::SpeakerGroup`]),
+/// described by `description`, of `kind`: a confirmed entity of the open
+/// type whose identity tag is its speaker and description
+/// ([`speaker_group_tag`]). The mention's spelling is the memory's words for
+/// the group and is its display name; no spelling of a group is indexed as a
+/// name. A described group is also held under its description scoped to
+/// its speaker, so "my team" by the same speaker binds it. The identity words
+/// are kept sealed for re-keying ([`super::key_words`]).
+///
+/// [`EntityRole::SpeakerGroup`]: crate::tables::entity::EntityRole::SpeakerGroup
+#[allow(clippy::too_many_arguments)]
+pub fn put_speaker_group_ordered(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_id: EntityId,
+    speaker: EntityId,
+    description: Option<&str>,
+    kind: Option<&brain_core::EntityKind>,
+    mention: &MentionWrite,
+    order: MentionOrder,
+) -> Result<(), EntityOpError> {
+    let tag = speaker_group_tag(keys, speaker, description)?;
+    put_tagged_identity(
+        wtxn,
+        keys,
+        scope,
+        TaggedIdentity {
+            entity_id,
+            entity_type: OPEN_ASSERTION_ENTITY_TYPE,
+            kind,
+            tag,
+            open: None,
+            speaker: Some(speaker),
+        },
+        mention,
+        order,
+    )?;
+    keep_identity_words(
+        wtxn,
+        keys,
+        scope,
+        entity_id,
+        tag,
+        super::key_words::Words {
+            text: description.unwrap_or_default(),
+            anchor: Some(speaker),
+            shape: Some(IdentityShape::SpeakerGroup),
+        },
+        mention,
+    )?;
+    if let Some(description) = description {
+        super::descriptions::describe_entity(
+            wtxn,
+            keys,
+            scope,
+            entity_id,
+            description,
+            Some(speaker),
+            super::key_words::StatedBy {
+                memory: mention.memory_id,
+                subject: mention.subject,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Keeps the words the identity tag `tag` of `entity` is derived from,
+/// stated by the memory and subject of `mention`.
+fn keep_identity_words(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity: EntityId,
+    tag: NameTag,
+    words: super::key_words::Words<'_>,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
+    super::key_words::keep_words(
+        wtxn,
+        keys,
+        scope,
+        entity,
+        crate::tables::entity::KeyWordsUse::Identity,
+        tag,
+        words,
+        super::key_words::StatedBy {
+            memory: mention.memory_id,
+            subject: mention.subject,
+        },
+    )?;
+    Ok(())
+}
+
+/// Records that the live entity `entity` is an agent of a memory's source
+/// ([`EntityRole::SourceAgent`]). Returns whether the row changed: a source
+/// agent stays one and a speaker's group never becomes one.
+///
+/// # Errors
+/// [`EntityOpError::NotFound`] for an absent entity, or the storage error
+/// redb reports.
+///
+/// [`EntityRole::SourceAgent`]: crate::tables::entity::EntityRole::SourceAgent
+pub fn entity_mark_source_agent(
+    wtxn: &WriteTransaction,
+    entity: EntityId,
+) -> Result<bool, EntityOpError> {
+    let mut row =
+        entity_identity_get_inside_wtxn(wtxn, entity)?.ok_or(EntityOpError::NotFound(entity))?;
+    if !row.mark_source_agent() {
+        return Ok(false);
+    }
+    wtxn.open_table(ENTITIES_TABLE)?
+        .put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
+    Ok(true)
+}
+
+/// The identity tag of an open entity created under the description
+/// `words` scoped to `anchor`: the description qualified apart from every
+/// name, so a described entity never holds the tag of a name spelled the
+/// same way, and apart from the same description scoped to another anchor.
+pub fn described_tag(
+    keys: &dyn EntityKeys,
+    entity_type: EntityTypeId,
+    words: &str,
+    anchor: Option<EntityId>,
+) -> Result<NameTag, EntityOpError> {
+    Ok(keys.name_tag(
+        entity_type,
+        &super::key_words::identity_preimage(IdentityShape::Described, words, anchor)?,
+    )?)
+}
+
+/// The preimage of a described identity tag: the normalised description and
+/// a separator no normalised spelling holds.
+#[must_use]
+pub fn described_name(normalized: &str) -> String {
+    format!("{normalized}\u{1e}")
 }
 
 /// The identity tag of a declared individual of `kind` spelled `spelling`
@@ -2578,6 +2858,8 @@ fn put_identity(
             entity_type,
             kind,
             tag,
+            open: None,
+            speaker: None,
         },
         mention,
         MentionOrder::Arrival,
@@ -2585,12 +2867,16 @@ fn put_identity(
 }
 
 /// The identity row a creation writes: the entity, its type, the kind its
-/// creating evidence gives it and the name tag it holds.
+/// creating evidence gives it, the name tag it holds, and for an open entity
+/// the key it was created under.
 struct TaggedIdentity<'a> {
     entity_id: EntityId,
     entity_type: EntityTypeId,
     kind: Option<&'a brain_core::EntityKind>,
     tag: NameTag,
+    open: Option<OpenIdentity>,
+    /// For a speaker's group, the speaker it speaks for.
+    speaker: Option<EntityId>,
 }
 
 fn put_tagged_identity(
@@ -2606,6 +2892,8 @@ fn put_tagged_identity(
         entity_type,
         kind,
         tag,
+        open,
+        speaker,
     } = identity;
     let tag_key: ByNameTagKey = (
         scope.namespace_id,
@@ -2629,6 +2917,12 @@ fn put_tagged_identity(
     }
 
     let mut row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
+    if let Some(identity) = open {
+        row = row.opened(identity);
+    }
+    if let Some(speaker) = speaker {
+        row = row.speaking_for(speaker);
+    }
     if let Some(kind) = kind {
         if row.record_kind_evidence(kind, order.origin()) {
             let vote = order.origin().map(|origin| (origin, mention.memory_id));
@@ -3692,6 +3986,7 @@ mod tests {
             0.99,
             "duplicate".into(),
             MergeActor::Space(test_scope().space_id_bytes),
+            crate::entity::merge::MergeAuthority::Reviewer,
             60,
             NOW + 1,
         )
@@ -4475,10 +4770,15 @@ mod tests {
         resolved.payload = resolved
             .payload
             .with_resolved_from(brain_core::time::Span::new(0, 11).unwrap());
-        assert!(
-            !entity_record_resolved_alias(&txn, keys, id, &resolved, MentionOrder::Arrival)
-                .unwrap()
-        );
+        assert!(!entity_record_resolved_alias(
+            &txn,
+            keys,
+            id,
+            AliasEvidence::Confirmed,
+            &resolved,
+            MentionOrder::Arrival
+        )
+        .unwrap());
         txn.commit().unwrap();
 
         let txn = db.read_txn().unwrap();

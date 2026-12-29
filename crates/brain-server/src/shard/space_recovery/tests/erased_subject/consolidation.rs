@@ -88,7 +88,6 @@ fn seal_consolidation(
         LinkStageOutcome::Linked,
         vec![SimilarLink::new(second_memory(fixture), 0.9).unwrap()],
         LinkStageOutcome::Empty,
-        None,
     )
     .unwrap();
     let body = SpaceLinkBatch::new(

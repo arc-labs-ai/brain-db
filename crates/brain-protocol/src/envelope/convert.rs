@@ -137,6 +137,7 @@ impl From<EdgeKind> for EdgeKindWire {
             EdgeKind::References => Self::References,
             EdgeKind::PartOf => Self::PartOf,
             EdgeKind::Supersedes => Self::Supersedes,
+            EdgeKind::ContinuedBy => Self::ContinuedBy,
         }
     }
 }
@@ -154,6 +155,7 @@ impl From<EdgeKindWire> for EdgeKind {
             EdgeKindWire::References => Self::References,
             EdgeKindWire::PartOf => Self::PartOf,
             EdgeKindWire::Supersedes => Self::Supersedes,
+            EdgeKindWire::ContinuedBy => Self::ContinuedBy,
         }
     }
 }
@@ -178,6 +180,7 @@ impl From<EdgeKind> for GraphEdgeKindWire {
             EdgeKind::References => Self::References,
             EdgeKind::PartOf => Self::PartOf,
             EdgeKind::Supersedes => Self::Supersedes,
+            EdgeKind::ContinuedBy => Self::ContinuedBy,
         }
     }
 }
@@ -303,6 +306,7 @@ mod tests {
             EdgeKind::References,
             EdgeKind::PartOf,
             EdgeKind::Supersedes,
+            EdgeKind::ContinuedBy,
         ] {
             let wire: EdgeKindWire = k.into();
             let back: EdgeKind = wire.into();
@@ -327,6 +331,7 @@ mod tests {
             EdgeKind::References,
             EdgeKind::PartOf,
             EdgeKind::Supersedes,
+            EdgeKind::ContinuedBy,
         ] {
             let wire: GraphEdgeKindWire = k.into();
             assert_eq!(wire as u8, 4 + k as u8, "{k:?} discriminant offset");

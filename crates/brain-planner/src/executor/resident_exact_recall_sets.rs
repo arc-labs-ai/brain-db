@@ -226,9 +226,17 @@ pub fn member_sets(
     read: &ResidentRecallRead<'_>,
     listings: Vec<MemberListing>,
 ) -> Result<RecallSets, RecallSetsError> {
-    let sets: Vec<RecalledSet> = listings.into_iter().filter_map(membership_set).collect();
+    let mut sets: Vec<RecalledSet> = listings.into_iter().filter_map(membership_set).collect();
     if sets.is_empty() {
         return Ok(RecallSets::default());
+    }
+    for set in &mut sets {
+        for member in &set.members {
+            if open_entity(read.transaction(), &member.value)? {
+                set.open_member = true;
+                break;
+            }
+        }
     }
     let mut sources = AdmittedSources::open(read)?;
     let mut quotes = HashMap::new();
@@ -282,6 +290,7 @@ fn membership_set(listing: MemberListing) -> Option<RecalledSet> {
         members,
         total,
         stopped: truncated,
+        open_member: false,
     };
     (set.total >= SET_SHAPE_MEMBERS || set.occurrences() >= SET_SHAPE_MEMBERS as usize)
         .then_some(set)
@@ -297,6 +306,7 @@ pub struct RecalledSet {
     members: Vec<ListedMember>,
     total: u32,
     stopped: bool,
+    open_member: bool,
 }
 
 impl RecalledSet {
@@ -349,6 +359,14 @@ impl RecalledSet {
     #[must_use]
     pub const fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Whether a member is an open entity: found, its identity not yet known.
+    /// It may be another member or one no claim has named yet, so the set's
+    /// completeness is unknown.
+    #[must_use]
+    pub const fn has_open_member(&self) -> bool {
+        self.open_member
     }
 
     fn occurrences(&self) -> usize {
@@ -1024,10 +1042,12 @@ fn read_sets(
         let binding = member_binding(&query, &kept);
         let mut members = Vec::new();
         let mut refused = reader.refused.get();
+        let mut open_member = false;
         for row in rows {
             match project_member(&reader, row, binding, &mut budget, &mut response_memory) {
                 Ok(projection) => {
                     refused |= projection.withheld || projection.proof_incomplete;
+                    open_member |= projection.open;
                     if let Some(member) = projection.member {
                         members.push(member);
                     }
@@ -1055,6 +1075,7 @@ fn read_sets(
         let set = RecalledSet {
             total,
             stopped,
+            open_member,
             members,
             occurrences,
             candidate_window: candidate_window.filter(|_| kept.len() < query.spans().len()),
@@ -1134,6 +1155,8 @@ struct MemberProjection {
     member: Option<ListedMember>,
     withheld: bool,
     proof_incomplete: bool,
+    /// The member is an open entity.
+    open: bool,
 }
 
 fn project_member(
@@ -1276,11 +1299,34 @@ fn project_member(
             )
         });
     }
+    let open = match listed.as_ref() {
+        Some(member) => {
+            budget.charge(1)?;
+            open_entity(reader.at.rtxn, &member.value).map_err(QueryFault::from)?
+        }
+        None => false,
+    };
     Ok(MemberProjection {
         member: listed,
         withheld,
         proof_incomplete: omitted || scratch_exhausted,
+        open,
     })
+}
+
+/// Whether `value` is an entity whose identity is not known: open, or a row
+/// the reader cannot read.
+fn open_entity(rtxn: &ReadTransaction, value: &StatementObject) -> Result<bool, SetsReadError> {
+    use redb::ReadableTable as _;
+    let StatementObject::Entity(entity) = value else {
+        return Ok(false);
+    };
+    let entities = rtxn.open_table(brain_metadata::tables::entity::ENTITIES_TABLE)?;
+    let row = entities.get(&entity.to_bytes())?.map(|row| row.value());
+    Ok(
+        brain_metadata::EntityStanding::of_row(row.as_ref())
+            == brain_metadata::EntityStanding::Open,
+    )
 }
 
 fn with_holds(planned: &SetQuery, holds: Option<HoldsPredicate>) -> SetQuery {

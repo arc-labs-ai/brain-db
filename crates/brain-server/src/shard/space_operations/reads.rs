@@ -387,6 +387,7 @@ impl SpaceOperations {
                     let (first_failure, latest_failure) =
                         status.failure_details(txn).map_err(unavailable)?;
                     let vectors = status.counts(ReportedStage::StatementVectors);
+                    let resolution = status.resolution();
                     let generations = txn
                         .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
                         .map_err(unavailable)?;
@@ -438,6 +439,10 @@ impl SpaceOperations {
                             .pending(),
                         consolidation_pending,
                         failed_writes: status.failed_writes(),
+                        open_references: resolution.open_references(),
+                        ambiguous_references: resolution.ambiguous_references(),
+                        unkeyed_references: resolution.unkeyed_references(),
+                        refused_facts: resolution.refused_facts(),
                         first_failure: first_failure.map(status_failure),
                         latest_failure: latest_failure.map(status_failure),
                         schema_rederivation,

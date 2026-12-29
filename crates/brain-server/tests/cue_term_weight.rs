@@ -131,7 +131,7 @@ fn fact(quote: &str, (base_form, definition): (&str, &str), roles: Value) -> Val
 }
 
 fn quoted(role: &str, quote: &str) -> Value {
-    json!({"role": role, "quote": quote})
+    json!({"role": role, "quote": quote, "description": null})
 }
 
 fn facts(text: &str) -> Vec<Value> {

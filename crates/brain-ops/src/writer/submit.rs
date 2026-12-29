@@ -2,7 +2,7 @@
 //!
 //! Every wire opcode that mutates state (ENCODE / LINK /
 //! UNLINK / TXN_COMMIT) and every worker-derived write (auto-edge,
-//! temporal-edge, extractor) lands here. One pipeline, one WAL
+//! extractor) lands here. One pipeline, one WAL
 //! envelope, one redb wtxn, one event burst.
 //!
 //! ## The pipeline
@@ -996,9 +996,9 @@ impl RealWriterHandle {
         publish_events_for(self, &write, committed_at);
 
         // 5b. Post-commit worker enqueues. Every UpsertMemory phase
-        // signals the auto-edge, temporal-edge, and extractor workers
-        // so they can derive `SimilarTo` / `FollowedBy` / extracted-
-        // entities/statements in the background. The channels are
+        // signals the auto-edge and extractor workers so they can
+        // derive `SimilarTo` edges and extracted entities/statements
+        // in the background. The channels are
         // best-effort (drop on full); workers are eventually-consistent
         // with the metadata they read back. Each successful enqueue
         // adds a `PendingStage` to the ack.
@@ -1008,8 +1008,6 @@ impl RealWriterHandle {
                 id,
                 text,
                 vector: Some(vector),
-                session_id,
-                ingested_at,
                 ..
             } = phase
             {
@@ -1017,19 +1015,6 @@ impl RealWriterHandle {
                     pending_stages.push(crate::write::PendingStage {
                         memory_id: *id,
                         stage_kind: brain_protocol::StageKind::AutoEdge,
-                    });
-                }
-                if super::try_enqueue_temporal_edge(
-                    self,
-                    *id,
-                    write.space_id,
-                    *session_id,
-                    *ingested_at,
-                    vector.as_ref(),
-                ) {
-                    pending_stages.push(crate::write::PendingStage {
-                        memory_id: *id,
-                        stage_kind: brain_protocol::StageKind::TemporalEdge,
                     });
                 }
                 let extractor_enqueued = super::try_enqueue_extractor(self, *id, text);

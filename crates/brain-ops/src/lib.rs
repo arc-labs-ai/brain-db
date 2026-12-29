@@ -83,11 +83,10 @@ pub use metrics::{
     ExtractorMetrics, ExtractorMetricsSnapshot, IdempotencyOutcome, LlmCacheSweepMetrics,
     LlmCacheSweepMetricsSnapshot, PerPhaseSnapshot, QueryMetrics, QueryMetricsSnapshot,
     QueryOutcome, ResolverOutcome, RetrieverKind, RetrieverMetrics, RetrieverMetricsSnapshot,
-    SubmitOutcome, TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind,
-    TierStatus, WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, WriteStage,
-    WriteStageMetrics, WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot,
-    ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
-    TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
+    SubmitOutcome, TierKind, TierStatus, WorkerBucketSnapshot, WorkerHistogram,
+    WorkerHistogramSnapshot, WriteStage, WriteStageMetrics, WriteStageMetricsSnapshot,
+    WriterMetrics, WriterMetricsSnapshot, ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS,
+    RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS, TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
 pub use native_edit::{edit_refusal, EditTarget, EditView, NativeSpaceEdit};
 pub use native_feedback::{check_feedback, commit_feedback, FeedbackCommit, NativeFeedback};
@@ -109,7 +108,6 @@ pub use write_hedge::{
 };
 pub use writer::{
     AutoEdgeEnqueue, CausalEdgeEnqueue, ExtractorEnqueue, RealWriterHandle, RedbCommittedWatermark,
-    TemporalEdgeEnqueue,
 };
 
 #[cfg(test)]

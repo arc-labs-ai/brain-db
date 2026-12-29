@@ -164,7 +164,8 @@ never holds the watermark below later processed writes, it stays reported in
 again unless an operator repairs it. A transient failure returns its work to
 the queue and holds the watermark until a retry succeeds or the failure turns
 terminal. Whole-space `settled` is true when no work is outstanding,
-whatever `failed_writes` reports.
+whatever `failed_writes`, `open_references`, `ambiguous_references`,
+`unkeyed_references` or `refused_facts` report.
 
 To wait for a particular write on SUBSCRIBE, scope the stream to its memory
 ID and match `write_lsn` to the write's LSN. Stop on `settled` or `halted`.

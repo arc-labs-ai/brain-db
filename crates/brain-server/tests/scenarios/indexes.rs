@@ -118,7 +118,7 @@ fn lease() -> Composition {
             "sign",
             "put a signature on",
         )
-        .subject(Role::resolved("She", MARTA, Kind::Person))
+        .subject(Role::pro_form("She", MARTA, Kind::Person))
         .object(Role::literal("the warehouse lease")),
     )
 }

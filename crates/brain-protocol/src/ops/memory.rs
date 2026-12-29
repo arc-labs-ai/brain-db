@@ -187,7 +187,7 @@ pub struct EncodeRequest {
     ///
     /// - [`WaitMode::Ack`] (the default, omitted on the wire): return as soon
     ///   as the WAL record is durable — the synchronous ack. The async
-    ///   derivation stages (auto-edge / temporal-edge / extractor) run
+    ///   derivation stages (auto-edge / succession / extractor) run
     ///   in the background and flow through SUBSCRIBE; the response carries
     ///   `lsn` + `pending_stages` to follow them, and `trace` is `None`.
     /// - [`WaitMode::Derived`]: block until the async derivation completes,
@@ -1897,7 +1897,7 @@ pub struct EncodeResponse {
 /// Full synchronous write-analysis trace for one ENCODE, surfaced on the
 /// response when the request opted in with `trace = true`. Two halves:
 /// `stages` is the per-phase timeline (the synchronous validate / embed /
-/// reserve / persist phases plus the async auto-edge / temporal-edge /
+/// reserve / persist phases plus the async auto-edge / succession /
 /// extractor phases the handler synchronously waited to drain), and
 /// `artifacts` is what the write actually produced (entities, statements,
 /// relations, the indexes it landed in, and the dedup verdict). This is
@@ -1923,7 +1923,7 @@ pub struct EncodeTrace {
 pub struct EncodeTraceStage {
     /// Phase name — one of the synchronous phases (`validate`, `embed`,
     /// `reserve`, `persist`) or an async stage (`auto_edge`,
-    /// `temporal_edge`, `extractor`).
+    /// `temporal_edge` for succession, `extractor`).
     pub name: String,
     /// Terminal status of the phase.
     pub status: EncodeTraceStageStatus,
@@ -1970,10 +1970,9 @@ pub struct EncodeStageArtifact {
     pub keyword_fields: Vec<EncodeStageKeywordField>,
     /// The knowledge-graph fragment this stage produced — the extractor stage
     /// carries the full entity/statement/relation nodes + edges it derived;
-    /// an edge stage (`auto_edge` / `temporal_edge`) carries the linked
-    /// memory endpoints as `"memory"`-kind nodes plus the `"similar_to"` /
-    /// `"followed_by"` edges between them, with the real similarity / decay
-    /// weight in `confidence`. All producers share this one field — merged
+    /// the `auto_edge` stage carries the linked memory endpoints as
+    /// `"memory"`-kind nodes plus the `"similar_to"` edges between them, with
+    /// the real similarity in `confidence`. All producers share this one field — merged
     /// additively so no producer's contribution clobbers another's (see
     /// `brain_ops::memory_artifact::merge_edge_links` and
     /// `merge_graph_from_committed`).
@@ -2050,8 +2049,7 @@ pub struct EncodeGraphEdge {
     /// applies) this mirrors `kind` as a human-readable label.
     pub predicate: String,
     /// `"statement"` / `"relation"` (extractor-derived), or
-    /// `"similar_to"` / `"followed_by"` (auto_edge / temporal_edge
-    /// derived).
+    /// `"similar_to"` (auto_edge derived).
     pub kind: String,
     /// Extraction confidence for `"statement"`/`"relation"` edges, or the
     /// real cosine similarity (`"similar_to"`) / decay weight

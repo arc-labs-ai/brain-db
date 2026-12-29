@@ -70,14 +70,16 @@ pub mod proposal_status {
     pub const AUTO_APPLIED: u8 = 1;
     /// Admin manually approved — the merge has been applied.
     pub const APPROVED: u8 = 2;
-    /// Admin manually rejected, worker observed the recomputed cosine
-    /// drop below the partial-match floor, or one of the pair is no longer
-    /// an entity.
+    /// Admin manually rejected, or the worker observed the recomputed
+    /// cosine drop below the partial-match floor or an endpoint gone.
     pub const REJECTED: u8 = 3;
     /// Sat in the queue past `expire_after_secs` without ever clearing
     /// either threshold. The worker writes this terminal state and
     /// never re-visits the row.
     pub const EXPIRED: u8 = 4;
+    /// Withdrawn without a decision: its open entity was resolved by
+    /// another path or can no longer return. Records no verdict on the pair.
+    pub const DISMISSED: u8 = 5;
 }
 
 /// Tier that originally produced the proposal — recorded on the
@@ -288,9 +290,10 @@ mod tests {
             proposal_status::APPROVED,
             proposal_status::REJECTED,
             proposal_status::EXPIRED,
+            proposal_status::DISMISSED,
         ] {
             let mut p = sample_proposal(st);
-            // Use a unique id per status so all four coexist.
+            // Use a unique id per status so all of them coexist.
             p.proposal_id = [st; 16];
             let wtxn = db.begin_write().unwrap();
             {

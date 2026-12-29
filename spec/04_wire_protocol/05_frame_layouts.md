@@ -76,11 +76,11 @@ Fields:
 - For an idempotent retry, reuse the envelope’s `idempotency_key`.
 - `txn_id` — if non-None, the encode is buffered as part of the transaction and applied at `TXN_COMMIT`.
 - `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, text and normalized creator)`. A repeat with byte-identical text and the same creator returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` to retain a distinct observation with the same text and creator at a different source creation time.
-- `wait` — the single write-completion knob. `Ack` (the wire default, omitted) returns as soon as the WAL record is durable; the async derivation stages (auto-edge / temporal-edge / extractor / HyPE) run in the background. Use the response `lsn` to identify the write in the SUBSCRIBE lifecycle journal. `Derived` blocks until that derivation completes and returns a populated `trace: EncodeTrace` (§37.1) — the per-stage timeline plus every artifact the write produced. `Derived` is bounded by the shard's trace drain window so a stalled worker cannot hang the call; stragglers are marked `Timeout` and still land in `MEMORY_INSPECT` later.
+- `wait` — the single write-completion knob. `Ack` (the wire default, omitted) returns as soon as the WAL record is durable; the async derivation stages (auto-edge / succession / extractor / HyPE) run in the background. Use the response `lsn` to identify the write in the SUBSCRIBE lifecycle journal. `Derived` blocks until that derivation completes and returns a populated `trace: EncodeTrace` (§37.1) — the per-stage timeline plus every artifact the write produced. `Derived` is bounded by the shard's trace drain window so a stalled worker cannot hang the call; stragglers are marked `Timeout` and still land in `MEMORY_INSPECT` later.
 
 **API convention:** writes take `wait`; reads take `trace: bool`. They are never both on one op. On a write, waiting and the trace payload are one decision — the only reason to wait for async derivation is to observe it — so one knob controls both. On a read there is no async to wait for, so `trace` is a pure observability toggle with no timing effect.
 
-There is no `kind`, `salience_hint`, `edges` or `deduplicate` field. Kind and salience are router-owned (today every text encode files as `Episodic` at a salience floor of 0.5); edges are derived by the auto-edge and temporal-edge stages; dedup is on by default and controlled by `allow_duplicates` above. Explicit edges are written with `LINK`.
+There is no `kind`, `salience_hint`, `edges` or `deduplicate` field. Kind and salience are router-owned (today every text encode files as `Episodic` at a salience floor of 0.5); edges are derived by the auto-edge and succession stages; dedup is on by default and controlled by `allow_duplicates` above. Explicit edges are written with `LINK`.
 
 #### 1.1 Source context
 
@@ -98,6 +98,12 @@ a CBOR map with the following fields in encoding order.
 | `lang` | Validated BCP-47 language tag, or null. |
 | `region` | Two ASCII letters or three ASCII digits, or null. An identified hemisphere can supply seasonal context. |
 | `segments` | Required array of up to 4,096 `{span, created_at, creator}` maps. Segment time and creator are nullable. The span is a nonempty half-open UTF-8 byte range in the utterance. |
+| `source_kind` | What kind of content the memory is: `conversation_turn`, `document`, `email`, `note`, `log`, `tool_output`, `instructions`, `narrative` or `form`. Optional; the key is omitted when undeclared. |
+| `creator_kind` | What kind of agent the creator is: `person`, `agent`, `service`, `tool` or `device`, lowercase. Optional; the key is omitted when undeclared, which means unknown and is never defaulted. Derivation gives the creator's entity this kind. Any other value refuses the request as a malformed payload. |
+| `participants` | Array of up to 64 names of everyone taking part, the creator included or not; repeats collapse. The key is omitted when empty. |
+| `audience_group` | Name of a declared group the content addresses as its reader. Optional; omitted when undeclared. |
+| `on_behalf_of` | Name of the principal an agent creator acts for. Optional; omitted when undeclared. |
+| `organization` | Name of the organization the creator speaks for. Optional; omitted when undeclared. A speaker-group reference ("we", "our") in the memory is that organization when declared, else the speaker's own group. |
 
 Use `[]` for an empty array. Source identities and source reference strings
 are nonblank, contain no control characters and occupy at most 256 UTF-8
@@ -899,6 +905,8 @@ S → C  0x00E0  stream=5  EOS
          "statement_vectors_queued": 0, "statement_vectors_in_flight": 0,
          "links_pending": 0, "auto_edges_pending": 0, "temporal_edges_pending": 0,
          "consolidation_pending": 0, "failed_writes": 0,
+         "open_references": 0, "ambiguous_references": 0, "unkeyed_references": 0,
+         "refused_facts": 0,
          "first_failure": null, "latest_failure": null,
          "schema_rederivation": {
            "schema_generation_id": generation_bytes, "state": "idle", "scan_complete": false,
@@ -1191,7 +1199,7 @@ can be unavailable while compose and admission complete.
 | Stage | Completed fields |
 |---|---|
 | `detect` | `findings` with per-generation `id` (u32), schema label ordinal `label` (u16), utterance byte `span`, and `score`. |
-| `compose` | `used` and `unused` finding IDs, and `outcomes` by candidate `ordinal` with a decoded or typed rejected outcome. |
+| `compose` | `used` and `unused` finding IDs, `outcomes` by candidate `ordinal` with a decoded or typed rejected outcome, and `opened`, the referring roles decoded facts kept open. |
 | `admit` | `outcomes` by candidate `ordinal` with an admitted scoped assertion ID or typed drop reason, `downgrades` by candidate ordinal, structural `slot` and `filler` ordinal with a typed reason, and `diagnostics` for admission findings. |
 
 When a role or circumstance quote cannot be located, the admission diagnostics
@@ -1201,7 +1209,31 @@ the memory or its source says carries `ungrounded_value` at
 `facts[i].roles[j].value`, and the fact omits that filler. A fact another
 affirmed fact links to with `corrects` or `instead_of` is the corrected or
 replaced value; composed as `positive`, it is kept `negative` with the repair
-`replaced_value_denied` at `facts[i].polarity`. Losing a required filler
+`replaced_value_denied` at `facts[i].polarity`. A role labelled as an agent of the
+utterance (`speaker`, `addressee`, `reader`, `speaker_group`, `narrator`) that also
+carries a name or a description keeps its fact; the label decides who the role is and
+the repair `agent_designation_ignored` names the ignored field
+(`facts[i].roles[j].name` or `facts[i].roles[j].description`). A `speaker_group`
+keeps a description the memory text itself spells as what kind of group it is
+("our ward" → `ward`) and ignores any other; it is the declared organization, else
+the known entity the composer cites as that group, else the speaker's own group with
+the members the memory identifies, never the speaker alone: at most
+`MAX_GROUP_MEMBERS` members, the speaker included, which is `MAX_PARTICIPANTS` (64), the
+most participants one utterance may declare; members past it are not listed. A quoted role may carry
+`same_as`, the role label of another filler of its fact whose referent its words are
+another name of; the words then name no referent of their own, and admission records
+them as a stated spelling of the entity that filler bound, under the single-holder and
+review rules of stated spellings. A claim naming no single other role, or quoting no
+words, is dropped with the repair `same_as_malformed`, and one whose filler bound no
+entity with `same_as_no_entity`, both at `facts[i].roles[j].same_as`; the fact is kept. A
+claim whose words are the very words its target filler cites names nothing new and is
+dropped with `same_as_malformed`, as is a claim whose words an earlier claim of the
+fact names another filler by (a restated claim adds nothing); the claim's words are never
+a referent of their own. A
+fact two of whose entity-valued roles or circumstances bind one entity from the same cited
+words is dropped with the typed reason `self_relation` and stores nothing; two mentions of
+one entity cited at different words are kept.
+Losing a required filler
 refuses the fact with the corresponding compose reason and path. A time quote
 that cannot be located gets the same diagnostic at `facts[i].time.quote`; the
 fact keeps its time without a citation.
@@ -1241,7 +1273,44 @@ when no statement its source memories projected denies any of its values (letter
 digits compared in order, as restatement compares values): a summary that narrates a
 change over time never denies the earlier value. Its path is the fact's `polarity`.
 A rejected compose outcome
-has the shape `{"rejected": {"reason": "quote_not_found", "path": "facts[1].quote"}}`.
+has the shape `{"rejected": {"reason": "quote_not_found", "path": "facts[1].quote", "detail": null}}`.
+`detail` records what an `invalid_reference` refusal refused and is null for every
+other reason; a decoder refuses an `invalid_reference` without a detail and a detail on
+any other reason. A role's designation is canonicalized whenever the input alone
+determines it (a missing name or description is supplied from the role's own cited
+words; a blank, uncited or redundant field is dropped with the `agent_designation_ignored`
+diagnostic), and a role is refused only when it has no cited words to designate its
+referent by; a role placement could not place is kept open, never refused (see `opened`
+below). A refused referring role has
+`{"kind": "role", "relation", "slot", "label", "words", "cause"}`: `relation` is the
+fact's predicate base form or null, `slot` the role's structural slot, `label` its
+reference label (`speaker`, `addressee`, `reader`, `speaker_group`, `narrator`, `named`,
+`pro_form`, `described`), `words` the role's spelled words or null when it spelled none,
+and `cause` is `uncited` (the role designates an individual, and neither the name or
+description its label requires nor its own words are spelled where they may be cited
+from). A refused fact link has
+`{"kind": "link", "relation", "cause"}` with `cause` `no_window_fact` (the target names
+no fact of the compose window) or `no_prior_fact` (no prior fact the follow-up carried);
+its path is the fact's `links`. Words are trimmed, nonblank and at most 255 bytes, cut at
+a character boundary; a decoder refuses any other text. Every nullable field of a detail
+is present; a decoder refuses a missing one.
+
+`opened` is a row map (`rows` of at most 64, `total`, `returned`) in both ENCODE and
+inspect, ordered by `ordinal` then `path`. Each row is a referring role a decoded fact
+kept because placement could not place it:
+`{"ordinal", "path", "slot", "label", "key", "words", "cause"}`. `ordinal` is the
+decoded compose row, `path` the role (`facts[i].roles[j]`), `slot` and `label` as for a
+refused role, `key` the kind of words its referent waits under — `name`, `description`,
+or null when the role is kept as its words and never becomes an entity — and `words`
+the key's words, else the role's own words, or null when it had none. A key always
+carries its words; a decoder refuses a key with null `words`. `cause` is one of
+`no_agent` (an agent of the utterance the source does not declare), `no_identity`
+(nothing identifies the role and it declares no identity), `contradicted` (the declared
+identity contradicts the role), `no_referent` (no offered entity, name or description
+spelled in the memory, its preceding turns or its source) and `no_members` (a plural
+referent with an unknown member or none). Ops log "the standby generator tripped" →
+`{"ordinal": 0, "path": "facts[0].roles[0]", "slot": "subject", "label": "described",
+"key": "description", "words": "standby generator", "cause": "no_identity"}`.
 The fact index and any array indexes are zero-based within the compose
 response. Paths use schema field names, including forms such as
 `facts[1].roles[0].quote` and `facts[3].quote`. The receipt ordinal identifies
@@ -1849,7 +1918,7 @@ struct PlanStep {
 enum TransitionKind {
     Initial,                                 // start state
     Causal,                                  // followed a CAUSED edge
-    Temporal,                                // followed a FOLLOWED_BY edge
+    Temporal,                                // followed a FOLLOWED_BY or CONTINUED_BY edge
     Similarity,                              // similarity-driven
     Other(String),
 }
@@ -2115,7 +2184,7 @@ the write in `pending_stages: Vec<StageKind>`:
 #[repr(u8)]
 enum StageKind {
     AutoEdge = 0,      // `SimilarTo` edges derived from HNSW k-NN of the new memory
-    TemporalEdge = 1,  // `FollowedBy` edges derived from session adjacency
+    TemporalEdge = 1,  // `FollowedBy` edges from event-time succession on the subject's timeline
     Extractor = 2,     // detect, compose and admit assertions and publish their projections
     Embedding = 3,     // the memory's vector, written after the ack
 }
@@ -2503,7 +2572,7 @@ enum GraphEdgeKind {
     // the cognitive edge kinds, carried in the same vocabulary
     Caused = 4, FollowedBy = 5, DerivedFrom = 6, SimilarTo = 7,
     Contradicts = 8, Supports = 9, References = 10, PartOf = 11,
-    Supersedes = 12,
+    Supersedes = 12, ContinuedBy = 13,
 }
 ```
 

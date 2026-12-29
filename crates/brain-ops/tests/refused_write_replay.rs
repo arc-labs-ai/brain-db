@@ -1587,6 +1587,60 @@ fn an_entity_unmerge_from_another_namespace_leaves_the_merge_standing_after_repl
 /// replaces. Replay therefore walls a cross-tenant supersede without a
 /// replay-time check of its own — and this pins that, because the wall is
 /// the mutator's and nothing in the recovery path would notice its loss.
+/// An unmerge records review's verdict that the unmerged entity is not its
+/// survivor in the same apply, so replaying the journal into a fresh store
+/// rebuilds the verdict with the unmerge.
+#[test]
+fn an_unmerge_verdict_is_rebuilt_by_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
+    let (writer, sink) = fresh_writer(db.clone(), dir.path());
+    let pairs = [
+        ["Ines Okoro", "I. Okoro"],
+        ["Kestrel Pump 4", "Pump 4"],
+        ["Halden Ruiz LLP", "Halden Ruiz"],
+    ]
+    .map(|names| two_owned_entities(&writer, names));
+    for &(survivor, merged) in &pairs {
+        futures_lite::future::block_on(writer.submit(write_as(
+            OWNER_NAMESPACE,
+            SPACE,
+            merge_phase(merged, survivor, MergeActor::Space(SPACE)),
+        )))
+        .expect("the owner's merge is accepted");
+        futures_lite::future::block_on(writer.submit(write_as(
+            OWNER_NAMESPACE,
+            SPACE,
+            Phase::UnmergeEntities {
+                merged,
+                actor: MergeActor::Space(SPACE),
+                at_unix_nanos: NOW + 200,
+            },
+        )))
+        .expect("the owner's unmerge is accepted");
+    }
+
+    let (replayed, _) = replay_into_fresh_store(dir.path(), sink.appended());
+    let owner = RowScope::from_bytes(OWNER_NAMESPACE, SPACE);
+    let wtxn = replayed.write_txn().unwrap();
+    for &(survivor, merged) in &pairs {
+        assert!(
+            brain_metadata::entity::distinct::judged_distinct(&wtxn, owner, merged, survivor)
+                .unwrap(),
+            "the replayed unmerge keeps review's verdict",
+        );
+        assert!(
+            brain_metadata::entity::distinct::judged_distinct(&wtxn, owner, survivor, merged)
+                .unwrap(),
+            "either way",
+        );
+    }
+    wtxn.abort().unwrap();
+}
+
 #[test]
 fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_replay() {
     use brain_metadata::tables::statement::OpenStatementRows;

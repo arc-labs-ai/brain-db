@@ -280,6 +280,32 @@ impl Entity {
 }
 
 // ---------------------------------------------------------------------------
+// AliasEvidence — how a memory's words gave an entity another spelling.
+// ---------------------------------------------------------------------------
+
+/// The evidence class of a spelling a memory gives an entity besides the
+/// name it resolved by.
+///
+/// - Clinical note "Dr. Ade Okafor (Ade on the ward)", with a detector
+///   finding at "Ade" → `Confirmed`.
+/// - Retail chat "our supplier Lindgren Textiles, LT for short", with no
+///   finding at "LT" → `Stated`.
+/// - Ops ticket "the router rtr-07, which everyone calls Seven", with no
+///   finding at "Seven" → `Stated`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum AliasEvidence {
+    /// A second source agrees the words are a name of the entity: a detector
+    /// finding at the words, an alias an operator declared, or a canonical
+    /// name a rename displaced. The spelling binds as a name of the entity.
+    Confirmed,
+    /// Only the composer labels the name-sized words a proper name of an
+    /// entity the memory names or the space knows. The spelling binds only
+    /// while that entity is the one live holder of it, and becomes confirmed
+    /// when a different memory uses it for the same entity.
+    Stated,
+}
+
+// ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
 

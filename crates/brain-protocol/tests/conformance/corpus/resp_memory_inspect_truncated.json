@@ -341,6 +341,11 @@
             "outcomes": {
               "rows": [],
               "total": 0
+            },
+            "opened": {
+              "rows": [],
+              "total": 0,
+              "returned": 0
             }
           }
         },

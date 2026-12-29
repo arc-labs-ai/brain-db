@@ -31,7 +31,7 @@ pub use default_assertion::{
     QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis,
     ReferenceLabel, ReferenceResolution, ReferenceTime, Role, RoleIdentity, RoleReference,
     SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts, StateProperty,
-    StructuralSlot, TimeAnchor, TimeBasis, TimeExplanationRef, Value, ValueError, YearSide, Zone,
+    StructuralSlot, TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone,
     STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
 };
 pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};

@@ -324,13 +324,28 @@ fn a_re_assertion_folds_into_the_earliest_origin_whichever_commits_first() {
     let rtxn = db.read_txn().unwrap();
     let log = rtxn.open_table(CELL_LOG_TABLE).unwrap();
     assert_eq!(log.len().unwrap(), 2);
+    // A logged claim is its key, the claim's statement row as the
+    // statements table archives it, and the entry's own fixed fields (the
+    // settle time and the claim it folded into): the log never carries more
+    // than the row it logs.
+    let key_width = <crate::statement::cell_log::CellLogKey as redb::Value>::fixed_width()
+        .expect("a cell-log key is fixed width");
+    let entry_fields = std::mem::size_of::<crate::statement::cell_log::ArchivedCellLogEntry>()
+        - std::mem::size_of::<crate::tables::statement::ArchivedStatementMetadata>();
     for entry in log.iter().unwrap() {
         let (key, value) = entry.unwrap();
+        let value = value.value();
         let bytes = <crate::statement::cell_log::CellLogKey as redb::Value>::as_bytes(&key.value())
             .len()
-            + <crate::statement::cell_log::CellLogEntry as redb::Value>::as_bytes(&value.value())
-                .len();
-        assert!(bytes <= 640, "a logged claim takes {bytes} bytes");
+            + <crate::statement::cell_log::CellLogEntry as redb::Value>::as_bytes(&value).len();
+        let row = rkyv::to_bytes::<rkyv::rancor::Error>(&value.entered)
+            .unwrap()
+            .len();
+        let bound = key_width + row + entry_fields;
+        assert!(
+            bytes <= bound,
+            "a logged claim takes {bytes} bytes: key {key_width} + row {row} + entry fields {entry_fields} = {bound}"
+        );
     }
 }
 

@@ -79,6 +79,7 @@ The fixed set of edge types:
 | `REFERENCES` | 6 | no | Source references target (citation, link) |
 | `PART_OF` | 7 | no | Source is a part of (sub-component of) target |
 | `SUPERSEDES` | 8 | no | Source states a newer value of a fact target stated |
+| `CONTINUED_BY` | 9 | no | Target is the next memory of source's thread (same subject, fact or relation), across sessions and time gaps |
 
 The numeric values start at **0**, and they are the on-disk and on-wire encoding.
 
@@ -114,19 +115,30 @@ The whitelist is resolved by qname on the first cycle and cached. A deployment t
 
 **Direction.** The earlier event is the source; the later is the target.
 
-**Weight.** A linear decay over the gap between the two memories, floored at `weight_min` (default 0.1) — adjacent turns weigh more than ones at the far edge of the window.
+**Weight.** A linear decay over the event-time gap between the two memories, floored at `weight_min` (default 0.1) — adjacent events weigh more than ones at the far edge of the window.
 
-**Auto-derivation.** Auto-derived by the **temporal-edge deriver** after every ENCODE. The writer hands it `(memory_id, space_id, session_id, created_at)`; the deriver walks the per-space timeline index backwards from the new memory's timestamp to find the predecessor in the same space and session, and writes a `FollowedBy` edge from predecessor to new memory.
+**Auto-derivation.** Auto-derived by the **succession stage of the space link pipeline**, its one writer. Order follows **event time**: the instant the memory's source states (`source.created_at`), known to the span its precision covers, or — when the source states none — the memory's arrival instant, exact to the nanosecond. Arrival is the definition of event time for such a memory, not a fallback. Order and adjacency never depend on the order memories were written, linked or replayed in.
 
-Three gates shape it:
+Each space keeps an event-time succession index keyed `(namespace, space, subject, lane, session, event instant, encode LSN, memory)`, with two lanes per subject: the space-wide lane and the memory's session lane. The link record carries the temporal policy; applying it places each memory in the same transaction that commits the record, with one ordered lookup for each neighbour in the policy's lane:
 
-- **The window.** A predecessor older than `window_seconds` (default 1800 — thirty minutes, which covers the natural pauses inside one conversational session) earns no edge.
-- **The session.** Cross-session is off by default (`cross_session = false`), because "what happened next" is a within-conversation question; chaining the last message of one conversation to the first of the next manufactures a sequence that did not exist. Cross-space never links at all.
-- **A topical floor.** A candidate predecessor whose cosine to the new memory is under `topical_threshold` (default 0.4) is dropped, so adjacency alone cannot chain "I had lunch" to "deployed to prod". The floor is deliberately permissive: it exists to cut unrelated pairs, not to re-rank related ones, and a tighter value severs genuine threads whose consecutive turns shift topic.
+- the predecessor gains a link to the new memory and the new memory a link to its successor;
+- the link the predecessor and successor held to each other, no longer an adjacency, is retired;
+- a memory written after a later event (a 9 March note arriving after a 20 March one) therefore lands between its neighbours.
 
-It builds a chain, not a fan: three memories arriving in rapid succession are linked in sequence. It does not backfill existing memories.
+Placement costs O(log n) whatever the timeline holds. Replaying a record is an exact repeat, and placing an already placed memory rewrites the same links.
 
-**Thread succession.** Publishing a memory's assertion set also links the memories that continue one thread, whatever session or time gap separates them. Two memories continue one thread when a fact of each states the same predicate of the same subject entity (one `(subject, predicate)` statement cell), or relates the same two entities under the same relation type. Within each thread key the memory follows its nearest earlier memory and is followed by its nearest later one, ordered by when each memory's fact holds — event time, then validity start, then the memory's ingestion time — with ties broken by memory id, so arrival order never decides direction. A memory contributes at most 8 thread keys, and placing one key reads at most 64 statements or relations. These edges carry `derived_by = 6` (assertion links); each publication of the memory's assertion set first removes the links its previous set implied. An earlier memory arriving between two linked ones adds its own two edges and leaves the existing edge between them.
+Two gates shape it:
+
+- **The window.** Neighbours whose event instants lie more than `window_seconds` apart (default 1800 — thirty minutes, which covers the natural pauses inside one conversational session) earn no edge.
+- **The session.** Cross-session is off by default (`cross_session = false`), because "what happened next" is a within-conversation question; chaining the last message of one conversation to the first of the next manufactures a sequence that did not exist. With `cross_session = true` links follow the space-wide lane. Cross-space and cross-subject never link at all.
+
+Edges of other writers never block succession: however many outgoing `FollowedBy` edges a client gave the predecessor, its timeline successor is linked. An existing client edge between two neighbours is left as the client wrote it.
+
+**Ordering mark.** Neighbours whose event times are equal at the coarser of their precisions — two chat messages stamped only `2026-03-09`, or two readings at the same nanosecond — are still linked, ordered by encode LSN, and the link carries `derived_by = 7` (within precision): the two are neighbours, but neither is known to have happened before the other. A link between events that do not overlap carries `derived_by = 3` (known order).
+
+**FORGET.** Tombstoning a memory takes it off the index in the same transaction: its index rows and its own succession links go, and its predecessor is linked to its successor under the policy the space's links were last placed under. A restore queues the memory to be placed again. A purge removes the space's index rows.
+
+**Thread continuation (`CONTINUED_BY`).** Thread links are `CONTINUED_BY` edges, never `FOLLOWED_BY`: they say what two memories are about, not that they are neighbours on a timeline. Publishing a memory's assertion set links the memories that continue one thread, whatever session or time gap separates them. Two memories continue one thread when a fact of each states the same predicate of the same subject entity (one `(subject, predicate)` statement cell), or relates the same two entities under the same relation type. Within each thread key the memory follows its nearest earlier memory and is followed by its nearest later one, ordered by when each memory's fact holds — event time, then validity start, then the memory's ingestion time — with ties broken by memory id, so arrival order never decides direction. A memory contributes at most 8 thread keys, and placing one key reads at most 64 statements or relations. These edges carry `derived_by = 6` (assertion links); each publication of the memory's assertion set first removes the links its previous set implied. An earlier memory arriving between two linked ones adds its own two edges and leaves the existing edge between them.
 
 **Used by.** Timeline queries, narrative reconstruction.
 
@@ -254,7 +266,7 @@ The set is small (9 types). Brain considered:
 
 The chosen eight cover:
 
-- Time/causality: `CAUSED`, `FOLLOWED_BY`.
+- Time/causality: `CAUSED`, `FOLLOWED_BY`, `CONTINUED_BY`.
 - Provenance: `DERIVED_FROM`.
 - Similarity: `SIMILAR_TO`.
 - Logical: `CONTRADICTS`, `SUPPORTS`.
@@ -340,12 +352,12 @@ Five of the nine kinds have a deriver, and each is a **separate worker fed from 
 | Kind | Deriver | Fed by | Config section |
 |---|---|---|---|
 | `SIMILAR_TO` | auto-edge | ENCODE, after the HNSW insert | `[workers.auto_edge]` |
-| `FOLLOWED_BY` | temporal-edge | ENCODE, after commit | `[workers.temporal_edge]` |
+| `FOLLOWED_BY` | succession stage of the space link pipeline | the link record, in the transaction that applies it | `[workers.succession]` |
 | `CAUSED` | causal-edge | the extractor, after a causal statement commits | `[workers.causal_edge]` |
 | `DERIVED_FROM` | consolidation | its own clustering pass | `[workers] consolidation_interval_sec` |
-| `SUPERSEDES`, thread `FOLLOWED_BY` | assertion links | publication of a memory's assertion set, in the same transaction | none |
+| `SUPERSEDES`, `CONTINUED_BY` | assertion links | publication of a memory's assertion set, in the same transaction | none |
 
-The first three each have an `enabled` switch defaulting true; setting it false removes the worker and its channel entirely.
+`[workers.auto_edge]`, `[workers.succession]` and `[workers.causal_edge]` each have an `enabled` switch defaulting true. Setting it false removes the auto-edge or causal-edge worker and its channel entirely; for `FOLLOWED_BY` it settles the link record's temporal stage `Disabled` and places nothing.
 
 `CONTRADICTS`, `SUPPORTS`, `REFERENCES` and `PART_OF` have **no deriver** and are explicit-only. Detecting contradiction or support would need semantic judgement Brain does not make on the write path, and there is no episode concept for `PART_OF` to hang off.
 
@@ -355,7 +367,7 @@ Per drained memory, one HNSW k-nearest-neighbour search; an edge per neighbour c
 
 ### 9.2 FOLLOWED_BY derivation
 
-One backward walk of the per-space timeline index per drained memory, finding the predecessor in the same space and session within `window_seconds` (default 1800) that also clears `topical_threshold` (default 0.4). The weight decays linearly over the gap, floored at `weight_min`. See §2.2 for the gates and what they are for.
+Two ordered lookups of the event-time succession index per placed memory, finding its predecessor and successor in the policy's lane; links within `window_seconds` (default 1800). The weight decays linearly over the event-time gap, floored at `weight_min`. See §2.2 for the gates, the ordering mark and FORGET.
 
 ### 9.3 CAUSED derivation
 

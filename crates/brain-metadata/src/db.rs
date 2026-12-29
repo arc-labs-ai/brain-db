@@ -897,6 +897,7 @@ impl MetadataDb {
             self.history_retention(),
             &self.commit_mode,
         )
+        .map(|txn| txn.with_entity_keys(self.entity_keys.clone()))
     }
 
     /// The path the DB was opened from. Useful for diagnostics

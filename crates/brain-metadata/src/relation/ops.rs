@@ -2863,6 +2863,7 @@ mod tests {
             0.99,
             "duplicate".into(),
             MergeActor::System,
+            crate::entity::merge::MergeAuthority::Reviewer,
             60,
             10,
         )

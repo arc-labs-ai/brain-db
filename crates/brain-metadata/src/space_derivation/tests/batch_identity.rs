@@ -599,6 +599,7 @@ fn approving_a_short_form_proposal_merges_the_short_form_into_the_participant() 
             1.0,
             "approved".into(),
             MergeActor::System,
+            crate::entity::merge::MergeAuthority::Reviewer,
             0,
             AT + 1,
         )

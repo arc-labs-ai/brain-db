@@ -118,7 +118,7 @@ Edges enable graph queries. PLAN and REASON traverse them.
 Some edges are derived by the write path rather than requested. Both of these
 run on **every** write, as post-ack stages that announce their own completion:
 - `SimilarTo`: from a k-NN probe of the new vector (`AutoEdges` lifecycle obligation).
-- `FollowedBy`: from session adjacency (`TemporalEdges` lifecycle obligation).
+- `FollowedBy`: from event-time succession: each memory is linked from its predecessor and to its successor on its subject's event-time timeline, `derived_by` 3 (known order) or 7 (equal within precision); thread links are `CONTINUED_BY`, from assertion links (`TemporalEdges` lifecycle obligation).
 
 `DerivedFrom` links a `Consolidated` memory to its sources. The consolidation
 worker is its only producer, and it summarizes only for a namespace that

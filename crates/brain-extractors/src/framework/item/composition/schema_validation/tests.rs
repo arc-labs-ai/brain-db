@@ -253,7 +253,7 @@ fn role_path() -> FactFieldPath {
 
 #[test]
 fn a_role_with_a_holder_and_a_class_keeps_both() {
-    let mut role = json!({"role": "object", "quote": "the lessee's deposit", "name": "deposit",
+    let mut role = json!({"role": "object", "quote": "the lessee's deposit", "description": null, "name": "deposit",
         "kind": "thing", "ref": "described", "identity": "particular", "class": "deposit",
         "holder": {"quote": "lessee", "ref": "described", "name": "lessee"}});
     let expected = role.clone();
@@ -262,10 +262,27 @@ fn a_role_with_a_holder_and_a_class_keeps_both() {
 }
 
 #[test]
+fn a_holder_keeps_its_description_and_its_cited_offered_entity() {
+    // Clinical "our ward's monitor", ops "our cluster's node" cited as an
+    // offered organization, and a lease with a described possessor.
+    for holder in [
+        json!({"quote": "our ward", "ref": "speaker_group", "name": null, "description": "ward", "known": null}),
+        json!({"quote": "our", "ref": "speaker_group", "name": null, "description": null, "known": "e1"}),
+        json!({"quote": "lessee", "ref": "described", "name": null, "description": "lessee", "known": null}),
+    ] {
+        let mut role = json!({"role": "object", "quote": "the monitor", "description": "monitor",
+            "ref": "described", "identity": "particular", "class": null, "holder": holder});
+        let expected = role.clone();
+        check(role_schema(), &mut role, role_path(), false, &mut None).expect("a holder fits");
+        assert_eq!(role, expected);
+    }
+}
+
+#[test]
 fn a_role_without_hints_or_with_a_holder_missing_its_nullable_name_is_accepted() {
     for mut role in [
-        json!({"role": "object", "quote": "the deposit", "ref": "described", "identity": "generic"}),
-        json!({"role": "object", "quote": "my ferrets", "ref": "described", "identity": "generic",
+        json!({"role": "object", "quote": "the deposit", "description": null, "ref": "described", "identity": "generic"}),
+        json!({"role": "object", "quote": "my ferrets", "description": null, "ref": "described", "identity": "generic",
             "holder": {"quote": "my", "ref": "speaker"}, "class": null}),
     ] {
         let expected = role.clone();
@@ -294,7 +311,7 @@ fn a_garbled_hint_is_dropped_and_never_refuses_its_role_or_fact() {
         (json!({"class": 7}), "class"),
         (json!({"class": ["ferret"]}), "class"),
     ] {
-        let mut role = json!({"role": "object", "quote": "my ferrets", "ref": "described", "identity": "generic"});
+        let mut role = json!({"role": "object", "quote": "my ferrets", "description": null, "ref": "described", "identity": "generic"});
         let (key, value) = garbled.as_object().unwrap().iter().next().unwrap();
         role[key] = value.clone();
         check(role_schema(), &mut role, role_path(), false, &mut None)
@@ -324,13 +341,13 @@ fn a_role_citing_a_known_entity_keeps_its_citation_and_a_garbled_one_is_dropped(
     // Clinical nickname and ops abbreviation.
     for quote in ["Jo", "the NOC"] {
         for known in [json!("e1"), Value::Null] {
-            let mut role = json!({"role": "subject", "quote": quote, "ref": "named", "identity": "known", "known": known});
+            let mut role = json!({"role": "subject", "quote": quote, "description": null, "ref": "named", "identity": "known", "known": known});
             check(role_schema(), &mut role, role_path(), false, &mut None)
                 .unwrap_or_else(|refusal| panic!("{quote} {known}: refused {refusal:?}"));
             assert_eq!(role["known"], known, "{quote}");
         }
         for garbled in [json!(1), json!(["e1"]), json!({"id": "e1"})] {
-            let mut role = json!({"role": "subject", "quote": quote, "ref": "named", "identity": "known", "known": garbled});
+            let mut role = json!({"role": "subject", "quote": quote, "description": null, "ref": "named", "identity": "known", "known": garbled});
             check(role_schema(), &mut role, role_path(), false, &mut None)
                 .unwrap_or_else(|refusal| panic!("{quote} {garbled}: refused {refusal:?}"));
             assert!(role.get("known").is_none(), "{quote} {garbled}: {role}");
@@ -348,7 +365,7 @@ fn a_role_declaring_identity_and_members_keeps_them_and_a_garbled_or_absent_one_
         ("Mara", json!("known"), Value::Null),
     ] {
         let mut role = json!({
-            "role": "subject", "quote": quote, "ref": "described",
+            "role": "subject", "quote": quote, "description": null, "ref": "described",
             "identity": identity, "members": members,
         });
         check(role_schema(), &mut role, role_path(), false, &mut None)
@@ -368,12 +385,44 @@ fn a_role_declaring_identity_and_members_keeps_them_and_a_garbled_or_absent_one_
         ("customers", json!({"members": "e1"}), "members"),
         ("customers", json!({"members": [1]}), "members"),
     ] {
-        let mut role = json!({"role": "object", "quote": quote, "ref": "described"});
+        let mut role =
+            json!({"role": "object", "quote": quote, "description": null, "ref": "described"});
         let (key, value) = garbled.as_object().unwrap().iter().next().unwrap();
         role[key] = value.clone();
         check(role_schema(), &mut role, role_path(), false, &mut None)
             .unwrap_or_else(|refusal| panic!("{quote} {garbled}: refused {refusal:?}"));
         assert!(role.get(dropped).is_none(), "{quote} {garbled}: {role}");
         assert_eq!(role["quote"], quote);
+    }
+}
+
+#[test]
+fn a_quoted_role_states_its_description_as_words_or_null_and_a_missing_one_is_refused() {
+    // Clinical note, court record and ops log, named and described.
+    for (role, description) in [
+        (
+            json!({"role": "subject", "quote": "Dr. Imre Hal", "name": "Imre Hal", "kind": "person", "ref": "named", "identity": "known"}),
+            json!("attending physician"),
+        ),
+        (
+            json!({"role": "subject", "quote": "The defendant", "ref": "described", "identity": "particular"}),
+            json!("defendant"),
+        ),
+        (
+            json!({"role": "object", "quote": "it", "ref": "pro_form", "identity": "known"}),
+            Value::Null,
+        ),
+    ] {
+        let mut missing = role.clone();
+        let refusal = check(role_schema(), &mut missing, role_path(), false, &mut None)
+            .expect_err("a quoted role without its description");
+        assert_eq!(refusal.reason(), ComposeReason::InvalidSchema, "{role}");
+        for given in [description.clone(), Value::Null] {
+            let mut stated = role.clone();
+            stated["description"] = given.clone();
+            check(role_schema(), &mut stated, role_path(), false, &mut None)
+                .unwrap_or_else(|refusal| panic!("{role} {given}: refused {refusal:?}"));
+            assert_eq!(stated["description"], given, "{role}");
+        }
     }
 }

@@ -48,7 +48,6 @@ fn seeded() -> Fixture {
         LinkStageOutcome::Linked,
         vec![SimilarLink::new(slot(&fixture, 41), 0.9).unwrap()],
         LinkStageOutcome::Empty,
-        None,
     )
     .unwrap();
     let batch = [0x4C; 16];

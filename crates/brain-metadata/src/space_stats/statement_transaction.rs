@@ -293,6 +293,7 @@ pub struct StatementWriteTransaction {
     changed_statements: Option<StatementTouches>,
     #[cfg(target_os = "linux")]
     generation_terms: Option<Box<GenerationTermAdvance>>,
+    entity_keys: Option<Arc<dyn crate::tables::entity_mention::EntityKeys + Send + Sync>>,
 }
 
 impl StatementWriteTransaction {
@@ -328,7 +329,37 @@ impl StatementWriteTransaction {
             changed_statements: None,
             #[cfg(target_os = "linux")]
             generation_terms: None,
+            entity_keys: None,
         })
+    }
+
+    /// This transaction able to compute and open the entity graph's keyed
+    /// tags under `keys`.
+    #[must_use]
+    pub fn with_entity_keys(
+        mut self,
+        keys: Option<Arc<dyn crate::tables::entity_mention::EntityKeys + Send + Sync>>,
+    ) -> Self {
+        self.entity_keys = keys;
+        self
+    }
+
+    /// The entity graph's key source of the store this transaction writes.
+    ///
+    /// # Errors
+    /// [`crate::entity::ops::EntityOpError::Key`] when the store has no key
+    /// source attached.
+    pub fn entity_keys(
+        &self,
+    ) -> Result<
+        &(dyn crate::tables::entity_mention::EntityKeys + Send + Sync),
+        crate::entity::ops::EntityOpError,
+    > {
+        self.entity_keys
+            .as_deref()
+            .ok_or(crate::entity::ops::EntityOpError::Key(
+                crate::tables::entity_mention::MentionKeyError::NoSpaceKey,
+            ))
     }
 
     /// Deliver the identities of touched statements when this transaction commits.

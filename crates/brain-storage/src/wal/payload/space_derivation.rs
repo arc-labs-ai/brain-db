@@ -26,9 +26,7 @@ const BODY_DETECTION_CATCH_UP: u8 = 3;
 /// The most derivations one record carries.
 pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
 
-/// The largest encoded derivation record, so one record never monopolises a
-/// group-commit batch.
-pub const MAX_DERIVATION_RECORD_BYTES: usize = 256 * 1024;
+pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_RECORD_BYTES;
 
 /// The fixed bytes before the first entry: marker, schema, identity,
 /// namespace and entry count.

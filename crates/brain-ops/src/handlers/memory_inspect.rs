@@ -256,6 +256,7 @@ fn edge_kind_to_wire(kind: EdgeKind) -> EdgeKindWire {
         EdgeKind::References => EdgeKindWire::References,
         EdgeKind::PartOf => EdgeKindWire::PartOf,
         EdgeKind::Supersedes => EdgeKindWire::Supersedes,
+        EdgeKind::ContinuedBy => EdgeKindWire::ContinuedBy,
     }
 }
 
@@ -2236,6 +2237,7 @@ mod tests {
             EdgeKind::References,
             EdgeKind::PartOf,
             EdgeKind::Supersedes,
+            EdgeKind::ContinuedBy,
         ];
         for kind in all {
             let wire = edge_kind_to_wire(kind);

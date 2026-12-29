@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::MemoryId;
 
-/// The eight built-in edge kinds.
+/// The ten built-in edge kinds.
 ///
 /// Some kinds are inherently asymmetric (`Caused`, `FollowedBy`), some
 /// are symmetric (`SimilarTo`, `Contradicts`). The substrate stores all
@@ -33,6 +33,13 @@ pub enum EdgeKind {
     /// `source` states a newer value of a fact that `target` stated, so
     /// `target`'s value no longer holds.
     Supersedes = 8,
+    /// `target` is the next memory of `source`'s thread: the two state events
+    /// of the same subject, the same `(subject, predicate)` fact, or the same
+    /// relation between the same two entities, and `target`'s fact holds
+    /// after `source`'s. A thread spans sessions and time gaps; it says what
+    /// the two are about, never that they are neighbours on a timeline
+    /// (that is `FollowedBy`).
+    ContinuedBy = 9,
 }
 
 impl EdgeKind {
@@ -119,6 +126,7 @@ mod tests {
             (EdgeKind::References, 0.0),
             (EdgeKind::PartOf, 0.0),
             (EdgeKind::Supersedes, 0.0),
+            (EdgeKind::ContinuedBy, 0.0),
         ] {
             for weight in [lo, 1.0] {
                 assert_eq!(EdgeWeight::new(weight, kind).unwrap().get(), weight);
@@ -141,5 +149,6 @@ mod tests {
         assert!(EdgeKind::Contradicts.is_symmetric());
         assert!(!EdgeKind::Caused.is_symmetric());
         assert!(!EdgeKind::FollowedBy.is_symmetric());
+        assert!(!EdgeKind::ContinuedBy.is_symmetric());
     }
 }

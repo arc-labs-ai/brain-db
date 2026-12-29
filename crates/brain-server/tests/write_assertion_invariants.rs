@@ -376,6 +376,7 @@ async fn assertion_times_anchor_on_source_creation() {
         used,
         unused,
         outcomes,
+        ..
     } = &receipt.compose
     else {
         panic!("expected completed composition");
@@ -544,6 +545,7 @@ async fn every_candidate_is_admitted_or_receipted() {
         used,
         unused,
         outcomes,
+        ..
     } = &receipt.compose
     else {
         panic!("{receipt:?}")
@@ -1277,7 +1279,7 @@ fn assert_unresolved_time(row: &AssertionInspectRow) {
 fn wire_fact(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
     json!({
         "id": null, "quote": quote, "predicate": {"base_form": base_form, "definition": base_form, "symmetric": false},
-        "roles": roles.iter().map(|(role, quote)| json!({"role": role, "quote": quote})).collect::<Vec<_>>(),
+        "roles": roles.iter().map(|(role, quote)| json!({"role": role, "quote": quote, "description": null})).collect::<Vec<_>>(),
         "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
         "property": null,
         "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
@@ -1415,7 +1417,7 @@ async fn content_an_agreement_commits_to_is_asserted_and_reported_content_stays_
         agreed["roles"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"role": "content", "quote": "renew the contract"}));
+            .push(json!({"role": "content", "quote": "renew the contract", "description": null}));
         agreed["links"] = json!([{"relation": "content", "target": "renewal"}]);
         let mut renewal = wire_fact("renew the contract", "renew", &[("object", "the contract")]);
         renewal["roles"]
@@ -1429,10 +1431,9 @@ async fn content_an_agreement_commits_to_is_asserted_and_reported_content_stays_
             "say",
             &[("subject", "Mia")],
         );
-        says["roles"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"role": "content", "quote": "Vega will renew the lease"}));
+        says["roles"].as_array_mut().unwrap().push(
+            json!({"role": "content", "quote": "Vega will renew the lease", "description": null}),
+        );
         says["links"] = json!([{"relation": "content", "target": "lease"}]);
         let mut lease = wire_fact(
             "Vega will renew the lease",

@@ -31,7 +31,7 @@ pub use time::{is_time_value, names_calendar_point, weekday_from_reference, year
 pub use time::{
     AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeAnchor, AssertionTimeAxis,
     AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, ProjectedAssertionTime,
-    TimeAnchor, TimeBasis, TimeExplanationRef, YearSide, Zone,
+    TimeAnchor, TimeExplanationRef, YearSide, Zone,
 };
 pub use validate::AssertionError;
 pub use value::{

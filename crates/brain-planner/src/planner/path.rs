@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(
             plan.traversal.edge_kinds,
             default_plan_edge_kinds(),
-            "default kinds = [Caused, FollowedBy]"
+            "default kinds = [Caused, FollowedBy, ContinuedBy]"
         );
         assert!(plan.estimated_cost_ms > 0.0);
     }

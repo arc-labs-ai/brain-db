@@ -395,7 +395,7 @@ proptest! {
 
         let (write, lsn) = step();
         let actor = MergeActor::Space(scope.space_id_bytes);
-        let merge = merge_entity(&write, replacement, object, 1.0, "fixture".into(), actor, 1, AT + lsn.raw()).unwrap();
+        let merge = merge_entity(&write, replacement, object, 1.0, "fixture".into(), actor, crate::entity::merge::MergeAuthority::Reviewer, 1, AT + lsn.raw()).unwrap();
         assert!(merge.statements_rerouted > 0);
         finish(write, lsn);
 

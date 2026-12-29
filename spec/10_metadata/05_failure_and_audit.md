@@ -491,7 +491,7 @@ pub struct MergeReviewProposal {
 
 Above the band the resolver auto-merges; below it, the candidate would be dropped and the signal lost. Parking the proposal takes the third option: the write proceeds under a freshly minted entity so nothing blocks, and a periodic worker re-checks the proposal as the entity HNSW grows. The two `last_recheck_*` fields are what make that re-check a decision rather than a guess — they say what the cosine was the last time anyone looked, and when.
 
-`status` is stable at `PENDING` 0, `AUTO_APPLIED` 1, `APPROVED` 2, `REJECTED` 3, `EXPIRED` 4, and `proposal_tier` at `EXACT` 1, `ALIAS` 2, `EMBEDDING` 3, `LLM` 4. Recording the proposing tier is what lets an operator read the signal's strength rather than only its score.
+`status` is stable at `PENDING` 0, `AUTO_APPLIED` 1, `APPROVED` 2, `REJECTED` 3, `EXPIRED` 4, `DISMISSED` 5, and `proposal_tier` at `EXACT` 1, `ALIAS` 2, `EMBEDDING` 3, `LLM` 4. Recording the proposing tier is what lets an operator read the signal's strength rather than only its score.
 
 The secondary index keys `(status_byte, proposal_id)` directly on the status byte, so the worker's "find pending" and an admin's "list pending" are the same range scan over `(PENDING, _)` instead of a read of every proposal.
 

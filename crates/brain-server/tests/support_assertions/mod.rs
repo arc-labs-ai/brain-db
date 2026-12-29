@@ -743,9 +743,11 @@ pub fn replay_replacement(
     };
     let before = read();
     assert_eq!(before.0 .1.key().generation().get(), 1);
-    // The declared edges and the mover's labelled `related_to` participant
-    // links; Velsa, only named inside the movement's quote, is a mention.
-    assert_eq!(before.1.len(), 3);
+    // The declared ownership, and one movement relation per pair of the
+    // movement's entity roles: mover to kestrels, mover to aviary and
+    // kestrels to aviary. Veldrix, only named inside the movement's quote, is
+    // a mention.
+    assert_eq!(before.1.len(), 4);
     assert!(!before.2.is_empty(), "initial statement evidence");
     assert!(!before.3.is_empty(), "initial search documents");
     assert_eq!(before.4.len(), 1);

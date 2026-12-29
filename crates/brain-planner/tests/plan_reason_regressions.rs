@@ -224,7 +224,7 @@ fn build_fixture(
             let data = EdgeData::new(
                 0.9,
                 brain_metadata::tables::edge::origin::AUTO_DERIVED,
-                brain_metadata::tables::edge::derived_by::TEMPORAL_WORKER,
+                brain_metadata::tables::edge::derived_by::TEMPORAL_LINKS,
                 2_000_000 + idx as u64,
             );
             link(
@@ -357,7 +357,7 @@ fn attach_statement(
 // ---------------------------------------------------------------------------
 
 /// Ten memories chained 0 → 1 → … → 9 by `FollowedBy`, like the
-/// TemporalEdgeWorker writes for one session.
+/// link pipeline writes along one subject's timeline.
 fn session_chain() -> Fixture {
     let texts: Vec<String> = (0..10).map(|i| format!("session turn {i}")).collect();
     let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();

@@ -6,7 +6,10 @@
 //! context alone. A reference to an agent of the utterance never creates an
 //! entity: it binds the declared source agent; otherwise the role is unplaced
 //! (see the placement gate) and a holder is left out. "my ferrets"
-//! holds by the speaker exactly as "I" acts as the speaker. Every labelled
+//! holds by the speaker exactly as "I" acts as the speaker. A reference to
+//! the speaker's group binds the declared organization, else the speaker's
+//! own group (see the placement gate), and "our cell" holds by that group
+//! exactly as "we" acts as it. Every labelled
 //! role stores its reference record: its words, the label and how the
 //! referent was decided.
 
@@ -30,17 +33,21 @@ pub enum Reference {
     Addressee,
     /// Whoever reads or follows the content.
     Reader,
-    /// A group the speaker belongs to and speaks for.
+    /// A group the speaker belongs to and speaks for, never the speaker
+    /// alone; it may carry the memory's description of the group.
     SpeakerGroup,
     /// A story's or document's own first-person narrator.
     Narrator,
-    /// A proper name.
+    /// A proper name: the role carries the name, and may carry a
+    /// description of what the named referent is.
     Named,
     /// Words that stand in for a referent named elsewhere, in the memory or
     /// in the turns of its session before it; the role's name is that
-    /// referent's name.
+    /// referent's name, or its description is that referent's description
+    /// when nothing names it.
     ProForm,
-    /// Any other description.
+    /// Any other description: the role carries the description and never a
+    /// name; a generic one may carry none.
     Described,
 }
 

@@ -7,8 +7,8 @@ fn resolved(text: &str, quote: &str, pro_forms: [(&str, &str); 2]) -> Vec<String
         text,
         quote,
         json!([
-            {"role": "subject", "quote": subject, "name": subject_name, "kind": "person", "ref": "pro_form", "identity": "known"},
-            {"role": "object", "quote": object, "name": object_name, "kind": "thing", "ref": "pro_form", "identity": "known"}
+            {"role": "subject", "quote": subject, "description": null, "name": subject_name, "kind": "person", "ref": "pro_form", "identity": "known"},
+            {"role": "object", "quote": object, "description": null, "name": object_name, "kind": "thing", "ref": "pro_form", "identity": "known"}
         ]),
         &[],
     );
@@ -57,27 +57,20 @@ fn a_spaced_script_binds_whole_names_and_never_a_name_inside_a_longer_word() {
         ["Javier", "metformina"]
     );
     // "Neriah" is spelled but "Neria" is not a whole name in it: the subject
-    // stays unresolved and its fact is refused rather than bound to "Neria".
+    // stays unresolved and is kept open as its words, never bound to "Neria".
     let english = "Neriah's mother started metformin. She tolerates it well.";
     let output = compose_after_turns(
         english,
         "She tolerates it well",
         json!([
-            {"role": "subject", "quote": "She", "name": "Neria", "kind": "person", "ref": "pro_form", "identity": "known"},
-            {"role": "object", "quote": "it", "name": "metformin", "kind": "thing", "ref": "pro_form", "identity": "known"}
+            {"role": "subject", "quote": "She", "description": null, "name": "Neria", "kind": "person", "ref": "pro_form", "identity": "known"},
+            {"role": "object", "quote": "it", "description": null, "name": "metformin", "kind": "thing", "ref": "pro_form", "identity": "known"}
         ]),
         &[],
     );
-    assert_eq!(
-        rejections(&output),
-        [ComposeReason::InvalidReference],
-        "Neriah is not Neria"
-    );
-    assert!(has_diagnostic(
-        &output,
-        AdmissionDiagnosticKind::UnresolvedReference,
-        "facts[0].roles[0]"
-    ));
+    assert!(rejections(&output).is_empty(), "Neriah is not Neria");
+    assert_eq!(role_names(&output, 0), ["metformin"], "Neriah is not Neria");
+    assert_eq!(opened_roles(&output, 0), [("She".to_owned(), None)]);
     // The same name in its own whole words still binds.
     let whole = "Neria's mother started metformin. She tolerates it well.";
     assert_eq!(

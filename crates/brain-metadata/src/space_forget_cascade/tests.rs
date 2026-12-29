@@ -932,6 +932,7 @@ fn a_survivor_keeps_its_classes_while_its_merge_tree_is_cited() {
         0.99,
         "same".into(),
         crate::entity::merge::MergeActor::Space([1; 16]),
+        crate::entity::merge::MergeAuthority::Reviewer,
         60,
         NOW + 1,
     )

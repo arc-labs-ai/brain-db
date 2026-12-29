@@ -219,14 +219,12 @@ fn witnesses(db: &crate::MetadataDb, id: MemoryId) -> Vec<(EventId, PredicateId,
         .collect()
 }
 
-/// A fact's time is the time its words state, else its memory's day, and the
-/// stored time says which of the two it is.
+/// A fact's time is the time its words state; a fact stating none keeps its
+/// time unknown, never its memory's day.
 #[test]
-fn a_fact_stating_no_time_is_dated_by_its_memorys_day_and_a_stated_time_keeps_its_own_in_each_domain(
-) {
+fn a_fact_stating_no_time_keeps_it_unknown_and_a_stated_time_keeps_its_own_in_each_domain() {
     use crate::space_assertion::SpaceAssertionTable;
     use crate::tables::memory_payload::TextReader;
-    use brain_core::nodes::TimeBasis;
 
     // A clinical note and a deploy log, each told untimed and dated.
     for (subject, verb, object, stated) in [
@@ -313,17 +311,15 @@ fn a_fact_stating_no_time_is_dated_by_its_memorys_day_and_a_stated_time_keeps_it
             .read_for_occurrence(&read, &source, id, &body)
             .unwrap()
             .unwrap();
-        let time = assertion.time().expect("every stored fact has a time");
+        let time = assertion.time().expect("the fact keeps its time slot");
         match stated {
             Some((quote, value)) => {
-                assert_eq!(time.basis(), TimeBasis::Stated, "{text}");
                 assert_eq!(time.value(), Some(value), "{text}");
                 assert_eq!(time.text(), Some(quote), "{text}");
             }
             None => {
-                assert_eq!(time.basis(), TimeBasis::MemoryTime, "{text}");
-                assert!(time.value().is_some(), "{text}: dated by its memory");
-                assert_eq!(time.precision(), TimePrecision::Day, "{text}");
+                assert_eq!(time.value(), None, "{text}: no date is invented");
+                assert_eq!(time.precision(), TimePrecision::Unknown, "{text}");
                 assert_eq!(time.text(), None, "{text}: no words of its own");
             }
         }

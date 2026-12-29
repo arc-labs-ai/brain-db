@@ -457,6 +457,7 @@ mod resolver_unicode {
             &wtxn,
             &keys,
             target,
+            brain_core::nodes::entity::AliasEvidence::Confirmed,
             &MentionWrite::named(
                 FIXTURE_SUBJECT,
                 brain_core::SessionId::NONE,

@@ -616,8 +616,10 @@ fn ground_fact(
     .unwrap();
     let mut composed = fact(text, "unused");
     composed["roles"] = match name {
-        Some(name) => json!([{"role": "subject", "quote": subject, "name": name, "kind": ""}]),
-        None => json!([{"role": "subject", "quote": subject}]),
+        Some(name) => {
+            json!([{"role": "subject", "quote": subject, "description": null, "name": name, "kind": ""}])
+        }
+        None => json!([{"role": "subject", "quote": subject, "description": null}]),
     };
     if let Some(property) = property {
         composed["property"] = json!({"name": property, "values": "one", "known": null});
@@ -651,7 +653,10 @@ fn ground_fact(
                 CandidateEntityRef::Named(_) => {
                     format!("{:?}#{}", role.slot(), entity.resolved_name().unwrap())
                 }
-                CandidateEntityRef::Source(_) => panic!("{entity:?}"),
+                CandidateEntityRef::Source(_)
+                | CandidateEntityRef::Described(_)
+                | CandidateEntityRef::Open(_)
+                | CandidateEntityRef::Group(_) => panic!("{entity:?}"),
             },
             CandidateSlot::Literal { text, .. } => format!("{:?}:'{text}'", role.slot()),
             other => panic!("{other:?}"),
@@ -989,8 +994,8 @@ fn value_cases() -> Vec<ValueCase> {
             facts: vec![
                 value_fact(
                     "Our team standup is at 9:30",
-                    json!([{"role": "subject", "quote": "Our team standup"},
-                           {"role": "object", "quote": "9:30"}]),
+                    json!([{"role": "subject", "quote": "Our team standup", "description": null},
+                           {"role": "object", "quote": "9:30", "description": null}]),
                     json!([]),
                     clock("T09:30", "9:30"),
                 ),
@@ -1009,7 +1014,7 @@ fn value_cases() -> Vec<ValueCase> {
             detected: vec![(THING, "420 EUR"), (QUANTITY, "420 EUR")],
             facts: vec![value_fact(
                 "The invoice was 420 EUR",
-                json!([{"role": "subject", "quote": "The invoice"},
+                json!([{"role": "subject", "quote": "The invoice", "description": null},
                        {"role": "object", "quote": "420 EUR",
                         "quantity": exact_amount("420", "EUR", None)}]),
                 json!([]),
@@ -1029,7 +1034,7 @@ fn value_cases() -> Vec<ValueCase> {
             ],
             facts: vec![value_fact(
                 "Probe T2 read 37.5 C at 06:15",
-                json!([{"role": "subject", "quote": "Probe T2"},
+                json!([{"role": "subject", "quote": "Probe T2", "description": null},
                        {"role": "object", "quote": "37.5 C",
                         "quantity": exact_amount("37.5", "C", None)}]),
                 json!([]),
@@ -1043,7 +1048,7 @@ fn value_cases() -> Vec<ValueCase> {
             detected: vec![(PLACE, "30 days"), (QUANTITY, "30 days")],
             facts: vec![value_fact(
                 "The notice period is 30 days",
-                json!([{"role": "subject", "quote": "The notice period"}]),
+                json!([{"role": "subject", "quote": "The notice period", "description": null}]),
                 json!([{"kind": "length", "quote": "30 days",
                          "quantity": exact_amount("30", "days", Some("P30D"))}]),
                 unstated(),
@@ -1412,11 +1417,11 @@ fn names_compose_marks_ground_inside_longer_phrases_with_their_referent_label() 
         "assertions": [
             subject(
                 "The payments-api connection-pool leak was fixed",
-                json!({"role": "subject", "quote": "The payments-api connection-pool leak"}),
+                json!({"role": "subject", "quote": "The payments-api connection-pool leak", "description": null}),
             ),
             subject(
                 "Dr. Imani's follow-up plan starts Monday",
-                json!({"role": "subject", "quote": "Dr. Imani's follow-up plan"}),
+                json!({"role": "subject", "quote": "Dr. Imani's follow-up plan", "description": null}),
             ),
             subject(
                 "The Novum Ltd renewal clause expires",
@@ -1568,6 +1573,11 @@ fn ground_roles(text: &str, creator: Option<&str>, roles: Value, detected: &[&st
                     format!("{:?}@Creator", role.slot())
                 }
                 CandidateEntityRef::Source(other) => format!("{:?}@{other:?}", role.slot()),
+                CandidateEntityRef::Described(_)
+                | CandidateEntityRef::Open(_)
+                | CandidateEntityRef::Group(_) => {
+                    panic!("{entity:?}")
+                }
             },
             CandidateSlot::Literal { text, .. } => format!("{:?}:'{text}'", role.slot()),
             other => panic!("{other:?}"),
@@ -1588,8 +1598,8 @@ fn a_first_person_kin_role_named_as_the_creator_binds_to_the_creator_in_any_doma
         ("मेरी बहन लीला दिल्ली गई।", "अना", "लीला", "मेरी"),
     ] {
         let roles = json!([
-            {"role": "subject", "quote": kin, "name": kin, "kind": ""},
-            {"role": "object", "quote": first_person, "name": creator, "kind": ""},
+            {"role": "subject", "quote": kin, "description": null, "name": kin, "kind": ""},
+            {"role": "object", "quote": first_person, "description": null, "name": creator, "kind": ""},
         ]);
         assert_eq!(
             ground_roles(text, Some(creator), roles, &[kin]),
@@ -1602,8 +1612,8 @@ fn a_first_person_kin_role_named_as_the_creator_binds_to_the_creator_in_any_doma
 #[test]
 fn a_first_person_role_without_a_creator_binds_no_one_and_keeps_its_words() {
     let roles = json!([
-        {"role": "subject", "quote": "Leah", "name": "Leah", "kind": ""},
-        {"role": "object", "quote": "My"},
+        {"role": "subject", "quote": "Leah", "description": null, "name": "Leah", "kind": ""},
+        {"role": "object", "quote": "My", "description": null},
     ]);
     assert_eq!(
         ground_roles("My sister Leah moved to Denver.", None, roles, &["Leah"]),

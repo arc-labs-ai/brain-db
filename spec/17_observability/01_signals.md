@@ -191,12 +191,6 @@ brain_auto_edge_neighbours_found_per_cycle{shard=}       # above-threshold neigh
 brain_auto_edge_cycle_duration_seconds{shard=}
 brain_auto_edge_drops_total{shard=}
 
-brain_temporal_edge_edges_written_total{shard=}          # logical FollowedBy edges persisted
-brain_temporal_edge_gap_seconds{shard=}                  # predecessor→memory gap distribution (histogram)
-brain_temporal_edge_skipped_total{shard=, reason=}       # enqueues that produced no edge
-brain_temporal_edge_cycle_duration_seconds{shard=}
-brain_temporal_edge_drops_total{shard=}
-
 brain_causal_edge_edges_written_total{shard=}            # logical Caused edges persisted
 brain_causal_edge_skipped_total{shard=, reason=}
 brain_causal_edge_predicate_whitelist_resolved{shard=}   # causal predicates resolved against the active schema
@@ -337,8 +331,9 @@ declared by `WorkerKind::name` in `crates/brain-workers/src/config.rs`
 `forget_cascade`, `supersession_sweeper`,
 `statement_reclaim`, `frame_reclaim`, `predicate_gc`, `audit_log_sweeper`,
 `llm_cache_sweeper`, `entity_gc`,
-`entity_collect`, `auto_edge`, `extractor`, `temporal_edge`, `causal_edge`,
-`confidence_sweep`, `ambiguity_resolver`, `residency`. The HNSW maintenance worker
+`entity_collect`, `auto_edge`, `extractor`, `causal_edge`,
+`confidence_sweep`, `ambiguity_resolver`, `residency`, `space_link`,
+`space_consolidation`. `space_link` places `FollowedBy` succession links. The HNSW maintenance worker
 uses the registry name `hnsw_maintenance`.
 
 A worker contributes rows only on shards where it is registered, so a selector

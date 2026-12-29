@@ -31,8 +31,12 @@
 //!   (`proposal_tier::accepted_by_stated_facts`, the reference tier) is
 //!   merged and stamped `AutoApplied` once the data states its pair alike
 //!   (`brain_metadata::entity::review::stated_alike`); otherwise it stays
-//!   `Pending` for an operator. It is never expired or rejected here. Each
-//!   tick resumes the scan of such proposals where the last one stopped.
+//!   `Pending` for an operator. It is never expired here. Each tick resumes
+//!   the scan of such proposals where the last one stopped.
+//!
+//! Every merge here is automatic
+//! (`brain_metadata::entity::merge::MergeAuthority::Automatic`): a pair review
+//! judged distinct is never merged, and its proposal is stamped `Rejected`.
 //!
 //! ## Idempotency
 //!
@@ -55,7 +59,7 @@ use std::collections::HashMap;
 
 use brain_core::{EntityId, EntityTypeId, MergeId, NamespaceId};
 use brain_index::entity_hnsw::EntityHnswIndex;
-use brain_metadata::entity::merge::{merge_entity, EntityMergeOpError, MergeActor};
+use brain_metadata::entity::merge::{merge_entity, EntityMergeOpError, MergeActor, MergeAuthority};
 use brain_metadata::entity::review::{
     list_rechecked_proposals_by_status, list_stated_fact_proposals_after, stated_alike,
     update_proposal_recheck, update_proposal_status, ProposalKey,
@@ -358,7 +362,8 @@ impl AmbiguityResolverWorker {
 
             if new_score >= self.knobs.auto_apply_threshold {
                 match self.promote(metadata, &proposal, new_score, now_ns) {
-                    Ok(()) => promoted += 1,
+                    Ok(Promotion::Merged) => promoted += 1,
+                    Ok(Promotion::Moot) => rejected += 1,
                     Err(e) => {
                         if let Some(m) = &self.metrics {
                             m.inc_errors();
@@ -484,10 +489,11 @@ impl AmbiguityResolverWorker {
             let proposal_id = MergeId::from_bytes(proposal.proposal_id);
             let failed = match verdict {
                 Ok(true) => match self.promote(metadata, proposal, proposal.confidence, now_ns) {
-                    Ok(()) => {
+                    Ok(Promotion::Merged) => {
                         promoted += 1;
                         None
                     }
+                    Ok(Promotion::Moot) => None,
                     Err(e) => Some(e.to_string()),
                 },
                 Ok(false) => None,
@@ -613,13 +619,17 @@ impl AmbiguityResolverWorker {
     ///
     /// The scope, the id and the pair are the proposal's own: what is merged
     /// and what is stamped are read off one row, so they cannot disagree.
+    ///
+    /// The merge is [`MergeAuthority::Automatic`]: a pair review judged
+    /// distinct is not merged, and the proposal is stamped `Rejected`
+    /// ([`Promotion::Moot`]) so no later tick takes it up again.
     fn promote(
         &self,
         metadata: &SharedMetadataDb,
         proposal: &MergeReviewProposal,
         recheck_score: f32,
         now_ns: u64,
-    ) -> Result<(), WorkerError> {
+    ) -> Result<Promotion, WorkerError> {
         let scope = proposal.scope();
         let proposal_id = MergeId::from_bytes(proposal.proposal_id);
         let source = EntityId::from(proposal.source_entity);
@@ -634,14 +644,19 @@ impl AmbiguityResolverWorker {
             recheck_score,
             "merge_review_queue: auto-promoted by ambiguity-resolver worker".to_string(),
             MergeActor::System,
+            MergeAuthority::Automatic,
             self.knobs.merge_grace_seconds,
             now_ns,
         ) {
             Ok(_audit_id) => {}
-            Err(EntityMergeOpError::AlreadyMerged(_, _)) => {
-                // A concurrent write merged one side already; the
-                // proposal is moot. Continue to stamp Rejected so the
-                // operator audit shows the resolution.
+            Err(
+                EntityMergeOpError::AlreadyMerged(_, _) | EntityMergeOpError::JudgedDistinct { .. },
+            ) => {
+                // A concurrent write merged one side already, or review
+                // judged the pair distinct and an automatic merge never
+                // overrides that: the proposal is moot. Stamp it Rejected so
+                // the operator audit shows the resolution and no later tick
+                // takes it up again.
                 update_proposal_status(
                     &wtxn,
                     scope,
@@ -653,7 +668,7 @@ impl AmbiguityResolverWorker {
                 .map_err(|e| WorkerError::Internal(format!("update_proposal_status: {e}")))?;
                 wtxn.commit()
                     .map_err(|e| WorkerError::Internal(format!("commit: {e}")))?;
-                return Ok(());
+                return Ok(Promotion::Moot);
             }
             Err(e) => {
                 return Err(WorkerError::Ops(format!("merge_entity: {e}")));
@@ -670,7 +685,7 @@ impl AmbiguityResolverWorker {
         .map_err(|e| WorkerError::Internal(format!("update_proposal_status: {e}")))?;
         wtxn.commit()
             .map_err(|e| WorkerError::Internal(format!("commit: {e}")))?;
-        Ok(())
+        Ok(Promotion::Merged)
     }
 
     /// Stamp a proposal terminal (Rejected or Expired).
@@ -738,6 +753,17 @@ impl Worker for AmbiguityResolverWorker {
 // recheck path operates over a single shard's entity HNSW (mixed-type
 // indexing is acceptable because the HNSW is per-shard). Suppress the
 // unused import in release builds via this dummy reference.
+/// What promoting one proposal did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Promotion {
+    /// The pair was merged and the proposal stamped `AutoApplied`.
+    Merged,
+    /// The pair could not be merged automatically, one side already merged
+    /// or the pair judged distinct by review; the proposal was stamped
+    /// `Rejected`.
+    Moot,
+}
+
 fn _ensure_entity_type_referenced() -> EntityTypeId {
     EntityTypeId(0)
 }

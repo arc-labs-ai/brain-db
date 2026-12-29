@@ -476,7 +476,7 @@ async fn moved_among_near_misses(lab: &mut Lab) -> (u128, u128) {
     let composition = Composition::new()
         .fact(
             Fact::new(first, "live in", "reside in a place")
-                .subject(Role::resolved("Priya Raman", fixtures::PRIYA, Kind::Person))
+                .subject(Role::called("Priya Raman", fixtures::PRIYA, Kind::Person))
                 .object(Role::named(fixtures::BERLIN, Kind::Place))
                 .property(fixtures::RESIDENCE, Values::One)
                 .at(Time::as_of("2025-01-06")),

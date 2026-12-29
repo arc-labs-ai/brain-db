@@ -8332,7 +8332,6 @@ define predicate met {
                 LinkStageOutcome::Linked,
                 vec![SimilarLink::new(second_memory(fixture), weight).unwrap()],
                 LinkStageOutcome::Empty,
-                None,
             )
             .unwrap();
             let unlinked = SourceLinks::empty(second_memory(fixture)).unwrap();
@@ -9026,7 +9025,6 @@ define predicate met {
             LinkStageOutcome::Linked,
             vec![SimilarLink::new(second, 0.9).unwrap()],
             LinkStageOutcome::Empty,
-            None,
         )
         .unwrap();
         let body = SpaceLinkBatch::new(

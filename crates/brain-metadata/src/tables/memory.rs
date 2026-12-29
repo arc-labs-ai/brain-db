@@ -21,7 +21,8 @@ use std::num::NonZeroUsize;
 use std::ops::{Bound, ControlFlow};
 
 use brain_core::nodes::relation::ValidityInterval;
-use brain_core::nodes::SourceContext;
+use brain_core::nodes::{CreatedAt, SourceContext};
+use brain_core::time::TimePoint;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use brain_storage::wal::payload::SEALED_PAYLOAD_MAX;
 use redb::{
@@ -59,19 +60,14 @@ pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
 /// ingested_at (unix nanos) BE bytes, memory_id BE bytes, session_id BE
 /// bytes)` → `()`.
 ///
-/// The TemporalEdgeWorker (`FollowedBy` auto-derivation) needs
-/// to answer "most-recent memory by space A within context C and
-/// timestamp window" cheaply. Without this index the worker would
-/// either full-scan `MEMORIES_TABLE` per encode or maintain an
-/// in-memory shadow that can't survive recovery.
+/// Arrival order of a space's memories: range scans order rows by ingestion
+/// instant, then by memory ID within each instant; the trailing session ID
+/// names each row's session. Session-turn reads, memory listing and recall
+/// windows over ingestion time read it. Event-time order, which `FollowedBy`
+/// links follow, is a different index (`space_link`'s succession index).
 ///
-/// Range scans order rows by creation time, then by memory ID within each
-/// timestamp. The trailing session ID identifies the context for temporal
-/// predecessor filtering.
-///
-/// On encode commit the writer inserts a row here; on forget /
-/// tombstone the writer must delete it so a tombstoned memory never
-/// surfaces as a temporal predecessor.
+/// On encode commit the writer inserts a row here; on forget / tombstone the
+/// writer deletes it, and a restore inserts it again.
 pub const MEMORIES_BY_SPACE_TIMELINE_TABLE: TableDefinition<'static, &[u8], ()> =
     TableDefinition::new("memories_by_space_timeline");
 
@@ -260,6 +256,113 @@ pub const SPACE_SAID_AT_KEY_LEN: usize = 4 + 16 + 8 + 16;
 #[must_use]
 pub fn said_at_instant(source: &SourceContext) -> Option<i64> {
     i64::try_from(source.created_at()?.timeline_nanos()).ok()
+}
+
+/// The span a stated time covers at its stated precision, `[from, until)` in
+/// signed Unix nanoseconds on the same timeline as [`said_at_instant`]: the
+/// calendar bucket (day, month, season, …) holding the stated value, shifted
+/// by the written UTC offset like the instant is. `None` when the bucket falls
+/// outside the signed 64-bit nanosecond range.
+///
+/// - Chat stamped `2026-03-09`, Day precision → `[2026-03-09T00:00Z,
+///   2026-03-10T00:00Z)`.
+/// - Sensor reading at `2026-03-09T10:00:05Z`, Second precision →
+///   `[10:00:05Z, 10:00:06Z)`.
+#[must_use]
+pub fn said_within(stated: &CreatedAt) -> Option<[i64; 2]> {
+    use brain_core::time::{resolve_absolute, Bound as TimeBound, EventTime, TimeExpression};
+
+    let quote = brain_core::time::Span::new(0, 1).ok()?;
+    let EventTime::Resolved { interval, .. } = resolve_absolute(&TimeExpression::absolute(
+        stated.value(),
+        stated.precision(),
+        quote,
+    )) else {
+        return None;
+    };
+    let shift = match stated.value() {
+        TimePoint::Civil(civil) => stated.timeline_nanos() - civil.utc_nanos(),
+        TimePoint::Instant(_) => 0,
+    };
+    let nanos = |bound: TimeBound| match bound.point()? {
+        TimePoint::Instant(nanos) => i64::try_from(nanos).ok(),
+        TimePoint::Civil(civil) => i64::try_from(civil.utc_nanos() + shift).ok(),
+    };
+    let from = nanos(interval.start())?;
+    let until = nanos(interval.end())?;
+    (from < until).then_some([from, until])
+}
+
+/// When a memory's event happened, as its space's timeline orders it.
+///
+/// A memory whose source states when it was said happened at that instant,
+/// known only to the span its precision covers. A memory whose source states
+/// no time happened when it arrived: its ingestion instant is its event time,
+/// exact to the nanosecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryEventTime {
+    at: i64,
+    from: i64,
+    until: i64,
+}
+
+impl MemoryEventTime {
+    /// An event at `at` known within `[from, until)`; `None` unless
+    /// `from <= at < until`.
+    #[must_use]
+    pub fn new(at: i64, from: i64, until: i64) -> Option<Self> {
+        (from <= at && at < until).then_some(Self { at, from, until })
+    }
+
+    /// The event time of a memory whose source states no time: its arrival
+    /// instant, exact to the nanosecond.
+    #[must_use]
+    pub fn arrival(ingested_at: u64) -> Self {
+        let at = i64::try_from(ingested_at).unwrap_or(i64::MAX);
+        Self {
+            at,
+            from: at,
+            until: at.saturating_add(1),
+        }
+    }
+
+    /// The instant the timeline orders this event at.
+    #[must_use]
+    pub const fn at(&self) -> i64 {
+        self.at
+    }
+
+    /// The first instant the event may have happened at.
+    #[must_use]
+    pub const fn from(&self) -> i64 {
+        self.from
+    }
+
+    /// The first instant after every instant the event may have happened at.
+    #[must_use]
+    pub const fn until(&self) -> i64 {
+        self.until
+    }
+
+    /// Whether neither event can be said to come before the other: their
+    /// spans overlap, so the two are equal at the coarser of their
+    /// precisions.
+    ///
+    /// - Two messages stamped the same day at Day precision → `true`.
+    /// - A message stamped `09:00:01` and one stamped `09:00:02`, both at
+    ///   Second precision → `false`.
+    #[must_use]
+    pub const fn overlaps(&self, other: &Self) -> bool {
+        self.from < other.until && other.from < self.until
+    }
+
+    /// Nanoseconds from `earlier`'s instant to this one; zero when this one
+    /// is not later.
+    #[must_use]
+    pub fn gap_since(&self, earlier: &Self) -> u64 {
+        let gap = i128::from(self.at) - i128::from(earlier.at);
+        u64::try_from(gap.max(0)).unwrap_or(u64::MAX)
+    }
 }
 
 /// Why a said-at index read or write could not complete.
@@ -1052,6 +1155,11 @@ pub struct MemoryMetadata {
     /// timestamps, so a time window reads it without opening the sealed
     /// source; a hard FORGET clears it with the source.
     said_at_unix_nanos: Option<i64>,
+    /// The span the stated time covers at its stated precision, `[from,
+    /// until)` in signed Unix nanoseconds ([`said_within`]); the said-at
+    /// instant lies in it. Present exactly when `said_at_unix_nanos` is, and
+    /// cleared with it.
+    said_within_unix_nanos: Option<[i64; 2]>,
 
     // -- Temporal (unix nanoseconds) --
     /// Brain-owned ingestion instant of the accepted write.
@@ -1109,12 +1217,32 @@ impl MemoryMetadata {
         &self.sealed_source_context
     }
 
-    /// Stamp when `source` says this memory was said; no instant when the
-    /// source names no time.
+    /// Stamp when `source` says this memory was said, with the span that
+    /// statement covers at its precision; no instant when the source names
+    /// no time. A precision whose span cannot be represented covers the
+    /// instant alone.
     #[must_use]
     pub fn with_said_at(mut self, source: Option<&SourceContext>) -> Self {
+        let stated = source.and_then(SourceContext::created_at);
         self.said_at_unix_nanos = source.and_then(said_at_instant);
+        self.said_within_unix_nanos = self.said_at_unix_nanos.map(|at| {
+            stated
+                .and_then(said_within)
+                .filter(|[from, until]| *from <= at && at < *until)
+                .unwrap_or([at, at.saturating_add(1)])
+        });
         self
+    }
+
+    /// When this memory's event happened on its space's timeline: the
+    /// instant its source states, within that statement's precision span,
+    /// or its arrival instant when the source states no time.
+    #[must_use]
+    pub fn event_time(&self) -> MemoryEventTime {
+        match (self.said_at_unix_nanos, self.said_within_unix_nanos) {
+            (Some(at), Some([from, until])) => MemoryEventTime { at, from, until },
+            _ => MemoryEventTime::arrival(self.ingested_at),
+        }
     }
 
     /// When the source says this memory was said, in signed Unix
@@ -1241,6 +1369,7 @@ impl MemoryMetadata {
             text_size,
             sealed_source_context: Vec::new(),
             said_at_unix_nanos: None,
+            said_within_unix_nanos: None,
             ingested_at,
             last_accessed_at_unix_nanos: ingested_at,
             forgot_at_unix_nanos: None,
@@ -1381,6 +1510,7 @@ impl MemoryMetadata {
             if mask & flags::HARD_FORGOTTEN != 0 {
                 self.sealed_source_context = Vec::new();
                 self.said_at_unix_nanos = None;
+                self.said_within_unix_nanos = None;
             }
         } else {
             self.flags &= !mask;

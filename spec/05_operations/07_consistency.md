@@ -7,7 +7,7 @@ The consistency guarantees Brain provides for its operations.
 - **Writes within a shard** are linearizable. Requests overlap on a shard, but their commits do not: the order is the order in which their redb write transactions commit, and a write issued after another's ack sees it.
 - **A write's own memory is readable by text the moment its ack returns.** The ack follows the WAL sync and the owner commit of the memory row and its lexical posting; no embedder or model call precedes it.
 - **Meaning follows the embedding stage.** The memory's vector is written after the ack ([02_write_pipeline.md §3a](02_write_pipeline.md#3a-embedding-after-the-acknowledgement)); until it lands the memory has no similarity hits and no similarity or temporal edges.
-- **What is eventual is everything derived from the write**: the embedding, the link stages (auto-edge, temporal-edge) and extraction. The lifecycle journal records the progress of the write's obligations.
+- **What is eventual is everything derived from the write**: the embedding, the link stages (auto-edge, succession) and extraction. The lifecycle journal records the progress of the write's obligations.
 - **Every RECALL reports the watermark it read at.** `settled_through_lsn` is the space's settled watermark when the read started. Use the write's lifecycle outcome to distinguish a successful settlement from a terminal failure.
 
 There is **no `consistency` parameter and no `ReadAfterWrite` mode.** It would have nothing to wait for on the path it was designed for, and it could not deliver what it promised on the paths that really are asynchronous — a flag that blocked until extraction finished would turn every read into a write-latency read.
@@ -24,7 +24,7 @@ A tombstone is visible on the same terms: `FORGET` marks the id in the pending t
 |---|---|---|
 | Lexical (tantivy) index entry | the group commit — whichever of `tantivy_commit_n` (256 writes) or `tantivy_commit_ms` (1 s) trips first | the lexical lane of a later RECALL |
 | `SimilarTo` auto-edges | the auto-edge worker's next cycle (~100 ms) | Lifecycle `Completed` for `AutoEdges` |
-| `FollowedBy` temporal edges | the temporal-edge worker's next cycle (~100 ms) | Lifecycle `Completed` for `TemporalEdges` |
+| `FollowedBy` temporal edges | the space link pipeline's next record, which places the memory on its event-time timeline | Lifecycle `Completed` for `TemporalEdges` |
 | Entities / statements / relations | the extractor worker's next cycle (~1 s) plus LLM latency | Lifecycle `Completed` for `Extraction` |
 
 A client that needs a write's derived state can use `ENCODE(wait: derived)`
@@ -194,7 +194,7 @@ Each eventual thing has its own bound, and none of them is a shard-wide
 publication interval:
 
 - **Lexical index entry**: whichever of `[index] tantivy_commit_n` (256 writes) or `tantivy_commit_ms` (1 s) trips first — so at most about a second on an idle shard, sooner under load.
-- **Auto-edge / temporal-edge stages**: the worker's next cycle, about 100 ms.
+- **Auto-edge / succession stages**: the space link pipeline's next record for the memory.
 - **Extractor stage**: the worker's next cycle (about 1 s) plus LLM latency, which is the dominant term — see the derivation throughput note in [15. Background workers](../15_background_workers/06_typed_graph_workers.md).
 - **HNSW rebuild**: minutes on a large shard, and the old graph serves throughout — `POST /v1/rebuild-ann` blocks for the whole rebuild and swaps when it is done.
 

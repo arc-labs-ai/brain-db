@@ -6,7 +6,8 @@
 //! her for 3 years") takes the name an earlier turn spelled ("Brimla"); a
 //! memory of another session is offered none. A pro-form the composer names
 //! by its own words ("They" named `They`), or by a name no turn spells, never
-//! becomes an entity and is never stored as its words. A name the composer gives no referent kind becomes an
+//! becomes an entity and is never stored as its words: its fact is kept with
+//! the pro-form open. A name the composer gives no referent kind becomes an
 //! entity only when the space already knows it; otherwise the words stay a
 //! literal of the fact. A detector's or composer's `person` stands only for
 //! a name the writing grounds as one individual's: a pronoun or a word for
@@ -17,6 +18,9 @@
 //! words.
 
 use serde_json::json;
+
+use brain_metadata::tables::entity_mention::InventoryMatch;
+use brain_metadata::EntityStanding;
 
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Role, Setup};
 
@@ -119,10 +123,12 @@ async fn a_turn_of_another_session_is_never_offered_and_its_name_never_binds() {
         2,
         "the unresolved pronoun is asked for once more"
     );
-    let assertions = lab.assertions(written.memory).await;
+    let object = object_of(&mut lab, written.memory).await;
     assert!(
-        assertions.is_empty(),
-        "a name nothing offered spells is never the pronoun's referent, and the fact holding the unplaced pronoun is refused: {assertions:?}"
+        object
+            .as_ref()
+            .is_none_or(|value| value.get("entity").is_none()),
+        "a name nothing offered spells is never the pronoun's referent: the fact is kept with the pronoun open, bound to no entity: {object:?}"
     );
     assert!(lab.entities_named("Brimla").await.is_empty());
     assert!(lab.entities_named("her").await.is_empty());
@@ -141,7 +147,7 @@ async fn a_pronoun_named_by_its_own_words_or_a_generic_group_is_never_an_entity(
     let mut lab = Lab::boot(Setup::default()).await;
     let text = "They are so cute, I hang out with friends there.";
     // The detector names a pronoun by itself as a
-    // person, and a generic group named as a person with no proper name.
+    // person, and the composer describes a generic group by its own words.
     let composition = Composition::new()
         .fact(
             Fact::new(
@@ -158,13 +164,22 @@ async fn a_pronoun_named_by_its_own_words_or_a_generic_group_is_never_an_entity(
                 "spend leisure time with",
             )
             .object(Role::raw(json!({
-                "quote": "friends", "name": "friends", "kind": "", "ref": "described"
+                "quote": "friends", "description": "friends", "ref": "described"
             }))),
         );
     let written = lab.write(&Memory::new(text), &composition).await.settled();
 
     assert!(lab.entities_named("They").await.is_empty());
-    assert!(lab.entities_named("friends").await.is_empty());
+    // A group the role declares no identity for is opened under its
+    // description: an open entity, never confirmed, never found by name.
+    for friends in lab.entities_named("friends").await {
+        assert_eq!(
+            lab.standing(friends.entity_id),
+            EntityStanding::Open,
+            "{friends:?}"
+        );
+    }
+    assert_eq!(lab.findable("friends"), InventoryMatch::Unknown);
     assert!(
         written.extracted().is_some(),
         "the write settles and yields"
@@ -357,7 +372,7 @@ async fn a_thing_the_conversation_refers_back_to_by_other_words_is_an_entity() {
                 "be small",
                 "have little size",
             )
-            .subject(Role::resolved("The ferrets", "ferrets", Kind::Thing))
+            .subject(Role::described("The ferrets", "ferrets"))
             .object(Role::literal("small")),
         )
         .fact(
@@ -404,11 +419,8 @@ async fn a_thing_the_conversation_refers_back_to_by_other_words_is_an_entity() {
     lab.write(
         &Memory::new(once),
         &Composition::new().fact(
-            Fact::new("The kettle broke", "break", "stop working").subject(Role::resolved(
-                "The kettle",
-                "kettle",
-                Kind::Thing,
-            )),
+            Fact::new("The kettle broke", "break", "stop working")
+                .subject(Role::described("The kettle", "kettle")),
         ),
     )
     .await
@@ -507,7 +519,7 @@ async fn a_thing_referred_back_to_is_one_entity_and_its_replacement_another() {
                 )
                 .modality("required")
                 .subject(speaker("I"))
-                .object(Role::resolved("some boots", "boots", Kind::Thing))
+                .object(Role::described("some boots", "boots"))
                 .role("recipient", Role::named("Zara", Kind::Organization)),
             )
             .fact(
@@ -543,11 +555,8 @@ async fn a_thing_referred_back_to_is_one_entity_and_its_replacement_another() {
                     "trade an item for a replacement",
                 )
                 .subject(speaker("I"))
-                .object(Role::resolved("a pair of boots", "boots", Kind::Thing))
-                .role(
-                    "replacement",
-                    Role::resolved("the new pair", "new pair", Kind::Thing),
-                ),
+                .object(Role::described("a pair of boots", "boots"))
+                .role("replacement", Role::described("the new pair", "new pair")),
             )
             .fact(
                 Fact::new(
@@ -567,7 +576,7 @@ async fn a_thing_referred_back_to_is_one_entity_and_its_replacement_another() {
                 )
                 .modality("required")
                 .subject(speaker("I"))
-                .object(Role::resolved("the new pair", "new pair", Kind::Thing)),
+                .object(Role::described("the new pair", "new pair")),
             )
             .name("Zara", Kind::Organization),
     )
@@ -576,10 +585,10 @@ async fn a_thing_referred_back_to_is_one_entity_and_its_replacement_another() {
 
     let boots = lab.entities_named("boots").await;
     assert_eq!(boots.len(), 1, "the boots are one entity: {boots:?}");
-    let pair = lab.entities_named("new pair").await;
+    let pair: Vec<_> = lab.referents("new pair").await.into_iter().collect();
     assert_eq!(pair.len(), 1, "the new pair is an entity: {pair:?}");
     assert_ne!(
-        boots[0].entity_id, pair[0].entity_id,
+        boots[0].entity_id, pair[0],
         "the replacement is never the boots"
     );
     for words in ["them", "they"] {

@@ -6,7 +6,9 @@ use brain_core::ids::{EntityId, PredicateId};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
     AdmitFailure, AssertionId, AssertionRowRef, ComposeDisposition, ComposeFailure, ComposeReason,
-    ComposeRefusal, DetectFailure, DowngradeReason, FactFieldPath, SchemaGenerationId,
+    ComposeRefusal, DesignationFailure, DetectFailure, DowngradeReason, FactFieldPath, LinkFailure,
+    Listed, OpenedRole, PlacementFailure, ReferentKeyKind, RefusalDetail, RefusedLink, RefusedRole,
+    RefusedWords, RoleOpening, SchemaGenerationId,
 };
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{AgentKind, SourceKind, Utterance, UtteranceParts};
@@ -21,7 +23,7 @@ use brain_core::nodes::{
 };
 use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 use serde::de::{self, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod inspect_paging;
 
@@ -789,6 +791,9 @@ pub enum ComposeReceiptView<Spans = ReceiptRows<u32>, Outcomes = ReceiptRows<Com
         used: Spans,
         unused: Spans,
         outcomes: Outcomes,
+        /// The referring roles decoded facts kept open, by ordinal and path:
+        /// at most [`DERIVATION_RECEIPT_MAX_ROWS`] rows and their total.
+        opened: ReceiptRows<OpenedRoleView>,
     },
 }
 
@@ -850,6 +855,40 @@ pub struct SlotDowngradeView {
     into = "AdmissionDiagnosticCodec"
 )]
 pub struct AdmissionDiagnosticView(pub AdmissionDiagnostic);
+
+/// One referring role a decoded fact kept open: the compose row's ordinal,
+/// where the role stands, its slot and reference label, the kind of key its
+/// referent waits under (`null` when it is kept as its words), the key's
+/// words else the role's words, and why placement could not place it. A key
+/// always carries its words.
+///
+/// - Ops log "the standby generator tripped" →
+///   `{"ordinal":0,"path":"facts[0].roles[0]","slot":"subject","label":"described",
+///   "key":"description","words":"standby generator","cause":"no_identity"}`.
+/// - Chat "They are so cute" → `{"ordinal":2,"path":"facts[2].roles[0]",
+///   "slot":"subject","label":"pro_form","key":null,"words":"They","cause":"no_referent"}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "OpenedRoleCodec", into = "OpenedRoleCodec")]
+pub struct OpenedRoleView(pub OpenedRole);
+
+impl ReceiptRows<OpenedRoleView> {
+    /// The first `limit` opened roles the receipt lists, never more than
+    /// [`DERIVATION_RECEIPT_MAX_ROWS`], with the total the receipt counted.
+    pub fn opened(opened: &Listed<OpenedRole>, limit: usize) -> Self {
+        let rows: Vec<_> = opened
+            .iter()
+            .take(limit.min(DERIVATION_RECEIPT_MAX_ROWS))
+            .cloned()
+            .map(OpenedRoleView)
+            .collect();
+        let returned = rows.len() as u32;
+        Self {
+            rows: BoundedRows(rows),
+            total: opened.total(),
+            returned,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ReceiptFields<T>")]
@@ -1149,22 +1188,282 @@ enum ComposeDispositionCodec {
     #[serde(skip)]
     Rejected(ComposeReason),
     #[serde(rename = "rejected")]
-    Refused(#[serde(with = "ComposeRefusalCodec")] ComposeRefusal),
+    Refused(
+        #[serde(
+            serialize_with = "serialize_refusal",
+            deserialize_with = "deserialize_refusal"
+        )]
+        ComposeRefusal,
+    ),
+}
+
+/// A rejected compose outcome on the wire: its reason, its path and what it
+/// refused. `detail` is present exactly when the reason is
+/// `invalid_reference`, and null otherwise.
+///
+/// - Clinical note "she objected", a role quoting words cited nowhere →
+///   `{"reason":"invalid_reference","path":"facts[0].roles[0]","detail":
+///   {"kind":"role","relation":"object","slot":"subject","label":"named",
+///   "words":"Ilse Varga","cause":"uncited"}}`.
+/// - Ticket quote missing → `{"reason":"quote_not_found","path":"facts[1].quote","detail":null}`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeRefusalView {
+    #[serde(with = "ComposeReasonCodec")]
+    reason: ComposeReason,
+    path: FactFieldPath,
+    detail: Option<RefusalDetailView>,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "ComposeRefusal", deny_unknown_fields)]
-struct ComposeRefusalCodec {
-    #[serde(getter = "ComposeRefusal::reason", with = "ComposeReasonCodec")]
-    reason: ComposeReason,
-    #[serde(getter = "ComposeRefusal::path")]
-    path: FactFieldPath,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RefusalDetailView {
+    /// A referring role whose name or description cannot designate its
+    /// referent.
+    Role {
+        #[serde(deserialize_with = "present")]
+        relation: Option<RefusalWordsView>,
+        #[serde(with = "StructuralSlotCodec")]
+        slot: StructuralSlot,
+        #[serde(with = "ReferenceLabelCodec")]
+        label: ReferenceLabel,
+        #[serde(deserialize_with = "present")]
+        words: Option<RefusalWordsView>,
+        #[serde(with = "DesignationFailureCodec")]
+        cause: DesignationFailure,
+    },
+    /// A fact link naming no fact.
+    Link {
+        #[serde(deserialize_with = "present")]
+        relation: Option<RefusalWordsView>,
+        #[serde(with = "LinkFailureCodec")]
+        cause: LinkFailure,
+    },
 }
 
-impl From<ComposeRefusalCodec> for ComposeRefusal {
-    fn from(value: ComposeRefusalCodec) -> Self {
-        Self::new(value.reason, value.path)
+/// A nullable field that must be present: `null` is absent, a missing field
+/// is refused.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenedRoleCodec {
+    ordinal: u32,
+    path: FactFieldPath,
+    #[serde(with = "StructuralSlotCodec")]
+    slot: StructuralSlot,
+    #[serde(with = "ReferenceLabelCodec")]
+    label: ReferenceLabel,
+    #[serde(deserialize_with = "present")]
+    key: Option<ReferentKeyView>,
+    #[serde(deserialize_with = "present")]
+    words: Option<RefusalWordsView>,
+    #[serde(with = "PlacementFailureCodec")]
+    cause: PlacementFailure,
+}
+
+/// The kind of key an open referent waits under.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReferentKeyView {
+    Name,
+    Description,
+}
+
+impl From<ReferentKeyKind> for ReferentKeyView {
+    fn from(kind: ReferentKeyKind) -> Self {
+        match kind {
+            ReferentKeyKind::Name => Self::Name,
+            ReferentKeyKind::Description => Self::Description,
+        }
     }
+}
+
+impl From<ReferentKeyView> for ReferentKeyKind {
+    fn from(view: ReferentKeyView) -> Self {
+        match view {
+            ReferentKeyView::Name => Self::Name,
+            ReferentKeyView::Description => Self::Description,
+        }
+    }
+}
+
+impl From<OpenedRoleView> for OpenedRoleCodec {
+    fn from(OpenedRoleView(role): OpenedRoleView) -> Self {
+        let opening = &role.opening;
+        Self {
+            ordinal: role.ordinal,
+            path: opening.path(),
+            slot: opening.slot(),
+            label: opening.label(),
+            key: opening.key().map(ReferentKeyView::from),
+            words: refusal_words(opening.words()),
+            cause: opening.cause(),
+        }
+    }
+}
+
+impl TryFrom<OpenedRoleCodec> for OpenedRoleView {
+    type Error = &'static str;
+
+    fn try_from(codec: OpenedRoleCodec) -> Result<Self, Self::Error> {
+        if codec.key.is_some() && codec.words.is_none() {
+            return Err("an opened role's key has no words");
+        }
+        Ok(Self(OpenedRole {
+            ordinal: codec.ordinal,
+            opening: RoleOpening::new(
+                codec.path,
+                codec.slot,
+                codec.label,
+                codec.key.map(ReferentKeyKind::from),
+                codec.words.map(|RefusalWordsView(words)| words),
+                codec.cause,
+            ),
+        }))
+    }
+}
+
+/// Refusal words: trimmed, nonblank and at most 255 bytes; any other text is
+/// refused, never repaired.
+struct RefusalWordsView(RefusedWords);
+
+impl Serialize for RefusalWordsView {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RefusalWordsView {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Box::<str>::deserialize(deserializer)?;
+        RefusedWords::exact(&text).map(Self).ok_or_else(|| {
+            de::Error::custom("refusal words are blank, untrimmed or longer than 255 bytes")
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReferenceLabel", rename_all = "snake_case")]
+enum ReferenceLabelCodec {
+    Speaker,
+    Addressee,
+    Reader,
+    SpeakerGroup,
+    Narrator,
+    Named,
+    ProForm,
+    Described,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PlacementFailure", rename_all = "snake_case")]
+enum PlacementFailureCodec {
+    NoAgent,
+    NoIdentity,
+    Contradicted,
+    NoReferent,
+    NoMembers,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "DesignationFailure", rename_all = "snake_case")]
+enum DesignationFailureCodec {
+    Uncited,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LinkFailure", rename_all = "snake_case")]
+enum LinkFailureCodec {
+    NoWindowFact,
+    NoPriorFact,
+}
+
+fn refusal_words(words: Option<&RefusedWords>) -> Option<RefusalWordsView> {
+    words.cloned().map(RefusalWordsView)
+}
+
+impl From<&RefusalDetail> for RefusalDetailView {
+    fn from(detail: &RefusalDetail) -> Self {
+        match detail {
+            RefusalDetail::Role(role) => Self::Role {
+                relation: refusal_words(role.relation()),
+                slot: role.slot(),
+                label: role.label(),
+                words: refusal_words(role.words()),
+                cause: role.cause(),
+            },
+            RefusalDetail::Link(link) => Self::Link {
+                relation: refusal_words(link.relation()),
+                cause: link.cause(),
+            },
+        }
+    }
+}
+
+impl From<RefusalDetailView> for RefusalDetail {
+    fn from(view: RefusalDetailView) -> Self {
+        let words = |words: Option<RefusalWordsView>| words.map(|RefusalWordsView(words)| words);
+        match view {
+            RefusalDetailView::Role {
+                relation,
+                slot,
+                label,
+                words: spelled,
+                cause,
+            } => Self::Role(RefusedRole::new(
+                words(relation),
+                slot,
+                label,
+                words(spelled),
+                cause,
+            )),
+            RefusalDetailView::Link { relation, cause } => {
+                Self::Link(RefusedLink::new(words(relation), cause))
+            }
+        }
+    }
+}
+
+fn serialize_refusal<S: Serializer>(
+    refusal: &ComposeRefusal,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    ComposeRefusalView {
+        reason: refusal.reason(),
+        path: refusal.path(),
+        detail: refusal.detail().map(RefusalDetailView::from),
+    }
+    .serialize(serializer)
+}
+
+/// A rejected compose outcome whose detail agrees with its reason; a detail
+/// on another reason, or an `invalid_reference` without one, is refused.
+fn deserialize_refusal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ComposeRefusal, D::Error> {
+    let view = ComposeRefusalView::deserialize(deserializer)?;
+    let refusal = match view.detail {
+        Some(detail) if view.reason == ComposeReason::InvalidReference => {
+            ComposeRefusal::unresolved(view.path, detail.into())
+        }
+        Some(_) => {
+            return Err(de::Error::custom(
+                "a refusal detail belongs only to invalid_reference",
+            ))
+        }
+        None => ComposeRefusal::new(view.reason, view.path),
+    };
+    if !refusal.is_recorded() {
+        return Err(de::Error::custom(
+            "invalid_reference requires its refusal detail",
+        ));
+    }
+    Ok(refusal)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1183,6 +1482,7 @@ enum AdmissionReasonCodec {
     InvalidLink,
     InvalidTimeAnchor,
     InvalidQuantityReference,
+    SelfRelation,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1420,9 +1720,11 @@ enum AdmissionDiagnosticKindCodec {
     TimeYearFromReference,
     UngroundedValue,
     ReplacedValueDenied,
-    UnresolvedReference,
+    AgentDesignationIgnored,
     TimeInvalidRecurrence,
     TimeRecurringPoint,
+    SameAsMalformed,
+    SameAsNoEntity,
 }
 
 /// Native provenance and creation time carried separately from memory text.
@@ -1807,5 +2109,366 @@ mod modality_view_tests {
         ciborium::into_writer(&Inspected(Modality::Asked), &mut bytes).unwrap();
         let decoded: Inspected = ciborium::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(decoded, Inspected(Modality::Asked));
+    }
+}
+
+#[cfg(test)]
+mod refusal_view_tests {
+    use brain_core::nodes::assertion_derivation::{
+        ComposeDisposition, ComposeReason, ComposeRefusal, DesignationFailure, FactFieldPath,
+        LinkFailure, Listed, OpenedRole, PlacementFailure, ReferentKeyKind, RefusalDetail,
+        RefusedLink, RefusedRole, RefusedWords, RoleOpening,
+    };
+    use brain_core::nodes::{ReferenceLabel, StructuralSlot};
+    use serde::de::DeserializeOwned;
+    use serde::{Deserialize, Serialize};
+    use serde_json::{json, Value};
+
+    use super::{
+        ComposeDispositionCodec, OpenedRoleView, ReceiptRows, DERIVATION_RECEIPT_MAX_ROWS,
+    };
+
+    #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+    struct Outcome(#[serde(with = "ComposeDispositionCodec")] ComposeDisposition);
+
+    fn refused(refusal: ComposeRefusal) -> Outcome {
+        Outcome(ComposeDisposition::Refused(refusal))
+    }
+
+    fn undesignated(
+        path: &str,
+        relation: Option<&str>,
+        slot: StructuralSlot,
+        label: ReferenceLabel,
+        words: Option<&str>,
+        cause: DesignationFailure,
+    ) -> Outcome {
+        refused(ComposeRefusal::unresolved(
+            path.parse().unwrap(),
+            RefusalDetail::Role(RefusedRole::new(
+                relation.and_then(RefusedWords::new),
+                slot,
+                label,
+                words.and_then(RefusedWords::new),
+                cause,
+            )),
+        ))
+    }
+
+    /// `value` on the wire as JSON, after checking it reads back whole from
+    /// both JSON and CBOR.
+    fn wire<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: &T) -> Value {
+        let json = serde_json::to_value(value).unwrap();
+        assert_eq!(&serde_json::from_value::<T>(json.clone()).unwrap(), value);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(value, &mut bytes).unwrap();
+        assert_eq!(
+            &ciborium::from_reader::<T, _>(bytes.as_slice()).unwrap(),
+            value
+        );
+        json
+    }
+
+    #[test]
+    fn a_designation_refusal_names_its_relation_slot_label_words_and_cause_on_the_wire() {
+        // Probate filing: a named role whose name and words are cited nowhere.
+        let subject = undesignated(
+            "facts[3].roles[0]",
+            Some("object"),
+            StructuralSlot::Subject,
+            ReferenceLabel::Named,
+            Some("Ilse Varga"),
+            DesignationFailure::Uncited,
+        );
+        assert_eq!(
+            wire(&subject),
+            json!({"rejected": {
+                "reason": "invalid_reference",
+                "path": "facts[3].roles[0]",
+                "detail": {
+                    "kind": "role",
+                    "relation": "object",
+                    "slot": "subject",
+                    "label": "named",
+                    "words": "Ilse Varga",
+                    "cause": "uncited",
+                },
+            }})
+        );
+        // Retail chat in French: a described object with non-ASCII words cited nowhere.
+        let object = undesignated(
+            "facts[0].roles[1]",
+            Some("rembourser"),
+            StructuralSlot::Object,
+            ReferenceLabel::Described,
+            Some("la cliente épuisée"),
+            DesignationFailure::Uncited,
+        );
+        assert_eq!(
+            wire(&object)["rejected"]["detail"]["words"],
+            json!("la cliente épuisée")
+        );
+        // Infrastructure ticket: a qualifier with neither relation nor words.
+        let qualifier = undesignated(
+            "facts[2].roles[4]",
+            None,
+            StructuralSlot::Qualifiers,
+            ReferenceLabel::Described,
+            None,
+            DesignationFailure::Uncited,
+        );
+        let json = wire(&qualifier);
+        let detail = &json["rejected"]["detail"];
+        assert_eq!(detail["relation"], Value::Null);
+        assert_eq!(detail["words"], Value::Null);
+        assert_eq!(detail["slot"], json!("qualifiers"));
+        assert_eq!(detail["cause"], json!("uncited"));
+        for cause in DesignationFailure::ALL {
+            let name = cause.as_str();
+            // Ops log "pump P-7 lost pressure".
+            let outcome = undesignated(
+                "facts[1].roles[2]",
+                Some("lose"),
+                StructuralSlot::Subject,
+                ReferenceLabel::Described,
+                Some("pump P-7"),
+                cause,
+            );
+            assert_eq!(wire(&outcome)["rejected"]["detail"]["cause"], json!(name));
+        }
+    }
+
+    #[test]
+    fn a_link_refusal_and_a_refusal_without_detail_read_back_on_the_wire() {
+        for (cause, name) in [
+            (LinkFailure::NoWindowFact, "no_window_fact"),
+            (LinkFailure::NoPriorFact, "no_prior_fact"),
+        ] {
+            let outcome = refused(ComposeRefusal::unresolved(
+                "facts[1].links".parse().unwrap(),
+                RefusalDetail::Link(RefusedLink::new(RefusedWords::new("appeal"), cause)),
+            ));
+            assert_eq!(
+                wire(&outcome)["rejected"]["detail"],
+                json!({"kind": "link", "relation": "appeal", "cause": name})
+            );
+        }
+        let quote = refused(ComposeRefusal::new(
+            ComposeReason::QuoteNotFound,
+            "facts[1].quote".parse().unwrap(),
+        ));
+        assert_eq!(
+            wire(&quote),
+            json!({"rejected": {"reason": "quote_not_found", "path": "facts[1].quote", "detail": null}})
+        );
+    }
+
+    #[test]
+    fn a_refusal_detail_that_disagrees_with_its_reason_or_is_malformed_is_refused() {
+        let role = json!({
+            "kind": "role", "relation": "object", "slot": "subject",
+            "label": "named", "words": "Ilse Varga", "cause": "uncited",
+        });
+        let read = |reason: &str, detail: Value| {
+            serde_json::from_value::<Outcome>(json!({"rejected": {
+                "reason": reason, "path": "facts[0].roles[0]", "detail": detail,
+            }}))
+        };
+        assert!(read("invalid_reference", role.clone()).is_ok());
+        assert!(read("invalid_reference", Value::Null).is_err());
+        assert!(read("quote_not_found", role.clone()).is_err());
+        let malformed = |field: &str, value: Value| {
+            let mut detail = role.clone();
+            detail[field] = value;
+            read("invalid_reference", detail).is_err()
+        };
+        assert!(malformed("words", json!(" Ilse Varga")));
+        assert!(malformed("words", json!("   ")));
+        assert!(malformed("words", json!("x".repeat(256))));
+        assert!(malformed("relation", json!("")));
+        assert!(malformed("cause", json!("unknown")));
+        // A designation the composer can canonicalize is never refused.
+        for removed in [
+            "blank",
+            "named_without_name",
+            "described_with_name",
+            "undesignated",
+        ] {
+            assert!(malformed("cause", json!(removed)), "{removed}");
+        }
+        // A placement failure is an opening, never a refusal cause.
+        assert!(malformed("cause", json!("no_referent")));
+        assert!(malformed("slot", json!("nowhere")));
+        assert!(malformed("label", json!("someone")));
+        assert!(malformed("kind", json!("person")));
+        assert!(malformed("extra", json!(1)));
+        for field in ["cause", "relation", "words"] {
+            let mut missing = role.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(read("invalid_reference", missing).is_err(), "{field}");
+        }
+    }
+
+    fn opened(
+        ordinal: u32,
+        path: &str,
+        slot: StructuralSlot,
+        label: ReferenceLabel,
+        key: Option<ReferentKeyKind>,
+        words: Option<&str>,
+        cause: PlacementFailure,
+    ) -> OpenedRoleView {
+        let path: FactFieldPath = path.parse().unwrap();
+        OpenedRoleView(OpenedRole {
+            ordinal,
+            opening: RoleOpening::new(
+                path,
+                slot,
+                label,
+                key,
+                words.map(|words| RefusedWords::exact(words).unwrap()),
+                cause,
+            ),
+        })
+    }
+
+    #[test]
+    fn an_opened_role_names_its_key_kind_words_and_placement_cause_on_the_wire() {
+        // Ops log "the standby generator tripped", no identity declared.
+        let generator = opened(
+            0,
+            "facts[0].roles[0]",
+            StructuralSlot::Subject,
+            ReferenceLabel::Described,
+            Some(ReferentKeyKind::Description),
+            Some("standby generator"),
+            PlacementFailure::NoIdentity,
+        );
+        assert_eq!(
+            wire(&generator),
+            json!({
+                "ordinal": 0,
+                "path": "facts[0].roles[0]",
+                "slot": "subject",
+                "label": "described",
+                "key": "description",
+                "words": "standby generator",
+                "cause": "no_identity",
+            })
+        );
+        // Lab note in German: a named nurse the context declares nowhere.
+        let nurse = opened(
+            3,
+            "facts[3].roles[1]",
+            StructuralSlot::Object,
+            ReferenceLabel::Named,
+            Some(ReferentKeyKind::Name),
+            Some("Schwester Jürgensen"),
+            PlacementFailure::Contradicted,
+        );
+        let json = wire(&nurse);
+        assert_eq!(json["key"], json!("name"));
+        assert_eq!(json["words"], json!("Schwester Jürgensen"));
+        // Chat "They are so cute", kept as its words; and a role with no words.
+        let they = opened(
+            2,
+            "facts[2].roles[0]",
+            StructuralSlot::Subject,
+            ReferenceLabel::ProForm,
+            None,
+            Some("They"),
+            PlacementFailure::NoReferent,
+        );
+        assert_eq!(wire(&they)["key"], Value::Null);
+        let wordless = opened(
+            1,
+            "facts[1].roles[2]",
+            StructuralSlot::Participant,
+            ReferenceLabel::ProForm,
+            None,
+            None,
+            PlacementFailure::NoMembers,
+        );
+        let json = wire(&wordless);
+        assert_eq!((&json["key"], &json["words"]), (&Value::Null, &Value::Null));
+        for (cause, name) in [
+            (PlacementFailure::NoAgent, "no_agent"),
+            (PlacementFailure::NoIdentity, "no_identity"),
+            (PlacementFailure::Contradicted, "contradicted"),
+            (PlacementFailure::NoReferent, "no_referent"),
+            (PlacementFailure::NoMembers, "no_members"),
+        ] {
+            let row = opened(
+                0,
+                "facts[0].roles[1]",
+                StructuralSlot::Recipient,
+                ReferenceLabel::Described,
+                Some(ReferentKeyKind::Description),
+                Some("presiding judge"),
+                cause,
+            );
+            assert_eq!(wire(&row)["cause"], json!(name));
+        }
+    }
+
+    #[test]
+    fn a_malformed_opened_role_is_refused_on_the_wire() {
+        let row = json!({
+            "ordinal": 0, "path": "facts[0].roles[0]", "slot": "subject",
+            "label": "described", "key": "description", "words": "standby generator",
+            "cause": "no_identity",
+        });
+        assert!(serde_json::from_value::<OpenedRoleView>(row.clone()).is_ok());
+        let malformed = |field: &str, value: Value| {
+            let mut bad = row.clone();
+            bad[field] = value;
+            serde_json::from_value::<OpenedRoleView>(bad).is_err()
+        };
+        // A key with no words.
+        assert!(malformed("words", Value::Null));
+        assert!(malformed("words", json!(" standby generator")));
+        assert!(malformed("words", json!("")));
+        assert!(malformed("key", json!("words")));
+        assert!(malformed("cause", json!("uncited")));
+        assert!(malformed("path", json!("facts[0].nowhere")));
+        assert!(malformed("label", json!("someone")));
+        assert!(malformed("extra", json!(true)));
+        for field in ["key", "words", "cause", "ordinal", "path"] {
+            let mut missing = row.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<OpenedRoleView>(missing).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn opened_rows_keep_their_total_and_at_most_the_receipt_row_limit() {
+        let roles: Vec<OpenedRole> = (0..4097)
+            .map(|ordinal| {
+                opened(
+                    ordinal,
+                    "facts[0].roles[0]",
+                    StructuralSlot::Subject,
+                    ReferenceLabel::ProForm,
+                    None,
+                    Some("She"),
+                    PlacementFailure::NoReferent,
+                )
+                .0
+            })
+            .collect();
+        let listed = Listed::keep(roles.clone(), "opened roles").unwrap();
+        let all = ReceiptRows::<OpenedRoleView>::opened(&listed, usize::MAX);
+        assert_eq!(all.rows().len(), DERIVATION_RECEIPT_MAX_ROWS);
+        assert_eq!(all.total(), roles.len() as u32);
+        assert_eq!(all.returned(), DERIVATION_RECEIPT_MAX_ROWS as u32);
+        let two = ReceiptRows::<OpenedRoleView>::opened(&listed, 2);
+        assert_eq!(two.rows().len(), 2);
+        assert_eq!(two.rows()[1].0, roles[1]);
+        let none = ReceiptRows::<OpenedRoleView>::opened(&Listed::default(), 8);
+        assert_eq!((none.total(), none.returned()), (0, 0));
+        wire(&all);
     }
 }

@@ -1257,6 +1257,7 @@ fn renaming_a_merged_entity_leaves_its_identity_tag_unchanged() {
         0.95,
         "test merge".into(),
         MergeActor::Space(scope().space_id_bytes),
+        brain_metadata::entity::merge::MergeAuthority::Reviewer,
         60,
         NOW + SEC,
     )

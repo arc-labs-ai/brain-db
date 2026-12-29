@@ -361,6 +361,27 @@ fn kind(case: &Case, vertex: Id) -> Kind {
     }
 }
 
+/// Whether the path edge is stored evidence of the generated fact `fact`:
+/// its claim, or the relation a binary fact stores between its subject and
+/// object.
+fn proves(fixture: &Fixture, fact: Id, edge: &brain_protocol::ops::memory::PathEdgeWire) -> bool {
+    use brain_protocol::ops::memory::{PathDirectionWire, PathEdgeEvidenceWire};
+    match &edge.evidence {
+        PathEdgeEvidenceWire::Claim { statement_id } => fixture.claims[&fact].0 == *statement_id,
+        PathEdgeEvidenceWire::AssertionRelation(_) => {
+            let NativeClaimValue::Entity { entity: to, .. } = &edge.to else {
+                return false;
+            };
+            let (subject, object) = fixture.endpoints[&fact];
+            let stored = match edge.direction {
+                PathDirectionWire::Forward => (edge.from.id, to.id),
+                PathDirectionWire::Backward => (to.id, edge.from.id),
+            };
+            stored == (subject, object)
+        }
+    }
+}
+
 struct Fixture {
     case: Case,
     log: Log,
@@ -368,6 +389,8 @@ struct Fixture {
     namespace: NamespaceId,
     entities: BTreeMap<Id, Key>,
     claims: BTreeMap<Id, (Key, String)>,
+    /// Each generated fact's subject and object entities.
+    endpoints: BTreeMap<Id, (Key, Key)>,
     sources: BTreeMap<Id, u128>,
     cutoff: u64,
 }
@@ -418,6 +441,10 @@ impl Fixture {
                 (id, matching[0].entity_id)
             })
             .collect();
+        let endpoints = edges
+            .iter()
+            .map(|edge| (edge.id, (entities[&edge.from], entities[&edge.to])))
+            .collect();
         let statements = lab.statements().await;
         let claims = edges.into_iter().map(|edge| {
             let matches: Vec<_> = statements.iter().filter(|claim|
@@ -435,6 +462,7 @@ impl Fixture {
             namespace,
             entities,
             claims,
+            endpoints,
             sources,
             cutoff: now(),
         }
@@ -1513,9 +1541,7 @@ async fn generated_native_structured_and_cue_reads_follow_the_same_truth() {
                                 .proof
                                 .iter()
                                 .zip(path.edges())
-                                .all(|(proof, edge)| matches!(edge.evidence,
-                                    brain_protocol::ops::memory::PathEdgeEvidenceWire::Claim { statement_id }
-                                    if fixture.claims[&proof.fact].0 == statement_id)
+                                .all(|(proof, edge)| proves(&fixture, proof.fact, edge)
                                     && edge
                                         .memories
                                         .iter()

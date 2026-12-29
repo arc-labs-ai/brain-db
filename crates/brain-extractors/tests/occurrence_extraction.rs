@@ -181,8 +181,7 @@ fn quote_evidence_preserves_actor_reporter_and_event_time() {
     let text = "Zoë says Alice catalogued amber in Lyon yesterday.";
     let mut row = fact(text, "Alice");
     row["source"]["relayed_by"] = json!("Zoë");
-    row["roles"] =
-        json!([{"role": "subject", "quote": "Alice"}, {"role": "object", "quote": "amber"}]);
+    row["roles"] = json!([{"role": "subject", "quote": "Alice", "description": null}, {"role": "object", "quote": "amber", "description": null}]);
     row["circumstances"] = json!([{"kind": "location", "quote": "Lyon"}]);
     row["time"] = json!({"value": "2023-11-13", "precision": "day", "anchor": "relative to creation", "quote": "yesterday", "rule": null});
     let records = extract(text, &["Alice", "Lyon"], vec![row]);
@@ -221,7 +220,7 @@ fn missing_role_quote_preserves_its_receipt_when_duplicate_facts_merge() {
     let text = "Alice catalogued amber.";
     let valid = fact(text, "Zoë");
     let mut invalid = valid.clone();
-    invalid["roles"] = json!([{"role": "object", "quote": "jade"}]);
+    invalid["roles"] = json!([{"role": "object", "quote": "jade", "description": null}]);
     let records = extract(text, &["Alice"], vec![valid, invalid]);
     assert!(matches!(
         records.as_slice()[0].outcome,
@@ -241,7 +240,7 @@ fn resolved_creator_and_narrated_actor_ground_independently() {
     let mut first = fact("I catalogued amber.", "Zoë");
     let mut second = fact("Alice catalogued jade.", "Zoë");
     first["roles"] = json!([{"role": "subject", "value": "Zoë"}]);
-    second["roles"] = json!([{"role": "subject", "quote": "Alice"}]);
+    second["roles"] = json!([{"role": "subject", "quote": "Alice", "description": null}]);
     let records = extract(text, &["Alice"], vec![first, second]);
     let CandidateOutcome::Decoded(first) = &records.as_slice()[0].outcome else {
         panic!()

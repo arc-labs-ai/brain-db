@@ -1,6 +1,6 @@
 //! Each role a memory's first composition cannot place is counted once:
-//! re-asked, then resolved by the committed further composition, or refusing
-//! its fact.
+//! re-asked, then resolved by the committed further composition, or kept
+//! open in its fact.
 
 use std::future::pending;
 
@@ -14,27 +14,27 @@ use serde_json::{json, Value};
 use super::*;
 use crate::framework::item::composition;
 
-fn tally(reasked: usize, resolved: usize, refused_facts: usize) -> UnresolvedTally {
+fn tally(reasked: usize, resolved: usize, opened: usize) -> UnresolvedTally {
     UnresolvedTally {
         reasked,
         resolved,
-        refused_facts,
+        opened,
     }
 }
 
 #[test]
-fn a_committed_reask_counts_what_it_resolved_and_what_it_still_refuses() {
+fn a_committed_reask_counts_what_it_resolved_and_what_it_keeps_open() {
     // Ward note: "She" and "them" both placed on the re-ask.
     assert_eq!(UnresolvedTally::of(2, Some(0)), tally(2, 2, 0));
     // Incident log: three re-asked, one still unplaced.
     assert_eq!(UnresolvedTally::of(3, Some(1)), tally(3, 2, 1));
     // A further composition that leaves more than it was asked about resolves
-    // none and refuses every fact it leaves unplaced.
+    // none and keeps open every role it leaves unplaced.
     assert_eq!(UnresolvedTally::of(1, Some(2)), tally(1, 0, 2));
 }
 
 #[test]
-fn an_unusable_reask_counts_the_first_compositions_refusals() {
+fn an_unusable_reask_counts_the_first_compositions_open_roles() {
     // Legal brief and retail order note.
     assert_eq!(UnresolvedTally::of(2, None), tally(2, 0, 2));
     assert_eq!(UnresolvedTally::of(1, None), tally(1, 0, 1));
@@ -102,9 +102,9 @@ fn schema() -> AssertionSchema {
     .unwrap()
 }
 
-fn compose(composer: &ReaskedComposer, text: &str) {
+fn compose(composer: &ReaskedComposer, text: &str) -> ComposedAssertions {
     let schema = schema();
-    let _composed = block_on(extract_assertions(
+    let composed = block_on(extract_assertions(
         None,
         DetectInput {
             memory_id: MemoryId::NULL,
@@ -141,6 +141,20 @@ fn compose(composer: &ReaskedComposer, text: &str) {
     .unwrap()
     .1
     .unwrap();
+    composed.into_value()
+}
+
+/// Whether a decoded fact holds `words` as a role kept open under no key.
+fn keeps_open(output: &ComposedAssertions, words: &str, text: &str) -> bool {
+    output.as_slice().iter().any(|row| match &row.outcome {
+        CandidateOutcome::Decoded(candidate) => candidate.fields().any(|field| {
+            matches!(field.value(), CandidateSlot::Entity(entity)
+                if matches!(&entity.reference, CandidateEntityRef::Open(open)
+                    if open.key().is_none()
+                        && open.span().and_then(|span| span.slice(text).ok()) == Some(words)))
+        }),
+        CandidateOutcome::Rejected(_) => false,
+    })
 }
 
 /// One memory whose action's object is a pro-form, with the named actor and
@@ -174,8 +188,7 @@ const CASES: [Case; 2] = [
 
 impl Case {
     fn reply(&self, name: Option<&str>) -> Value {
-        let mut object =
-            json!({"role": "object", "quote": self.words, "ref": "pro_form", "identity": "known"});
+        let mut object = json!({"role": "object", "quote": self.words, "description": null, "ref": "pro_form", "identity": "known"});
         if let Some(name) = name {
             object["name"] = json!(name);
             object["kind"] = json!("thing");
@@ -185,7 +198,7 @@ impl Case {
             "id": null, "quote": self.quote,
             "predicate": {"base_form": "report", "definition": "state or describe", "symmetric": false},
             "roles": [
-                {"role": "subject", "quote": actor, "name": actor, "kind": kind, "ref": "named", "identity": "known"},
+                {"role": "subject", "quote": actor, "name": actor, "description": null, "kind": kind, "ref": "named", "identity": "known"},
                 object,
             ],
             "circumstances": [], "polarity": "positive",
@@ -196,12 +209,13 @@ impl Case {
     }
 }
 
-fn counts() -> [u64; 3] {
-    UnresolvedProForm::ALL.map(unresolved_pro_forms)
+/// The re-asked and resolved counters.
+fn counts() -> [u64; 2] {
+    [UnresolvedProForm::Reasked, UnresolvedProForm::Resolved].map(unresolved_pro_forms)
 }
 
 #[test]
-fn reasked_pro_forms_advance_the_resolved_and_refused_counters_in_each_domain() {
+fn reasked_pro_forms_advance_the_resolved_counter_or_stay_open_in_each_domain() {
     for case in &CASES {
         let before = counts();
         let composer = ReaskedComposer {
@@ -222,10 +236,14 @@ fn reasked_pro_forms_advance_the_resolved_and_refused_counters_in_each_domain() 
             again: case.reply(Some(case.words)),
             calls: std::cell::Cell::new(0),
         };
-        compose(&composer, case.text);
+        let output = compose(&composer, case.text);
         let after = counts();
         assert!(after[0] > before[0], "{}: re-asked", case.text);
-        assert!(after[2] > before[2], "{}: fact refused", case.text);
+        assert!(
+            keeps_open(&output, case.words, case.text),
+            "{}: the role stays open in its fact: {output:?}",
+            case.text
+        );
     }
 }
 
@@ -263,7 +281,7 @@ fn subject_reply(quote: &str, words: &str) -> Value {
     json!({"assertions": [{
         "id": null, "quote": quote,
         "predicate": {"base_form": "act", "definition": "do something", "symmetric": false},
-        "roles": [{"role": "subject", "quote": words, "ref": "pro_form", "identity": "known"}],
+        "roles": [{"role": "subject", "quote": words, "description": null, "ref": "pro_form", "identity": "known"}],
         "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated",
         "links": [], "value_time": null, "source": {"who": null, "relayed_by": null},
@@ -272,20 +290,19 @@ fn subject_reply(quote: &str, words: &str) -> Value {
 }
 
 #[test]
-fn an_unresolved_subject_pro_form_advances_the_fact_refused_counter_in_each_domain() {
+fn an_unresolved_subject_pro_form_is_reasked_once_then_kept_open_in_each_domain() {
     for (text, quote, words) in SUBJECT_CASES {
         let before = counts();
-        // Neither composition names the subject, so the further one decodes
-        // no fact and the first's refusal stands.
+        // Neither composition names the subject, so it stays open.
         let composer = ReaskedComposer {
             first: subject_reply(quote, words),
             again: subject_reply(quote, words),
             calls: std::cell::Cell::new(0),
         };
-        compose(&composer, text);
+        let output = compose(&composer, text);
         assert_eq!(composer.calls.get(), 2, "{text}: re-asked once");
         let after = counts();
         assert!(after[0] > before[0], "{text}: re-asked");
-        assert!(after[2] > before[2], "{text}: fact refused");
+        assert!(keeps_open(&output, words, text), "{text}: {output:?}");
     }
 }

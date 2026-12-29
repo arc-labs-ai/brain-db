@@ -78,11 +78,6 @@ pub enum WorkerKind {
     /// LLM) after each ENCODE, then writes the resolved entities /
     /// statements / relations / mention edges back through brain-metadata.
     Extractor,
-    /// Derives `FollowedBy` edges by walking the per-space timeline
-    /// index after each ENCODE. Connects each new memory to the
-    /// space's previous memory in the same context, weighted by
-    /// elapsed time. The substrate's narrative spine.
-    TemporalEdge,
     /// Derives `Caused` edges from extractor-produced causal
     /// statements (predicates `caused_by`, `triggered`, `led_to`, …).
     /// Walks the statement-by-subject index to find the cause-side
@@ -151,7 +146,6 @@ impl WorkerKind {
             Self::EntityCollect => "entity_collect",
             Self::AutoEdge => "auto_edge",
             Self::Extractor => "extractor",
-            Self::TemporalEdge => "temporal_edge",
             Self::CausalEdge => "causal_edge",
             Self::ConfidenceSweep => "confidence_sweep",
             Self::AmbiguityResolver => "ambiguity_resolver",
@@ -230,10 +224,6 @@ impl WorkerConfig {
             // blocking the scheduler. The 5s cycle budget bounds HyPE
             // provider calls and stops new batches from launching.
             WorkerKind::Extractor => (true, Duration::from_secs(1), 32, 5_000),
-            // Temporal-edge derivation is one redb point-lookup per
-            // enqueue. Cheap; tick at 100ms to keep encode→edge
-            // latency tight, same shape as AutoEdge.
-            WorkerKind::TemporalEdge => (true, Duration::from_millis(100), 256, 5_000),
             // Causal-edge derivation runs after statement-create, which
             // is already latency-tolerant (LLM in the loop). 200ms tick
             // + 64-statement batch trades a small extra latency for

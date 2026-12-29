@@ -50,8 +50,8 @@ use redb::{ReadableTable, WriteTransaction};
 
 use super::ops::{
     entity_identity_get_inside_wtxn, entity_is_cited_inside_wtxn, entity_mention_views_inside_wtxn,
-    entity_mentions_inside_wtxn, rendered_name_from, subject_mention_key_page,
-    teardown_resolver_indexes, EntityOpError, MentionResidency,
+    entity_mentions_inside_wtxn, entity_merged_from_inside_wtxn, rendered_name_from,
+    subject_mention_key_page, teardown_resolver_indexes, EntityOpError, MentionResidency,
 };
 use super::wtxn_rows::{
     mark_orphaned, memory_mention_keys, mention_records_identity, remove_mention,
@@ -66,15 +66,70 @@ use crate::tables::entity::{
     ENTITY_MERGED_FROM_TABLE,
 };
 use crate::tables::entity_mention::{
-    citations_for_mention_bounds, open_relation_attribution_indexes, relations_of_subject_bounds,
-    subjects_of_relation_bounds, EntityKeys, SubjectId, SubjectKeyState,
-    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTION_CITATIONS_TABLE, RELATIONS_BY_SUBJECT_TABLE,
-    SUBJECTS_BY_RELATION_TABLE,
+    citations_for_mention_bounds, citations_of_entity_bounds, open_relation_attribution_indexes,
+    relations_of_subject_bounds, subjects_of_relation_bounds, EntityKeys, SubjectId,
+    SubjectKeyState, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+    RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE,
 };
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::relation::{
     relation_flags, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
 };
 use crate::tables::scope::RowScope;
+
+// ---------------------------------------------------------------------------
+// Citation support.
+// ---------------------------------------------------------------------------
+
+/// What still cites an entity, counting the entities merged into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CitationSupport {
+    /// A live citation: an active memory cites it.
+    Active,
+    /// Only archived citations of memories a restore can bring back cite
+    /// it.
+    Restorable,
+    /// Nothing cites it that is live or can be restored.
+    Unsupported,
+}
+
+/// What cites `holder` or any entity merged into it in `scope`. An archived
+/// citation is restorable while its memory is not hard-forgotten and is not
+/// `departing`, the memory a hard FORGET is removing in this transaction.
+///
+/// # Errors
+/// Storage errors.
+pub fn citation_support(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    holder: EntityId,
+    departing: Option<MemoryId>,
+) -> Result<CitationSupport, EntityOpError> {
+    let tree = entity_merged_from_inside_wtxn(wtxn, scope, holder)?;
+    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let memories = wtxn.open_table(MEMORIES_TABLE)?;
+    let departing = departing.map(MemoryId::to_be_bytes);
+    let mut support = CitationSupport::Unsupported;
+    for entity in std::iter::once(holder).chain(tree.entities) {
+        let (lo, hi) = citations_of_entity_bounds(scope, entity);
+        for entry in citations.range(lo..=hi)? {
+            let (key, citation) = entry?;
+            if !citation.value().is_archived() {
+                return Ok(CitationSupport::Active);
+            }
+            let memory = key.value().5;
+            if support == CitationSupport::Unsupported
+                && departing != Some(memory)
+                && memories
+                    .get(memory)?
+                    .is_some_and(|row| !row.value().is_hard_forgotten())
+            {
+                support = CitationSupport::Restorable;
+            }
+        }
+    }
+    Ok(support)
+}
 
 // ---------------------------------------------------------------------------
 // Relation attribution.
@@ -810,8 +865,9 @@ pub fn try_collect(
     Ok(Collected::Yes)
 }
 
-/// Remove an entity row, every index row that reached it, and the spelling
-/// citations nothing can read any more. Its id stops resolving.
+/// Remove an entity row, every index row that reached it, every review
+/// verdict naming it, and the spelling citations nothing can read any more.
+/// Its id stops resolving.
 fn collect(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -849,6 +905,7 @@ fn collect(
             row.entity_id_bytes,
         ))?;
     }
+    super::distinct::remove_entity(wtxn, scope, row.entity_id())?;
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
         t.remove_graph_row(wtxn, &row.entity_id_bytes)?;

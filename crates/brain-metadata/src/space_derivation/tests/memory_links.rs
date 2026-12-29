@@ -1,5 +1,5 @@
 //! A published assertion set links its memory to the memories it updates
-//! (`Supersedes`) and continues (`FollowedBy`), and the related groups list
+//! (`Supersedes`) and continues (`ContinuedBy`), and the related groups list
 //! each related memory once with every anchor it shares.
 
 use super::liveness::{vocabulary, FixtureExtraction};
@@ -182,9 +182,9 @@ fn an_update_links_the_newer_memory_as_superseding_the_older_in_each_domain() {
                 "{case}"
             );
             // The update also continues the subject's thread in time order.
-            assert_eq!(linked(&db, older, EdgeKind::FollowedBy), [newer], "{case}");
+            assert_eq!(linked(&db, older, EdgeKind::ContinuedBy), [newer], "{case}");
             assert!(
-                linked(&db, newer, EdgeKind::FollowedBy).is_empty(),
+                linked(&db, newer, EdgeKind::ContinuedBy).is_empty(),
                 "{case}"
             );
         }
@@ -540,27 +540,27 @@ fn occurrences_of_one_subject_follow_each_other_in_time_order_in_each_domain() {
         // Time order is occurrence 0 (memory 2), 1 (memory 3), 2 (memory 1).
         let (first, second, third) = (memory(2), memory(3), memory(1));
         assert!(
-            linked(&db, first, EdgeKind::FollowedBy).contains(&second),
+            linked(&db, first, EdgeKind::ContinuedBy).contains(&second),
             "{subject}"
         );
         assert!(
-            linked(&db, second, EdgeKind::FollowedBy).contains(&third),
+            linked(&db, second, EdgeKind::ContinuedBy).contains(&third),
             "{subject}"
         );
         for (from, to) in [(second, first), (third, second), (third, first)] {
             assert!(
-                !linked(&db, from, EdgeKind::FollowedBy).contains(&to),
+                !linked(&db, from, EdgeKind::ContinuedBy).contains(&to),
                 "{subject}: no edge against time order"
             );
         }
         for slot in 1..=3 {
             assert!(
-                !linked(&db, memory(slot), EdgeKind::FollowedBy).contains(&memory(4)),
+                !linked(&db, memory(slot), EdgeKind::ContinuedBy).contains(&memory(4)),
                 "{subject}: another subject's occurrence is no continuation"
             );
         }
         assert!(
-            linked(&db, memory(4), EdgeKind::FollowedBy).is_empty(),
+            linked(&db, memory(4), EdgeKind::ContinuedBy).is_empty(),
             "{subject}"
         );
     }
@@ -658,13 +658,103 @@ fn events_of_one_subject_in_different_words_continue_its_thread_in_each_domain()
         }
         let (earlier, later) = (memory(2), memory(1));
         assert_eq!(
-            linked(&db, earlier, EdgeKind::FollowedBy),
+            linked(&db, earlier, EdgeKind::ContinuedBy),
             [later],
             "{subject}"
         );
         assert!(
-            linked(&db, later, EdgeKind::FollowedBy).is_empty(),
+            linked(&db, later, EdgeKind::ContinuedBy).is_empty(),
             "{subject}"
+        );
+    }
+}
+
+/// The stored edge `from` → `to` of `kind`.
+fn edge_data(
+    db: &crate::MetadataDb,
+    from: MemoryId,
+    kind: EdgeKind,
+    to: MemoryId,
+) -> Option<crate::tables::edge::EdgeData> {
+    let key = EdgeKey {
+        from: NodeRef::Memory(from),
+        kind: EdgeKindRef::Builtin(kind),
+        to: NodeRef::Memory(to),
+        disambiguator: crate::tables::edge::zero_disambiguator(),
+    };
+    let read = db.read_txn().unwrap();
+    let edges = read.open_table(EDGES_TABLE).unwrap();
+    let data = edges
+        .get(key.encode().as_slice())
+        .unwrap()
+        .map(|row| row.value());
+    data
+}
+
+#[test]
+fn a_thread_link_and_a_timeline_link_of_one_pair_keep_both_meanings() {
+    use crate::tables::edge::{derived_by, origin, zero_disambiguator, EdgeData};
+    for (label, subject, events) in TIMELINES {
+        let (_dir, db, _) = fixture();
+        let vocabulary = vocabulary(&db);
+        let (earlier, later) = (memory(2), memory(1));
+        let (text, surface, object, at) = events[1];
+        publish(
+            &db,
+            &vocabulary,
+            later,
+            11,
+            |input| {
+                input.candidate_with_timestamp(
+                    AssertionKind::Event,
+                    surface,
+                    &[subject, object],
+                    Some(at),
+                )
+            },
+            text,
+            &[(subject, label)],
+        );
+        seed_memory(&db, earlier, Some(SUBJECT));
+        // The succession stage already placed the pair on the timeline.
+        let timeline = EdgeData::new(0.6, origin::AUTO_DERIVED, derived_by::TEMPORAL_LINKS, AT);
+        let txn = db.write_txn().unwrap();
+        crate::tables::edge::ScopedEdgeWriter::new(&txn, scope(), identity())
+            .unwrap()
+            .link(
+                NodeRef::Memory(earlier),
+                EdgeKindRef::Builtin(EdgeKind::FollowedBy),
+                NodeRef::Memory(later),
+                zero_disambiguator(),
+                &timeline,
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        let (text, surface, object, at) = events[0];
+        publish(
+            &db,
+            &vocabulary,
+            earlier,
+            12,
+            |input| {
+                input.candidate_with_timestamp(
+                    AssertionKind::Event,
+                    surface,
+                    &[subject, object],
+                    Some(at),
+                )
+            },
+            text,
+            &[(subject, label)],
+        );
+        let thread = edge_data(&db, earlier, EdgeKind::ContinuedBy, later)
+            .unwrap_or_else(|| panic!("{subject}: the thread link is written"));
+        assert_eq!(thread.origin, origin::AUTO_DERIVED, "{subject}");
+        assert_eq!(thread.derived_by, derived_by::ASSERTION_LINKS, "{subject}");
+        assert_eq!(
+            edge_data(&db, earlier, EdgeKind::FollowedBy, later),
+            Some(timeline),
+            "{subject}: the timeline link stays the succession stage's"
         );
     }
 }

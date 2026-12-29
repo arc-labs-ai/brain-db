@@ -277,22 +277,16 @@ max_item_attributable_failures = 5
 # included. Derived: outage coverage ÷ the capped retry interval — 48h ÷ 1h.
 max_transient_attempts = 48
 
-[workers.temporal_edge]
+[workers.succession]
 enabled = true
-interval_ms = 100
-batch_size = 256
-# Temporal window: how far back a predecessor may be and still earn a
-# `FollowedBy` edge, and the span the decay weight is measured against.
+# Succession window: how far apart two neighbours' event times may lie and
+# still earn a `FollowedBy` link, and the span the decay weight is measured
+# against.
 # 30 minutes covers the natural pauses inside one conversational session,
 # so consecutive turns stay chained instead of fragmenting.
 window_seconds = 1800
 weight_min = 0.1
-channel_capacity = 1024
 cross_session = false
-# Cosine floor for the topical gate: below it a candidate predecessor is dropped,
-# so adjacency alone cannot chain unrelated memories. Policy, deliberately
-# permissive — it cuts unrelated pairs rather than re-ranking related ones.
-topical_threshold = 0.4
 
 [workers.causal_edge]
 enabled = true

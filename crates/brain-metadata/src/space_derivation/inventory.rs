@@ -17,7 +17,9 @@ use brain_protocol::schema::SchemaItem;
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition};
 
+use crate::entity::duplicates::MAX_REFERENCE_HOLDERS;
 use crate::entity::ops::{fold_name, EntityOpError};
+use crate::entity::stated_aliases::{is_active_memory_of, stated_rows};
 use crate::entity::subject_names::subject_name_tag_normalized;
 use crate::graph_step::{ReadInstant, StepEnd, StepFar, StepRead};
 use crate::query_access::{
@@ -33,15 +35,18 @@ use crate::space_schema::{
     SpaceSchemaCorruption, SpaceSchemaError,
 };
 use crate::system_schema::{system_declarations, SYSTEM_SCHEMA_NAMESPACE};
+use crate::tables::entity::{
+    EntityStanding, ENTITIES_TABLE, ENTITY_DESCRIPTION_KEYS_TABLE, ENTITY_DESCRIPTION_WORDS_TABLE,
+};
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
-use crate::tables::memory::MemoryMetadata;
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::namespace::NAMESPACES_TABLE;
 use crate::tables::predicate::{
     PredicateSurfaceKind, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
-use crate::{AdmissionInput, MetadataDb, SpaceRecordsError, VersionStoreError};
+use crate::{AdmissionInput, MetadataDb, RecordedSelection, SpaceRecordsError, VersionStoreError};
 
 use super::{EntityKeys, MentionKeyError, MentionStorageError};
 
@@ -630,7 +635,10 @@ impl<'a> ScopedRecallInventory<'a> {
         )
     }
 
-    /// Resolve the spelling using the already-admitted read.
+    /// Resolve the spelling using the already-admitted read: the entities
+    /// holding it as a name or confirmed alias, else the one entity a
+    /// binding stated spelling names ([`Self::stated_subject`]), else the one
+    /// entity holding it as a description ([`Self::described_subject`]).
     pub fn lookup_subjects_on(
         &self,
         read: &ScopedRead<'_>,
@@ -642,9 +650,151 @@ impl<'a> ScopedRecallInventory<'a> {
             let folded = fold_name(span);
             if let Some(tag) = subject_name_tag_normalized(self.keys, &folded)? {
                 self.admit_binding(read, EntityBinding::SubjectName(tag), budget, matches)?;
+                if matches.is_empty() {
+                    if let Some(entity) = self.stated_subject(read, &folded, budget)? {
+                        budget.admit(matches, entity)?;
+                    } else if let Some(entity) = self.described_subject(read, &folded, budget)? {
+                        budget.admit(matches, entity)?;
+                    }
+                }
             }
             Ok(())
         })
+    }
+
+    /// The one entity the stated spellings `folded` name at this pin
+    /// ([`crate::entity::stated_aliases`]): each binding row recorded by the
+    /// pin's recorded instant, stated by an active memory of the scope the
+    /// read admits, counted by its canonical entity. Several such entities
+    /// name none.
+    fn stated_subject(
+        &self,
+        read: &ScopedRead<'_>,
+        folded: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<EntityId>, InventoryLookupError> {
+        budget.probe()?;
+        let Some(rows) = stated_rows(self.txn, self.keys, self.scope, folded)? else {
+            return Ok(None);
+        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let cutoff = match read.coordinates().recorded() {
+            RecordedSelection::Current(_) => None,
+            RecordedSelection::Through(cutoff) => Some(cutoff),
+            RecordedSelection::ThroughStamp(stamp) => Some(stamp.recorded_at()),
+        };
+        let memories = self.txn.open_table(MEMORIES_TABLE)?;
+        let mut holders = BTreeSet::new();
+        for (entity, stated) in rows {
+            if !stated.binds()
+                || cutoff.is_some_and(|cutoff| stated.recorded_at_unix_nanos() > cutoff)
+            {
+                continue;
+            }
+            budget.probe()?;
+            let Some(memory) = memories
+                .get(&stated.memory().to_be_bytes())?
+                .map(|row| row.value())
+            else {
+                continue;
+            };
+            if !is_active_memory_of(&memory, self.scope, stated.memory())
+                || !(self.admits_source)(&memory)
+            {
+                continue;
+            }
+            if let Some(visible) = read.canonical_entity(entity, budget)? {
+                holders.insert(visible.canonical().key().id());
+            }
+        }
+        let mut holders = holders.into_iter();
+        Ok(match (holders.next(), holders.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        })
+    }
+
+    /// The one entity the description `folded` names at this pin
+    /// ([`crate::entity::descriptions`]): the single holder of the
+    /// unscoped description; when no entity visible to the read holds it,
+    /// the single holder of its words whatever anchor each description is
+    /// scoped to ("build server" → the build server a speaker called "my
+    /// build server"). Each holder visible to the read is counted by its
+    /// canonical entity under [`single_holder`]. Several holders, or more
+    /// rows than a lookup reads, name none.
+    fn described_subject(
+        &self,
+        read: &ScopedRead<'_>,
+        folded: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<EntityId>, InventoryLookupError> {
+        budget.probe()?;
+        let Some(tag) = subject_name_tag_normalized(self.keys, folded)? else {
+            return Ok(None);
+        };
+        let (ns, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
+        let unscoped = match self.txn.open_table(ENTITY_DESCRIPTION_KEYS_TABLE) {
+            Ok(table) => capped(
+                table
+                    .range((ns, space, tag, [0; 16])..=(ns, space, tag, [0xFF; 16]))?
+                    .map(|row| row.map(|(key, _)| key.value().3)),
+            )?,
+            Err(redb::TableError::TableDoesNotExist(_)) => Some(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(unscoped) = unscoped else {
+            return Ok(None);
+        };
+        let holders = self.visible_holders(read, unscoped, budget)?;
+        if !holders.is_empty() {
+            return Ok(single_holder(&holders));
+        }
+        let anchored = match self.txn.open_table(ENTITY_DESCRIPTION_WORDS_TABLE) {
+            Ok(table) => capped(
+                table
+                    .range(
+                        (ns, space, tag, [0; 16], [0; 32])
+                            ..=(ns, space, tag, [0xFF; 16], [0xFF; 32]),
+                    )?
+                    .map(|row| row.map(|(key, _)| key.value().3)),
+            )?,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(anchored) = anchored else {
+            return Ok(None);
+        };
+        let holders = self.visible_holders(read, anchored, budget)?;
+        Ok(single_holder(&holders))
+    }
+
+    /// Each of `described` visible to the read, as its canonical entity,
+    /// with whether that entity is confirmed.
+    fn visible_holders(
+        &self,
+        read: &ScopedRead<'_>,
+        described: Vec<EntityId>,
+        budget: &mut InventoryBudget,
+    ) -> Result<BTreeMap<EntityId, bool>, InventoryLookupError> {
+        let entities = self.txn.open_table(ENTITIES_TABLE)?;
+        let mut holders = BTreeMap::new();
+        for entity in described {
+            budget.probe()?;
+            let Some(visible) = read.canonical_entity(entity, budget)? else {
+                continue;
+            };
+            let canonical = visible.canonical().key().id();
+            if holders.contains_key(&canonical) {
+                continue;
+            }
+            let confirmed = entities
+                .get(&canonical.to_bytes())?
+                .is_some_and(|row| row.value().standing() == EntityStanding::Confirmed);
+            holders.insert(canonical, confirmed);
+        }
+        Ok(holders)
     }
 
     /// Return the distinct canonical IDs for a typed name or alias at this pin.
@@ -1527,6 +1677,42 @@ fn class_label(fold: &dyn LabelFold, label: &str) -> String {
     }
 }
 
+/// The described entities of a description lookup's rows, in key order;
+/// `None` past [`MAX_REFERENCE_HOLDERS`] rows, which name no holder.
+fn capped(
+    rows: impl Iterator<Item = Result<[u8; 16], redb::StorageError>>,
+) -> Result<Option<Vec<EntityId>>, InventoryLookupError> {
+    let mut described = Vec::new();
+    for entity in rows {
+        if described.len() == MAX_REFERENCE_HOLDERS {
+            return Ok(None);
+        }
+        described.push(EntityId::from_bytes(entity?));
+    }
+    Ok(Some(described))
+}
+
+/// The one entity a description names among its visible `holders`, each
+/// with whether it is confirmed: the only holder, confirmed or open, else
+/// the only confirmed holder, an open co-holder being an unresolved
+/// reference.
+fn single_holder(holders: &BTreeMap<EntityId, bool>) -> Option<EntityId> {
+    fn only(mut ids: impl Iterator<Item = EntityId>) -> Option<EntityId> {
+        match (ids.next(), ids.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+    only(holders.keys().copied()).or_else(|| {
+        only(
+            holders
+                .iter()
+                .filter(|(_, confirmed)| **confirmed)
+                .map(|(id, _)| *id),
+        )
+    })
+}
+
 #[path = "inventory_described.rs"]
 mod described;
 pub use described::CueStatement;
@@ -1534,3 +1720,15 @@ pub use described::CueStatement;
 #[cfg(all(test, not(miri)))]
 #[path = "inventory_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(miri)))]
+#[path = "inventory_stated_alias_tests.rs"]
+mod stated_alias_tests;
+
+#[cfg(all(test, not(miri)))]
+#[path = "inventory_description_key_tests.rs"]
+mod description_key_tests;
+
+#[cfg(all(test, not(miri)))]
+#[path = "inventory_description_words_tests.rs"]
+mod description_words_tests;

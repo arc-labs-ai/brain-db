@@ -345,19 +345,19 @@
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 2528
+    "payload_len": 2679
   },
   {
     "name": "resp_memory_inspect_page",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 2646
+    "payload_len": 2797
   },
   {
     "name": "resp_memory_inspect_truncated",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 1854
+    "payload_len": 1885
   },
   {
     "name": "resp_graph_fetch",
@@ -489,7 +489,7 @@
     "name": "resp_space_status",
     "opcode": "0x00E0",
     "kind": "response",
-    "payload_len": 833
+    "payload_len": 908
   },
   {
     "name": "req_space_state",
@@ -513,7 +513,7 @@
     "name": "resp_space_status_schema_rederivation",
     "opcode": "0x00E0",
     "kind": "response",
-    "payload_len": 741
+    "payload_len": 816
   },
   {
     "name": "req_receipt_lookup",

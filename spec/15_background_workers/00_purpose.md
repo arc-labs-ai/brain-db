@@ -1,6 +1,6 @@
 # 15. Background Workers
 
-> **TL;DR.** Per-shard async tasks that maintain state outside the request path. `WorkerKind` has **exactly 29** variants in four families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, embedder-cache eviction, snapshot — eleven), **write derivation** (auto-edge, temporal-edge, extractor, causal-edge — four), typed-graph maintenance (statement embed, forget cascade, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, entity collection, predicate GC, statement reclaim — nine), and operator-triggered plus housekeeping (backfill, audit-log sweeper, LLM-cache sweeper, frame reclamation, residency — five). HyPE runs inside the extractor worker's cycle. Entity GC, predicate GC, statement reclaim, the supersession sweeper and residency are off by default. Bounded queues that drop on overflow and record it, cooperative yielding, idempotent on restart. Workers run in a task queue of their own with a minority share of the shard's executor, so they are scheduled behind request work.
+> **TL;DR.** Per-shard async tasks that maintain state outside the request path. `WorkerKind` has **exactly 29** variants in four families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, embedder-cache eviction, snapshot — eleven), **write derivation** (auto-edge, extractor, causal-edge — three), typed-graph maintenance (statement embed, forget cascade, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, entity collection, predicate GC, statement reclaim — nine), and operator-triggered plus housekeeping (backfill, audit-log sweeper, LLM-cache sweeper, frame reclamation, residency — five). HyPE runs inside the extractor worker's cycle. Entity GC, predicate GC, statement reclaim, the supersession sweeper and residency are off by default. Bounded queues that drop on overflow and record it, cooperative yielding, idempotent on restart. Workers run in a task queue of their own with a minority share of the shard's executor, so they are scheduled behind request work.
 >
 > **No worker removes a memory.** Nothing in the engine evicts: decay only lowers a salience number and clamps at a floor, and consolidation only skips rows already tombstoned. Removal is always explicit — `forget` tombstones, slot reclamation retires the slot after the grace window, and slot ids are retired rather than recycled.
 
@@ -39,15 +39,14 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 **Consolidation fires only for a namespace with an LLM credential.** The worker runs on a shard that holds generation custody and resolves LLM credentials, and summarizes each cluster through the credential of the namespace that owns it. A namespace without one never gets a `Consolidated` memory.
 
 **Write derivation.** ENCODE and SUPERSEDE list the background stages they
-queued in `pending_stages`: auto-edge (0), temporal-edge (1), extractor (2)
-and embedding (3). Causal-edge runs downstream of the extractor's commit.
+queued in `pending_stages`: auto-edge (0), temporal-edge (1, settled by the
+space link pipeline's event-time succession stage), extractor (2) and embedding (3). Causal-edge runs downstream of the extractor's commit.
 SUBSCRIBE reports the write's background progress through the settlement
 journal's lifecycle events.
 
 | Worker | Role |
 |---|---|
 | Auto-edge | HNSW k-NN of the new vector → `SimilarTo` edges |
-| Temporal-edge | per-space timeline walk → `FollowedBy` edges, weighted by the gap, within a session |
 | Extractor | the three-tier pipeline (pattern → classifier → LLM) → entities / statements / relations / mention edges |
 | Embedding | batches pending memories and commits their vectors after acknowledgement |
 | HyPE | hypothetical questions generated, embedded locally, inserted into the HyPE HNSW |
@@ -243,7 +242,6 @@ shared I/O budget no single worker can monopolize.
 | **Extractor worker** (pattern → classifier → LLM, with resolution inline) | on ENCODE | bounded queue (1024), drops on overflow with a metric |
 | **HyPE** | on ENCODE | shares the extractor worker's cycle and its namespace's LLM credential |
 | **Auto-edge** | on ENCODE | bounded queue (1024), drops with a metric |
-| **Temporal-edge** | on ENCODE | bounded queue (1024), drops with a metric |
 | **Causal-edge** | on extractor commit | bounded queue (1024), drops with a metric |
 | **Statement embed** | the durable per-shard `STATEMENT_EMBED_QUEUE` redb table | the queue is a redb table, so it survives restart rather than overflowing |
 | **FORGET cascade** | on memory tombstone | none (rare events) |
@@ -359,7 +357,7 @@ Failures are retried under a bounded, widening budget rather than at the cycle r
 
 The derivation workers are each fed by a bounded `flume` channel from the writer's post-commit step, with `channel_capacity` (default 1 024) per worker. There is no policy enum to choose from — the behaviour on a full channel is fixed per queue, and there are only two:
 
-- **Drop and record.** Auto-edge, temporal-edge, causal-edge and the extractor. The enqueue is non-blocking: a full channel discards the item, bumps `brain_<worker>_drops_total` and logs at warn. The write itself never fails, so the memory is committed and its derivation silently did not happen. **Any nonzero drop counter is signal loss**, and the recovery path is `POST /v1/extract/backfill`.
+- **Drop and record.** Auto-edge, causal-edge and the extractor. The enqueue is non-blocking: a full channel discards the item, bumps `brain_<worker>_drops_total` and logs at warn. The write itself never fails, so the memory is committed and its derivation silently did not happen. **Any nonzero drop counter is signal loss**, and the recovery path is `POST /v1/extract/backfill`.
 - **Backpressure.** The memory and statement text indexers await a slot instead of dropping, because lexical recall is a correctness property: a memory present in redb but absent from tantivy would give clients incomplete results with no audit trail. The post-commit step waits; the ack is delayed by the wait.
 
 The statement-embed queue is neither, because it is a redb table rather than a channel: it has no capacity to exceed.

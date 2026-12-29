@@ -567,6 +567,21 @@
                 157,
                 166
               ]
+            },
+            "opened": {
+              "rows": [
+                {
+                  "ordinal": 1,
+                  "path": "facts[0].roles[0]",
+                  "slot": "subject",
+                  "label": "described",
+                  "key": "description",
+                  "words": "standby generator",
+                  "cause": "no_identity"
+                }
+              ],
+              "total": 1,
+              "returned": 1
             }
           }
         },

@@ -102,7 +102,7 @@ Session separation is structural, not score-mixing. There is no cross-session re
 
 Edges may cross session boundaries. A memory in one session may have a `DerivedFrom` edge pointing at a memory in another.
 
-One derivation stage deliberately does not cross: the **temporal-edge** worker writes `FollowedBy` edges from the space's previous memory *in the same session*, and `cross_session` is `false` by default. "What happened next" is a within-conversation question; chaining the last message of one conversation to the first of the next manufactures a sequence that did not exist.
+One derivation stage deliberately does not cross: the link pipeline's **succession** stage links each memory to its event-time neighbours *in the same session*, and `cross_session` is `false` by default. "What happened next" is a within-conversation question; chaining the last message of one conversation to the first of the next manufactures a sequence that did not exist.
 
 Cross-session edges are visible during graph traversal. A `RECALL` filtered to one session returns the edges themselves (with their target ids), but does not auto-load targets that fall outside the filter.
 

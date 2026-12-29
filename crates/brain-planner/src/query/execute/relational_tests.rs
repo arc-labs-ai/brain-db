@@ -484,7 +484,8 @@ fn parallel_prefixes_remain_joinable() {
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row.witnesses.last() == Some(&20)));
 
-    let mut work = budget(1_000, 20_000, 512);
+    // A frontier with room for the cursor but not for the join's build side.
+    let mut work = budget(1_000, 20_000, 1_024);
     let mut cursor = execute_rows(&plan, &fixture, &mut work).unwrap();
     assert!(matches!(
         cursor.next().unwrap(),

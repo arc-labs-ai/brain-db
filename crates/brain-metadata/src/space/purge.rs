@@ -695,8 +695,9 @@ fn collect_relations(
 
 /// Erase every row addressed by a memory id: the memory, its plaintext, its
 /// vector, its artifact sections, its queue and audit rows, its HyPE vectors,
-/// its question publication and write lookup, and every edge at it. The erase
-/// only removes memories owned by the requested space.
+/// its question publication and write lookup, its event-time succession rows,
+/// and every edge at it. The erase only removes memories owned by the
+/// requested space.
 ///
 /// Removes each memory's vector pointer; an absent pointer is a no-op. This does
 /// not reclaim frame bytes: the frame retains the row's sealed vector until
@@ -747,6 +748,8 @@ fn purge_memories(
     for key in timeline_keys {
         timeline.remove(key.as_slice())?;
     }
+    drop(timeline);
+    crate::space_link::purge_succession(wtxn, scope).map_err(purge_storage_error)?;
     Ok(erased)
 }
 
@@ -944,6 +947,16 @@ macro_rules! purge_range {
 
 /// Remove every scoped index row the space owns. Runs after the primary rows
 /// are gone, so no state exists in which an index addresses a removed row.
+/// An identity-index fault of a purge as the storage fault it is.
+fn purge_entity_error(error: crate::entity::ops::EntityOpError) -> SpacePurgeError {
+    use crate::entity::ops::EntityOpError;
+    match error {
+        EntityOpError::Table(error) => SpacePurgeError::Table(error),
+        EntityOpError::Storage(error) => SpacePurgeError::Storage(error),
+        other => SpacePurgeError::Storage(crate::snapshot::version_storage_error(other)),
+    }
+}
+
 fn purge_scoped_indexes(
     wtxn: &WriteTransaction,
     namespace_id: u32,
@@ -1141,6 +1154,23 @@ fn purge_scoped_indexes(
         (ns, sp, [0u8; 32], [0u8; 16]),
         (ns, sp, [0xFFu8; 32], [0xFFu8; 16])
     );
+    purge_range!(
+        wtxn,
+        crate::tables::entity::ENTITY_STATED_ALIASES_TABLE,
+        (ns, sp, [0u8; 32], [0u8; 16]),
+        (ns, sp, [0xFFu8; 32], [0xFFu8; 16])
+    );
+    // Description keys and the open-reference index carry the same exact
+    // `(namespace, space)` prefix in both directions.
+    let scope = crate::tables::scope::RowScope::from_bytes(ns, sp);
+    crate::entity::descriptions::purge_scope(wtxn, scope).map_err(purge_entity_error)?;
+    crate::open_reference::purge_scope(wtxn, scope)
+        .map_err(crate::entity::ops::EntityOpError::from)
+        .map_err(purge_entity_error)?;
+    crate::entity::distinct::purge_scope(wtxn, scope).map_err(purge_entity_error)?;
+    crate::entity::key_words::purge_scope(wtxn, scope).map_err(purge_entity_error)?;
+    crate::space_settlement::memory_resolution::purge_scope(wtxn, scope)
+        .map_err(|error| SpacePurgeError::Storage(crate::snapshot::version_storage_error(error)))?;
     // Stable spellings, independent citations, and all three mention
     // enumeration indexes carry an exact `(namespace, space)` prefix.
     // Remove every tier of that scoped data together so no stale citation
@@ -1252,6 +1282,7 @@ fn purge_audit_trail(
         proposal_status::APPROVED,
         proposal_status::REJECTED,
         proposal_status::EXPIRED,
+        proposal_status::DISMISSED,
     ] {
         purge_range!(
             wtxn,
@@ -2389,7 +2420,7 @@ mod tests {
             T0,
         )
         .expect("evidence predicate");
-        let extracted = Statement::new_root(
+        let mut extracted = Statement::new_root(
             brain_core::StatementId::new(),
             StatementKind::Fact,
             SubjectRef::Entity(subject),
@@ -2410,6 +2441,8 @@ mod tests {
             T0,
             1,
         );
+        // Stated by its subject, so the stating index carries a row.
+        extracted.stated_by = Some(subject);
         let extracted_id = crate::statement::statement_create_ordered(
             &wtxn,
             scope,
@@ -3560,6 +3593,50 @@ mod tests {
                 "reference_surfaces",
                 crate::entity::duplicates::REFERENCE_SURFACES_TABLE
             ),
+            count!(
+                "entity_stated_aliases",
+                crate::tables::entity::ENTITY_STATED_ALIASES_TABLE
+            ),
+            count!(
+                "entity_description_keys",
+                crate::tables::entity::ENTITY_DESCRIPTION_KEYS_TABLE
+            ),
+            count!(
+                "entity_description_keys_by_entity",
+                crate::tables::entity::ENTITY_DESCRIPTION_KEYS_BY_ENTITY_TABLE
+            ),
+            count!(
+                "entity_description_anchors",
+                crate::tables::entity::ENTITY_DESCRIPTION_ANCHORS_TABLE
+            ),
+            count!(
+                "entity_description_words",
+                crate::tables::entity::ENTITY_DESCRIPTION_WORDS_TABLE
+            ),
+            count!(
+                "memory_resolution_counts",
+                crate::space_settlement::memory_resolution::MEMORY_RESOLUTION_TABLE
+            ),
+            count!(
+                "open_reference_keys",
+                crate::tables::open_reference::OPEN_REFERENCE_KEYS_TABLE
+            ),
+            count!(
+                "open_reference_keys_by_entity",
+                crate::tables::open_reference::OPEN_REFERENCE_KEYS_BY_ENTITY_TABLE
+            ),
+            count!(
+                "open_reference_ambiguity",
+                crate::tables::open_reference::OPEN_REFERENCE_AMBIGUITY_TABLE
+            ),
+            count!(
+                "entity_distinct",
+                crate::entity::distinct::ENTITY_DISTINCT_TABLE
+            ),
+            count!(
+                "entity_key_words",
+                crate::tables::entity::ENTITY_KEY_WORDS_TABLE
+            ),
             count!("entity_mentions", ENTITY_MENTIONS_TABLE),
             count!("entity_mention_citations", ENTITY_MENTION_CITATIONS_TABLE),
             count!(
@@ -3772,6 +3849,121 @@ mod tests {
         assert_eq!(ordinal_fixture::get(&rtxn, sibling_key), sibling_tail);
     }
 
+    /// A stated spelling, a plain and an anchored description key, an
+    /// open-reference key, a pending review and a memory's resolution counts
+    /// of the seeded space.
+    fn seed_identity_keys(wtxn: &WriteTransaction, seeded: &Seeded) {
+        let keys = crate::tables::entity_mention::fixture_entity_keys();
+        let scope = RowScope::from_bytes(seeded.namespace_id, seeded.space);
+        let named = EntityId::from(seeded.entities[0]);
+        let described = EntityId::from(seeded.entities[1]);
+        // A stated spelling is kept in its own table and writes no mention
+        // row.
+        assert!(!crate::entity::stated_aliases::record_stated_alias(
+            wtxn,
+            &keys,
+            named,
+            &crate::entity::ops::MentionWrite::named(
+                crate::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(1),
+                brain_core::MemoryId::from_raw(3),
+                2,
+                "the Enchantress of Numbers".to_owned(),
+            ),
+            crate::entity::ops::MentionOrder::Arrival,
+        )
+        .expect("stated spelling"));
+        let description =
+            crate::open_reference::OpenReferenceKey::description(&keys, "codebreaker")
+                .expect("description key")
+                .expect("description words");
+        assert!(crate::entity::descriptions::hold_description(
+            wtxn,
+            scope,
+            described,
+            description,
+            description.tag()
+        )
+        .expect("hold description"));
+        // "her mentor", a description scoped to the named entity.
+        crate::entity::descriptions::describe_entity(
+            wtxn,
+            &keys,
+            scope,
+            described,
+            "mentor",
+            Some(named),
+            crate::entity::key_words::StatedBy {
+                memory: brain_core::MemoryId::from_raw(3),
+                subject: Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            },
+        )
+        .expect("anchored description")
+        .expect("description words");
+        let open = crate::open_reference::OpenReferenceKey::name(&keys, "the analyst")
+            .expect("name key")
+            .expect("name words");
+        crate::open_reference::register(wtxn, scope, named, &[open]).expect("open reference");
+        crate::open_reference::await_review(wtxn, scope, named, described).expect("ambiguity");
+        crate::entity::distinct::judge_distinct(wtxn, scope, named, described)
+            .expect("distinct verdict");
+        crate::space_settlement::memory_resolution::publish(
+            wtxn,
+            scope,
+            brain_core::MemoryId::from_raw(3),
+            crate::space_settlement::memory_resolution::MemoryResolution::new(1, 1),
+        )
+        .expect("memory resolution");
+    }
+
+    #[test]
+    fn purging_a_space_removes_its_stated_spellings_description_keys_open_references_and_distinct_verdicts(
+    ) {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        // The described entity holds "codebreaker" and "mentor".
+        let tables = [
+            ("entity_stated_aliases", 1),
+            ("entity_description_keys", 2),
+            ("entity_description_keys_by_entity", 2),
+            ("entity_description_anchors", 1),
+            ("entity_description_words", 2),
+            ("open_reference_keys", 1),
+            ("open_reference_keys_by_entity", 1),
+            ("open_reference_ambiguity", 1),
+            ("entity_distinct", 2),
+            ("memory_resolution_counts", 1),
+        ];
+        let rows_of = |db: &MetadataDb| -> Vec<u64> {
+            let all = total_rows(db);
+            tables
+                .iter()
+                .map(|(name, _)| {
+                    all.iter()
+                        .find(|(table, _)| table == name)
+                        .map(|(_, rows)| *rows)
+                        .expect("counted table")
+                })
+                .collect()
+        };
+        let before = rows_of(&db);
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            seed_identity_keys(&wtxn, &seeded);
+            wtxn.commit().expect("commit identity keys");
+        }
+        let seeded_rows = rows_of(&db);
+        for (((name, seeded), before), after) in tables.iter().zip(&before).zip(&seeded_rows) {
+            assert_eq!(after - before, *seeded, "the seeded rows in {name}");
+        }
+        purge(&db, seeded.namespace_id, seeded.space);
+        assert_eq!(
+            rows_of(&db),
+            before,
+            "the purge leaves none of the space's rows"
+        );
+    }
+
     fn seed_related(db: &MetadataDb, seeded: &Seeded) -> RowScope {
         use crate::space_related::{
             set_related_link, set_related_membership, RelatedAnchor, RelatedLink,
@@ -3938,6 +4130,7 @@ mod tests {
                 .expect("reference surfaces")
                 .insert((seeded.namespace_id, seeded.space, [7; 32], [1; 16]), ())
                 .expect("insert target reference surface");
+            seed_identity_keys(&wtxn, &seeded);
             wtxn.commit().expect("commit target orphan posting");
         }
         for ((name, baseline_rows), (_, seeded_rows)) in baseline.iter().zip(total_rows(&db)) {

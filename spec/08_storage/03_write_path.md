@@ -226,7 +226,7 @@ This matters here because concurrent requests do not commit in LSN order. A writ
 
 ## 9. Publication and the acknowledgment
 
-After the commit, the write publishes one event per phase that has a wire surface and enqueues its post-commit derivation stages (auto-edge, temporal-edge, extractors). Then the response goes back to the client, carrying the memory id, the durable LSN, and the list of pending background stages.
+After the commit, the write publishes one event per phase that has a wire surface and enqueues its post-commit derivation stages (auto-edge, succession, extractors). Then the response goes back to the client, carrying the memory id, the durable LSN, and the list of pending background stages.
 
 The ack follows the WAL durability barrier and the redb commit. The record is
 durable, and the memory row and its source context are committed. The response
