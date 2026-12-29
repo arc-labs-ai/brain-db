@@ -15,20 +15,36 @@ fn unit_vector() -> Vector {
     vector
 }
 
-fn directionless_vectors() -> [(&'static str, Vector); 5] {
+/// The vectors with no direction: zero, or holding a non-finite lane. Every
+/// other f32 vector has one, because its squared norm is summed in f64: the
+/// smallest non-zero square, of the least subnormal 2^-149, is 2^-298, above
+/// f64's least normal 2^-1022, and the largest sum, VECTOR_DIM * (2^128)^2,
+/// is far below f64::MAX near 2^1024.
+fn directionless_vectors() -> [(&'static str, Vector); 3] {
     let unit = unit_vector();
     let mut nan = unit;
     nan[2] = f32::NAN;
     let mut infinite = unit;
     infinite[2] = f32::INFINITY;
-    let small = unit.map(|lane| lane * 1e-3);
     [
         ("zero", [0.0; VECTOR_DIM]),
         ("NaN", nan),
         ("infinite", infinite),
-        ("underflow at 1e-21 scale", small.map(|lane| lane * 1e-21)),
-        ("underflow at 1e-22 scale", small.map(|lane| lane * 1e-22)),
     ]
+}
+
+/// Two scalings of the unit vector whose every lane squares to zero in f32
+/// (each square is below half the least subnormal, 2^-150), so a norm
+/// computed in f32 would be zero; each still has the unit vector's
+/// direction. The first is stored, the second queried.
+fn vectors_whose_f32_squares_underflow() -> [Vector; 2] {
+    let unit = unit_vector();
+    let vectors = [1e-24_f32, 1e-25].map(|scale| unit.map(|lane| lane * scale));
+    for vector in &vectors {
+        assert!(vector.iter().all(|&lane| lane * lane == 0.0));
+        assert!(vector.iter().any(|&lane| lane != 0.0));
+    }
+    vectors
 }
 
 #[test]
@@ -41,10 +57,9 @@ fn entity_vector_domain() {
         assert_eq!(index.len(), 0, "{label} insert added a point");
     }
 
-    let tiny = unit.map(|lane| lane * 1e-21);
+    let [tiny, tiny_query] = vectors_whose_f32_squares_underflow();
     index.insert(id, &tiny).unwrap();
     assert_eq!(index.search(&unit, 1).unwrap(), vec![(id, 1.0)]);
-    let tiny_query = unit.map(|lane| lane * 1e-22);
     assert_eq!(index.search(&tiny_query, 1).unwrap(), vec![(id, 1.0)]);
     for (label, vector) in directionless_vectors() {
         assert!(
@@ -92,10 +107,9 @@ fn statement_vector_domain() {
         assert_eq!(index.len(), 0, "{label} insert added a point");
     }
 
-    let tiny = unit.map(|lane| lane * 1e-21);
+    let [tiny, tiny_query] = vectors_whose_f32_squares_underflow();
     index.insert(id, &tiny).unwrap();
     assert_eq!(index.search(&unit, 1).unwrap(), vec![(id, 1.0)]);
-    let tiny_query = unit.map(|lane| lane * 1e-22);
     assert_eq!(index.search(&tiny_query, 1).unwrap(), vec![(id, 1.0)]);
     for (label, vector) in directionless_vectors() {
         assert!(
@@ -144,13 +158,12 @@ fn statement_question_vector_domain() {
         assert_eq!(index.len(), 0, "{label} insert added a point");
     }
 
-    let tiny = unit.map(|lane| lane * 1e-21);
+    let [tiny, tiny_query] = vectors_whose_f32_squares_underflow();
     index.insert(id, Slot::Object, &tiny);
     assert_eq!(
         index.search(&unit, 1).unwrap(),
         vec![(id, Slot::Object, 1.0)]
     );
-    let tiny_query = unit.map(|lane| lane * 1e-22);
     assert_eq!(
         index.search(&tiny_query, 1).unwrap(),
         vec![(id, Slot::Object, 1.0)]
@@ -198,13 +211,12 @@ fn hype_vector_domain() {
         assert_eq!(index.len(), 0, "{label} insert added a point");
     }
 
-    let tiny = unit.map(|lane| lane * 1e-21);
+    let [tiny, tiny_query] = vectors_whose_f32_squares_underflow();
     index.insert(id, &tiny);
     assert_eq!(
         index.search(&unit, 1, |_| Some(1)).unwrap(),
         vec![(id, 1.0)]
     );
-    let tiny_query = unit.map(|lane| lane * 1e-22);
     assert_eq!(
         index.search(&tiny_query, 1, |_| Some(1)).unwrap(),
         vec![(id, 1.0)]
