@@ -774,9 +774,9 @@ fn a_recall_evidence_id_refuses_anything_but_a_16_byte_string() {
             "id",
         ),
         (
-            "path edge statement",
-            &["paths", "0", "edges", "0"],
-            "statement",
+            "path edge claim statement id",
+            &["paths", "0", "edges", "0", "evidence", "claim"],
+            "statement_id",
         ),
     ];
     for (case, path, key) in cases {

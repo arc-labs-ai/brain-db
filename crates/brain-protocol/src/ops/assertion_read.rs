@@ -2117,7 +2117,7 @@ mod refusal_view_tests {
     use brain_core::nodes::assertion_derivation::{
         ComposeDisposition, ComposeReason, ComposeRefusal, DesignationFailure, FactFieldPath,
         LinkFailure, Listed, OpenedRole, PlacementFailure, ReferentKeyKind, RefusalDetail,
-        RefusedLink, RefusedRole, RefusedWords, RoleOpening,
+        RefusedLink, RefusedRole, RefusedWords, RoleOpening, MAX_RECEIPT_LISTED_ROWS,
     };
     use brain_core::nodes::{ReferenceLabel, StructuralSlot};
     use serde::de::DeserializeOwned;
@@ -2461,9 +2461,13 @@ mod refusal_view_tests {
             .collect();
         let listed = Listed::keep(roles.clone(), "opened roles").unwrap();
         let all = ReceiptRows::<OpenedRoleView>::opened(&listed, usize::MAX);
-        assert_eq!(all.rows().len(), DERIVATION_RECEIPT_MAX_ROWS);
+        // The receipt lists at most its listed-row bound, and the view returns
+        // at most its own row limit of those.
+        let returned = MAX_RECEIPT_LISTED_ROWS.min(DERIVATION_RECEIPT_MAX_ROWS);
+        assert_eq!(listed.len(), MAX_RECEIPT_LISTED_ROWS);
+        assert_eq!(all.rows().len(), returned);
         assert_eq!(all.total(), roles.len() as u32);
-        assert_eq!(all.returned(), DERIVATION_RECEIPT_MAX_ROWS as u32);
+        assert_eq!(all.returned(), returned as u32);
         let two = ReceiptRows::<OpenedRoleView>::opened(&listed, 2);
         assert_eq!(two.rows().len(), 2);
         assert_eq!(two.rows()[1].0, roles[1]);
