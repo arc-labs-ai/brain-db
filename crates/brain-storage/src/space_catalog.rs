@@ -522,6 +522,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "admission reads the publication record through a non-blocking open, which Miri does not model"
+    )]
     fn published_snapshot_is_read_only_and_missing_does_not_create() {
         let (_dir, projected) = fixture();
         let manifest = fs::read(projected.publication_record()).unwrap();
@@ -548,6 +552,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "admission reads the publication record through a non-blocking open, which Miri does not model"
+    )]
     fn foreign_or_stale_publication_refuses_without_rewriting_it() {
         let (_dir, projected) = fixture();
         for foreign in [identity(4, 2, 3), identity(1, 4, 3), identity(1, 2, 4)] {

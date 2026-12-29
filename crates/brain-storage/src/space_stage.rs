@@ -104,7 +104,9 @@ impl SpaceStage {
     }
 }
 
-#[cfg(test)]
+// Every test creates its stage through non-blocking `openat`, which Miri does
+// not model.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::{
