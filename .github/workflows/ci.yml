@@ -110,12 +110,6 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
-      # The byte-logic tests miri DOES run (slot/payload) use proptest, which
-      # calls getcwd for its failure-persistence file; default miri isolation
-      # blocks that. Disable isolation so getcwd/fs/timers work — miri still
-      # checks UB. The mmap/WAL modules miri genuinely can't model stay gated
-      # behind #[cfg(all(test, not(miri)))].
-      MIRIFLAGS: -Zmiri-disable-isolation
       CC: ${{ github.workspace }}/.github/scripts/cc-ubuntu26
     steps:
       - uses: actions/checkout@v7
@@ -124,11 +118,11 @@ jobs:
           toolchain: nightly
           components: miri
       - name: Miri test
-        # --lib only: miri checks the unsafe byte-logic units (slot/record/
-        # payload layout + CRC). The integration tests (tests/*.rs) drive real
-        # arena/WAL file I/O (mmap, fallocate) that miri cannot model; they're
-        # covered by the normal Test job.
-        run: cargo +nightly miri test -p brain-storage --lib
+        # Runs the tests of every brain-storage module whose unsafe Miri can
+        # interpret. The script classifies each file containing unsafe code and
+        # fails when one is unclassified; file-I/O unsafe (mmap, openat, fsync)
+        # is tested natively in Build & test.
+        run: .github/scripts/miri-storage.sh
 
   audit:
     name: cargo audit
