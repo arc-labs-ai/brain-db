@@ -1,5 +1,7 @@
 use crate::nodes::Modality;
-use crate::time::{CivilDateTime, TimePoint, ZoneOffset};
+use crate::time::{
+    CivilDateTime, EdtfQualifier, TimePoint, UnplacedDate, UnplacedTime, ZoneOffset,
+};
 
 use super::resolve::civil_from_nanos;
 
@@ -60,25 +62,12 @@ pub fn year_from_reference(
     offset: Option<ZoneOffset>,
     side: YearSide,
 ) -> Option<Box<str>> {
-    let rest = value.strip_prefix("XXXX-")?;
-    let (body, qualifier) = match rest.as_bytes().last() {
-        Some(b'?') => (rest.strip_suffix('?')?, '?'),
-        Some(b'~' | b'%') => (&rest[..rest.len() - 1], '%'),
-        _ => (rest, '?'),
+    let time = UnplacedTime::parse(value)?;
+    let (month, day) = match time.date() {
+        UnplacedDate::MonthDay { month, day } => (month, Some(day)),
+        UnplacedDate::Month(month) => (month, None),
+        UnplacedDate::Weekday(_) | UnplacedDate::DayOfMonth(_) => return None,
     };
-    if body.contains('/') {
-        return None;
-    }
-    let date = body.split_once('T').map_or(body, |(date, _)| date);
-    let mut fields = date.split('-');
-    let month = two_digits(fields.next()?)?;
-    let day = match fields.next() {
-        Some(day) => Some(two_digits(day)?),
-        None => None,
-    };
-    if fields.next().is_some() {
-        return None;
-    }
     let (year, reference_month, reference_day) = reference_date(reference, offset)?;
     let stated = (month, day.unwrap_or(1));
     let reference = (reference_month, day.map_or(1, |_| reference_day));
@@ -88,11 +77,19 @@ pub fn year_from_reference(
         YearSide::NotBefore if stated >= reference => (year, 1),
         YearSide::NotBefore => (year + 1, 1),
     };
+    let qualifier = time
+        .qualifier()
+        .map_or(EdtfQualifier::Uncertain, EdtfQualifier::and_uncertain);
     for _ in 0..MAX_YEAR_STEPS {
         if CivilDateTime::new(candidate, month, day.unwrap_or(1), 0, 0, 0, 0).is_ok() {
-            return (0..=9999)
-                .contains(&candidate)
-                .then(|| format!("{candidate:04}-{body}{qualifier}").into_boxed_str());
+            if !(0..=9999).contains(&candidate) {
+                return None;
+            }
+            let date = match day {
+                Some(day) => format!("{candidate:04}-{month:02}-{day:02}"),
+                None => format!("{candidate:04}-{month:02}"),
+            };
+            return Some(placed(&date, time.clock(), Some(qualifier)));
         }
         candidate += step;
     }
@@ -100,16 +97,17 @@ pub fn year_from_reference(
 }
 
 /// Gives a day named only by its weekday (`XXXX-WXX-D`, `D` the ISO weekday: Monday 1 …
-/// Sunday 7) the date of its occurrence on `side` of the reference day, read in `offset` when
-/// one is known and in UTC otherwise. The reference day itself is never that occurrence: a
-/// day the source names by its weekday alone is not the day it was said in.
+/// Sunday 7, optionally with a clock) the date of its occurrence on `side` of the reference
+/// day, read in `offset` when one is known and in UTC otherwise. The reference day itself is
+/// never that occurrence: a day the source names by its weekday alone is not the day it was
+/// said in. A clock and a qualifier the value carries are kept.
 ///
 /// Returns `None` for any other value.
 ///
 /// - Maintenance log "The pump was serviced on Friday", written Friday 2026-12-18, `actual` →
 ///   `not_after` → `2026-12-11`.
-/// - Ward note "Physio is on Monday", written Thursday 2026-12-17, `scheduled` → `not_before` →
-///   `2026-12-21`.
+/// - Ward note "Physio is on Monday at 10:00", written Thursday 2026-12-17, `scheduled` →
+///   `not_before` → `2026-12-21T10:00`.
 #[must_use]
 pub fn weekday_from_reference(
     value: &str,
@@ -117,11 +115,11 @@ pub fn weekday_from_reference(
     offset: Option<ZoneOffset>,
     side: YearSide,
 ) -> Option<Box<str>> {
-    let weekday = value.strip_prefix("XXXX-WXX-")?;
-    let weekday = (weekday.len() == 1)
-        .then(|| weekday.parse::<i64>().ok())
-        .flatten()
-        .filter(|day| (1..=7).contains(day))?;
+    let time = UnplacedTime::parse(value)?;
+    let UnplacedDate::Weekday(weekday) = time.date() else {
+        return None;
+    };
+    let weekday = i64::from(weekday.iso());
     let (year, month, day) = reference_date(reference, offset)?;
     let midnight = CivilDateTime::new(year, month, day, 0, 0, 0, 0).ok()?;
     let days = i64::try_from(midnight.utc_nanos().div_euclid(DAY)).ok()?;
@@ -132,13 +130,24 @@ pub fn weekday_from_reference(
         YearSide::NotBefore => (weekday - reference_weekday - 1).rem_euclid(7) + 1,
     };
     let (year, month, day) = civil_from_nanos(i128::from(days + step) * DAY)?.date();
-    Some(format!("{year:04}-{month:02}-{day:02}").into_boxed_str())
+    Some(placed(
+        &format!("{year:04}-{month:02}-{day:02}"),
+        time.clock(),
+        time.qualifier(),
+    ))
 }
 
-fn two_digits(value: &str) -> Option<u8> {
-    (value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| value.parse().ok())
-        .flatten()
+/// The EDTF value of `date` at `clock`, qualified by `qualifier`.
+fn placed(date: &str, clock: Option<&str>, qualifier: Option<EdtfQualifier>) -> Box<str> {
+    let mut value = String::from(date);
+    if let Some(clock) = clock {
+        value.push('T');
+        value.push_str(clock);
+    }
+    if let Some(qualifier) = qualifier {
+        value.push(qualifier.symbol());
+    }
+    value.into_boxed_str()
 }
 
 fn reference_date(reference: TimePoint, offset: Option<ZoneOffset>) -> Option<(i32, u8, u8)> {

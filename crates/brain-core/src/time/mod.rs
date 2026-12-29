@@ -1,17 +1,21 @@
+mod clock;
 mod recurrence;
 mod region;
 mod resolve;
+mod unplaced;
 
 use std::num::NonZeroU32;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use clock::ClockTime;
 pub use recurrence::{
     Frequency, RecurrenceRule, RecurrenceRuleError, Weekday, WeekdayNum, MAX_RULE_BYTES,
 };
 pub use region::Hemisphere;
 pub use resolve::{resolve, resolve_absolute, resolve_in_calendar};
+pub use unplaced::{EdtfQualifier, UnplacedDate, UnplacedTime};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TimeError {

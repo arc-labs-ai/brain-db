@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use super::CivilDateTime;
+use super::{CivilDateTime, UnplacedDate, UnplacedTime};
 
 /// The longest rule text accepted, in bytes.
 pub const MAX_RULE_BYTES: usize = 512;
@@ -100,6 +100,12 @@ impl Weekday {
             7 => Self::Sunday,
             _ => return None,
         })
+    }
+
+    /// The weekday's ISO 8601 number (Monday 1 … Sunday 7).
+    #[must_use]
+    pub const fn iso(self) -> u8 {
+        self as u8 + 1
     }
 
     const fn code(self) -> &'static str {
@@ -408,28 +414,17 @@ impl RecurrenceRule {
     /// The rule a repeating EDTF value with unspecified parts names: a
     /// weekday without a week (`XXXX-WXX-D`) repeats weekly, a day without a
     /// month (`XXXX-XX-DD`) monthly, a month and day or a month without a
-    /// year (`XXXX-MM-DD`, `XXXX-MM`) yearly. Any other value names no rule.
+    /// year (`XXXX-MM-DD`, `XXXX-MM`) yearly, whatever clock or qualifier
+    /// the value carries ([`UnplacedTime`] reads it). Any other value names no
+    /// rule.
     #[must_use]
     pub fn from_unspecified(value: &str) -> Option<Self> {
-        let rest = value.strip_prefix("XXXX-")?;
-        if let Some(day) = rest.strip_prefix("WXX-") {
-            let day = digits(day, 1)?;
-            return Weekday::from_iso(day).map(Self::weekly_on);
+        match UnplacedTime::parse(value)?.date() {
+            UnplacedDate::Weekday(weekday) => Some(Self::weekly_on(weekday)),
+            UnplacedDate::DayOfMonth(day) => Self::monthly_on(day),
+            UnplacedDate::MonthDay { month, day } => Self::yearly_on(month, Some(day)),
+            UnplacedDate::Month(month) => Self::yearly_on(month, None),
         }
-        let mut fields = rest.split('-');
-        let month = fields.next()?;
-        let day = match fields.next() {
-            Some(day) => Some(digits(day, 2)?),
-            None => None,
-        };
-        if fields.next().is_some() {
-            return None;
-        }
-        // protocol-token: RFC 5545 RRULE token
-        if month == "XX" {
-            return day.and_then(Self::monthly_on);
-        }
-        Self::yearly_on(digits(month, 2)?, day)
     }
 
     /// The rule at a time of day: a rule that names no hour, minute or second
@@ -637,12 +632,6 @@ fn end_date(value: &str) -> Result<Box<str>, RecurrenceRuleError> {
     };
     CivilDateTime::new(year, month, day, hour, minute, second, 0).map_err(|_| invalid)?;
     Ok(value.into())
-}
-
-fn digits(value: &str, len: usize) -> Option<u8> {
-    (value.len() == len && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| value.parse().ok())
-        .flatten()
 }
 
 /// The most days `month` can have, 29 for February.

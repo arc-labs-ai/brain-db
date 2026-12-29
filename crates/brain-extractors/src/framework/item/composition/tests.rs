@@ -883,6 +883,65 @@ fn a_day_named_by_its_weekday_is_dated_from_the_reference_on_the_modality_side()
 }
 
 #[test]
+fn a_weekday_with_a_clock_or_qualifier_is_dated_from_the_reference_like_a_yearless_date() {
+    // Reference: Thursday 2025-06-12T09:40Z. The clock and qualifier stay on the dated day.
+    for (text, quote, weekday, modality, expected) in [
+        (
+            "The pump was serviced on Monday at 10:00.",
+            "The pump was serviced on Monday at 10:00",
+            "XXXX-WXX-1T10:00",
+            "actual",
+            "2025-06-09T10:00",
+        ),
+        (
+            "The patient fell on Tuesday, I think.",
+            "The patient fell on Tuesday",
+            "XXXX-WXX-2?",
+            "actual",
+            "2025-06-10?",
+        ),
+        (
+            "The truck is booked for Monday at 07:30.",
+            "The truck is booked for Monday at 07:30",
+            "XXXX-WXX-1T07:30",
+            "scheduled",
+            "2025-06-16T07:30",
+        ),
+    ] {
+        let row = timed_fact(
+            quote,
+            json!([]),
+            json!({"value": weekday, "precision": "day", "anchor": "weekday", "quote": null, "rule": null}),
+            modality,
+        );
+        let output = fixture(text, json!({"assertions": [row]}));
+        assert_eq!(time_of(&output, 0).value(), Some(expected), "{text}");
+        assert!(output.diagnostics().is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_day_of_the_month_without_its_month_is_stored_unplaced_and_unbounded() {
+    // Reference: Thursday 2025-06-12. Lease "rent was paid on the 15th" names some month's
+    // 15th; it is kept as written and never bounded.
+    let text = "Rent was paid on the 15th.";
+    let row = timed_fact(
+        text.trim_end_matches('.'),
+        json!([]),
+        json!({"value": "XXXX-XX-15", "precision": "day", "anchor": "day of month", "quote": null, "rule": null}),
+        "actual",
+    );
+    let output = fixture(text, json!({"assertions": [row]}));
+    let time = time_of(&output, 0);
+    assert_eq!(time.value(), Some("XXXX-XX-15"));
+    assert_eq!(
+        time.resolve(|_| None).start(),
+        brain_core::nodes::AssertionTimeBound::Unresolved
+    );
+    assert!(output.diagnostics().is_empty());
+}
+
+#[test]
 fn bad_optional_role_quotes_keep_the_fact_with_typed_downgrades() {
     for (quote, kind) in [
         ("Ana", AdmissionDiagnosticKind::SlotQuoteAmbiguous),
