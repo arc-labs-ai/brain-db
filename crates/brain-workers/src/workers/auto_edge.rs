@@ -18,8 +18,7 @@
 //!    insert. The push is non-blocking; a full channel drops the
 //!    enqueue with a tracing warn (encodes themselves never fail
 //!    because of auto-edge backpressure).
-//! 2. AutoEdgeWorker drains the receiver in bounded batches on its
-//!    cycle interval (default 100 ms). For each drained memory it
+//! 2. AutoEdgeWorker drains the receiver in bounded batches when work arrives. For each drained memory it
 //!    runs HNSW knn and collects `(source, neighbour, similarity)`
 //!    triples whose cosine similarity clears the configured threshold.
 //! 3. The worker batches the triples into a single
@@ -48,22 +47,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::{
-    EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, RequestId, SessionId,
-    SpaceId,
-};
+use brain_core::edges::edge::EdgeWeight;
+use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SpaceId};
 use brain_metadata::tables::edge::{
     derived_by, list_memory_edges_from, origin, zero_disambiguator,
 };
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_ops::{
-    AutoEdgeEnqueue, AutoEdgeMetrics, EventEnvelope, Phase, RealWriterHandle, Write, WriteId,
-};
-use brain_protocol::shared::enums::{
-    EventType, StageAutoEdgePayload, StageKind, StageOutcome, StagePayload,
-};
-use futures_lite::FutureExt;
-use glommio::timer::sleep;
+use brain_ops::{AutoEdgeEnqueue, AutoEdgeMetrics, Phase, RealWriterHandle, Write, WriteId};
 use tracing::{trace, warn};
 use uuid::Uuid;
 
@@ -71,12 +60,10 @@ use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
-
-/// A memory's owning tenant scope: `(namespace_id, space_id_bytes)`. The
-/// worker links two memories only when their scopes are byte-equal, and
-/// submits each scope's edge batch as that scope's real space so the apply
-/// layer's Link tenant wall accepts it.
-type Scope = (u32, [u8; 16]);
+// The shared tenant scope: this worker links two memories only when their
+// scopes are byte-equal, and submits each scope's edge batch as that
+// scope's real space so the apply layer's Link tenant wall accepts it.
+use super::{load_memory_scope, Scope};
 
 /// Knobs that don't fit `WorkerConfig`'s generic shape. Defaults match
 /// the master plan's latency budget: ~0.5 ms HNSW query × 5
@@ -102,20 +89,7 @@ pub struct AutoEdgeKnobs {
 /// Knob defaults. Override via [`AutoEdgeWorker::with_knobs`] from
 /// the server's config materialiser.
 pub const DEFAULT_TOP_K: usize = 5;
-/// Cosine similarity floor for auto-derived `SimilarTo` edges.
-///
-/// 0.85 is the classical "near-duplicate" floor — paraphrases of the
-/// same sentence, or an space restating itself. Below it, BGE-small
-/// embeddings still score 0.75–0.80 for pairs that are merely
-/// topically near but semantically distinct ("Priya works at Stripe"
-/// vs. "Priya now works at OpenAI" — same entity, contradictory
-/// fact); admitting those manufactures false `SimilarTo` edges and
-/// turns popular memories into hub nodes that drown the graph
-/// retriever. We keep the floor at the near-duplicate boundary so an
-/// edge means "these say the same thing." Operators who want a looser
-/// topical clustering lower it via `[workers.auto_edge]
-/// similarity_threshold` in the server config.
-pub const DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD: f32 = 0.85;
+pub use brain_core::worker_defaults::AUTO_EDGE_SIMILARITY_THRESHOLD as DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD;
 pub const DEFAULT_EF_SEARCH: usize = 64;
 
 /// Maximum cumulative `SimilarTo` out-edges any one memory may
@@ -143,7 +117,7 @@ impl Default for AutoEdgeKnobs {
 pub struct AutoEdgeWorker {
     config: WorkerConfig,
     knobs: AutoEdgeKnobs,
-    queue: flume::Receiver<AutoEdgeEnqueue>,
+    queue: crate::worker::ReadyQueue<AutoEdgeEnqueue>,
     /// Shared with the writer's enqueue path; both sides bump the
     /// same atomics. Defaults to a fresh local instance when the
     /// scheduler doesn't wire one — keeps tests and fixtures with
@@ -160,7 +134,7 @@ impl AutoEdgeWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::AutoEdge),
             knobs: AutoEdgeKnobs::default(),
-            queue,
+            queue: crate::worker::ReadyQueue::new(queue),
             metrics: Arc::new(AutoEdgeMetrics::new()),
         }
     }
@@ -182,7 +156,7 @@ impl AutoEdgeWorker {
     }
 
     /// Override the scheduler config (interval / batch_size /
-    /// max_runtime / enabled). Tests use this to shorten the cycle;
+    /// max_runtime / enabled). Tests use this to shape the cycle;
     /// operators wire it from `[workers.auto_edge]` TOML.
     #[must_use]
     pub fn with_config(mut self, config: WorkerConfig) -> Self {
@@ -216,6 +190,18 @@ impl Worker for AutoEdgeWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(self.config.interval.max(std::time::Duration::from_secs(60)))
+    }
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        if self.config.batch_size == 0 || self.config.max_runtime.is_zero() {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(self.queue.wait())
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -235,7 +221,6 @@ async fn do_auto_edge_cycle(
     let knobs = worker.knobs;
     let started = Instant::now();
     let index = ctx.ops.executor.index.clone();
-    let metadata = ctx.ops.executor.metadata.clone();
 
     // Remaining `SimilarTo` out-edge budget per source for this cycle.
     // Seeded lazily from the persisted out-degree on first sight of a
@@ -246,14 +231,7 @@ async fn do_auto_edge_cycle(
 
     // Read phase: drain up to `batch_size` (or the per-cycle wall-clock
     // budget) from the channel, run knn for each, collect link tuples.
-    // We never `await` on the channel itself (try_recv only) — that
-    // would block the entire scheduler if the queue empties.
     //
-    // `drained_sources` tracks every memory we pulled from the queue —
-    // including ones whose stage produced no edges — so we can publish
-    // a `StageCompleted{AutoEdge}` event for each. Wait helpers depend
-    // on per-source completion signals; skipping the "no edges" case
-    // would hang the client.
     // Each derived link carries the `(namespace_id, space_id_bytes)` scope
     // both endpoints share — the writer's Link-apply tenant wall requires the
     // submitted `Write` to run as the memories' real space, and cross-scope
@@ -261,8 +239,6 @@ async fn do_auto_edge_cycle(
     // be a tenancy violation). The HNSW neighbour search is shard-wide and
     // scope-blind, so we resolve + compare each endpoint's owning scope here.
     let mut to_link: Vec<(Scope, MemoryId, MemoryId, f32)> = Vec::new();
-    let mut drained_sources: Vec<MemoryId> = Vec::new();
-    let mut per_source_edges: HashMap<MemoryId, u32> = HashMap::new();
     // Per-cycle memcache of each memory's owning scope, keyed by id. `None`
     // means the MEMORIES row was absent (forgotten / never committed) — those
     // ids can't be tenant-placed, so they never receive an edge.
@@ -276,30 +252,11 @@ async fn do_auto_edge_cycle(
         if ctx.is_shutdown() {
             break;
         }
-        // First iteration blocks on the queue (raced against the
-        // tick interval) so an enqueue from the writer wakes the
-        // cycle immediately — no per-interval latency floor.
-        // Subsequent iterations drain without blocking so a burst
-        // batches into one cycle.
-        let item = if processed == 0 {
-            let recv = async { worker.queue.recv_async().await.ok() };
-            let tick = async {
-                sleep(cfg.interval).await;
-                None
-            };
-            match recv.or(tick).await {
-                Some(item) => item,
-                None => break,
-            }
-        } else {
-            match worker.queue.try_recv() {
-                Ok(item) => item,
-                Err(_) => break,
-            }
+        let Some(item) = worker.queue.pop() else {
+            break;
         };
         let (source_id, vector) = item;
         processed += 1;
-        drained_sources.push(source_id);
 
         // Source was FORGOTTEN between enqueue and now — skip it
         // entirely. We treat the source's tombstone state as
@@ -311,8 +268,7 @@ async fn do_auto_edge_cycle(
             continue;
         }
 
-        // Zero-vector guard. Until the real embedder lands (the
-        // BGE-small CpuDispatcher), the stub dispatcher hands
+        // Zero-vector guard. A stub dispatcher hands
         // every encode a [0; VECTOR_DIM] vector. Two such memories in
         // HNSW make cosine similarity compute 0/0 = NaN, which
         // contaminates the edge weight and crashes downstream consumers
@@ -334,13 +290,19 @@ async fn do_auto_edge_cycle(
         let budget = match similar_to_budget.entry(source_id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let existing = metadata
+                // Shard store, not a scan: searching every store for a bare
+                // memory id would be a cross-tenant read once stores split.
+                let existing = ctx
+                    .ops
+                    .executor
+                    .stores
+                    .shared()
                     .read_txn()
                     .ok()
                     .and_then(|rtxn| {
-                        list_memory_edges_from(&rtxn, source_id, Some(EdgeKind::SimilarTo)).ok()
+                        list_memory_edges_from(&rtxn, source_id, Some(EdgeKind::SimilarTo), 1).ok()
                     })
-                    .map_or(0, |edges| edges.len());
+                    .map_or(0, |page| page.total as usize);
                 e.insert(MAX_SIMILAR_TO_OUT_DEGREE.saturating_sub(existing))
             }
         };
@@ -399,8 +361,11 @@ async fn do_auto_edge_cycle(
             if *budget == 0 {
                 break;
             }
-            to_link.push((source_scope, source_id, neighbour, similarity));
-            *per_source_edges.entry(source_id).or_insert(0) += 1;
+            let clamped = similarity.clamp(0.0, 1.0);
+            let Ok(weight) = EdgeWeight::new(clamped, EdgeKind::SimilarTo) else {
+                continue;
+            };
+            to_link.push((source_scope, source_id, neighbour, weight.get()));
             *budget -= 1;
             neighbours_found += 1;
         }
@@ -479,13 +444,11 @@ async fn do_auto_edge_cycle(
     // Merge the real per-source edge detail (target memory id + cosine
     // similarity, not just the count) into each source's durable
     // write-artifact bundle, so `MEMORY_INSPECT` can show it later —
-    // mirroring `extractor`'s `merge_graph_from_committed` and `hype`'s
-    // `merge_hype_questions`. Grouped by source so one bundle merge covers
+    // mirroring `extractor`'s `merge_graph_from_committed`. Grouped by source so one bundle merge covers
     // every edge that source produced this cycle. Best-effort: a merge
     // failure is logged and never blocks the cycle — the edges themselves
     // already committed via `submit(Write)` above.
     if written > 0 {
-        let metadata = ctx.ops.executor.metadata.as_ref();
         let mut by_source: HashMap<MemoryId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
         for (_scope, source, neighbour, similarity) in &to_link {
             by_source
@@ -494,13 +457,25 @@ async fn do_auto_edge_cycle(
                 .push((*source, *neighbour, *similarity));
         }
         for (source, links) in by_source {
-            if let Err(e) =
-                brain_ops::memory_artifact::merge_edge_links(metadata, source, "similar_to", &links)
-            {
+            let merged = ctx
+                .ops
+                .executor
+                .stores
+                .sweep_targets()
+                .into_iter()
+                .any(|store| {
+                    brain_ops::memory_artifact::merge_edge_links(
+                        &store,
+                        source,
+                        "similar_to",
+                        &links,
+                    )
+                    .is_ok()
+                });
+            if !merged {
                 warn!(
                     target: "brain_workers::auto_edge",
                     memory_id = ?source,
-                    error = %e,
                     "artifact edge merge failed (durable edges are committed; bundle detail deferred)",
                 );
             }
@@ -511,40 +486,6 @@ async fn do_auto_edge_cycle(
     worker.metrics.add_edges_written(written as u64);
     worker.metrics.observe_neighbours_found(neighbours_found);
     worker.metrics.observe_cycle_duration(elapsed.as_secs_f64());
-
-    // Publish one `StageCompleted{AutoEdge}` per drained source — even
-    // for sources that produced zero edges. Wait helpers tick the
-    // pending-stage checklist off as these arrive; missing the
-    // zero-edges case would leave the client blocked forever.
-    let ts = now_unix_nanos();
-    for source_id in drained_sources {
-        let edges_written = per_source_edges.get(&source_id).copied().unwrap_or(0);
-        let outcome = if edges_written > 0 {
-            StageOutcome::Ok
-        } else {
-            StageOutcome::Empty
-        };
-        let envelope = EventEnvelope {
-            lsn: 0,
-            event_type: EventType::StageCompleted,
-            memory_id: source_id,
-            session_id: SessionId::default(),
-            kind: MemoryKind::Episodic,
-            salience: 0.0,
-            timestamp_unix_nanos: ts,
-            text: None,
-            graph_payload: None,
-            edge_payload: None,
-            stage_kind: Some(StageKind::AutoEdge),
-            stage_outcome: Some(outcome),
-            stage_payload: Some(StagePayload::AutoEdge(StageAutoEdgePayload {
-                edges_written,
-            })),
-            space_id: memory_space_id(ctx, source_id),
-            vector: None,
-        };
-        ctx.ops.publish_stage_event(envelope).await;
-    }
 
     trace!(
         drained = processed,
@@ -560,51 +501,6 @@ fn now_unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
-}
-
-/// Read a memory's real owning space from `MEMORIES_TABLE`, for stamping
-/// onto the `StageCompleted{AutoEdge}` publish — `AutoEdgeEnqueue` carries
-/// only `(memory_id, vector)`, so unlike the temporal-edge worker (whose
-/// enqueue payload already threads `space_id` through) this needs its own
-/// lookup. Falls back to [`SpaceId::default`] (the nil space) when the row
-/// is absent — shouldn't happen for a memory the writer just committed,
-/// but a missing row here isn't reason to fail the whole publish loop.
-fn memory_space_id(ctx: &WorkerContext, memory_id: MemoryId) -> SpaceId {
-    ctx.ops
-        .executor
-        .metadata
-        .as_ref()
-        .read_txn()
-        .ok()
-        .and_then(|rtxn| {
-            rtxn.open_table(MEMORIES_TABLE)
-                .ok()
-                .and_then(|t| t.get(&memory_id.to_be_bytes()).ok().flatten())
-                .map(|g| g.value().space_id())
-        })
-        .unwrap_or_default()
-}
-
-/// Read a memory's owning `(namespace_id, space_id_bytes)` scope from
-/// `MEMORIES_TABLE`. Returns `None` when the row is absent — a memory that
-/// can't be tenant-placed never receives an auto-derived edge (the apply
-/// layer's Link tenant wall would drop it anyway).
-fn load_memory_scope(ctx: &WorkerContext, memory_id: MemoryId) -> Option<Scope> {
-    ctx.ops
-        .executor
-        .metadata
-        .as_ref()
-        .read_txn()
-        .ok()
-        .and_then(|rtxn| {
-            rtxn.open_table(MEMORIES_TABLE)
-                .ok()
-                .and_then(|t| t.get(&memory_id.to_be_bytes()).ok().flatten())
-                .map(|g| {
-                    let meta = g.value();
-                    (meta.namespace_id, meta.space_id_bytes)
-                })
-        })
 }
 
 /// Fold a 32-byte batch hash into a 16-byte [`RequestId`]. Feeds
@@ -627,7 +523,7 @@ fn hash_link_batch(pairs: &[(MemoryId, MemoryId, f32)]) -> [u8; 32] {
     let mut sorted: Vec<(MemoryId, MemoryId)> = pairs.iter().map(|(s, t, _)| (*s, *t)).collect();
     sorted.sort();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"auto_edge:similar_to:v1");
+    hasher.update(b"auto_edge:similar_to");
     for (s, t) in &sorted {
         hasher.update(&s.to_be_bytes());
         hasher.update(&t.to_be_bytes());

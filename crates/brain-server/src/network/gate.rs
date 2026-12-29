@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 /// Shared admission state. Cheap to clone — every clone shares one set of
 /// counters, so the gate can be held by the accept loop and read elsewhere.
@@ -36,6 +37,15 @@ struct GateInner {
     total: AtomicUsize,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     rejected: AtomicU64,
+    drained: Notify,
+}
+
+impl GateInner {
+    fn release_global(&self) {
+        if self.total.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
 }
 
 impl ConnectionGate {
@@ -49,11 +59,13 @@ impl ConnectionGate {
                 total: AtomicUsize::new(0),
                 per_ip: Mutex::new(HashMap::new()),
                 rejected: AtomicU64::new(0),
+                drained: Notify::new(),
             }),
         }
     }
 
-    /// Attempts to admit a connection from `ip`. On success returns a guard that
+    /// Attempts to admit a connection from `ip`. An IPv4-mapped IPv6 address
+    /// and its IPv4 form share one per-IP slot. On success returns a guard that
     /// releases both the global and the per-IP slot when dropped. On rejection
     /// (a cap is full) returns `None` and bumps the rejection counter.
     pub fn try_admit(&self, ip: IpAddr) -> Option<AdmissionGuard> {
@@ -61,12 +73,13 @@ impl ConnectionGate {
             self.inner.rejected.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        let ip = ip.to_canonical();
         {
             let mut map = self.inner.per_ip.lock();
             let count = map.entry(ip).or_insert(0);
             if self.inner.max_per_ip != 0 && *count >= self.inner.max_per_ip {
                 drop(map);
-                self.release_global();
+                self.inner.release_global();
                 self.inner.rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -101,28 +114,31 @@ impl ConnectionGate {
         }
     }
 
-    fn release_global(&self) {
-        self.inner.total.fetch_sub(1, Ordering::Relaxed);
+    /// Waits until no connections remain. Call after admission has stopped
+    /// to ensure the gate stays drained.
+    pub async fn drained(&self) {
+        loop {
+            let mut wake = std::pin::pin!(self.inner.drained.notified());
+            wake.as_mut().enable();
+            if self.live_total() == 0 {
+                return;
+            }
+            wake.await;
+        }
     }
 
-    // Observability surface for the admission gate. Exercised by the unit tests;
-    // wiring these into the admin `/metrics` exposition (a
-    // `brain_connections_rejected_total` counter + a live-connections gauge) is
-    // the follow-up that consumes them from non-test code.
     /// Count of live admitted connections, process-wide.
-    #[allow(dead_code)]
     pub fn live_total(&self) -> usize {
         self.inner.total.load(Ordering::Relaxed)
     }
 
     /// Count of live admitted connections from `ip`.
-    #[allow(dead_code)]
     pub fn live_for_ip(&self, ip: IpAddr) -> usize {
+        let ip = ip.to_canonical();
         self.inner.per_ip.lock().get(&ip).copied().unwrap_or(0)
     }
 
     /// Connections rejected by the gate since start.
-    #[allow(dead_code)]
     pub fn rejected(&self) -> u64 {
         self.inner.rejected.load(Ordering::Relaxed)
     }
@@ -138,14 +154,16 @@ pub struct AdmissionGuard {
 
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
-        self.inner.total.fetch_sub(1, Ordering::Relaxed);
-        let mut map = self.inner.per_ip.lock();
-        if let Some(count) = map.get_mut(&self.ip) {
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&self.ip);
+        {
+            let mut map = self.inner.per_ip.lock();
+            if let Some(count) = map.get_mut(&self.ip) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(&self.ip);
+                }
             }
         }
+        self.inner.release_global();
     }
 }
 
@@ -179,6 +197,25 @@ mod tests {
         // ...while a different IP is still admitted.
         assert!(gate.try_admit(ip(2)).is_some());
         assert_eq!(gate.rejected(), 1);
+    }
+
+    #[test]
+    fn ipv4_mapped_and_native_ipv4_share_one_slot() {
+        let gate = ConnectionGate::new(0, 1);
+        let native = ip(1);
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().expect("valid mapped address");
+
+        let guard = gate.try_admit(native).expect("native address admitted");
+        assert!(gate.try_admit(mapped).is_none());
+        assert_eq!(gate.live_for_ip(native), 1);
+        assert_eq!(gate.live_for_ip(mapped), 1);
+        drop(guard);
+        assert!(gate.inner.per_ip.lock().is_empty());
+
+        let guard = gate.try_admit(mapped).expect("mapped address admitted");
+        assert_eq!(gate.live_for_ip(native), 1);
+        drop(guard);
+        assert!(gate.inner.per_ip.lock().is_empty());
     }
 
     #[test]

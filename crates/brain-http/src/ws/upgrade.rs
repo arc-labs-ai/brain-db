@@ -78,6 +78,7 @@ fn check_connection_upgrade(h: &HeaderMap) -> crate::Result<()> {
         .to_str()
         .map_err(|_| crate::Error::Upgrade("non-ascii connection header".into()))?;
     if v.split(',')
+        // protocol-token: HTTP Connection header token (RFC 6455)
         .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
     {
         Ok(())

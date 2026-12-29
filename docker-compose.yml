@@ -1,54 +1,252 @@
-# Brain — single-node deployment.
-#
-# This is the same artifact our own launch pins: `image:` points at a
-# released GHCR tag, never a local source build. Self-hosters run:
-#
-#   cp .env.example .env      # then set BRAIN__LLM__API_KEY
-#   docker compose up -d
-#
-# Pin a real version in production — `latest` is a moving target. Better
-# still, pin the digest from the GitHub Release (immutable):
-#   image: ghcr.io/arc-labs-ai/brain-db@sha256:...
-#
-# The in-image config lives at /etc/brain/config.toml; override single
-# fields with BRAIN__SECTION__FIELD env vars (see .env.example), or bind-
-# mount your own file over it. See DEPLOY.md for the full guide.
+# Brain single-node deployment.
+# Copy .env.example to .env and set both required keys.
+# Run docker compose up -d --build to build from source, or set BRAIN_IMAGE
+# to a released GHCR tag or digest and run docker compose up -d --no-build.
+# The image config is /etc/brain/config.toml. See DEPLOY.md for configuration.
+
+name: brain-db
 
 services:
   brain:
-    image: ghcr.io/arc-labs-ai/brain-db:${BRAIN_VERSION:-latest}
-    # io_uring (Glommio, thread-per-core) needs the io_uring syscalls the
-    # default Docker seccomp profile blocks. Unconfined is the documented
-    # requirement; a custom profile allowing io_uring_* works too.
+    container_name: brain
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_COMMIT: ${GIT_COMMIT:-}
+    image: ${BRAIN_IMAGE:-brain:latest}
+    env_file:
+      - path: .env
+        required: false
+    # io_uring (Glommio, thread-per-core) needs two things from the runtime:
+    # the io_uring syscalls, which the default Docker seccomp profile blocks,
+    # and locked memory, because each shard's reactor pins its submission and
+    # completion rings. Unconfined seccomp is the documented requirement (a
+    # custom profile allowing io_uring_* works too); without the raised
+    # memlock limit no shard comes up at all.
     security_opt:
       - seccomp=unconfined
+    ulimits:
+      memlock: -1
     ports:
       # Data plane — the binary wire protocol (CBOR). SDKs connect here.
       - "${BRAIN_WIRE_PORT:-8080}:8080"
-      # Public HTTP — /healthz + /metrics only. The /v1/* admin plane stays
-      # loopback-inside-the-container (reach it via `docker compose exec`).
+      # Public HTTP — /healthz, /readyz and /metrics only. The /v1/* admin
+      # plane stays loopback-inside-the-container (reach it via
+      # `docker compose exec`).
       - "${BRAIN_HTTP_PORT:-9091}:9091"
     environment:
-      # REQUIRED — Brain refuses to boot without a valid provider key.
-      # Provider is derived from BRAIN__LLM__MODEL (default gpt-4o-mini →
-      # OpenAI). Set both in .env.
-      BRAIN__LLM__API_KEY: ${BRAIN__LLM__API_KEY:?set BRAIN__LLM__API_KEY in .env}
-      BRAIN__LLM__MODEL: ${BRAIN__LLM__MODEL:-gpt-4o-mini}
+      RUST_BACKTRACE: "1"
+      # Two glibc malloc arenas: memory freed by any thread is reused, so RSS stays bounded.
+      MALLOC_ARENA_MAX: "2"
       # Operator admin secret gating the /v1/* admin plane (key mint,
-      # stats). The admin listener refuses to start without it — override
-      # the image placeholder here.
+      # stats). Required: brain-server refuses to boot without it.
       BRAIN__ADMIN__TOKEN: ${BRAIN__ADMIN__TOKEN:?set BRAIN__ADMIN__TOKEN in .env}
+      # The embedding provider key. `[embedder] key_env` names this variable
+      # and the server reads it at boot: it embeds frozen probe inputs, binds
+      # the arena to the vector space they measure, and refuses to start if
+      # the endpoint cannot be asked — an arena bound to a guess would accept
+      # another model's vectors for the life of the data set.
+      BRAIN_EMBED_OPENAI_KEY: ${BRAIN_EMBED_OPENAI_KEY:?set BRAIN_EMBED_OPENAI_KEY in .env}
+      # OTLP trace export to the monitoring profile's Alloy. Off unless
+      # BRAIN_TRACING_ENABLED=true.
+      BRAIN__MONITORING__TRACING__SERVICE_NAME: "brain-server"
+      BRAIN__MONITORING__TRACING__ENDPOINT: "http://alloy:4318/v1/traces"
+      BRAIN__MONITORING__TRACING__ENABLED: "${BRAIN_TRACING_ENABLED:-false}"
+      BRAIN__MONITORING__TRACING__SAMPLER: "${BRAIN_TRACING_SAMPLER:-ratio}"
+      BRAIN__MONITORING__TRACING__SAMPLE_RATIO: "${BRAIN_TRACING_SAMPLE_RATIO:-0.01}"
     volumes:
-      # Durable state (WAL, arena, redb). Never bind this to a tmpfs.
+      # Durable state (WAL, arena, redb) and, under it, the keystore holding
+      # every space and subject key. Memory text is sealed with no plaintext
+      # fallback, so the keys and the rows they open ride one volume: keys
+      # lost while the rows survive leave every stored memory unreadable, and
+      # a boot that finds no keystore mints a fresh one rather than refusing.
+      # Never bind this to a tmpfs.
       - brain-data:/var/lib/brain/data
-      # The embedding model ships inside the image at /opt/brain/models and is
-      # never written at runtime, so it needs no volume. To use a different
-      # model, mount it here and set BRAIN_EMBED_MODEL_DIR to its path.
+      # The destruction log's replica. A destruction is recorded here before
+      # the key is destroyed and a keystore refuses to open behind it, so it
+      # is kept off the store's own volume — it is what still carries the
+      # proof when the store is gone. A second volume on this host is a
+      # development convenience, not separate custody: for that, bind this
+      # path to storage the engine can only append to.
+      - brain-destruction-log:/var/lib/brain/destruction-log
+      # The extraction model ships inside the image at /opt/brain/models and
+      # is never written at runtime, so it needs no volume. Embedding is a
+      # network call to the endpoint `[embedder]` names and carries no weights
+      # at all.
     restart: unless-stopped
-    # The image ships its own HEALTHCHECK (curl /healthz on 9091); compose
-    # surfaces it in `docker compose ps`. Stopping is graceful: tini
-    # forwards SIGTERM so brain-server flushes and shuts down cleanly.
+    # /readyz gates container health on shard readiness.
+    healthcheck:
+      retries: 3
+      timeout: 3s
+      interval: 10s
+      start_period: 30s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/readyz"]
     stop_grace_period: 30s
 
+  # ── Local monitoring (opt-in via `--profile monitoring`) ────────────────────
+  # Metrics, logs, traces and CPU profiles of this host's Brain. Every port is
+  # bound to the loopback. See README.md, "Monitoring".
+  alloy:
+    container_name: brain-alloy
+    image: grafana/alloy:v1.22.0
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    depends_on:
+      prometheus:
+        condition: service_started
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+      pyroscope:
+        condition: service_started
+    # Host-wide process, container and eBPF profile collection.
+    privileged: true
+    pid: host
+    command:
+      - run
+      - /etc/alloy
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+    ports:
+      - "127.0.0.1:12345:12345"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - alloy-data:/var/lib/alloy/data
+      - ./config/monitoring/alloy:/etc/alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - type: bind
+        source: /run/containerd/containerd.sock
+        target: /run/containerd/containerd.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      # cAdvisor reads the host root and sysfs.
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/12345
+          printf 'GET /-/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+          read -r status <&3
+          [[ "$$status" == "HTTP/1.1 200 "* ]]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
+  prometheus:
+    container_name: brain-prometheus
+    image: prom/prometheus:v3.16.0
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-remote-write-receiver
+    ports:
+      - "127.0.0.1:9095:9090"
+    volumes:
+      - prometheus-data:/prometheus
+      - ./config/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/monitoring/alerts:/etc/prometheus/rules:ro
+    healthcheck:
+      test: ["CMD", "/bin/promtool", "check", "ready", "--url=http://127.0.0.1:9090"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
+  grafana:
+    container_name: brain-grafana
+    image: grafana/grafana:13.3.2
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    # Grafana refuses to start without an admin password.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${GF_SECURITY_ADMIN_PASSWORD}" ]; then
+          echo "GRAFANA_ADMIN_PASSWORD is not set; set it in .env" >&2
+          exit 1
+        fi
+        exec /run.sh "$$@"
+      - grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_AUTO_UPDATE: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-}"
+      GF_PLUGINS_DISABLE_PLUGINS: "cloudwatch,elasticsearch,grafana-advisor-app,grafana-exploretraces-app,grafana-lokiexplore-app,grafana-metricsdrilldown-app,grafana-postgresql-datasource,grafana-pyroscope-app,influxdb,jaeger,mssql,mysql,opentsdb,stackdriver,zipkin"
+    ports:
+      - "127.0.0.1:3030:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./config/monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./config/monitoring/dashboards:/var/lib/grafana/dashboards/brain:ro
+      - ./config/monitoring/grafana/dashboards:/var/lib/grafana/dashboards/infrastructure:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
+  tempo:
+    container_name: brain-tempo
+    image: grafana/tempo:3.1.1
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - tempo-data:/var/tempo
+      - ./config/monitoring/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+    # The distroless Tempo image has no HTTP probe executable.
+
+  loki:
+    container_name: brain-loki
+    image: grafana/loki:3.7.11
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - loki-data:/loki
+      - ./config/monitoring/loki/loki.yaml:/etc/loki/loki.yaml:ro
+    # The distroless Loki image has no HTTP probe executable.
+
+  pyroscope:
+    container_name: brain-pyroscope
+    image: grafana/pyroscope:2.5.0
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command: ["-config.file=/etc/pyroscope/pyroscope.yaml"]
+    volumes:
+      - pyroscope-data:/data
+      - ./config/monitoring/pyroscope/pyroscope.yaml:/etc/pyroscope/pyroscope.yaml:ro
+    healthcheck:
+      test: ["CMD", "/usr/bin/profilecli", "ready", "--url=http://127.0.0.1:4040"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
 volumes:
+  loki-data:
+  alloy-data:
   brain-data:
+  tempo-data:
+  grafana-data:
+  pyroscope-data:
+  prometheus-data:
+  brain-destruction-log:

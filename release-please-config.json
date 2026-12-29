@@ -3,6 +3,7 @@
   "bootstrap-sha": "e3aec43dbea10fef82216f3e5a8957ae06043f92",
   "include-component-in-tag": false,
   "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": true,
   "packages": {
     ".": {
       "release-type": "simple",

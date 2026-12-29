@@ -4,6 +4,13 @@ When an extractor runs. Mirrors `TriggerExpr` from
 [`../03_schema/02_ast.md`](../03_schema/02_ast.md) §5 +
 the §00 narrative on triggering.
 
+> **Triggers gate the LLM tier only.** `Extractor::encode_trigger_decision` has
+> a default implementation that returns `Run`, and `LlmExtractor` is the only
+> type that overrides it (`crates/brain-extractors/src/llm/extractor.rs:1509`).
+> A pattern or classifier extractor therefore runs on every memory the worker
+> dispatches it over, whatever its declaration says, and neither struct even
+> carries a trigger field.
+
 ## 1. The trigger types
 
 ```rust
@@ -16,19 +23,21 @@ pub enum TriggerExpr {
 }
 ```
 
-| Variant | Semantics | Worker tier |
+| Variant | Decision on the encode path | Audit row |
 |---|---|---|
-| `OnEncode` | Fires after every successful ENCODE on the same shard. | Enqueued to the per-shard extractor worker; all tiers run async (pattern → classifier → LLM). |
-| `OnEncodeWhere(c)` | Same as above, filtered by `c`. | Same as above. |
-| `OnDemand` | Never fires automatically; admin / API invokes explicitly. | Background. |
-| `OnSchemaChange` | Fires once when `schema_active(ns)` advances. post-v1 — out of scope here. | Background. |
-| `Periodic { cron }` | Cron-driven. post-v1 — out of scope here. | Background. |
+| `OnEncode` | `Run` | the tier's own, once it has run |
+| `OnEncodeWhere(c)` | `Run` when `c` holds, else `SkipFilter` | `SKIPPED_FILTER`, reason "encode trigger where-clause did not match" |
+| `OnDemand` | `NotOnEncode` | **none** |
+| `OnSchemaChange` | `NotOnEncode` | **none** |
+| `Periodic { cron }` | `NotOnEncode` | **none** |
 
-Brain implements `OnEncode` + `OnEncodeWhere` only. `OnDemand` /
-`OnSchemaChange` / `Periodic` parse and persist (see
-[`../03_schema/05_versioning.md`](../03_schema/05_versioning.md))
-but the worker loop ignores them — they fire `Skipped { reason:
-"trigger not implemented" }` audit rows.
+Brain implements `OnEncode` and `OnEncodeWhere`. The other three parse and
+persist (see
+[`../03_schema/05_versioning.md`](../03_schema/05_versioning.md)) and are inert
+on the encode path: the worker leaves the extractor's slot untouched and writes
+**no** audit row at all. There is no "trigger not implemented" skip row — a
+non-encode trigger is silent, not recorded, so a schema author who wrote one
+sees nothing rather than a diagnostic.
 
 ## 2. `ConditionExpr` evaluation
 
@@ -43,49 +52,55 @@ pub enum ConditionExpr {
 }
 ```
 
-Evaluator surface area:
+Evaluator surface area — **exactly two field paths**, each accepted in a
+fully-qualified and a bare spelling
+(`crates/brain-extractors/src/framework/trigger.rs:73-146`):
 
-| Field path | Meaning | Source |
+| Field path | Meaning | Ops that work |
 |---|---|---|
-| `memory.text` | The text body of the memory. | `Memory::text`. |
-| `memory.kind` | Memory kind: `episodic` / `semantic` / `procedural`. | `Memory::kind`. |
-| `memory.salience` | f32 in `[0, 1]`. | `Memory::salience`. |
-| `memory.agent_id` | The agent that encoded the memory. | `Memory::agent_id` (hex string). |
-| `entity.type` | Set on resolver outputs only. Out of scope for `OnEncode` / `OnEncodeWhere` triggers (resolver tier 2+). | n/a |
+| `memory.text` / `text` | The memory's text body. | `matches`, `=`, `!=`, `in` |
+| `memory.kind` / `kind` | `episodic` / `semantic` / `consolidated`. | `=`, `!=`, `in` |
 
-Operators (`=` / `!=` / `<` / `<=` / `>` / `>=` / `in`) apply
-type-wise:
-- Text fields support `=` / `!=` / `matches` / `in [text, ...]`.
-- Numeric fields support all comparison ops.
-- `Bool` fields support `=` / `!=`.
+Anything else — `memory.salience`, `memory.space_id`, `entity.type`, a typo —
+is **unsupported and evaluates to non-match**. The evaluator logs at `trace`
+and returns `false`, so a condition naming a field the evaluator does not know
+silently never fires. There is no error, no audit row distinguishing it from a
+real filter miss, and no validation at schema-apply time that would catch it.
 
-Type mismatches at evaluation time are runtime errors: the
-extractor skips with `ExtractionAudit.status = Skipped(reason:
-"trigger eval error")`.
+The operator set is narrower than the AST's. `ConditionOp` carries `Eq`, `Neq`,
+`Lt`, `Lte`, `Gt`, `Gte` and `In`, but only **`Eq`, `Neq` and `In`** are
+evaluated; the four ordered operators log at `trace` and return non-match,
+because neither live field is ordered. String comparison is ASCII
+case-insensitive, and `In` takes a list.
 
-## 3. Compilation
+A `matches` regex is compiled **on demand, per evaluation** — there is no
+compiled-trigger cache — and a regex that fails to compile degrades to
+non-match rather than running the extractor over every memory. The pattern
+tier's 1 MiB size cap does **not** apply here: trigger regexes go through
+`regex::Regex::new` with no limits set.
 
-Trigger conditions are compiled once at schema-apply time:
+## 3. There is no compilation step
 
-```rust
-pub fn compile_trigger(t: &TriggerExpr) -> CompiledTrigger;
-```
+There is no `compile_trigger` function and no `CompiledTrigger` type. A trigger
+is evaluated straight off the AST on every dispatch, and its `Matches` regex is
+compiled inside that evaluation (§2).
 
-`CompiledTrigger` pre-walks `Matches` regexes through the same
-size/runtime caps as §11/01 §2. Compilation failures abort the
-schema upload with `ExtractorInvalidConfig`.
+So a malformed where-clause regex does not abort the schema upload: it is
+accepted, and then silently matches nothing at every dispatch.
 
 ## 4. Filter-fail ≠ extraction-fail
 
-When `OnEncodeWhere(c)` evaluates `c` and returns `false`, the
-worker writes a `Skipped(reason: "filter")` audit row (light, no
-output) and moves on. This is **not an error** — it's the success
-path for "the extractor correctly chose not to run".
+When `OnEncodeWhere(c)` evaluates `c` to `false`, the worker records a
+`SKIPPED_FILTER` outcome for that memory with the reason "encode trigger
+where-clause did not match" and moves on. This is **not an error** — it is the
+success path for "the extractor correctly chose not to run".
 
-The light-skip audit is configurable via deployment setting;
-default is to write the row (cheap; useful for "show me what got
-filtered" analysis), but operators with massive ENCODE throughput
-may set `audit.skip_filter = false` to silence them.
+The skip is recorded only if no other effective extractor already ran for that
+memory: a `RAN` outcome is never clobbered with a `SKIPPED` one.
+
+There is no setting that silences these rows. `audit.skip_filter` is not a
+config key — the config structs use `deny_unknown_fields`, so writing one is a
+boot failure.
 
 ## 5. Multiple triggers
 
@@ -100,34 +115,29 @@ trigger: on encode where (memory.kind = episodic) and
 Internal evaluation is left-to-right, short-circuiting on `and` /
 `or`.
 
-## 6. `depends_on` chains
+## 6. `depends_on` is inert
 
-```rust
-pub struct ExtractorDef {
-    ...
-    pub depends_on: Vec<ExtractorId>,
-}
-```
+The grammar accepts `depends_on: [a, b]` on an extractor declaration
+(`crates/brain-protocol/src/schema/grammar.pest:235`), the parser reads it and
+the renderer prints it back. **Nothing else reads it.**
 
-`depends_on` is consulted by the worker scheduler (see
-[`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)) —
-an extractor is dispatched only after all its dependencies have
-written their audit rows for the same `(memory_id, schema_version)`
-tuple. Circular dependencies are rejected at schema-apply time
-(`ExtractorInvalidConfig`).
+No worker consults it, so an extractor is never held back until a dependency
+has run, and dispatch order across a namespace's extractors is the registry's
+order — not a dependency order. There is also no cycle check: a circular
+`depends_on` is accepted, because nothing would ever traverse it.
 
-Brain supports linear chains. Diamond / multi-source
-dependencies are accepted but order is arbitrary across the
-diamond; deterministic ordering is tracked in
-[`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md).
+Tier order *is* fixed — pattern, then classifier, then LLM, per memory — but
+that comes from the worker's own sequencing, not from any declaration.
 
 ## 7. Tests
 
-Unit tests cover:
+Unit tests in `framework/trigger.rs` cover:
 
-- `OnEncode` fires for every memory.
-- `OnEncodeWhere(memory.kind = episodic)` filters non-episodic.
-- `Matches` on `memory.text` with a complex regex.
+- `OnEncode` decides `Run` for every memory.
+- `OnEncodeWhere(memory.kind = episodic)` decides `SkipFilter` on a
+  non-episodic memory.
+- `Matches` on `memory.text`.
 - `And` / `Or` short-circuit semantics.
-- `Skipped(filter)` audit row written on filter-fail.
-- Type mismatch produces `Skipped(eval error)` not a panic.
+- `OnDemand` / `OnSchemaChange` / `Periodic` decide `NotOnEncode`.
+- An unsupported field, and an ordered operator, each degrade to non-match
+  rather than panicking.

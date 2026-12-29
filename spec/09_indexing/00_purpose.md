@@ -1,202 +1,162 @@
-# 09. ANN Index (HNSW)
+# 09. Vector Indexes
 
-> **TL;DR.** HNSW per shard, via the `hnsw_rs` crate. Memory HNSW defaults `M=16, ef_construction=200, ef_search=64`; entity and statement HNSWs use per-corpus parameters documented in [`01_hnsw_basics.md`](01_hnsw_basics.md) § 25. Every shard owns three HNSW corpora (memory, entity, statement) and two tantivy indexes (memory text, statement text) from byte zero — none of them activate on schema upload. The HNSW indexes reference slots in the arena rather than copying vectors. Single-writer-per-shard inserts, lock-free reads through ArcSwap + crossbeam-epoch, inline filtering by model fingerprint, kind, and context. p99 search 5-10 ms; recall@10 95-98% at default ef_search.
+> **TL;DR.** A recall's memory-vector lane reads one exact space generation through up to three structures: the **exact scan** over the space's sealed vector frames, a **RAM ANN** (`MemoryAnn`, an `hnsw_rs` graph built on demand and never persisted), and an **on-disk IVF + RaBitQ index** (`DiskIvf`) for spaces whose RAM ANN can never fit. Which structures a generation builds is decided in bytes against the shard's vector budget, never in row counts. Which one a recall uses is decided per query by the planner: the cheaper path by measured estimate, bounded by the lane's deadline share. The executor runs exactly the planned path. An approximate path marks the frame `SemanticApproximate`; a path stopped at its share marks it `SemanticPartial`. QUERY_EXPLAIN prints the plan, and the recall trace reports the plan beside what executed. No index is trusted for a result: every candidate is re-read from the query's records snapshot and scored exactly from its sealed vector, so an index can miss a row but never return a wrong one.
 
 ## Status
 
 | Field | Value |
 |---|---|
-| Status | Draft |
-| Audience | Implementers of the ANN layer; performance engineers tuning recall quality |
-| Voice | Hybrid (rationale + normative) |
-| Depends on | [01. System Architecture](../01_architecture/00_purpose.md), [02. Data Model](../02_data_model/00_purpose.md), [08. Storage: Arena & WAL](../08_storage/00_purpose.md) |
+| Status | Exact scan and RAM ANN built; disk IVF specified ([`07_hnsw_pq.md`](07_hnsw_pq.md)) with its codes, list values, chunk store and page reads built and not yet wired into a recall |
+| Audience | Implementers of the vector lane, the planner and the recall trace; capacity planners |
+| Voice | Normative |
+| Depends on | [01. System Architecture](../01_architecture/00_purpose.md), [02. Data Model](../02_data_model/00_purpose.md), [08. Storage](../08_storage/00_purpose.md) |
 | Referenced by | [12. Query Optimizer](../12_query_optimizer/00_purpose.md), [15. Background Workers](../15_background_workers/00_purpose.md) |
 
-## What this spec defines
+## What this chapter covers
 
-The Hierarchical Navigable Small World (HNSW) graph that indexes vectors for approximate nearest neighbor (ANN) search. It defines:
+| File | Subject |
+|---|---|
+| this file | the tiers, the planner's choice, markers, trace and budgets |
+| [`01_hnsw_basics.md`](01_hnsw_basics.md) | HNSW and its parameters, as used by the RAM ANN and the shard-level corpora |
+| [`02_hnsw_operations.md`](02_hnsw_operations.md) | insert, probe and retire on the RAM ANN; the shard-level HNSW's operations |
+| [`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md) | when each structure is built, dropped and rebuilt |
+| [`04_concurrency.md`](04_concurrency.md), [`05_filtering.md`](05_filtering.md) | concurrency and filtering |
+| [`06_persistence.md`](06_persistence.md) | the tiers' persistence, crash recovery and the shared budget |
+| [`07_hnsw_pq.md`](07_hnsw_pq.md) | the disk IVF: RaBitQ codes, the probe, the cost model and its trace |
+| [`08_failure_modes.md`](08_failure_modes.md) | failure modes |
 
-- The HNSW algorithm at the level needed to understand Brain's specific implementation choices.
-- The parameters Brain ships with and the rationale.
-- Insertion, search, and deletion procedures.
-- Persistence (or lack thereof) — the index is rebuilt from arena + metadata.
-- Maintenance: when and how to rebuild parts of the index.
-- Concurrency: the lock-free read path, single-writer writes.
+**Out of scope.** Where a vector's bytes live and how they are sealed is
+[08.03 §7](../08_storage/03_write_path.md). How RECALL fuses the lanes is
+[05. Operations](../05_operations/00_purpose.md). The rest of the query
+plan is [12. Query Optimizer](../12_query_optimizer/00_purpose.md).
 
-This document specifies the vector index — the data structure that makes similarity search over millions of vectors fast enough for interactive use.
+## 1. The source of truth
 
-## What this document covers
+A memory's vector lives only in its space's append-only vector frames,
+sealed under its subject's key or the space payload key
+([08.03 §7a](../08_storage/03_write_path.md)). Membership, liveness and the
+embedding model are the memory's row in `MEMORIES_TABLE`. Every vector index
+is derived from those two and can be rebuilt from them. Plaintext vectors and
+decrypted codes live only in RAM, and no index is read through `mmap`.
 
-- The HNSW graph structure and why Brain uses it.
-- The parameters Brain ships with and the rationale.
-- Insertion, search, and deletion procedures.
-- The lack of dedicated persistence and the rebuild path on startup.
-- The maintenance worker that detects and repairs topology degradation.
-- The concurrency model: lock-free reads, single-writer writes, epoch-managed reclamation.
-- Inline filtering by model fingerprint, kind, context.
+A memory enters the semantic lane when its memory-vector record commits,
+after ENCODE has acknowledged ([08.03 §7, §9](../08_storage/03_write_path.md)).
+An index that has not admitted a committed row yet can only miss it.
 
-## What this document does not cover
+## 2. The tiers of a generation
 
-- **The HNSW algorithm itself** is summarized in [`01_hnsw_basics.md`](01_hnsw_basics.md) but the original paper ([Malkov & Yashunin, "Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs"](https://arxiv.org/abs/1603.09320)) is the authoritative source for the algorithm.
+| Tier | Structure | Resident | Persisted | Result |
+|---|---|---|---|---|
+| **Exact** | none: scan the generation's vector frames | the slot's warm set | nothing to persist | exact |
+| **RAM ANN** | `MemoryAnn`: `hnsw_rs` graph whose nodes hold 8-bit RaBitQ codes | the whole graph, `ann_bytes_per_node` = code record + half-width + `2·m × 16` bytes per node (1,556 B at `VECTOR_DIM` 1024, `m` 16) | no; `Absent` after a restart, rebuilt on demand | approximate candidates, exact re-scores |
+| **Disk IVF** | `DiskIvf`: resident centroids and list directory over sealed 1-bit RaBitQ code chunks | about 2 B per memory, plus cached chunks and tails | yes; manifest and chunk segments beside the space's lexical indexes | approximate candidates, exact rerank from the frames |
 
-- **Vector storage** — the vectors live in the arena; this spec assumes they're available. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md).
+Rules ([`06_persistence.md §2`](06_persistence.md)):
 
-- **The operations that use ANN search** — defined in [05. Operations](../05_operations/00_purpose.md). This spec specifies the search primitive; how RECALL/PLAN/REASON use it is over there.
+- **No index** while the exact scan is the cheaper path. The planner asks
+  for one (`ann_wanted`) only when a scan's estimate is dearer than a probe's
+  by more than recall-to-recall noise, or does not fit its share.
+- **RAM ANN** when the generation's rows × node bytes fit what the shard's
+  budget has not reserved for other generations. Rows × node bytes above the
+  budget's capacity less its pinned bytes are `Refused` before any build work,
+  and the plan's EXPLAIN carries the refusal.
+- **Disk IVF** when they can never fit the budget, or the budget refuses the
+  RAM ANN (`OverBudget`).
+- **Back to RAM ANN** only at half the budget; the factor of two bounds
+  rebuild work at O(1) amortised per row.
 
-- **The query planner that decides when to use ANN search vs. other strategies** — defined in [12. Query Optimizer](../12_query_optimizer/00_purpose.md).
+A tier says which structures exist. It never says which one runs.
 
-## 1. The role of the vector index
+## 3. The planner chooses the cheaper path
 
-The vector index answers one question: "given a query vector q, what are the K most-similar memory vectors in the shard?"
+Each recall's memory-vector lane is planned before it executes
+(`brain-planner` `query/vector_access.rs`). The plan reads O(1) values: the
+generation's rows, each index's state, the shard's measured costs, and the
+time the request has left.
 
-This question must be answered:
+| Path | Structure | When planned |
+|---|---|---|
+| `exact` | exact scan | no cost measured yet (the scan is how it is learned), or no ready index is cheaper and the scan fits its share |
+| `ann` | RAM ANN | the index is `Ready`, the read is unfiltered, the beam fits what the index runs, and the probe is estimated cheaper than the scan |
+| `ivf` | disk IVF | the index is `Ready` or `Loading` and `ivf(p)` is the cheapest estimate; `p` is the largest list count that fits the share |
+| `exact-bounded` | exact scan | nothing cheaper is ready and the scan does not fit its share: rows are scored until the share ends |
 
-- **Quickly.** Better than O(N) scan of all vectors. HNSW achieves O(log N) typical case.
-- **Accurately enough.** The "approximate" in ANN means Brain may miss the literal top-K; Brain accepts high but not perfect recall (typically 90-99% at default settings).
-- **Concurrently.** Many queries in flight; insertions happening; reads see consistent state without locks.
+Estimates come from per-shard measured running means, never from literal
+per-row costs: `exact_row`, `ann_probe` and the rest of execution today, and
+`io_round`, `chunk_byte`, `rerank_row`, `record_row` and `manifest_load` for
+the disk path ([`07_hnsw_pq.md §5`](07_hnsw_pq.md)). The lane's share is the
+request's time left minus the measured rest of execution; it bounds a path
+and never selects one.
 
-## 2. Why HNSW
+A read that admits rows the index does not hold (a row predicate, or a
+memory state other than current) never probes an index and never asks for
+one. A beam wider than the index runs is never planned; the scan runs
+instead.
 
-Brain selected HNSW over alternatives:
+**The executor runs exactly the planned path.** It never swaps paths, never
+re-checks a row count and never refuses a recall because the space grew.
+Its only early stop is the share's end, reported as incomplete.
 
-- **Brute-force scan.** O(N). Fine for tiny indexes; doesn't scale.
-- **IVF (Inverted File Index).** Cluster-based. Simpler than HNSW. Better for very large indexes; HNSW better for mid-scale (Brain's target).
-- **Annoy (random forest of trees).** Simpler. Worse recall at high K.
-- **DiskANN.** Designed for SSDs holding indexes too large for RAM. Adds I/O complexity Brain does not need at this scale.
-- **ScaNN.** Google's competitive ANN. Excellent quality. Less mature in Rust ecosystem.
-- **PQ + IVF combinations.** Compression + clustering. Useful at extreme scale; pure IVF (no graph) remains overkill for Brain's mid-scale target. HNSW with PQ-compressed graph payload **is** in scope as an opt-in extension — see [`07_hnsw_pq.md`](07_hnsw_pq.md).
+## 4. What the caller is told
 
-HNSW wins because:
+| Marker on the recall frame | Meaning |
+|---|---|
+| none | an exact path scored every row |
+| `SemanticApproximate` | the lane's candidates came from an approximate index (`ann` or `ivf`); ranks and scores of returned memories are exact |
+| `SemanticPartial` | the lane read part of the space: an exact path stopped at its share, or an `ivf` path's share ended before its rerank |
+| `SemanticUnavailable` | no semantic lane ran (embedder down) |
+| `SlotsPartial` | binding the cue's subject slots stopped at its share or work allowance before every slot was bound |
 
-- It produces high recall (95-99%) at competitive speed.
-- It works in-memory; no I/O overhead per query.
-- It supports incremental updates (insert/delete without full rebuild).
-- It's well-implemented in [`hnsw_rs`](https://github.com/jean-pierreBoth/hnswlib-rs), providing a Rust crate Brain does not have to write.
+Precedence, most information lost first: `SemanticUnavailable`,
+`SemanticPartial`, `SlotsPartial`, `SemanticApproximate`, `GraphWalk`.
 
-## 3. The crate: hnsw_rs
+## 5. Planned versus executed
 
-Brain uses [`hnsw_rs`](https://github.com/jean-pierreBoth/hnswlib-rs) (also known as `hnswlib-rs`). Pure Rust, MIT/Apache 2.0 licensed.
-
-What the crate provides:
-
-- The HNSW algorithm with insertion and search.
-- Multi-layer graph structure.
-- Customizable distance functions (Brain uses cosine / dot product).
-- Reasonable performance.
-
-What Brain adds on top:
-
-- The single-writer-per-shard discipline ([`04_concurrency.md`](04_concurrency.md)).
-- Lock-free reads via epoch-based reclamation.
-- Inline filters for fingerprint / kind / context.
-- The maintenance worker for topology drift.
-- Integration with Brain's arena and metadata.
-
-Brain does not fork hnsw_rs. Brain uses it as a library and layers concurrency and filtering on top.
-
-## 4. Per-shard HNSW
-
-Each shard has one memory HNSW index. The index covers all of the shard's active (non-tombstoned) memories. Each shard also owns an entity HNSW and a statement HNSW (parameters in [`01_hnsw_basics.md`](01_hnsw_basics.md) §25) for the typed-graph retrievers — these are core per-shard state alongside the arena and redb, not optional extensions that activate on schema upload.
-
-Cross-shard queries don't combine HNSW indexes; the query is fanned out to each shard, each shard runs its own HNSW search, and results are merged. See [16. Sharding & Clustering](../16_sharding/00_purpose.md) §Cross-Shard Queries.
-
-### 4a. Tantivy is mandatory per shard
-
-Every shard owns the two tantivy indexes — `memory_text.tantivy/` and `statements.tantivy/` — at spawn. The lexical retriever (`§13/02`) operates over these two indexes. They are core capabilities, not optional extensions:
-
-- If either tantivy index fails to open at shard spawn (corrupt segment, missing meta.json, snapshot-restore failure), the shard refuses to start: `ShardError::TantivyInitFailed { source }`. A degraded shard with a missing lexical lane would silently drop results the operator expects to see, which is worse than a missing shard the operator can diagnose.
-- The post-recovery `IndexStatus::NeedsRebuild` signal is **not** a spawn failure — the tantivy maintenance worker handles rebuilds in the background while normal queries continue.
-- There is no "lexical retrieval unavailable" runtime degradation. The lexical retriever is `Arc<dyn LexicalRetriever>` (non-optional) in `OpsContext`.
-
-Operators who don't want to pay the disk + RAM cost of tantivy on a particular deployment have to opt out at build time, not at runtime — see the wedge note in [`../01_architecture/07_wedges_and_roadmap.md`](../01_architecture/07_wedges_and_roadmap.md).
-
-## 5. Index size
-
-For a shard with N memories at 384-dim vectors:
-
-- HNSW graph nodes: N entries, each with a small list of edges.
-- Default `M = 16` edges per layer, plus higher layers (typically <10% of N is in higher layers).
-- Memory overhead: ~150 bytes per memory (vector pointer + edges).
-- Total: ~150 MB for 1M memories.
-
-This is in addition to the vector storage in the arena (1.5 KB per vector). The HNSW index doesn't duplicate vectors; it references them.
-
-## 6. Latency targets
-
-For a single-shard ANN search:
-
-- p50: 1-3 ms.
-- p99: 5-10 ms.
-
-These targets assume:
-
-- Memories range from 100K to 10M.
-- ef_search = 64 (default).
-- Vectors fit in memory (page cache hit on the arena).
-
-For very large shards (10M+) or cold caches, latency grows. Brain's targets in [01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md) are calibrated against the typical case.
-
-## 7. Recall targets
-
-"Recall@10" means: of the true top-10 nearest neighbors, what fraction does the ANN return?
-
-- Default ef_search = 64: recall@10 ≈ 95-98%.
-- ef_search = 128: recall@10 ≈ 98-99.5%.
-- ef_search = 256: recall@10 ≈ 99.5-100%.
-
-Higher ef_search costs more compute. The default 64 is the balance most workloads accept.
-
-## 8. The interface
-
-The vector index exposes:
-
-```rust
-trait AnnIndex {
-    fn insert(&mut self, memory_id: MemoryId, vector: &[f32]) -> Result<(), AnnError>;
-
-    fn search(
-        &self,
-        query: &[f32],
-        k: usize,
-        ef: usize,
-        filter: Option<AnnFilter>,
-    ) -> Vec<(MemoryId, f32)>;  // Sorted by similarity descending
-
-    fn remove(&mut self, memory_id: MemoryId) -> Result<(), AnnError>;
-
-    fn size(&self) -> usize;
-}
-```
-
-`insert` and `remove` are called by the writer task. `search` is called concurrently by reader tasks.
-
-## 9. Insert + search must coexist
-
-Brain sustains writes and reads simultaneously. The HNSW must support:
-
-- A search seeing all memories committed before the search started.
-- A search not seeing memories inserted during the search (consistency).
-- An insert not blocking the search.
-
-This requires concurrency management, detailed in [`04_concurrency.md`](04_concurrency.md).
-
-## 10. Position in the architecture
-
-The vector index sits between the storage layer (which holds vectors) and the query planner (which orchestrates search):
+**QUERY_EXPLAIN** prints the planned access line:
 
 ```
-Query Planner
-     │
-     │  search(query, k, ef, filter)
-     ▼
-ANN Index (HNSW)
-     │
-     │  reads vectors from
-     ▼
-Vector Arena (mmap'd file)
+Access strategy=Vector path=ann ef=64 rows=10000 estimate_us=… share_us=… regime=unfiltered
+Access strategy=Vector path=ivf lists=12/487 rerank_est=38 io_rounds=2 estimate_us=… share_us=…
 ```
 
-The index doesn't own vectors; the arena does. The index holds the graph structure and references slots in the arena.
+**The recall trace** reports, per `space_reads[]` entry, both sides:
+
+| Side | Fields |
+|---|---|
+| planned | `path`, `regime` (`Unfiltered`, `ScanFiltered`, `OverMatches`, `MatchAware`, `Deepened`), `ef`, `rows`, `estimate_micros`, `share_micros`, `index_wanted` |
+| executed | `strategy` (`Rescore` for exact paths, `ResidentHnsw` for `ann`, `DiskIvf` for `ivf`), `coverage` (`Covered` when the path ran to its end, `Behind` when it stopped at its share), `rows_visited`, `rows_scored`, `frames_opened`, `latency_micros` |
+
+The disk path adds `lists_read`, `chunks_opened`, `codes_scored`,
+`rows_reranked`, `bytes_read`, `cache_hits` and `io_wait_us`
+([`07_hnsw_pq.md §7`](07_hnsw_pq.md)). The executed path always equals the
+planned path; the trace shows both so a reader can compare estimate with
+latency.
+
+## 6. Budgets
+
+| Budget | Sized from | Charges |
+|---|---|---|
+| shard vector budget | the machine's graph-cache share per shard (`MachineBounds::space_graph_cache_bytes_per_store`) | RAM ANN nodes; disk IVF manifests, tails and cached chunks ([`06_persistence.md §8`](06_persistence.md)) |
+| slot warm budget | the slot's page cache | the warm statement-vector, answered-question and entity sets ([`06_persistence.md §9`](06_persistence.md)) |
+| lane deadline share | the request's time left minus the measured rest of execution | the vector lane's run time |
+| lane depth | `VECTOR_CANDIDATES` = the lexical lane's candidate depth (fusion weighs ranked lanes symmetrically) | the candidates the lane hands fusion |
+
+Every resident reservation is RAII and released when its structure drops.
+A RAM ANN refused by the budget first evicts finished indexes last probed
+before it began, least recently probed first; when nothing colder remains it
+moves to `OverBudget`, which is retryable once other indexes release bytes.
+An index whose rows × node bytes exceed the budget's capacity less its pinned
+bytes is refused before its build (`Refused`) and wanted again once its rows
+fit. The budget is never exceeded.
+
+## 7. The shard-level HNSW corpora
+
+Each shard also holds HNSW corpora over its namespace store: memory, entity,
+statement, HyPE question and statement question, with the memory graph
+snapshotted into snapshot bundles. Files 01–03 specify them where they
+differ from the RAM ANN. No exact-space read reaches them: exact-space
+recall reads the tiers above, and its statement-vector, answered-question and
+entity lanes read the warm sets of [`06_persistence.md §9`](06_persistence.md).
 
 ---
 

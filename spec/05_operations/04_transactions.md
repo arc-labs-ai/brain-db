@@ -25,65 +25,107 @@ Atomicity across multiple operations.
 ## 2. TXN_BEGIN
 
 ```
-TXN_BEGIN(agent_id, request_id) → TxnHandle
+TXN_BEGIN(txn_id, timeout_seconds, act_as?) → TxnBeginResponse
 ```
 
-Brain:
-
-1. Allocates a TransactionId.
-2. Creates a transaction context on the shard.
-3. Returns a handle that subsequent operations carry.
+**The client supplies the id.** `txn_id` is a 16-byte value the caller chooses;
+Brain does not allocate one and does not hand back a handle object. It registers
+a buffer under that id and echoes the terms back:
 
 ```rust
-struct TxnHandle {
-    txn_id: TransactionId,
-    shard_id: ShardId,
-    started_at: u64,
-    expires_at: u64,
+struct TxnBeginResponse {
+    txn_id: [u8; 16],
+    timeout_seconds: u32,        // what was accepted, after clamping
+    started_at_unix_nanos: u64,
 }
 ```
 
-The transaction is single-shard (the agent's primary shard). Cross-shard transactions are not supported.
+`timeout_seconds` is clamped into 1..=300, defaulting to 30 when the request
+passes 0. There is no `expires_at` on the response — the caller adds the
+timeout to `started_at_unix_nanos` — and no `shard_id`, because the transaction
+is on whatever shard the caller's space hashes to and it cannot be anywhere
+else.
+
+`TXN_BEGIN` carries no `space_id` (the connection's identity supplies it) and no
+`request_id` (the id *is* the key). TXN_BEGIN fixes the delegation for the whole
+transaction. TXN_COMMIT and TXN_ABORT accept an optional `act_as`. The selector
+passes the same ACT_AS, `may_act` and grant checks as TXN_BEGIN, routes the
+request to its namespace's shard and resolves the transaction's space.
+A selector resolving a different space yields `TxnNotFound`. For an open
+transaction, TXN_COMMIT and TXN_ABORT require the full authority fixed by
+TXN_BEGIN (identity, namespace, space ID, space name, subject and trust tier)
+and the connection that began it. A mismatch in either yields `TxnNotFound`.
+Once the transaction is committed, any authorized commit for its `txn_id`
+that resolves its space returns the durable receipt.
+
+Without `act_as`, a commit uses the delegation fixed by TXN_BEGIN on the same
+connection, or the caller's own key-bound scope if there is no such delegation.
+A delegated client retrying a commit on a new connection must restate the
+selector to reach the receipt.
+
+The transaction is single-shard. Cross-shard transactions are not supported.
 
 ## 3. TXN_COMMIT
 
 ```
-TXN_COMMIT(txn_id, request_id) → CommitResponse
+TXN_COMMIT(txn_id, act_as?) → TxnCommitResponse
 ```
 
 Brain:
 
-1. Verifies the transaction is still alive.
-2. Writes a TXN_COMMIT marker to the WAL.
-3. Fsyncs the WAL.
-4. Applies all transaction operations atomically.
-5. Releases the transaction.
+1. Verifies the transaction is still `Active`, and moves it to `Committing` so nothing else can abort, expire or re-commit it.
+2. Translates the whole buffer into one multi-phase `Write` and submits it through the ordinary write path: WAL append and fsync, then one redb write transaction that applies every phase and stamps the idempotency row.
+3. Releases the transaction as `Committed`.
 
-After COMMIT, all operations are durable.
+```rust
+struct TxnCommitResponse {
+    txn_id: [u8; 16],
+    committed_at_unix_nanos: u64,
+    operations_applied: u32,
+}
+```
+
+After COMMIT, all operations are durable. There is no `request_id` on this op —
+see §18 for what that means for a retry.
 
 ## 4. TXN_ABORT
 
 ```
-TXN_ABORT(txn_id, request_id) → AbortResponse
+TXN_ABORT(txn_id, act_as?) → TxnAbortResponse
 ```
 
 Brain:
 
-1. Discards the transaction's pending operations.
-2. Writes a TXN_ABORT marker to the WAL (for audit).
-3. Releases the transaction.
+1. Discards the transaction's buffered operations.
+2. Releases the transaction as `Aborted`.
 
-After ABORT, no operations from the transaction take effect.
+```rust
+struct TxnAbortResponse {
+    txn_id: [u8; 16],
+    operations_discarded: u32,
+}
+```
+
+Nothing is written. An abort leaves no WAL record and no audit trail of its own:
+the buffer never reached the write path, so there is nothing for recovery to
+skip and nothing for a subscriber to see. `operations_discarded` is the only
+report that the transaction held anything.
 
 ## 5. Operation semantics within a transaction
 
-When an operation carries a `txn` parameter:
+The native API accepts these transaction members:
 
-- ENCODE, LINK, UNLINK, FORGET: applied to the transaction; not durable until COMMIT.
-- RECALL, PLAN, REASON: read against a snapshot that includes the transaction's pending writes.
-- Other operations: as documented per-operation.
+- **ENCODE (text), LINK, UNLINK, and FORGET** are buffered in the transaction
+  and applied atomically at `TXN_COMMIT`.
+- **RECALL**, **PLAN** and **REASON** read against a snapshot that includes the
+  transaction's pending writes.
 
-Within the transaction, the operations see their own pending writes:
+Every other operation is refused as a transaction member. An exact space
+refuses `ENCODE_VECTOR_DIRECT`, with or without `txn`, with
+`ExactSpaceUnsupported` before any transaction or space is read, so it never
+joins a transaction. `TXN_BEGIN`, `TXN_COMMIT`, and `TXN_ABORT` control its lifecycle.
+
+For example, RECALL can see a pending ENCODE:
 
 ```
 txn = brain.txn_begin()
@@ -94,29 +136,25 @@ brain.txn_commit(txn)
 
 Without `txn`, the recall would only see committed memories.
 
-## 6. The transaction's WAL records
+## 6. The WAL carries no transaction framing
 
-A transaction is represented in the WAL as:
+There are **no `TXN_BEGIN` / `TXN_COMMIT` / `TXN_ABORT` WAL records.** A
+transaction's operations are buffered in memory and never touch the log until the
+commit, and the commit writes them as what they are: one multi-phase write,
+indistinguishable in the log from a write that was never bracketed.
 
-```
-TXN_BEGIN(txn_id)
-ENCODE(memory_1, txn_id)
-LINK(edge_1, txn_id)
-... 
-TXN_COMMIT(txn_id) | TXN_ABORT(txn_id)
-```
+That is what makes recovery trivial rather than two-phase:
 
-On recovery, Brain sees the records:
-
-- Records between TXN_BEGIN and TXN_COMMIT are applied.
-- Records between TXN_BEGIN and TXN_ABORT are skipped.
-- An unmatched TXN_BEGIN at the end (no COMMIT or ABORT before crash) is treated as an implicit ABORT.
+- An uncommitted transaction has nothing in the WAL, so a crash discards it with no work and no marker to interpret.
+- A committed transaction is one durable write, so recovery either replays all of its phases or none — the same all-or-nothing the live path gives.
+- There is no unmatched-begin case, because a begin writes nothing to match.
 
 ## 7. Isolation
 
 Other clients don't see in-flight transaction writes. They see the database as-of the last committed state.
 
-This is **read committed** isolation. Within a transaction, the client sees its own writes (read-your-writes semantics).
+This is **read committed** isolation. A RECALL carrying the transaction ID can
+also see the transaction's own pending writes.
 
 Brain doesn't provide stricter isolation (e.g., serializable). For most agent workloads, read-committed is sufficient.
 
@@ -124,51 +162,112 @@ Brain doesn't provide stricter isolation (e.g., serializable). For most agent wo
 
 Multiple transactions can be open simultaneously on the same shard:
 
-- Each is per-client (identified by the TxnHandle).
+- Each is identified by the `txn_id` its opener chose.
 - They're isolated from each other.
-- The writer task processes their commits sequentially.
+- Their commits land one at a time.
 
-Within a shard, transactions effectively serialize at commit time. No conflict detection beyond that — the single-writer serialization makes conflicts impossible.
+Requests on a shard overlap. The shard's receive loop admits each dispatch under a permit and detaches it onto the same executor, so two TXN_COMMITs can be in flight at once. What does not overlap is the commit itself: a COMMIT submits all of its phases as one write, and that write opens a single redb write transaction, applies every phase into it, stamps its idempotency row and commits — with no await anywhere in that region. On the shard's single-threaded executor a second commit therefore cannot enter it until the first has left. Transactions serialize at commit time because there is nowhere for the executor to go, not because anything queues behind a lock.
+
+No conflict detection exists beyond that ordering, and none is needed: two transactions are never inside the write transaction together. The writer model is specified in [14. Concurrency](../14_concurrency/02_writer_model.md).
 
 ## 9. Transaction expiration
 
-Transactions have a max duration (default 30 sec):
+The duration is per-transaction, set by `TXN_BEGIN(timeout_seconds)` and
+clamped into **1 to 300 seconds**, defaulting to **30** when the request passes
+0.
 
-- After the duration, Brain auto-aborts.
-- The client gets `TransactionExpired` if it tries to commit.
+- Past the deadline the transaction moves to `Expired` and its buffer is dropped.
+- A commit against it then fails with `TransactionTimeout` (0x0062).
 
-This prevents resource leaks from clients that forget to commit/abort.
-
-For long-running workflows that genuinely need more time, the duration is configurable per-transaction (up to a max of 5 min).
+This prevents resource leaks from clients that forget to commit or abort. 300 s
+is the ceiling: a workflow that needs longer decomposes, because the buffer is
+held in memory for the whole window.
 
 ## 10. Transaction size limits
 
-A transaction is limited:
+Two limits bound a transaction, both answered on the wire as
+`TransactionTooLarge` (0x0077):
 
-- Max operations: 1000 per transaction.
-- Max payload size: 100 MB.
+- **A count: `MAX_TXN_OPS` = 1000** buffered operations (ENCODE + FORGET +
+  LINK + UNLINK) per transaction. The op that would breach it is refused as it
+  buffers; that refusal touches only the one op, and the transaction stays
+  `Active` with the 1000 it already holds. A commit whose buffer or folded members
+  exceed the count is refused too (`TransactionTooLarge { ops, cap }`).
+- **A byte cap: the WAL payload limit, 16 MiB** (`MAX_PAYLOAD` of one WAL
+  record). A commit writes the whole transaction as one WAL record, so a
+  commit whose encoded group would exceed 16 MiB is refused before anything
+  is appended (`TransactionWalPayloadTooLarge { bytes, limit }`). This is
+  checked only at commit: each buffered operation is bounded on its own by the
+  wire's 16 MiB frame limit and the 1 MiB `MAX_TEXT_BYTES` on each memory's
+  text, so a buffer can grow past what one record holds.
 
-Beyond these, TXN_COMMIT fails with `TransactionTooLarge`. The client should split into multiple transactions.
+**A size refusal at commit is terminal.** The transaction moves to `Aborted`,
+its buffer is dropped, and the refusal is retained for replay for 30 seconds
+(§11). Nothing was written. The client splits the work into smaller
+transactions under new ids.
 
-These limits keep Brain's per-transaction memory bounded.
+Both limits are compile-time constants, not operational knobs: the values are
+protocol commitments, and keeping them static avoids config keys nobody tunes.
 
 ## 11. Failure modes
 
-### TransactionNotFound
+### `TxnNotFound` (0x0054)
 
-The TxnHandle is invalid or expired. Error.
+The server returns `TxnNotFound` for an unknown `txn_id` or when a commit or
+abort resolves a different space. For an open transaction, it also returns
+`TxnNotFound` if the request's authority (identity, namespace, space ID,
+space name, subject or trust tier) differs from the authority fixed by
+[`TXN_BEGIN`](#2-txn_begin), or if the request comes from a different
+connection. These cases share the same error to conceal whether the
+transaction exists in another scope. `TransactionTimeout` reports expiry
+for a transaction the caller can address.
 
-### TransactionExpired
+A finished transaction (committed, aborted, expired or size-refused) keeps
+its final state for 30 seconds, or until it is evicted to admit a new
+transaction at capacity. Within that window the rules below apply; after it,
+every request on the id answers `TxnNotFound`, except a COMMIT that finds the
+durable receipt (§18), and TXN_BEGIN on the id admits a new transaction
+unless the space holds a receipt for it.
 
-The transaction lived too long. Auto-aborted. Error on subsequent operations.
+### `TransactionTimeout` (0x0062)
 
-### TransactionTooLarge
+The transaction was real but is no longer `Active`: it expired, it was
+aborted, or it has committed. The buffer is gone. A read or write into it
+and a COMMIT of an aborted or expired transaction answer `TransactionTimeout`.
+A retried COMMIT of a committed transaction does not: it answers the stored
+receipt (§18). A transaction refused for size answers `TransactionTooLarge`,
+not this code.
 
-The transaction has too many operations or too much payload. Error on COMMIT.
+TXN_ABORT replays: a repeated ABORT of an aborted transaction, and an ABORT
+of a size-refused one, answer the stored `TxnAbortResponse` with its
+`operations_discarded`. ABORT of a committed or expired transaction answers
+`TransactionTimeout`. TXN_BEGIN on an id the space holds a durable receipt
+for answers `InvalidArgument` ("transaction ID has already committed in this
+space"); TXN_BEGIN on the id of any other finished transaction still
+retained answers `InvalidArgument` ("transaction already finished").
 
-### CommitConflict
+### `TransactionTooLarge` (0x0077)
 
-Rare; reserved for future use if cross-transaction conflicts become possible. Currently, single-writer-per-shard means no conflicts.
+A buffered op would take the transaction past 1000 operations, or a commit's
+buffer exceeds 1000 operations or its WAL record would exceed 16 MiB (§10).
+The commit refusal is terminal: a retried COMMIT, and any read or write into
+the transaction, answer the same refusal (`TransactionTooLarge` with its
+`ops`/`cap` or `TransactionWalPayloadTooLarge` with its `bytes`/`limit` in the
+message) until the 30-second retention ends.
+
+### `TransactionLimitExceeded` (0x0076)
+
+`TXN_BEGIN` was refused because the connection already holds
+`ACTIVE_TXN_ROUTE_CAP` = 1024 open transaction routes. A live route is never
+evicted — dropping one would misroute the later commit and lose its buffered
+writes — so the begin is rejected instead. A resource-exhaustion code about the
+connection, not about any one transaction.
+
+### `TransactionConflict` (0x0061)
+
+The code exists, and nothing on the transaction path raises it. Commits
+serialize structurally (§8), so two transactions are never inside the write
+transaction together and there is no conflict for it to report.
 
 ## 12. The "implicit single-op transaction"
 
@@ -180,22 +279,27 @@ Each non-transactional operation is, internally, an implicit transaction:
 
 This is invisible to the client (and isn't logged as a separate WAL record — the operation's WAL record is sufficient). It just means every operation has the same atomicity guarantees as transactional ones.
 
-## 13. The "no nested transactions" rule
+## 13. There is no nesting, and nothing to reject
 
-A transaction can't contain another TXN_BEGIN. Brain rejects nested transactions.
+A `txn_id` names one flat buffer. `TXN_BEGIN` carries no parent id, so there is
+no way to express "begin inside", and the server has no nested-transaction
+detection — there is nothing for it to detect. Two begins with different ids are
+two independent transactions; two with the same id are one.
 
-For composability, agents typically wrap workflows in transactions at one level — the outermost level — and don't try to nest.
+For composability, agents bracket a workflow at one level, the outermost, and
+pass that one `txn_id` down.
 
 ## 14. The "transaction can't span shards" limitation
 
-A transaction is always single-shard (the agent's primary). Operations carrying a `txn` parameter are routed to that shard, even if their data would naturally live elsewhere.
+A transaction is always single-shard (the agent's primary). Its member
+operations are routed to that shard, even if their data would naturally live elsewhere.
 
 For workflows that touch multiple shards atomically, Brain doesn't help. Agents that need this:
 
 1. Decompose into single-shard transactions.
 2. Use a saga pattern with compensating actions on failure.
 
-Cross-shard transactions are an open question; not currently supported.
+Cross-shard transactions are not supported.
 
 ## 15. The transaction commit latency
 
@@ -206,20 +310,18 @@ Commit cost:
 - Fsync.
 - Update in-memory state for all operations.
 
-For a small transaction (5 ops): ~5-10 ms.
+Design targets, not measurements:
 
-For a large transaction (500 ops): ~50-100 ms.
+- small transaction (5 ops): ~5-10 ms.
+- large transaction (500 ops): ~50-100 ms.
 
-The commit dominates the transaction's latency; individual operations within are buffered in memory until commit.
+The commit dominates the transaction's latency. Individual operations within are
+buffered in memory and cost a round trip each, not a write.
 
 ## 16. The transaction abort cost
 
-Abort is cheap:
-
-- Discard the in-memory pending writes.
-- Write an abort marker to the WAL.
-
-~1 ms typical. Much faster than commit.
+Abort is cheap, because it writes nothing: it drops the in-memory buffer and
+marks the transaction `Aborted`. Target ~1 ms — no fsync, no redb transaction.
 
 ## 17. The "agent transaction" pattern
 
@@ -245,24 +347,36 @@ with brain.transaction() as txn:
     m1 = txn.encode("...")
     m2 = txn.encode("...")
     txn.link(m1, m2, FOLLOWED_BY)
-    # Auto-commit on context exit; auto-abort on exception
+    # Auto-commit on session exit; auto-abort on exception
 ```
 
 ## 18. Idempotency within transactions
 
-Each operation within a transaction has its own RequestId. The transaction itself doesn't have a top-level RequestId for replay (the operations within do).
+Each operation within a transaction has its own RequestId, and the commit
+stamps their idempotency rows inside the same redb write transaction that
+applies their phases — so a crash between "phases applied" and "idempotency
+stamped" is impossible.
 
-If the client retries TXN_COMMIT (e.g., network drop after commit but before ack), Brain sees the same TXN_COMMIT request_id and replays the response. No double-commit.
+`TxnCommitRequest` carries `txn_id` and an optional `act_as`. There is no
+commit-level RequestId. The first commit moves the transaction from `Active`
+to `Committing` and then `Committed`. A retry in the same scope uses the
+durable receipt keyed by `txn_id` to replay the committed result without
+applying the writes again. After a restart, a commit finds the receipt by
+identifying its space through `act_as` or a space-bound key, and TXN_BEGIN
+for that id in the space is refused with `InvalidArgument`.
 
 ## 19. Visibility timing
 
 After TXN_COMMIT succeeds:
 
-- Future RECALL within the same shard sees the committed memories (subject to publication lag, ~10 ms).
+- The committed memories' vectors are in the semantic index before the commit returns, as for any write.
+- Whether the next RECALL *returns* one is still a ranking question: each committed memory's lexical entry rides the group commit, so the first recall after a commit carries the same 47-of-57 caveat an unbracketed write does ([`02_write_pipeline.md`](02_write_pipeline.md) §6).
 - Cross-shard RECALL is unaffected (the transaction was single-shard).
-- SUBSCRIBE clients receive the WAL records.
+- SUBSCRIBE clients receive the commit's events, keyed by its write's LSN.
+- The derived state is as asynchronous as any write's: a committed memory's entities, auto-edges and HyPE questions settle after the commit, with progress reported by the settlement journal's lifecycle events.
 
-For read-after-write within the same transaction (operations following the commit on the same client), Brain ensures visibility — the next RECALL sees the writes immediately.
+RECALL carrying the `txn_id` scores the transaction's pending buffer directly
+against the cue, so pending writes are visible to that RECALL before commit.
 
 ## 20. The "best practice" for transactions
 

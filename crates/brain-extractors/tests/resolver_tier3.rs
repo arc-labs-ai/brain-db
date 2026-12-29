@@ -9,17 +9,39 @@ use std::sync::{Arc, Mutex};
 
 use brain_core::Entity;
 use brain_core::{EntityId, EntityType, EntityTypeId};
-use brain_embed::{Dispatcher, EmbedError};
+use brain_embed::Dispatcher;
 use brain_extractors::resolver::{
     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, Resolution, ResolutionTier,
     ResolverError, StagedEntityVectors, EMBED_RESOLVE_THRESHOLD,
 };
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::VECTOR_DIM;
-use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
 use parking_lot::RwLock;
 use tempfile::TempDir;
+
+/// The key source these tests name entities under: a fixed name-tag key, so a
+/// tag computed in one transaction matches one computed in the next, plus the
+/// fixture subject's data key.
+fn keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
+
+/// The subject every surface form in these tests is attributed to, with the
+/// keys that read what it wrote. An entity row holds no name: every spelling
+/// is a mention sealed under one subject's data key, so a resolver pass names
+/// a subject or it records nothing.
+fn mctx(
+    k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys,
+) -> brain_extractors::resolver::MentionContext<'_> {
+    brain_extractors::resolver::MentionContext {
+        keys: k,
+        subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        session: brain_core::SessionId::NONE,
+        memory_id: brain_core::MemoryId::from_raw(1),
+    }
+}
 
 /// Fixed (namespace, space) scope for resolver tests.
 fn test_scope() -> brain_metadata::RowScope {
@@ -51,30 +73,41 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-            return Ok(v);
-        }
-        // Fallback: hash-derived far-axis vector so unknown inputs
-        // never spuriously match the seed corpus.
-        let h = blake3::hash(text.as_bytes());
-        let axis = (u32::from_le_bytes([
-            h.as_bytes()[0],
-            h.as_bytes()[1],
-            h.as_bytes()[2],
-            h.as_bytes()[3],
-        ]) as usize
-            % (VECTOR_DIM - 64))
-            + 64;
-        let mut v = [0.0_f32; VECTOR_DIM];
-        v[axis] = 1.0;
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                return Ok(v);
+            }
+            // Fallback: hash-derived far-axis vector so unknown inputs
+            // never spuriously match the seed corpus.
+            let h = blake3::hash(text.as_bytes());
+            let axis = (u32::from_le_bytes([
+                h.as_bytes()[0],
+                h.as_bytes()[1],
+                h.as_bytes()[2],
+                h.as_bytes()[3],
+            ]) as usize
+                % (VECTOR_DIM - 64))
+                + 64;
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[axis] = 1.0;
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0x88; 16]
     }
@@ -92,13 +125,16 @@ fn axis_pair(peak: usize, co: usize, peak_w: f32, co_w: f32) -> [f32; VECTOR_DIM
 
 fn fresh_db() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().unwrap();
-    let db = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        test_scope().namespace_id,
+    );
     (dir, db)
 }
 
 fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
     Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
     ))
 }
 
@@ -126,6 +162,7 @@ fn resolve_and_publish(
     let mut staged = StagedEntityVectors::new();
     let res = resolve_or_create_with_deps(
         wtxn,
+        &mctx(&keys()),
         scope,
         surface_form,
         entity_type_qname,
@@ -157,7 +194,17 @@ fn seed_entity(
         NOW,
     );
     let wtxn = db.write_txn().unwrap();
-    entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &keys(),
+        test_scope(),
+        &ent,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::NONE,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     hnsw.write().insert(id, &vector).unwrap();
     id
@@ -193,7 +240,7 @@ fn tier_embedding_resolves_near_paraphrase_and_writes_alias() {
         &wtxn,
         test_scope(),
         "Stripe Payments",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
         Some(&deps),
@@ -205,7 +252,7 @@ fn tier_embedding_resolves_near_paraphrase_and_writes_alias() {
     assert_eq!(res.tier, ResolutionTier::Embedding);
 
     let rtxn = db.read_txn().unwrap();
-    let got = entity_get(&rtxn, target_id).unwrap().unwrap();
+    let got = entity_get(&rtxn, &keys(), target_id).unwrap().unwrap();
     assert!(
         got.aliases.iter().any(|a| a == "Stripe Payments"),
         "alias not written; got {:?}",
@@ -237,7 +284,7 @@ fn tier_embedding_below_threshold_creates_new_entity() {
         &wtxn,
         test_scope(),
         "Bitcoin",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
         Some(&deps),
@@ -274,7 +321,7 @@ fn tier_embedding_respects_entity_type() {
         let wtxn = db.write_txn().unwrap();
         let id = brain_metadata::entity::types::entity_type_intern(
             &wtxn,
-            brain_core::NamespaceId::SYSTEM.raw(),
+            brain_metadata::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
             "Organization",
             Vec::new(),
             NOW,
@@ -305,7 +352,7 @@ fn tier_embedding_respects_entity_type() {
         &wtxn,
         test_scope(),
         "Wong Group",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
         Some(&deps),
@@ -339,7 +386,7 @@ fn tier_create_populates_hnsw_for_next_paraphrase() {
         &wtxn,
         test_scope(),
         "Brand New Co",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW,
         Some(&deps),
@@ -354,7 +401,7 @@ fn tier_create_populates_hnsw_for_next_paraphrase() {
         &wtxn,
         test_scope(),
         "Brand New Company",
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
         Some(&deps),

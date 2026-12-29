@@ -1,6 +1,8 @@
 # 02.04 Salience
 
-**Salience** is a single number in [0, 1] representing how important a memory is. It drives ranking in `RECALL`, eligibility for consolidation and eviction, and rate of decay. This file specifies the model: how salience is initially computed, how it updates on access, how it decays, and how it's normalized.
+**Salience** is a single number in [0, 1] representing how important a memory is. It is a ranking signal and a decay target: it contributes to `RECALL` ordering, it rises when a memory is read, and it falls with age at a kind-dependent rate. This file specifies the model: the initial value, the access boost, the decay curve, and the floor.
+
+**Salience never removes anything.** It has no threshold at which a memory becomes a candidate for automatic removal. Decay clamps at a floor and erases nothing; removal is always explicit (`FORGET`), and the only automatic step after that is reclamation once the tombstone grace window passes.
 
 ## 1. The role of salience
 
@@ -8,85 +10,38 @@ Salience answers: "of two memories that match this query equally well by similar
 
 Without a salience signal, ranking is purely similarity-based, which is a thin signal. A user's casual mention of a date five years ago has the same similarity to "do you remember that date?" as their wedding date — but the wedding date should rank higher.
 
-Salience captures that "should rank higher". It accumulates from multiple inputs (explicit hints, surprise, access patterns, kind, age) and acts as the ranking tiebreaker (and partial ordering signal even when similarity is close but not equal).
+Salience captures that "should rank higher". Two things move it — how often the memory is read, and how old it is for its kind — and it acts as a ranking tiebreaker rather than a primary signal.
 
-## 2. The conceptual model
+## 2. The two stored numbers
 
-Salience for a memory M is a function of:
+Every memory row carries two salience fields, and the distinction is what makes the model restart-safe:
 
-- **Initial salience** at encode time: `S_0(M)`.
-- **Cumulative access boost** since encode: `B(M)`.
-- **Cumulative decay** since encode: `D(M)`.
+- **`salience_initial`** — the value stamped at encode. Immutable for the memory's life.
+- **`salience`** — the current value, rewritten by the boost and decay workers.
 
-Combined as:
-
-```
-salience(M) = clip( S_0(M) + B(M) - D(M),  0, 1 )
-```
-
-The pieces are detailed below.
+Decay is a **closed form over the immutable pair** `(salience_initial, created_at)`, not an accumulated subtraction. That is what lets it be recomputed from scratch every cycle: the decay worker is idempotent and a lost cursor costs nothing. The boost is the one genuinely accumulating term, and it re-asserts itself on the next boost cycle.
 
 ## 3. Initial salience
 
-When a memory is encoded, its initial salience `S_0(M)` is computed as:
+On the text `ENCODE` path, initial salience is a **flat constant: 0.5**. There is no hint field, no surprise term, no kind weight and no configurable weighting — `Salience::default()` is 0.5 and `ENCODE` stamps it unconditionally.
 
-```
-S_0(M) = clip( w_hint * H + w_surprise * U + w_kind * K + S_base,  0, 1 )
-```
+The one path that lets a caller choose is `ENCODE_VECTOR_DIRECT`, whose `salience_hint` is validated to `[0, 1]` and stored verbatim as `salience_initial`. A caller that has already embedded its content may therefore set the starting value; a caller sending text may not.
 
-Where:
+There is **no surprise score.** No centroid of recent vectors is computed, at encode time or anywhere else, and no novelty signal feeds salience.
 
-- `H` is the agent-supplied salience hint, in [-1, +1]. Default 0.
-- `U` is the surprise score: distance from the centroid of recently-encoded memories in the same context. Higher distance = more surprising. Normalized to [0, 1].
-- `K` is the kind weight: 0.5 for `Episodic`, 0.7 for `Semantic`, 0.6 for `Consolidated` (consolidated memories start somewhat above episodic but below semantic — they represent learned patterns but aren't core knowledge).
-- `S_base` is a baseline (default 0.4) — every memory starts at least somewhat salient.
-- The weights `w_hint`, `w_surprise`, `w_kind` are configuration-tunable; defaults are 0.4, 0.2, 0.4.
-
-In practice, with default weights and zero hint:
-
-- A typical episodic memory starts at salience ≈ 0.6.
-- A semantic memory starts at salience ≈ 0.7.
-- An agent-flagged "important" episodic memory (`H = 1`) starts at salience ≈ 0.8 — 1.0.
-
-The initial salience is bounded to [0, 1]; clipping happens at the end of the formula.
-
-### 3.1 Surprise calculation
-
-The surprise score U is computed as:
-
-```
-U = clip( 1 - cos_sim(vector(M), centroid_recent(context)),  0, 1 )
-```
-
-Where `centroid_recent(context)` is the mean of the last K vectors encoded in the same context (K = 100 by default; configurable).
-
-A memory whose vector is far from the recent centroid is "surprising" and gets a higher U; a memory that's similar to many recent ones is "expected" and gets a lower U.
-
-This serves as a cheap novelty signal: if the agent encodes something like its existing memories, the system doesn't get excited; if it encodes something genuinely new, the system flags it as more salient.
-
-### 3.2 Kind-aware base salience
-
-The `K` term reflects different baseline importance for different kinds:
-
-- **Episodic** — events happen all the time; baseline is moderate (0.5).
-- **Semantic** — stable knowledge is by nature more important than any individual event (0.7).
-- **Consolidated** — derived patterns sit between (0.6).
-
-These constants can be tuned at deployment time but the relative ordering is fixed.
+Kind does not affect the starting value either. It affects only the decay half-life (§5.1). An episodic and a semantic memory encoded in the same second start at the same 0.5 and diverge only as they age.
 
 ## 4. Access-based boost
 
-Each time a memory is accessed (read by `RECALL`, `PLAN`, or `REASON`), its salience is boosted:
+A `RECALL` that returns a memory pushes its id into the shard's access buffer. The access-boost worker drains that buffer on its cycle (default 10 s) and applies a **multiplicative** bump:
 
 ```
-B_one_access = (1 - salience) * boost_rate
+salience' = min( salience * (1 + boost_factor),  1.0 )
 ```
 
-Where `boost_rate` is small (default 0.05).
+`boost_factor` defaults to **0.10** — ten percent per cycle in which the memory was read, not per individual read: a memory read many times inside one cycle is boosted once. Memories already at the 1.0 cap are skipped, as are rows that have disappeared between the enqueue and the drain (a `FORGET`/`RECALL` race).
 
-The shape: a low-salience memory gets a larger boost per access than a high-salience one. This is sigmoid-like — salience saturates as it approaches 1, so re-accessing a high-salience memory adds less than re-accessing a low-salience one.
-
-The full boost over a memory's lifetime is the cumulative sum of per-access boosts, which approaches a limit asymptotically as the salience approaches 1.
+Because the bump is multiplicative and capped, a low-salience memory gains more absolute salience per cycle than one near the cap, and the sequence converges on 1.0 rather than reaching it in a fixed number of steps. Setting `boost_factor` to `0.0` disables the boost without flipping the worker off.
 
 ### 4.1 Why boost on read
 
@@ -96,25 +51,28 @@ This is *use-it-or-lose-it* dynamics: memories that prove their relevance gain s
 
 ### 4.2 Asynchrony
 
-Access boosts are applied asynchronously. A `RECALL` returns its result immediately; the salience update is enqueued and applied by the writer task without blocking the response.
+Access boosts are applied asynchronously. A `RECALL` returns its result immediately; the id is pushed into a per-shard buffer and the salience update lands on the worker's next cycle.
 
-This is a real engineering trade-off. Synchronous updates would tie every read to a write, killing the read path's lock-freedom. Async updates mean a brief window where the read happened but the salience hasn't yet updated; Brain accepts it.
+Synchronous updates would tie every read to a write. The cost of deferring is a window in which the read has happened and the salience has not yet moved, bounded by the worker's cycle interval — a default of 10 s, not milliseconds. Nothing correctness-bearing reads salience inside that window.
 
-The async lag is typically <10 ms in normal operation, much less than the time between successive reads of the same memory.
+If the buffer is full the enqueue is dropped with a warning: a boost is a ranking nudge, and losing one is never allowed to fail a read.
 
 ## 5. Decay
 
-Salience decays exponentially over time. The functional form, drawing from the [Ebbinghaus forgetting curve](https://en.wikipedia.org/wiki/Forgetting_curve):
+Salience decays exponentially with the memory's **age**, drawing from the [Ebbinghaus forgetting curve](https://en.wikipedia.org/wiki/Forgetting_curve). The form is closed and reads only immutable fields:
 
 ```
-salience_after_decay(M, t) = salience(M) * exp( -decay_rate(M) * (t - t_last_decay(M)) )
+salience(M, t) = max( salience_initial(M) * 2^( -age(M, t) / half_life(kind(M)) ),
+                      floor(M) )
 ```
 
 Where:
 
-- `t` is the current time.
-- `t_last_decay(M)` is the last time decay was applied to M.
-- `decay_rate(M)` is the per-memory decay rate.
+- `age(M, t) = t - created_at(M)`, saturating at zero.
+- `half_life(kind)` is the per-kind half-life (§5.1).
+- `floor(M) = min(salience_floor, salience_initial(M))` — the floor is the resting point, but a memory created below it is left where it is rather than raised to it.
+
+Because the inputs are `salience_initial`, `created_at` and `kind` — none of which a later write changes — the result does not depend on when, or how often, decay ran before. Each cycle recomputes the same answer for the same clock, which is what makes the worker idempotent and restart-safe. There is no "last decayed at" timestamp, and no accumulated decay term to drift.
 
 ### 5.1 Per-memory decay rate
 
@@ -126,51 +84,43 @@ The decay rate is **kind-dependent**:
 | Semantic | 365 days |
 | Consolidated | 90 days |
 
-Half-life is the time for salience to fall to half its current value. Equivalently:
+Half-life is a real half-life: at `age = half_life` the closed form returns exactly half of `salience_initial`.
 
-```
-decay_rate = ln(2) / half_life
-```
-
-These defaults match a rough cognitive intuition — recent events fade quickly, durable knowledge fades slowly, learned patterns somewhere in between. They are configuration-tunable per deployment.
+These defaults match a rough cognitive intuition — recent events fade quickly, durable knowledge fades slowly, learned patterns somewhere in between. They are compiled-in constants, not configuration: there is no `[...]` TOML key for a half-life, and changing one is a code change. What an operator *can* tune is the decay worker's cadence (`[workers] decay_interval_sec`, default 3600) and its batch size, neither of which changes the curve.
 
 ### 5.2 When decay is applied
 
-Decay is applied:
+Decay is applied **only by the decay worker**, on its own cadence (default once an hour). There is no lazy decay on read: a `RECALL` does not recompute or persist a candidate's salience, so between cycles a row's stored `salience` lags its closed-form value by at most one interval.
 
-- **Lazily on read.** When a memory is loaded for a `RECALL`, its salience is updated by the elapsed time since last update. The updated value is returned and persisted.
-- **Periodically by the decay worker.** A background sweep applies decay to memories that haven't been read for a long time. See [15. Background Workers](../15_background_workers/00_purpose.md) §Decay.
+Each cycle snapshots up to `batch_size` memories above an in-process cursor under one read transaction, then applies the deltas under one write transaction. Rows whose recomputed salience differs from the stored value by less than 0.001 are skipped, to avoid dirtying redb pages for nothing — and the cursor advances to the last *scanned* id rather than the last *updated* one, so that filter cannot stall progress. The cursor is in-process and resets to the start of the table after a full pass; losing it on restart is harmless because the closed form is idempotent. See [15. Background Workers](../15_background_workers/00_purpose.md) §Decay.
 
 ### 5.3 The decay floor
 
-Decay never lowers salience below `salience_floor` (default: 0.05). Memories at the floor stay there indefinitely; they're never automatically erased by decay alone.
+Decay never lowers salience below `salience_floor` (default: 0.05). A memory at the floor stays there indefinitely.
 
-Memories below an `eviction_threshold` (default: 0.1, but distinct from the floor) become *eligible* for eviction by the consolidation worker — but they stay until eviction actually happens.
+There is **no eviction threshold and no eviction path**. Salience has no value at which anything is removed, by the consolidation worker or by any other. The floor is not a staging area for deletion — it is the resting point, and the only ways a memory leaves are an explicit `FORGET` and the reclamation that follows its grace window.
 
 ## 6. Recency boost
 
-Beyond access-based and decay-based dynamics, recently-created memories get a one-time recency boost:
+There is a recency signal, and it is **not** a salience term. It is applied to the fused retrieval score, never to salience, and it is gated.
 
 ```
-recency_boost(M, t) = recency_strength * exp( -(t - created_at(M)) / recency_window )
+recency_boost(M) = temporal_weight * (1 / (k + 1)) * 0.5^( age / 90 days )
 ```
 
 Where:
 
-- `recency_strength` default: 0.2.
-- `recency_window` default: 7 days.
+- `age = reference_time - event_time`, with `event_time` the client-supplied `occurred_at` falling back to `created_at`. A future-dated event saturates at full freshness.
+- `reference_time` is the query's `as_of` anchor when it has one, otherwise wall-clock now.
+- `temporal_weight` is the reserved `temporal` per-retriever weight, default 0.5.
+- `k` is the same smoothing constant the fusion pass used — the adaptive value for RRF, not the plan's nominal one, so the term stays on the scale of the retriever contributions it tie-breaks against.
+- The half-life is 90 days, sized for "recent means weeks-to-months".
 
-The effect: a memory created an hour ago gets a recency boost of ~0.2; a memory created a day ago gets ~0.17; a week-old memory gets ~0.07; older memories get effectively zero.
+The magnitude is deliberate: one top-ranked retriever contributes `w / (k + 1)` to the fused score, so at the default weight a brand-new memory earns at most half of one top-rank vote. It breaks ties; it never overrides relevance.
 
-Recency boost is **applied at query time, not stored.** It influences ranking in `RECALL` but doesn't permanently change salience. This avoids the bookkeeping of constantly updating recency boosts.
+**It only fires when the query carries a temporal signal** — a temporal expression or explicit time filter that produced a temporal pushdown, or an `as_of` anchor. Applying it unconditionally would quietly penalise timeless facts ("what's my wife's name"). It is folded in after the filter chain and before rerank, so a fresh hit both enters the rerank window and carries its recency into the rerank blend. Memory hits only: statements and relations carry their own bi-temporal validity, handled by the filter chain.
 
-The combined effective salience for ranking:
-
-```
-effective_salience(M, t) = salience(M) + recency_boost(M, t)
-```
-
-`effective_salience` is used in ranking; the persisted `salience` is what's stored.
+Nothing persists it, and there is no `effective_salience` anywhere in the engine. Ranking reads the fused score; `salience` is the stored number.
 
 ## 7. Confidence vs salience
 
@@ -179,7 +129,7 @@ A common confusion: confidence and salience are different things.
 - **Salience** is intrinsic to the memory: how important is M, regardless of any specific query?
 - **Confidence** is per-query: given this query, how confident is Brain that M is the right match?
 
-Confidence is computed at query time from the similarity score and salience, calibrated against benchmark distributions. See [05. Operations](../05_operations/00_purpose.md) §RECALL for the full computation.
+Confidence is computed at query time from the retrieval scores. Calibrating it against ground-truth labels is a quality **target** ([01.05 Hardware and Capacity Targets](../01_architecture/05_hardware_and_targets.md) §4.2), not a measured property of the shipped engine. See [05. Operations](../05_operations/00_purpose.md) §RECALL for the computation.
 
 A high-salience memory may have low confidence for a specific query (it's important but unrelated); a low-salience memory may have high confidence (it's clearly the most relevant of its peers).
 
@@ -193,39 +143,38 @@ If the formula produces a value > 1, it's clamped to 1. If < 0 (unusual but poss
 
 Persistent salience is updated on:
 
-- Encode (initial value).
-- Access (boost; via async update).
-- Decay sweep (background; lazy on read).
-- Consolidation (newly-created consolidated memories get fresh initial salience).
+- Encode (the initial value, written to both `salience_initial` and `salience`).
+- A boost cycle in which the memory was read.
+- A decay cycle, when the recomputed value differs by at least 0.001.
 
 Persistent salience is NOT updated on:
 
-- Recency boost (applied at query time, not stored).
-- Failed access (e.g., a `RECALL` that returns no results; no memory was actually accessed).
+- A `RECALL` itself — the read enqueues, it does not write.
+- The recency boost, which never touches salience at all.
+- A `RECALL` that returned nothing; no memory was accessed.
 
 ### 8.3 Concurrent access
 
 If two `RECALL` operations both access the same memory in parallel, both salience boosts are applied (atomically, via the writer queue). The order of application doesn't matter — the formula is order-independent in expectation.
 
-### 8.4 The decay edge case
+### 8.4 A long gap is not an edge case
 
-If decay hasn't been applied to a memory in a very long time (e.g., the agent went silent for a year), the lazy decay-on-read produces a large drop. This is correct behavior, not a bug.
+If the decay worker has not visited a memory for a long time, the next visit writes the same value it would have written had it visited every hour in between — the closed form depends on age, not on visit history. A long gap therefore produces one large *write*, never a different *answer*. There is no drift to accumulate and no catch-up pass to run.
 
-## 9. Tuning
+## 9. What is tunable
 
-The salience formula has many constants. Each is configurable per deployment, but the defaults are calibrated to give reasonable behavior out-of-the-box.
+Most of the salience model is compiled in. What a deployment can change:
 
-Recommended tuning approach:
+| Knob | Where | Default |
+|---|---|---|
+| Decay cadence | `[workers] decay_interval_sec` | 3600 |
+| Boost cadence and batch | `[workers.access_boost]`-shaped worker config | 10 s |
+| Boost factor | worker construction (`with_boost_factor`); `0.0` disables | 0.10 |
+| Starting value, on the direct-vector path only | `ENCODE_VECTOR_DIRECT.salience_hint` | — |
 
-1. **Don't tune** unless you have a specific complaint about ranking behavior.
-2. If memories from too long ago are over-ranked, increase decay rates (shorter half-lives).
-3. If memories are forgotten too quickly, decrease decay rates (longer half-lives).
-4. If high-salience hint isn't strong enough, increase `w_hint`.
-5. If new memories take too long to "settle in", increase `recency_strength`.
-
-The constants are documented in [17. Observability](../17_observability/00_purpose.md) §Configuration.
+The half-lives, the floor, the minimum write delta and the recency half-life are constants in the source. Changing one is a code change, not a configuration change, and a reader should not look for a TOML key that would do it.
 
 ## 10. Summary
 
-Salience is a single number in [0, 1] per memory, computed by combining initial encode-time inputs, accumulating boosts on access, and decaying over time at a kind-dependent rate. A short-term recency boost is layered on at query time. The result is a value that captures "how important is this memory, considered on its own merits", available for ranking and for triggering background eviction when memories fall too far.
+Salience is a single number in [0, 1] per memory. It starts at a flat 0.5 (or at the caller's hint on the direct-vector path), rises ten percent per cycle in which the memory was read, and falls as a closed-form half-life curve over the memory's age at a rate set by its kind. It rests at a floor of 0.05 and goes no lower. A separate, gated recency term nudges the fused retrieval score for time-sensitive queries without touching the stored number. Nothing in the model removes a memory.
 

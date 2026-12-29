@@ -18,6 +18,7 @@
 /// empty bytes. With `act_as` absent the body is the empty CBOR map
 /// (`0xA0`), byte-identical to the historical field-less request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetCapabilitiesRequest {
     /// Optional effective identity (`act_as`) the snapshot is computed
     /// for, on behalf of the authenticated connection principal. The only
@@ -44,7 +45,7 @@ pub struct Capabilities {
     /// True when the LLM extractor tier is enabled (operator gate is
     /// on AND the registry has at least one wired LLM extractor).
     pub llm_extractor: bool,
-    /// True when the classifier (GLiNER) extractor tier is enabled
+    /// True when the classifier extractor tier is enabled
     /// (operator gate on AND the model is loaded).
     pub classifier_extractor: bool,
     /// True when the pattern extractor tier is enabled (always

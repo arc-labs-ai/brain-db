@@ -5,7 +5,7 @@
 //!
 //! | Index | M | ef_construction | ef_search | capacity_hint |
 //! |---|---|---|---|---|
-//! | Memory (existing) | 16 | 200 | 64 | 1024 |
+//! | Memory | 16 | 200 | 64 | 1024 |
 //! | Entity (this module) | 16 | **100** | 64 | **256** |
 //!
 //! Entity counts are typically
@@ -18,12 +18,17 @@
 //!   reuse the substrate's `MemoryId`-typed [`crate::IdMap`].
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use brain_core::EntityId;
-use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
+use hnsw_rs::prelude::{DistCosine, Hnsw};
 use thiserror::Error;
 
+use crate::flat::UnitDirection;
 use crate::params::{IndexParamsError, MAX_LAYER, VECTOR_DIM};
+use crate::persistence::{
+    load_derived_snapshot, save_derived_snapshot, ParamsFingerprint, SnapshotError,
+};
 use crate::tombstones::TombstoneBitmap;
 
 /// Over-fetch multiplier used to amortise post-hoc tombstone
@@ -36,44 +41,32 @@ const OVER_FACTOR: usize = 2;
 // ---------------------------------------------------------------------------
 
 /// HNSW knobs for the entity index. Defaults from
-/// [`Self::default_v1`]: `M=16, ef_construction=100, ef_search=64`,
+/// [`Self::default`]: `M=16, ef_construction=100, ef_search=64`,
 /// capacity hint 256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntityHnswParams {
-    /// Max edges per non-bottom-layer node range:
-    /// 4..=64. Same ranges as memory HNSW.
+    /// Max edges per non-bottom-layer node. Range 4..=64, the same
+    /// range the memory HNSW accepts.
     pub m: usize,
-    /// Search width during insertion range: 50..=500.
+    /// Search width during insertion. Range 50..=500.
     /// Entity HNSW uses 100 (lower than memory's 200) — entities are
     /// fewer per shard, the marginal gain of a wider construction
     /// search is small.
     pub ef_construction: usize,
-    /// Default search width per query range: 10..=500.
-    /// Per-query overrides are clamped to `[k, ef_search_max]`.
+    /// Default search width per query. Range 10..=500. Per-query
+    /// overrides are clamped to `[k, ef_search_max]`.
     pub ef_search: usize,
     /// Cap on per-query `ef_search` overrides.
     pub ef_search_max: usize,
     /// Initial `max_elements` hint to `hnsw_rs::Hnsw::new`. The crate
-    /// uses this only to pre-size internal tables; it doesn't cap
-    /// insert count says "typically 10K–100K entities
-    /// per shard"; 256 is the small-test footprint.
+    /// uses this only to pre-size internal tables and it does not cap
+    /// insert count, so undersizing costs performance, never
+    /// correctness. The default `256` is a small-test footprint; a
+    /// shard holding many entities should raise it.
     pub capacity_hint: usize,
 }
 
 impl EntityHnswParams {
-    /// Per. Differences vs memory HNSW are commented
-    /// inline.
-    #[must_use]
-    pub const fn default_v1() -> Self {
-        Self {
-            m: 16,
-            ef_construction: 100, // ← vs memory's 200
-            ef_search: 64,
-            ef_search_max: 500,
-            capacity_hint: 256, // ← vs memory's 1024
-        }
-    }
-
     /// Validate fields lie in the ranges (entity HNSW
     /// inherits the same range envelope as memory HNSW).
     pub fn validate(&self) -> Result<(), IndexParamsError> {
@@ -100,7 +93,13 @@ impl EntityHnswParams {
 
 impl Default for EntityHnswParams {
     fn default() -> Self {
-        Self::default_v1()
+        Self {
+            m: 16,
+            ef_construction: 100, // ← vs memory's 200
+            ef_search: 64,
+            ef_search_max: 500,
+            capacity_hint: 256, // ← vs memory's 1024
+        }
     }
 }
 
@@ -128,6 +127,9 @@ pub enum EntityHnswError {
     /// `ef_search` override exceeded `ef_search_max`.
     #[error("ef_search {ef} above ef_search_max {max}")]
     EfSearchTooLarge { ef: usize, max: usize },
+
+    #[error("snapshot: {0}")]
+    Snapshot(#[from] SnapshotError),
 }
 
 // ---------------------------------------------------------------------------
@@ -148,7 +150,7 @@ pub struct RebuildReport {
 // EntityHnswIndex.
 // ---------------------------------------------------------------------------
 
-/// Per-shard HNSW over entity embeddings (384-dim, BGE-small).
+/// Per-shard HNSW over entity embeddings (1024-dim stored vectors).
 ///
 /// **Single-writer** by `&mut self` discipline.
 pub struct EntityHnswIndex {
@@ -163,6 +165,119 @@ pub struct EntityHnswIndex {
 }
 
 impl EntityHnswIndex {
+    fn fingerprint(params: EntityHnswParams) -> ParamsFingerprint {
+        ParamsFingerprint {
+            m: u32::try_from(params.m).expect("invariant: m fits in u32"),
+            ef_construction: u32::try_from(params.ef_construction)
+                .expect("invariant: ef_construction fits in u32"),
+            ef_search: u32::try_from(params.ef_search).expect("invariant: ef_search fits in u32"),
+            ef_search_max: u32::try_from(params.ef_search_max)
+                .expect("invariant: ef_search_max fits in u32"),
+            vector_dim: u32::try_from(VECTOR_DIM).expect("invariant: vector dim fits in u32"),
+        }
+    }
+
+    /// Saves the non-empty index and returns whether a snapshot was written.
+    ///
+    /// `Ok(false)` means the index was empty and nothing was written. The
+    /// `<basename>.brain` wrapper is written last, so a crash mid-save leaves a
+    /// snapshot that cannot load.
+    pub fn save_snapshot(
+        &self,
+        dir: &Path,
+        basename: &str,
+        taken_at_lsn: u64,
+        shard_uuid: [u8; 16],
+        source_digest: &[u8; 32],
+    ) -> Result<bool, EntityHnswError> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        let keys: Vec<[u8; 16]> = self
+            .forward
+            .iter()
+            .map(|id| {
+                id.map(EntityId::to_bytes).ok_or_else(|| {
+                    EntityHnswError::Snapshot(SnapshotError::Corrupt(
+                        "entity forward mapping is missing".into(),
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let header = Self::fingerprint(self.params).header(
+            shard_uuid,
+            taken_at_lsn,
+            u64::try_from(self.forward.len()).expect("invariant: node count fits in u64"),
+        );
+        save_derived_snapshot(
+            &self.inner,
+            dir,
+            basename,
+            header,
+            &refs,
+            &self.tombstones,
+            source_digest,
+        )?;
+        Ok(true)
+    }
+
+    /// Loads an index after validating its source digest, shard, parameters, and files.
+    pub fn load_snapshot(
+        dir: &Path,
+        basename: &str,
+        shard_uuid: [u8; 16],
+        params: EntityHnswParams,
+        source_digest: &[u8; 32],
+    ) -> Result<(Self, u64), EntityHnswError> {
+        params.validate()?;
+        let loaded = load_derived_snapshot(
+            dir,
+            basename,
+            16,
+            shard_uuid,
+            source_digest,
+            Self::fingerprint(params),
+        )?;
+        let mut forward = Vec::with_capacity(loaded.forward_keys.len());
+        let mut reverse = HashMap::with_capacity(loaded.forward_keys.len());
+        for (internal, key) in loaded.forward_keys.into_iter().enumerate() {
+            let id =
+                EntityId::from_bytes(key.try_into().expect("invariant: parsed entity key width"));
+            let internal_id = u32::try_from(internal).expect("invariant: node count fits in u32");
+            forward.push(Some(id));
+            reverse.insert(id, internal_id);
+        }
+        Ok((
+            Self {
+                inner: loaded.inner,
+                params,
+                forward,
+                reverse,
+                tombstones: loaded.tombstones,
+            },
+            loaded.taken_at_lsn,
+        ))
+    }
+
+    /// Returns sorted keys for live points; the caller compares them with
+    /// authoritative row keys before persisting, so drift from redb is never saved.
+    #[must_use]
+    pub fn live_keys(&self) -> Vec<[u8; 16]> {
+        let mut keys: Vec<[u8; 16]> = self
+            .forward
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let internal = u32::try_from(i).expect("invariant: node count fits in u32");
+                id.filter(|_| !self.tombstones.is_set(internal))
+                    .map(EntityId::to_bytes)
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// Construct an empty index with the given parameters.
     pub fn new(params: EntityHnswParams) -> Result<Self, EntityHnswError> {
         params.validate()?;
@@ -187,6 +302,7 @@ impl EntityHnswIndex {
     /// Returns [`EntityHnswError::DuplicateEntity`] if `entity_id` is
     /// already present (and the index is left unchanged — no
     /// internal id is burned).
+    /// Vectors without a searchable direction leave the index unchanged.
     pub fn insert(
         &mut self,
         entity_id: EntityId,
@@ -195,22 +311,27 @@ impl EntityHnswIndex {
         if self.reverse.contains_key(&entity_id) {
             return Err(EntityHnswError::DuplicateEntity(entity_id));
         }
+        let Some(direction) = UnitDirection::new(vector) else {
+            return Ok(());
+        };
         let internal_id = u32::try_from(self.forward.len())
             .expect("invariant: entity count per shard never reaches u32::MAX");
         self.forward.push(Some(entity_id));
         self.reverse.insert(entity_id, internal_id);
         self.inner
-            .insert_slice((vector.as_slice(), internal_id as usize));
+            .insert_slice((direction.as_slice(), internal_id as usize));
         Ok(())
     }
 
     /// Search the top-`k` nearest entities to `query`. Returns
-    /// `(EntityId, similarity)` tuples sorted **descending by
-    /// similarity** (best match first). Similarity = `1 - distance`;
-    /// for L2-normalised input, similarity is in `[-1, 1]` with
-    /// `1.0` being identical.
+    /// `(EntityId, similarity)` tuples sorted by descending
+    /// similarity, then ascending ID. When a tie crosses the result limit,
+    /// the lowest IDs among the candidates found are kept. A fetch
+    /// covering the graph scores every live point by cosine similarity.
+    /// Similarity is in `[-1, 1]`, with `1.0` for identical directions.
     ///
     /// Tombstoned entries are always excluded.
+    /// Queries without a searchable direction return no hits.
     pub fn search(
         &self,
         query: &[f32; VECTOR_DIM],
@@ -243,33 +364,52 @@ impl EntityHnswIndex {
                 v.max(k)
             }
         };
+        let Some(direction) = UnitDirection::new(query) else {
+            return Ok(Vec::new());
+        };
 
-        // Escalate the fetch width (and `ef`) when tombstone attrition
-        // starves the post-filter result set. A single fixed fetch can
-        // return fewer than `k` live neighbours if more than half of the
-        // top candidates were tombstoned by FORGET/consolidation before
-        // the next rebuild; widen until we have `k` live results or the
-        // graph is exhausted. Termination is guaranteed: `fetch_k` is
-        // capped at the node count and `ef` at `ef_search_max`.
+        // Widen the search when too few live hits remain or the fetch
+        // window may cut through a tie at the result limit.
         let total_nodes = self.forward.len();
-        let mut ef = ef;
-        let mut fetch_multiplier = OVER_FACTOR;
-        let mut out: Vec<(EntityId, f32)> = Vec::with_capacity(k);
+        let mut ef = ef.min(self.params.ef_search_max);
+        let mut fetch_k = k.saturating_mul(OVER_FACTOR).min(total_nodes);
+        let mut out: Vec<(EntityId, f32)> = Vec::new();
+        // Widening ends at the node count; ef is capped at ef_search_max.
         loop {
+            let covered = fetch_k >= total_nodes;
             out.clear();
-            let fetch_k = k.saturating_mul(fetch_multiplier).min(total_nodes);
-            // The beam has to cover what we ask for: `fetch_k` is
-            // `OVER_FACTOR * k` and doubles on each retry, so sizing `ef` to
-            // `k` alone asks the graph for more neighbours than it was given
-            // room to find. `hype_hnsw` already floors on `fetch_k`; this is
-            // the same fix. Capped at the ceiling the escalation respects.
-            let ef_eff = ef.max(fetch_k).min(self.params.ef_search_max);
-            let neighbours: Vec<Neighbour> = self.inner.search(query.as_slice(), fetch_k, ef_eff);
-            for n in neighbours {
-                if out.len() >= k {
-                    break;
-                }
-                let Ok(internal_id) = u32::try_from(n.d_id) else {
+            out.reserve_exact(fetch_k);
+            let neighbours = if covered {
+                Vec::new()
+            } else {
+                self.inner.search(
+                    direction.as_slice(),
+                    fetch_k,
+                    ef.max(fetch_k).min(self.params.ef_search_max),
+                )
+            };
+            let boundary_score = if neighbours.len() == fetch_k {
+                neighbours
+                    .last()
+                    .map(|n| 1.0 - n.distance)
+                    .filter(|score| score.is_finite())
+            } else {
+                None
+            };
+            let exact = covered
+                .then(|| self.inner.get_point_indexation())
+                .into_iter()
+                .flatten()
+                .filter_map(|point| {
+                    let Ok(vector) = <&[f32; VECTOR_DIM]>::try_from(point.get_v()) else {
+                        return None;
+                    };
+                    let stored = UnitDirection::new(vector)?;
+                    Some((point.get_origin_id(), direction.cosine(&stored)))
+                });
+            let approximate = neighbours.into_iter().map(|n| (n.d_id, 1.0 - n.distance));
+            for (internal_id, score) in exact.chain(approximate) {
+                let Ok(internal_id) = u32::try_from(internal_id) else {
                     continue;
                 };
                 if self.tombstones.is_set(internal_id) {
@@ -282,33 +422,26 @@ impl EntityHnswIndex {
                     );
                     continue;
                 };
-                out.push((*entity_id, 1.0 - n.distance));
+                if score.is_finite() {
+                    out.push((*entity_id, score));
+                }
             }
 
-            if out.len() >= k {
+            out.sort_unstable_by(|(id_a, score_a), (id_b, score_b)| {
+                score_b.total_cmp(score_a).then_with(|| id_a.cmp(id_b))
+            });
+            let live_boundary_score = out.get(k - 1).map(|(_, score)| *score);
+            if out.len() >= k && live_boundary_score != boundary_score {
                 break;
             }
-            let fetch_saturated = fetch_k >= total_nodes;
-            let ef_saturated = ef_eff >= self.params.ef_search_max;
-            if fetch_saturated && ef_saturated {
-                tracing::debug!(
-                    requested_k = k,
-                    returned = out.len(),
-                    "entity HNSW search bailout exhausted; returning partial results"
-                );
+            let next_fetch_k = fetch_k.saturating_mul(2).min(total_nodes);
+            if next_fetch_k == fetch_k {
                 break;
             }
-            if !fetch_saturated {
-                fetch_multiplier = fetch_multiplier.saturating_mul(2);
-            }
-            if !ef_saturated {
-                ef = ef.saturating_mul(2).min(self.params.ef_search_max);
-            }
+            fetch_k = next_fetch_k;
+            ef = ef.saturating_mul(2).min(self.params.ef_search_max);
         }
-        // hnsw_rs returns ascending by distance → descending by
-        // similarity once we convert. Already in the right order;
-        // sort defensively in case the crate changes its contract.
-        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.truncate(k);
         Ok(out)
     }
 
@@ -360,9 +493,14 @@ impl EntityHnswIndex {
         self.params
     }
 
-    /// Discard the current index and re-insert every `(EntityId,
-    /// vector)` from `entities`. Tombstones are cleared; the
-    /// underlying `hnsw_rs::Hnsw` is replaced with a fresh instance.
+    /// Replace the index with one holding each searchable `(EntityId,
+    /// vector)` from `entities`. Tombstones are cleared; the underlying
+    /// `hnsw_rs::Hnsw` is a fresh instance.
+    ///
+    /// The replacement is built apart and installed only once every entity
+    /// is in it, so a rebuild that does not finish (a panic in the input or
+    /// in an insert) leaves the index exactly as it was: it is never
+    /// published half-built.
     ///
     /// Duplicate EntityIds in the input are skipped (counted in the
     /// returned report). Callers should pre-filter tombstoned
@@ -372,32 +510,26 @@ impl EntityHnswIndex {
     where
         I: IntoIterator<Item = (EntityId, [f32; VECTOR_DIM])>,
     {
-        // Fresh HNSW + fresh mappings.
-        self.inner = Hnsw::<f32, DistCosine>::new(
-            self.params.m,
-            self.params.capacity_hint,
-            MAX_LAYER,
-            self.params.ef_construction,
-            DistCosine,
-        );
-        self.forward.clear();
-        self.reverse.clear();
-        self.tombstones.clear();
-
+        let mut fresh = Self::new(self.params)?;
         let mut report = RebuildReport::default();
         for (id, vector) in entities {
-            if self.reverse.contains_key(&id) {
+            if fresh.reverse.contains_key(&id) {
                 report.duplicates_skipped += 1;
                 continue;
             }
-            let internal_id = u32::try_from(self.forward.len())
+            let Some(direction) = UnitDirection::new(&vector) else {
+                continue;
+            };
+            let internal_id = u32::try_from(fresh.forward.len())
                 .expect("invariant: rebuilt entity count never reaches u32::MAX");
-            self.forward.push(Some(id));
-            self.reverse.insert(id, internal_id);
-            self.inner
-                .insert_slice((vector.as_slice(), internal_id as usize));
+            fresh.forward.push(Some(id));
+            fresh.reverse.insert(id, internal_id);
+            fresh
+                .inner
+                .insert_slice((direction.as_slice(), internal_id as usize));
             report.inserted += 1;
         }
+        *self = fresh;
         Ok(report)
     }
 }
@@ -436,14 +568,44 @@ mod tests {
         [0.0; VECTOR_DIM]
     }
 
-    /// Build a normalized 384-dim vector with a single "1.0" peak at
+    /// Build a normalized 1024-dim vector with a single "1.0" peak at
     /// index `seed % VECTOR_DIM` for deterministic, well-spaced
-    /// fixtures. (BGE outputs are L2-normalised; one-hot is the
+    /// fixtures. (The embedder's outputs are L2-normalised; one-hot is the
     /// simplest reasonable approximation for unit-tests.)
     fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
         let mut v = zeros();
         v[seed % VECTOR_DIM] = 1.0;
         v
+    }
+
+    #[test]
+    fn equal_scores_at_the_k_boundary_keep_the_lowest_ids_whatever_the_insertion_order() {
+        let id = |n| {
+            let mut bytes = [0; 16];
+            bytes[15] = n;
+            EntityId::from_bytes(bytes)
+        };
+        let forward: Vec<u8> = (1..=9).collect();
+        let reverse: Vec<u8> = (1..=9).rev().collect();
+        for order in [forward, reverse] {
+            let mut index = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+            for n in order {
+                let mut vector = zeros();
+                (vector[0], vector[usize::from(n)]) = if n == 9 {
+                    (0.9, (1.0_f32 - 0.9_f32.powi(2)).sqrt())
+                } else {
+                    (0.8, 0.6)
+                };
+                index.insert(id(n), &vector).unwrap();
+            }
+            let hits: Vec<_> = index
+                .search(&one_hot(0), 3)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(hits, [id(9), id(1), id(2)]);
+        }
     }
 
     /// The query / anchor vector the widening tests probe with.
@@ -473,7 +635,7 @@ mod tests {
 
     #[test]
     fn is_tombstoned_round_trip() {
-        let mut idx = EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
         let id = EntityId::new();
         idx.insert(id, &one_hot(0)).unwrap();
         assert!(!idx.is_tombstoned(id));
@@ -497,7 +659,7 @@ mod tests {
         // reliable statement-question widening test) lets the widened search
         // reach the live ring; a sparse handful of points can leave the far
         // ring unreachable on the approximate graph.
-        let mut idx = EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
         let tombstoned: Vec<EntityId> = (0..24).map(|_| EntityId::new()).collect();
         for (i, id) in tombstoned.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();
@@ -538,7 +700,7 @@ mod tests {
         // recall property of the index itself (even ef widened to its maximum
         // occasionally drops one node on a near-degenerate graph), not of the
         // exhaustion/termination logic this test exists to pin down.
-        let mut idx = EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
         let live: Vec<EntityId> = (0..3).map(|_| EntityId::new()).collect();
         for (i, id) in live.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();
@@ -566,5 +728,187 @@ mod tests {
         for id in &tombstoned {
             assert!(!got.contains(id), "tombstoned id must not surface");
         }
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_search_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        let ids: Vec<EntityId> = (0..3).map(|_| EntityId::new()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            idx.insert(*id, &one_hot(i)).unwrap();
+        }
+        idx.mark_tombstoned(ids[1]).unwrap();
+        let before = idx.search(&one_hot(0), 1).unwrap();
+        assert!(idx
+            .save_snapshot(dir.path(), "entity", 7, [1; 16], &[9; 32])
+            .unwrap());
+        let (loaded, lsn) = EntityHnswIndex::load_snapshot(
+            dir.path(),
+            "entity",
+            [1; 16],
+            EntityHnswParams::default(),
+            &[9; 32],
+        )
+        .unwrap();
+        assert_eq!(lsn, 7);
+        assert_eq!(loaded.len(), idx.len());
+        assert_eq!(loaded.tombstone_count(), 1);
+        assert!(loaded.is_tombstoned(ids[1]));
+        assert!(!loaded
+            .search(&one_hot(1), 3)
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == ids[1]));
+        assert_eq!(loaded.search(&one_hot(0), 1).unwrap()[0].0, before[0].0);
+    }
+
+    #[test]
+    fn snapshot_of_an_empty_index_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        assert!(!idx
+            .save_snapshot(dir.path(), "empty", 0, [0; 16], &[0; 32])
+            .unwrap());
+        assert!(!dir.path().join("empty.brain").exists());
+    }
+
+    #[test]
+    fn load_refuses_a_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [1; 16],
+                EntityHnswParams::default(),
+                &[2; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Stale))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_foreign_shard_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [2; 16],
+                EntityHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_changed_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let mut changed = EntityHnswParams::default();
+        changed.ef_construction += 1;
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(dir.path(), "entity", [1; 16], changed, &[1; 32]),
+            Err(EntityHnswError::Snapshot(
+                SnapshotError::ParamsMismatch { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("entity.brain");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[70] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [1; 16],
+                EntityHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("entity.hnsw.data");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let error = EntityHnswIndex::load_snapshot(
+            dir.path(),
+            "entity",
+            [1; 16],
+            EntityHnswParams::default(),
+            &[1; 32],
+        )
+        .err()
+        .expect("corrupt sibling must be rejected");
+        assert!(error.to_string().contains("data"));
+        assert!(matches!(
+            error,
+            EntityHnswError::Snapshot(SnapshotError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn load_without_a_wrapper_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        std::fs::remove_file(dir.path().join("entity.brain")).unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [1; 16],
+                EntityHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Io(_)))
+        ));
+    }
+
+    #[test]
+    fn live_keys_excludes_tombstoned_points_and_is_sorted() {
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        let a = EntityId::new();
+        let b = EntityId::new();
+        idx.insert(a, &one_hot(0)).unwrap();
+        idx.insert(b, &one_hot(1)).unwrap();
+        idx.mark_tombstoned(a).unwrap();
+        let keys = idx.live_keys();
+        assert_eq!(keys, vec![b.to_bytes()]);
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]));
     }
 }

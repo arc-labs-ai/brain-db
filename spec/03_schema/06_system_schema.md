@@ -1,241 +1,134 @@
 # 03.06 System Schema
 
-The built-in `brain:` namespace types are loaded by parsing a
-static schema string at `MetadataDb::open` time — replacing the
-hand-seeded `BUILTIN_PREDICATES` /
-`BUILTIN_RELATION_TYPES` / Person bootstrap from phases
-16.1 / 17.3 / 18.3.
+Brain uses a fixed assertion structure with open entity types and predicate
+senses. The system schema supplies detector hints and extraction configuration.
+An exact space can extend those defaults by uploading declarations using the
+[same DSL](./01_grammar.md).
 
-This makes the parser + validator + persistence path the
-load-bearing route for **every** type registered with Brain
-(including the built-ins), so the user-facing
-`SCHEMA_UPLOAD` shares its code paths with the bootstrap.
+## 1. Sources and ownership
 
-Cross-references:
-- [`./04_namespaces.md`](./04_namespaces.md) §6 — reserved
-  `brain:` namespace.
-- [`./05_versioning.md`](./05_versioning.md) §4 — built-in
-  version stamping.
-- Earlier hand-seeded paths for entity / statement / relation
-  registry rows — superseded by the parsed system schema.
+The binary embeds `crates/brain-metadata/src/system_schema/schema.brain`.
+Brain parses and validates the declarations, prepares a shared immutable
+extraction baseline, and registers system declarations for explicit operations.
+A failure loading or validating the embedded schema prevents startup. The
+[validator](./03_validator.md) reserves the `brain` namespace for this seed.
 
-## 1. Source
+The extraction baseline contains detection label groups and extractor
+configuration. Detection labels supply prompt text for finding cited spans.
+The baseline declares no entity types or attributes. A grounded referent can
+carry an open proposed type or no type when a user declaration is unavailable.
+A detected label is evidence for a span and does not by itself declare its
+type. A surface without grounded entity evidence can remain a cited literal.
 
-The system schema lives at:
+The system namespace adds one generic relation type, `brain:related_to`.
+The three detector groups and two extractors supply the extraction baseline.
+Authorized callers can inspect the declarations through `SCHEMA_GET` in
+namespace `brain`.
 
-```text
-crates/brain-metadata/src/system_schema/schema.brain
-```
+Authored relation writes use active user relation types when present. An
+unmatched relation surface with a definition uses `brain:related_to` and
+retains the surface, definition and caller's endpoint order. Authored
+procedures use the active user predicate or an open preference predicate in
+their own space.
 
-It's `include_str!()`-embedded into the binary, so no runtime
-file I/O. Single source-of-truth text; the validator + parser
-operate on it like any user schema.
+## 2. Fixed assertion structure
 
-Sketch:
+The checked assertion stores an ID and schema generation, a self-contained
+`text` and its supporting half-open UTF-8 byte `span`, an event or state
+`kind`, and the predicate sense if one can be formed. A sense carries
+`base_form`, `definition`, optional source `text` and `span`, `lang` and its
+resolution. The source citation preserves the original wording independently
+of the searchable restatement.
 
-```text
-# Brain system schema. Loaded at MetadataDb::open.
-# Defines built-in entity types, predicates, and relation types
-# used by Brain for bootstrapping. Users CANNOT redefine
-# anything under the `brain:` namespace.
-
-namespace brain
-
-# --- Entity types ---------------------------------------------
-
-define entity_type Person {
-    attributes {
-        email:    text optional unique
-        role:     text optional
-        team:     text optional
-        timezone: text optional
-    }
-}
-
-# --- Predicates -----------------------------------------------
-
-define predicate is_a {
-    kind: Fact
-    object: Entity<Any>
-    description: "Subject is an instance of the object entity type."
-}
-
-define predicate has_name {
-    kind: Fact
-    object: Value<text>
-    description: "Subject's canonical name as a text value."
-}
-
-define predicate mentions {
-    kind: Fact
-    object: Any
-    description: "Generic mention — subject mentions object."
-}
-
-define predicate related_to {
-    kind: Fact
-    object: Entity<Any>
-    description: "Generic relation between subject and object entities."
-}
-
-define predicate prefers {
-    kind: Preference
-    object: Value<text>
-    description: "Generic Preference about the subject (any text value)."
-}
-
-define predicate scheduled {
-    kind: Event
-    object: Any
-    description: "Generic Event scheduled at event_at_unix_nanos."
-}
-
-# --- Procedural memory (behavior_*) ---------------------------
-# Five Preference predicates an agent uses to record its own
-# standing behavior. Materialised together by
-# MATERIALIZE_PROCEDURAL into a single system-prompt block.
-
-define predicate behavior_tone {
-    kind: Preference
-    object: Value<text>
-    description: "Agent's preferred communication tone (e.g. 'async-first', 'concise')."
-}
-
-define predicate behavior_style {
-    kind: Preference
-    object: Value<text>
-    description: "Agent's preferred output style (e.g. 'terse', 'verbose with examples')."
-}
-
-define predicate behavior_avoids {
-    kind: Preference
-    object: Value<text>
-    description: "Behavior the agent declines to perform (e.g. 'speculation about user motives')."
-}
-
-define predicate behavior_prefers {
-    kind: Preference
-    object: Value<text>
-    description: "Behavior the agent affirmatively prefers (e.g. 'cite sources inline')."
-}
-
-define predicate behavior_constraint {
-    kind: Preference
-    object: Value<text>
-    description: "Hard constraint the agent must respect (e.g. 'never modify .env without confirmation')."
-}
-
-# --- Relation types -------------------------------------------
-
-define relation_type related_to {
-    from: Any
-    to: Any
-    cardinality: many-to-many
-    description: "Generic relation between two entities."
-}
-
-define relation_type reports_to {
-    from: Any
-    to: Any
-    cardinality: many-to-one
-    description: "Generic ManyToOne relation; second create on same `from` auto-supersedes."
-}
-
-define relation_type co_authored {
-    from: Any
-    to: Any
-    cardinality: many-to-many
-    symmetric: true
-    description: "Generic symmetric ManyToMany relation."
-}
-```
-
-## 2. Bootstrap path
-
-At `MetadataDb::open`:
-
-```text
-1. Open or create the redb file.
-2. Run `schema_active(rtxn, "brain")`:
-   - if Some(v): system schema already seeded; nothing to do.
-   - if None: seed.
-3. Seed path:
-   - parse(include_str!("schema.brain")) → AST.
-   - validate(&ast) → ValidatedSchema (panic on error — this is
-     compile-time content; a failure is a build bug).
-   - schema_upload(&wtxn, &validated, now): writes the
-     SCHEMA_VERSIONS row for ("brain", 1), the active-version
-     row, and the entity_types / predicates / relation_types
-     definitions.
-   - commit.
-```
-
-The seed is idempotent: re-opening an existing DB skips the seed
-because `schema_active(rtxn, "brain")` already returns `Some(1)`.
-
-If the system schema content changes between versions of the
-binary, the running deployment **doesn't** auto-upgrade. The next
-deployment that opens the redb file with a newer binary picks up
-the new content only if the existing `brain` namespace version is
-bumped explicitly via a binary-bootstrap migration (see §07 Q11).
-For v1, this is fine — the system schema is stable across the
-release.
-
-## 3. What this replaces
-
-| Pre-19 (hand-seeded)                       | Post-19 (system schema)                |
+| Field | Structural content |
 |---|---|
-| `BUILTIN_PREDICATES` const in `db.rs`      | `define predicate ...` blocks         |
-| `BUILTIN_RELATION_TYPES` const in `db.rs`  | `define relation_type ...` blocks     |
-| `seed_builtin_entity_types` for `Person`   | `define entity_type Person { ... }`   |
-| `seed_builtin_predicates` writer fn        | `seed_system_schema` (parser path)    |
-| `seed_builtin_relation_types` writer fn    | same                                  |
+| Roles | `subject`, `object`, `recipient`, `participant`, `content`, `origin`, `destination`, labeled `qualifiers`, and unstructured `about` |
+| Circumstances | `location`, `time`, `reason`, `manner`, `condition` and `quantity` |
+| Qualification | `polarity`, `modality` and `recurrence` |
+| Provenance | Ordered `attribution`, scoped assertion `links`, `nested` and `fallback` |
 
-The downstream `EntityTypeDefinition`, `PredicateDefinition`,
-`RelationTypeDefinition` rows are byte-identical to the previous
-hand-seeded versions. Integration tests don't change. The diff
-is internal to the bootstrap path.
+Fillers carry supported values and their provenance. Structured time can carry
+precision, zone and an anchor to another assertion. A structured quantity
+preserves its value or range, unit, property, `of` target, `subset_of` link,
+approximation and source spans. A nested assertion contributes to its parent's
+meaning as its content or condition, or as a reason within one. An assertion
+given as the reason for a fact the speaker states is not nested.
 
-## 4. Version 1 stability
+## 3. User extension and precedence
 
-The system schema ships at version 1 and SHOULD NOT change shape
-during v1. Adding new types is forwards-compatible (write paths
-ignore unknown ids); removing or renaming is not (existing rows
-in user DBs would break references).
+A user overlay can declare entity types and attributes, detector groups and
+labels, predicates with descriptions and aliases, ordered role constraints,
+inverses and relation projections. The exact space pins one effective schema
+generation for detection, composition and admission.
 
-The five `behavior_*` predicates (added for procedural memory; see
-[`../04_wire_protocol/03_opcodes.md`](../04_wire_protocol/03_opcodes.md))
-occupy `PredicateId` slots 21–25 in deterministic order
-(`behavior_tone = 21`, `behavior_style = 22`, `behavior_avoids = 23`,
-`behavior_prefers = 24`, `behavior_constraint = 25`). The ids are
-pinned because `MATERIALIZE_PROCEDURAL`'s renderer filters on the id
-range — re-ordering would silently break the materialiser.
+- A user group replaces a same-named default detector group. A user label key
+  also replaces the same key in other default groups. The remaining default
+  detector groups and labels continue to supply span hints. A declared type's
+  `gliner_label` contributes a typed detector prompt unless an explicit user
+  label already supplies that prompt. A user entity prompt also replaces an
+  identical default entity prompt.
+- A compatible user entity declaration supplies the declared type for a
+  grounded referent. The open type or absence of a type remains available
+  when no declaration fits.
+- Admission tries a declared name or alias match on the cited surface, then
+  on the base form. If a compatible binding is unavailable there, it tries
+  a unique match between the declaration description and the sense definition.
+  A compatible declaration takes precedence over the open sense.
+- A matched filler keeps its user role name and structural slot. A role
+  without a slot is a labeled qualifier. Shape and requiredness constraints
+  apply to the specialization within the fixed assertion envelope.
 
-The validator-version field (§05 §2.1) gives Brain a way
-to detect when the validator's understanding of the system schema
-has evolved. v1 fixes validator-version = 1.
+An effective schema change schedules bounded re-derivation within its own
+space. Each memory keeps its last complete set until the owner atomically
+publishes the replacement with its receipts and projections. See
+[activation and rebuild](./05_versioning.md).
 
-## 5. Tests
+## 4. Fallback and projections
 
-This section verifies:
+Admission retains supported text and structure at the strongest applicable
+level.
 
-- `MetadataDb::open` on a fresh dir parses + applies the system
-  schema; `schema_active("brain")` returns `Some(1)`.
-- Re-opening the same dir is a no-op (no second version row).
-- All built-in type IDs (Person, related_to, reports_to,
-  co_authored, brain:is_a, etc.) match the pre-19 hand-seeded
-  IDs — verifies the system schema is the same definitions in DSL
-  form.
-- An invariant test in `system_schema/mod.rs` parses + validates
-  the embedded string at compile time of the test suite (no
-  runtime panic at `MetadataDb::open`).
+| Level | Stored assertion and retrieval |
+|---|---|
+| `declared` | Stores a matching active predicate ID, its sense and the bound role names and slots. A compatible declared relation projection takes precedence and uses the declared `from_role` and `to_role` in that order. Every other entity link of the subject projects a `brain:related_to` relation labelled with the predicate surface, definition, the link's role and the declared predicate. The assertion remains available without an eligible typed edge. |
+| `open` | Stores the sense, text and citation, and all supported structural fillers. When a declaration fails to match the role or value shape, the receipt carries the mismatch. A non-nested assertion links its entity `subject` to every entity filler of a participant slot (`object`, `recipient`, `participant`, `origin`, `destination`, a labelled qualifier naming a role such as `organization`, and `location`); a known entity merely named inside the quote (a `referent` qualifier) is a mention and links nothing. Each link projects one `brain:related_to` relation labelled with the predicate sense, the link's role and the canonical predicate its statement is filed under; it is directed from the subject except for a `participant` link, which is symmetric, and carries its statement's validity. The same canonical predicate and role between the same entities in several memories is one relation evidenced by each. An entity `subject` also projects a statement under the space's open predicate for its sense (or under its property predicate when the assertion sets `property`) whose value is the value the assertion states: its `destination`, else its `object`, else its `recipient` or `participant`, else its first stated quantity, else a qualifier time it fills as a value. Only when it states none of these is the value the time the assertion cites: the typed stated time its normalized value names when resolved (`Time("2026-03-02")`), otherwise the cited words (`"two days later"`), except that a property's value is never the words of when it holds ("renew the contract for 2 years" states no price); an assertion citing no time projects no statement. An `origin` is never the value. An assertion that fills no `subject` role at all is about what it affects: its entity `object` is the statement's subject and never its value ("Sensor T-12 was recalibrated on Friday" → Sensor T-12, value the Friday); it projects no edges. Only an assertion whose modality is `actual` or a commitment (`intended`, `scheduled`, `required`, `permitted`) files a statement; a `possible`, `expected`, `desired`, `counterfactual` or `recommended` one is stored and projects its links but files no statement, so it never supersedes a stated value. A nested assertion files no statement, except content its own subject tells of itself: the `content` of a non-nested, asserted assertion whose entity subject is the content's entity subject, itself asserted and attributed on no `inferred` basis ("Patient reports chest pain since Tuesday" → Patient experience chest pain). A told fact that cites no time of its own is dated by the time its telling cites. It files its statement and projects no edges, no search document and no event record, and the fact that tells it files no statement of its own, so one told fact is one statement; content told by anyone else ("Lee says the lift works") stays inside the fact that carries it. Each stated amount an asserted assertion with a statement gives beside its value — a quantity filling a qualifier or a circumstance, neither inferred nor derived — files its own statement: kind `Fact`, under the space's property predicate named from the fact it belongs to — the fact's sense and what the amount measures: its property, else its unit when the property is a generic kind or only repeats words of the amount's own quote ("cada 12 horas" → `start horas`, never `cada`) (cardinality `one`), held by the entity the quantity is of, else by the statement's subject, valid as a standing claim from the assertion's time ("renew the contract for 2 years" → Acme Corp `renew term duration` 2 years; "Started amlodipine 5 mg" → Patient `start dose` 5 mg). An amount another assertion of the memory already states, as its value or as an amount and for any holder, files once, and an amount never files in a cell a fact of the memory states its own value in (a renewal's term is never its price). |
+| `unstructured` | Stores the cited fragment with literal content, grounded `about` entities and the source's `created_at` when present. It remains searchable by text, entity and available source time. |
 
-## 6. Open questions
+Native graph and relation reads represent generic labels by structural slot
+and predicate sense. Declared projections carry their typed relation identity.
+Both retain assertion origin, polarity, modality and recurrence. An open
+sense projects under one open predicate per exact space: the registry row
+`brain:<stem>--<digest>` is bound only in that space, where the stem is the
+base form folded to lowercase `_`-joined words and the digest is 16 hex
+digits of a keyed BLAKE3 hash of the base form and definition. The same sense
+in two spaces files under two registry rows, and the reserved `brain` owner
+keeps user declarations from taking the name. Its statements reach the
+statement text index and statement vectors like declared ones, and FORGET,
+replay and space purge treat them alike. Open assertions mint no
+relation-type IDs; their typed edges use the system `related_to`. Unstructured and
+nested assertions have no standalone fact edges.
 
-See [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md). Notably:
-
-- Q11 — Binary-bootstrap migration when the system schema's
-  content changes across binary versions.
-- Q12 — Should the system schema be queryable via the same
-  `SCHEMA_GET` opcode the user types use? Yes; the only
-  difference is `namespace = "brain"` is read-only at upload.
+An open assertion that carries a `property` files its statement under the
+space's predicate for that property instead of its sense, so every value one
+subject is given for one property meets in one `(subject, predicate)` cell
+whatever verb stated it. The registry row is `brain:<stem>--<digest>` bound
+only in that space, with the digest over the normalized property name in a
+digest domain no sense shares, and the property name as its description. The
+first use declares the cardinality: a `one` property is stateful and
+volatile, a `many` property is neither. The statement's value is the value
+the assertion states (its destination, object, recipient or participant, first
+stated quantity, or a qualifier time, in that order), else the time the fact
+cites as its normalized value (`T09:30` for "the standup is at 9:30"). The
+value is typed so that one value compares equal however the source wrote it: a
+quantity reads as its canonical amount — no `+` sign, no trailing fractional
+zeros — and its unit (`36.1 C`); a time is a typed `Time` value in its single
+form (`Time("T09:30")`, `Time("XXXX-03-03")`), never text; a repeating time is
+its RFC 5545 rule (`Time("FREQ=MONTHLY;BYDAY=1MO")`), never one of its occurrences. It is a standing claim (statement kind `Fact`, even for an
+event assertion) whose `valid_from` is the assertion's resolved start, or the
+memory's said-at when the resolved time is the said-at's own period at a
+coarser precision or when no time resolved; a period whose last unit holds the said-at ("since Tuesday" resolved
+through the day of writing) states no end; it carries no `valid_to` until a
+later value closes it. The cell then resolves it by the statement resolution
+ladder ([`07_statement.md`](../02_data_model/07_statement.md#supersession-of-stated-property-values)).
+A declared predicate keeps its declared cardinality: a `property` on a
+declared assertion is stored but does not re-file its statement.

@@ -3,7 +3,7 @@
 //! Bundles a set of memory embeddings into a single "centroid" — the
 //! L2-normalized sum. The algebra mirrors HRR bundling
 //! ([`super::ops::bundle`]) — sum + normalize — but operates in the
-//! 384-dim BGE-small embedding space rather than the VSA's 512-dim
+//! 1024-dim stored embedding space rather than the VSA's 512-dim
 //! HRR space, so it can compare directly against memory arena vectors
 //! without an intermediate projection.
 //!

@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::wal::WalError;
+use brain_storage::wal::CommitError;
 use parking_lot::Mutex;
 
 /// Boundary between the writer and the per-shard WAL.
@@ -59,20 +60,29 @@ pub trait WalSink: Send + Sync {
     }
 }
 
-/// Errors a `WalSink` can surface. Production maps the real
-/// [`WalError`] into the `Internal` variant; tests use
+/// Errors a `WalSink` can surface. A latched WAL-broken failure becomes
+/// `StorageFaulted`; everything else becomes `Internal`. Tests use
 /// `Internal("…")` directly.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum WalSinkError {
     #[error("wal sink internal: {0}")]
     Internal(String),
     #[error("wal sink: drain task gone")]
     Disconnected,
+    /// The WAL has latched its terminal broken state; appends fail for the
+    /// life of the process. `detail` is the underlying reason, for the log.
+    #[error("wal sink: shard storage is terminally faulted")]
+    StorageFaulted { detail: String },
 }
 
 impl From<WalError> for WalSinkError {
     fn from(e: WalError) -> Self {
-        Self::Internal(format!("{e}"))
+        match &e {
+            WalError::Commit(CommitError::WalBroken(reason)) => Self::StorageFaulted {
+                detail: reason.clone(),
+            },
+            _ => Self::Internal(format!("{e}")),
+        }
     }
 }
 
@@ -305,6 +315,71 @@ impl ChannelWalSink {
     }
 }
 
+impl ChannelWalSink {
+    /// Hand `records` to the drain and return once it has taken them, in
+    /// order behind every batch sent before; the returned [`WalTicket`]
+    /// resolves with their LSNs once they are durable. A caller that
+    /// submits batch after batch from one task gets strictly increasing
+    /// LSNs in its own order, and its batches share whichever syncs they
+    /// reach. A full drain channel waits for room.
+    pub async fn submit_many(&self, records: Vec<WalRecord>) -> Result<WalTicket, WalSinkError> {
+        let (reply, durable) = flume::bounded(1);
+        if records.is_empty() {
+            let _ = reply.send(Ok(Vec::new()));
+        } else {
+            self.tx
+                .send_async(WalAppendMessage { records, reply })
+                .await
+                .map_err(|_| WalSinkError::Disconnected)?;
+        }
+        Ok(WalTicket {
+            durable,
+            outcome: None,
+        })
+    }
+}
+
+/// A submitted batch's durability: its LSNs in input order once every
+/// record is on stable storage, or why they never will be.
+pub struct WalTicket {
+    durable: flume::Receiver<Result<Vec<Lsn>, WalSinkError>>,
+    outcome: Option<Result<Vec<Lsn>, WalSinkError>>,
+}
+
+impl WalTicket {
+    /// Whether the outcome is known, without waiting.
+    pub fn is_settled(&mut self) -> bool {
+        if self.outcome.is_none() {
+            match self.durable.try_recv() {
+                Ok(outcome) => self.outcome = Some(outcome),
+                Err(flume::TryRecvError::Empty) => {}
+                Err(flume::TryRecvError::Disconnected) => {
+                    self.outcome = Some(Err(WalSinkError::Disconnected));
+                }
+            }
+        }
+        self.outcome.is_some()
+    }
+
+    /// Wait until the outcome is known. Dropping the wait loses nothing.
+    pub async fn settled(&mut self) {
+        if self.outcome.is_none() {
+            self.outcome = Some(
+                self.durable
+                    .recv_async()
+                    .await
+                    .unwrap_or(Err(WalSinkError::Disconnected)),
+            );
+        }
+    }
+
+    /// The outcome, waiting for it if it is not yet known.
+    pub async fn outcome(mut self) -> Result<Vec<Lsn>, WalSinkError> {
+        self.settled().await;
+        self.outcome.unwrap_or(Err(WalSinkError::Disconnected))
+    }
+}
+
 impl WalSink for ChannelWalSink {
     fn append<'a>(
         &'a self,
@@ -379,12 +454,12 @@ impl WalSink for ChannelWalSink {
 // Convenience: build a (sink, receiver) pair the shard wires together.
 // ---------------------------------------------------------------------------
 
-/// Default bound on the writer→WAL-drain channel. Sized to hold
-/// ~100 ms of writes at 10K ops/sec — beyond that the writer waits
-/// for the drain to catch up, applying backpressure all the way up
-/// to the client's ENCODE call. Operators tune via the per-shard
-/// `wal_drain_capacity` config knob (a future addition; this
-/// constant is the floor).
+/// Bound on the writer→WAL-drain channel: ~100 ms of writes at 10K
+/// ops/sec. Beyond that the writer waits for the drain to catch up,
+/// applying backpressure all the way to the client's ENCODE call. There
+/// is no operator knob — the shard spawns its sink through
+/// [`channel_wal_sink`], which always takes this value;
+/// [`channel_wal_sink_with_capacity`] exists for tests.
 pub const DEFAULT_WAL_DRAIN_CAPACITY: usize = 1024;
 
 /// Construct a `ChannelWalSink` plus the matching receiver. The shard
@@ -508,6 +583,39 @@ mod tests {
         }
         assert_eq!(first.await.unwrap().unwrap(), 1);
         assert_eq!(second.await.unwrap().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn submitted_batches_reach_the_drain_in_order_and_settle_on_reply() {
+        let (sink, rx) = channel_wal_sink();
+        let mut first = sink
+            .submit_many(vec![sample_record(), sample_record()])
+            .await
+            .unwrap();
+        let second = sink.submit_many(vec![sample_record()]).await.unwrap();
+        assert!(
+            !first.is_settled(),
+            "nothing is durable before the drain replies"
+        );
+        let head = rx.recv_async().await.unwrap();
+        let next = rx.recv_async().await.unwrap();
+        assert_eq!((head.records.len(), next.records.len()), (2, 1));
+        next.reply.send(Ok(vec![Lsn(3)])).unwrap();
+        head.reply.send(Ok(vec![Lsn(1), Lsn(2)])).unwrap();
+        assert!(first.is_settled());
+        assert_eq!(first.outcome().await.unwrap(), vec![Lsn(1), Lsn(2)]);
+        assert_eq!(second.outcome().await.unwrap(), vec![Lsn(3)]);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_batch_is_dropped_unanswered_settles_disconnected() {
+        let (sink, rx) = channel_wal_sink();
+        let ticket = sink.submit_many(vec![sample_record()]).await.unwrap();
+        drop(rx.recv_async().await.unwrap());
+        assert!(matches!(
+            ticket.outcome().await,
+            Err(WalSinkError::Disconnected)
+        ));
     }
 
     #[tokio::test]

@@ -6,11 +6,17 @@ The internal model of a shard — what makes a shard a shard, and how shards rel
 
 A shard owns:
 
-- **Storage files**:
-  - `data/<shard>/arena.bin` — vector arena.
-  - `data/<shard>/wal/segment-N.bin` — WAL segments.
-  - `data/<shard>/metadata.redb` — metadata store.
-  - Optional: `data/<shard>/hnsw_snapshot.bin` — HNSW snapshot.
+- **Storage files** (names are centralized in
+  `crates/brain-storage/src/layout.rs:42-71`, which is the single source of
+  truth for production paths):
+  - `shard.uuid` — 16 bytes holding the shard's stable UUIDv7.
+  - `arena.bin` — vector arena.
+  - `wal/` — WAL segments, each named for its sequence number zero-padded to
+    ten digits: `0000000001.wal` (`crates/brain-storage/src/wal/wal.rs:780`).
+  - `metadata.redb` — substrate and typed-graph tables.
+  - `entity.hnsw`, `statement.hnsw` — persisted typed-graph indexes.
+  - `statements.tantivy/`, `memory_text.tantivy/` — BM25 indexes.
+  - `llm_cache.redb` — the extractor and HyPE response cache.
 
 - **In-memory state**:
   - The arena's mmap.
@@ -27,108 +33,173 @@ A shard owns:
 ## 2. The shard's directory layout
 
 ```
-data/
-└── <shard_uuid>/
+<data_dir>/
+├── layout.json                 # shard_count the directory was created with
+├── api_keys.redb               # process-wide, not per-shard
+└── <shard_id>/                 # "0", "1", ... — the runtime integer id
+    ├── shard.uuid
     ├── arena.bin
     ├── wal/
-    │   ├── segment-00001.bin
-    │   ├── segment-00002.bin
+    │   ├── 0000000000.wal
     │   └── ...
     ├── metadata.redb
-    └── hnsw_snapshot.bin    (optional)
+    ├── entity.hnsw             # plus .hnsw.graph / .hnsw.data siblings
+    ├── statement.hnsw
+    ├── statements.tantivy/
+    ├── memory_text.tantivy/
+    └── llm_cache.redb
 ```
 
-The directory name is the shard's UUID. Listing the data directory lists all shards.
+The directory name is the **runtime `shard_id`**, not the UUID: the path is
+`cfg.data_dir.join(shard_id.to_string())`
+(`crates/brain-server/src/shard/mod.rs:2851`). The UUID lives inside the
+directory, in `shard.uuid`.
+
+That is deliberate. A `MemoryId` encodes its `shard_id`, so an id can be
+resolved to a directory by arithmetic alone, with no index from UUID to path to
+consult first. It is also why `shard_count` cannot change under an existing
+directory, and why the count is recorded in `layout.json` and checked on every
+open (`crates/brain-server/src/storage_layout.rs:19-47`): a directory served
+with a different count routes every id at a shard that does not hold it, with
+the data intact and unreachable and nothing to say so.
+
+Listing the data directory lists all shards.
+
+Each file is created by its owning module on first use — HNSW on first insert,
+tantivy on first index write, redb on open — so a young shard's directory is
+legitimately sparse.
 
 ## 3. The shard's identity
 
 A shard has:
 
-- **`shard_uuid`** — a UUIDv7, set at creation; durably stored with the shard's data.
-- **`shard_id`** — a 16-bit runtime integer (0..`shard_count-1`) encoded in MemoryIds and used as a routing-table key.
-- **Name** (optional) — a human-readable label.
+- **`shard_uuid`** — a UUIDv7, generated on first open and written to
+  `shard.uuid` (`crates/brain-server/src/shard/mod.rs:5652-5675`). Its job is
+  to make a bundle refuse the wrong shard: the HNSW snapshot header and the
+  restore manifest both carry it, and a mismatch is an error.
+- **`shard_id`** — a 16-bit runtime integer (0..`shard_count`) encoded in
+  MemoryIds, used as the routing-table key, and used as the shard's directory
+  name and its `shard` metric label.
 
-The `shard_uuid` is permanent. The runtime `shard_id` is mostly permanent (it changes only during cluster reconfiguration).
+Both are permanent. The `shard_uuid` is written once and never rewritten; the
+runtime `shard_id` cannot move, because it is the directory name and the high
+bits of every id the shard ever issued. There is no third identifier — a shard
+has no name, and `GET /v1/shards` reports exactly `index` and `shard_id`.
 
 ## 4. The shard config
 
-```toml
-[shards.<shard_uuid>]
-shard_id = 0
-data_dir = "/var/lib/brain/data/<shard_uuid>"
-arena_initial_size = "1GiB"
-arena_growth = "exponential"
-hnsw.M = 16
-hnsw.ef_construction = 200
+There is no per-shard config section. Shard tunables are global and apply to
+every shard the server runs
+(`crates/brain-server/src/config/mod.rs:243-315`):
 
-# ... per-shard tunables
+```toml
+[storage]
+data_dir = "/var/lib/brain/data"
+# Omit to size to the machine: available_parallelism() - 1, one shard per
+# core with one core held back for the network and admin runtimes.
+shard_count = 4
+
+[shard]
+arena_capacity_bytes = "1GiB"
+wal_segment_size_bytes = "64MiB"
+
+[hnsw]
+m = 16
+ef_construction = 200
+ef_search = 64
 ```
 
-Most settings can use global defaults. Per-shard overrides are for special cases.
+`data_dir` is the **root**; each shard's directory is derived from its id
+beneath it, so there is nothing per-shard to point anywhere.
+
+Per-shard divergence is not a deferred feature so much as a thing the design
+rules out: shards are interchangeable by construction, which is what lets a
+space hash to any of them. A shard with a different arena size or a different
+`m` would make the choice of shard a performance decision, and the hash does
+not make performance decisions.
+
+Two caveats on the keys above, both enforced:
+
+- Every config struct is `#[serde(deny_unknown_fields)]`. A misspelled or
+  invented key is a boot failure with a parse error, not a warning.
+- `arena_capacity_bytes` and `wal_segment_size_bytes` are human byte sizes
+  (`"1GiB"`, `"64MiB"`), parsed by `deserialize_human_bytes`; `KiB`/`MiB`/`GiB`/
+  `TiB` are powers of two and `KB`/`MB`/`GB` are powers of ten.
 
 ## 5. The shard's lifecycle
 
 ```
-1. Provisioned: directory created, config registered.
+1. Provisioned: directory created for every id in 0..shard_count.
 2. Initialized: empty arena, empty WAL, empty metadata.
 3. Open: tasks running, accepting requests.
-4. Maybe migrated: state moved to another node (clustered).
-5. Maybe split: contents divided across multiple new shards.
-6. Closed: tasks stopped, files closed.
-7. Deleted: files removed.
+4. Closed: tasks stopped after a final checkpoint, files closed.
+5. Gone: the data directory is removed.
 ```
 
-A typical shard goes 1→2→3→6 (no migration, no split). 
+Every shard goes 1→2→3→4 for the life of the data directory. There is no
+migration state and no split state: `POST /v1/shards` and
+`DELETE /v1/shards/{idx}` both answer `501`, and `shard_count` is fixed by
+`layout.json`. 
 
 ## 6. The shard's resource budget
 
-Per shard, on commodity hardware:
+Per shard, on commodity hardware — **planning guidelines, not measurements and
+not limits the engine enforces**:
 
-- 1 CPU core.
-- 4-32 GB RAM (depending on data size).
+- Roughly one CPU core's worth of work, since a shard's executor is the only
+  thing that runs its requests and its workers.
+- 4-32 GB RAM, depending on data size.
 - 50-500 GB disk.
 
-These are guidelines. For very large shards (10M+ memories), more resources are needed.
+## 7. The shard's capacity targets
 
-## 7. The shard's capacity limits
-
-A v1 shard's targets:
+**Design targets, not enforced ceilings.** Nothing in the engine refuses a
+write for exceeding any of them; what refuses a write is physical — arena
+capacity, disk — or a per-field byte cap
+(`crates/brain-ops/src/handlers/limits.rs`).
 
 - Up to 10M memories.
 - Up to 100M edges.
-- Up to 100K agents (rare; typically 1-100).
-- Up to 100K contexts per agent.
+- Up to 100K spaces (rare; typically 1-100).
+- Up to 100K sessions per space.
 
-Beyond these, the shard should be split.
+The structural ceiling is narrower than any of these and is the one that is
+real: a slot index is 48 bits, because that is what a `MemoryId` can carry
+(`crates/brain-core/src/ids.rs:29-32`).
 
-## 8. The shard split decision
+## 8. The shard split decision — there is none
 
-Splitting a shard is rare and expensive. Brain doesn't auto-split in v1.
+**A shard cannot be split, merged or grown in number.** The capacity answer for
+a shard that has outgrown its host is a bigger host: raise
+`[shard] arena_capacity_bytes` and give the machine the RAM. Growing the shard
+*count* means a new data directory at the count you want and a re-ingest.
 
-When does an operator split?
-- The shard's HNSW rebuild takes > 5 minutes.
-- The arena's read latency is rising due to size.
-- A single agent has grown too large for one shard.
+[`05_rebalancing_and_replication.md`](05_rebalancing_and_replication.md) §2
+sets out the four properties a split would have to give up first.
 
-Splitting in v1 is a manual, offline procedure (described later in [`05_rebalancing_and_replication.md`](05_rebalancing_and_replication.md)).
+## 9. The shard's interface
 
-## 9. The shard's network endpoint
-
-In single-node mode, shards are accessed via in-process method calls. No network.
-
-In clustered mode, each shard has a network endpoint (host:port). Cross-shard calls go over the network using the wire protocol.
+A shard is reached by a channel send to its executor — `ShardRequest` over a
+bounded `flume` channel, awaited by the caller. A shard has no network endpoint
+of its own; the one data-plane listener fronts every shard in the process.
 
 ## 10. The "shards share a process" model
 
-In single-node v1, all shards run in one Brain process:
+All shards run in one Brain process:
 
-- Process startup creates all configured shards.
-- Each shard runs on its own thread (Glommio executor).
-- Shards share the process's memory space (but not the actual data — each has its own).
+- Process startup spawns every shard in `0..shard_count`, in parallel.
+- Each shard runs on its own OS thread carrying a Glommio executor. The thread
+  is named `brain-shard-<id>` (`crates/brain-server/src/shard/mod.rs:3164`) and
+  is **not** pinned to a core.
+- Shards share the process's address space, but not data — each owns its own files and its own in-memory state.
 
-If the process crashes, all shards crash. Recovery brings them all back up.
+If the process crashes, all shards crash. Recovery brings them all back up from their WALs.
 
-For HA, run multiple processes (each with a subset of shards) — but v1 doesn't have replication, so this is just for sharding, not redundancy.
+**A data directory belongs to one process.** Splitting shards across two
+processes is not a deployment option: the count in `layout.json` is checked by
+whichever process opens the directory, and both would claim the same files.
+There is no replication, so there is no redundancy story inside Brain at all —
+see §16.03 §17 for what operators use instead.
 
 ## 11. The "shard owns its files" rule
 
@@ -152,9 +223,13 @@ For backup tools, this means a single shard's files can be copied independently 
 9. Begin accepting requests.
 ```
 
-Per shard, ~10-30 seconds startup time depending on data size.
+Per shard, 10-30 seconds is the startup **target**, depending on data size; it
+has not been measured across a range of corpora.
 
-For multi-shard deployments, all shards start in parallel (each on its own thread); total startup time is dominated by the slowest shard.
+All shards start in parallel, each on its own thread, so total startup time is
+dominated by the slowest shard. Shards are spawned and recovered **before** the
+admin listener binds, which is why a fresh process is ready as soon as
+`/readyz` answers at all.
 
 ## 13. The shard's shutdown sequence
 
@@ -171,31 +246,37 @@ Clean shutdown takes a few seconds. If Brain is killed (SIGKILL), recovery on ne
 
 ## 14. The shard's metrics namespace
 
-All metrics are tagged with the shard's UUID:
+Per-shard metrics are tagged with the **runtime `shard_id`** — a small integer
+counting from zero, never the UUID
+(`crates/brain-server/src/metrics/format.rs:488`):
 
 ```
-brain_memory_count{shard="<shard_uuid>"} 12345
-brain_request_latency_p99{shard="<shard_uuid>", op="recall"} 0.012
+brain_arena_slots_used{shard="0"} 12345
+brain_query_latency_ms_bucket{shard="0",le="25"} 9876
 ```
+
+Not every family carries it. The request, connection and frame families are
+recorded at the connection layer before a request reaches a shard, so
+`brain_request_duration_ms` carries `op` and nothing else; per-shard read and
+write volume comes from `brain_query_*` and `brain_writer_*`. See
+[17.01 Signals](../17_observability/01_signals.md) §3.
 
 Aggregation across shards is done at the metrics tooling layer (Prometheus, etc.).
 
 ## 15. The shard's logging
 
-Each shard's log entries include the shard's UUID:
+A shard-scoped log entry carries the **runtime `shard_id`** as an integer
+field, not the UUID. Under `[monitoring.logging] format = "json"` the record is
+`tracing-subscriber`'s JSON shape — `timestamp`, `level`, `target`, a `fields`
+object holding `message` and the event's own fields, and the enclosing span
+list:
 
-```
-{
-  "ts": "2026-05-07T12:00:00Z",
-  "level": "info",
-  "shard": "<shard_uuid>",
-  "operation": "encode",
-  "memory_id": "...",
-  "latency_ms": 8
-}
+```json
+{"timestamp":"...","level":"INFO","fields":{"message":"...","shard_id":0},
+ "target":"brain_server::shard"}
 ```
 
-For multi-shard deployments, logs from all shards interleave; the shard tag separates them.
+Logs from all shards interleave on stdout; the shard field separates them.
 
 ## 16. The "shard is the state" framing
 

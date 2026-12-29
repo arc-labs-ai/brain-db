@@ -10,8 +10,8 @@ Cross-references:
 - [`./01_grammar.md`](./01_grammar.md) — surface syntax.
 - [`./03_validator.md`](./03_validator.md) — validation runs over
   this AST.
-- [`./05_versioning.md`](./05_versioning.md) — persisted as rkyv-
-  archived `SchemaVersionRow`.
+- [`./05_versioning.md`](./05_versioning.md) — effective schema composition,
+  activation and persistence.
 
 ## 1. Top-level
 
@@ -24,9 +24,11 @@ pub struct Schema {
 
 pub enum SchemaItem {
     EntityType(EntityTypeDef),
+    DetectionLabelGroup(DetectionLabelGroup),
     Predicate(PredicateDef),
     RelationType(RelationTypeDef),
     Extractor(ExtractorDef),
+    Kind(KindDef),                     // user-declared statement kind
 }
 ```
 
@@ -34,14 +36,16 @@ The AST is **flat per document** — namespaces don't nest. A
 deployment can host multiple schemas under different namespaces;
 each is uploaded as its own document.
 
-`source` is the verbatim DSL text when uploaded via `SCHEMA_UPLOAD`
-with the text form. Programmatic `SchemaBuilder` uploads omit it.
+`source` is the verbatim text for a parsed DSL document. Validation can use
+it to locate errors. The effective vocabulary and its identity omit source
+text and diagnostic positions.
 
 ## 2. Entity types
 
 ```rust
 pub struct EntityTypeDef {
     pub name: String,                  // "Person"
+    pub gliner_label: Option<String>,
     pub attributes: Vec<AttributeDecl>,
 }
 
@@ -74,21 +78,70 @@ pub enum LiteralValue {
 }
 ```
 
+### Detection label groups
+
+```rust
+pub struct DetectionLabelGroup {
+    pub name: String,
+    pub kind: LabelGroupKind,
+    pub labels: Vec<DetectionLabelDef>,
+}
+
+pub struct DetectionLabelDef {
+    pub key: String,
+    pub prompt: String,
+    pub entity_type: Option<String>,
+}
+
+pub enum LabelGroupKind {
+    Entity,
+    TimeExpression,
+    Quantity,
+    ActionState,
+    Qualifier,
+}
+```
+
+The group has a qualified declaration key. An entity label with a type
+reference binds to one visible entity type. A label without a type reference
+identifies a span only. The compiled view assigns `DetectionLabelId` as a
+checked `u16` ordinal by qualified group order and declared label order within
+each group.
+Label IDs are scoped to that effective snapshot. The detector returns the ID
+with the span, and composition treats the prompt string as quoted data.
+
 ## 3. Predicates
 
 ```rust
 pub struct PredicateDef {
     pub name: String,                  // local name ("prefers")
-    pub kind: StatementKindAst,        // Fact / Preference / Event
+    pub kind: StatementKindAst,
+    pub subject: Option<SubjectTypeDecl>,   // None = any subject
     pub object: ObjectTypeDecl,
+    pub roles: Vec<PredicateRoleDef>,
+    pub aliases: Vec<String>,
+    pub inverse: Option<PredicateInverseDef>,
+    pub relation: Option<PredicateRelationDef>,
+    pub fact_types: Vec<FactTypeAst>,
+    pub stateful: Option<bool>,             // None = kind-derived default
+    pub volatile: bool,
     pub description: Option<String>,
+    pub retention: Option<DurationAst>,     // None = keep indefinitely
 }
 
 pub enum StatementKindAst {
     Fact,
     Preference,
     Event,
-    Any,                               // matches §01 grammar
+    Attribute,
+    Relation,
+    Directive,
+    Any,
+}
+
+pub enum SubjectTypeDecl {
+    Entity { entity_type: String },    // subject: Entity<Builder>
+    Any,                               // the explicit default
 }
 
 pub enum ObjectTypeDecl {
@@ -98,22 +151,121 @@ pub enum ObjectTypeDecl {
     Statement,
     Any,                               // Value<text> at storage level
 }
+
+pub struct PredicateRoleDef {
+    pub name: String,
+    pub multiplicity: RoleMultiplicity,
+    pub shape: RoleValueShape,
+    pub slot: Option<StructuralSlot>,
+    pub quantity_of: Option<String>,
+}
+
+pub enum RoleMultiplicity { Required, Optional }
+pub enum RoleValueShape {
+    Entity(String),
+    Scalar(AttrType),
+    Quantity,
+    Union(Vec<RoleValueShape>),
+}
+
+pub struct PredicateInverseDef {
+    pub predicate: String,
+    pub roles: Vec<String>,            // Target role names in source role order
+}
+
+pub struct PredicateRelationDef {
+    pub relation_type: String,
+    pub from_role: String,
+    pub to_role: String,
+}
+
+pub enum FactTypeAst { Event, State, Preference, Attribute, Relationship, Rule }
 ```
 
-`name` is the local predicate name; the full qname is
-`{schema.namespace}:{name}`. The validator + storage layer never
-work with unqualified names — they qualify at parse-completion
-time.
+`StatementKindAst` mirrors `brain_core::StatementKind` minus `Custom`, which is
+named through a `kind {}` declaration rather than this enum, plus the `Any`
+wildcard the DSL adds.
+
+`PredicateDef::resolved_stateful()` folds `stateful` against its kind. Only the
+single-valued kinds — `Attribute` and `Directive` — default to `true`. `Fact`,
+`Preference`, `Event`, `Relation` and `Any` default to cumulative, so a
+single-valued preference must declare `stateful: true` explicitly.
+
+### Ordered shapes and canonical orientation
+
+An empty AST `roles` list derives the compact `subject`, `object` shape in
+that order. Both compact roles are required. In an explicit list each role has
+one value if required and zero or one if optional. A union admits one of its
+declared alternatives. Validation checks the first two roles against the
+predicate's subject and object constraints unless a `relation` binding
+selects the projection roles by name. The relation type's `from_type` and
+`to_type` constrain those roles in that order.
+
+`name` identifies the user role in the ordered declaration. `slot` is a
+`brain_core::nodes::StructuralSlot` that identifies where its filler sits in
+the assertion. An explicit role without a binding uses its name as a qualifier
+label. `shape` and `multiplicity` constrain the allowed filler and its
+presence. `Quantity` is the structured value shape. For `slot quantity`,
+`quantity_of` names the role the quantity measures. The compiler resolves the
+target to that role's ordinal. The canonical renderer writes the name after
+`of`, following the `slot` clause.
+
+An empty AST `fact_types` list derives applicability from the statement
+`kind`. In the compiled assertion schema, `FactTypeAst::Event` maps to the
+assertion kind `Event` and the other DSL fact types map to `State`.
+
+Every predicate key identifies a canonical predicate and its declared role
+order in the effective vocabulary. An alias resolves to that same ID and
+orientation. An inverse names another declared predicate and maps each source
+role to a destination ordinal. The target's inverse must map back with matching
+role shapes and multiplicities and reversed projection endpoints. Resolving
+either declared name uses its own canonical orientation. The reciprocal mapping
+supports an explicit orientation change.
+
+Detect, compose and admission share the same pinned schema generation.
+Composition proposes a predicate sense and cites findings or source text.
+Admission checks applicable kinds, role shapes and entity bindings against
+that schema. A compatible declared predicate retains both the declared role
+name and its structural slot. A sense that cannot bind to a declaration stays
+open with its supported fillers and source citation. See
+[fallback and projections](./06_system_schema.md#4-fallback-and-projections).
+
+### 3a. User-declared kinds
+
+```rust
+pub struct KindDef {
+    pub name: String,                  // local name; qname is {namespace}:{name}
+    pub cardinality: KindCardinalityAst,
+    pub temporal: TemporalModelAst,
+    pub object: Vec<ObjectKindAst>,    // empty = any
+    pub polarity: bool,
+    pub hint: Option<String>,          // classifier hint
+}
+
+pub enum KindCardinalityAst { Single, Set }
+pub enum TemporalModelAst { State, Event, None }
+pub enum ObjectKindAst { Entity, Value, Time, Quantity, List }
+```
+
+These mirror `brain_core::KindCardinality`, `TemporalModel` and the object
+shapes of `StatementObject`.
+
+Declaration identity is `(kind, namespace:name)`. The AST retains local
+declaration names and the reference spelling. Composition resolves references
+from the declaring namespace first, then the system namespace for unqualified
+references. Explicit qualifiers must name a visible declaration in one of
+those namespaces. The effective snapshot uses qualified keys.
 
 ## 4. Relation types
 
 ```rust
 pub struct RelationTypeDef {
-    pub name: String,                  // "reports_to"
+    pub name: String,                  // "managed_by"
     pub from_type: String,             // entity-type name
     pub to_type: String,
     pub cardinality: CardinalityAst,
     pub symmetric: bool,
+    pub hierarchy: Option<HierarchyTierAst>,
     pub properties: Vec<AttributeDecl>,
     pub description: Option<String>,
 }
@@ -166,9 +318,9 @@ pub enum ExtractorField {
     Confidence(f32),                                // pattern fixed
     ConfidenceThreshold(f32),                       // classifier / llm
     Trigger(TriggerExpr),
-    CostBudget(CostExpr),                           // llm
+    CostBudget(CostExpr),                           // llm — declarative
     DependsOn(Vec<String>),                         // extractor names
-    Resolver(ResolverConfig),
+    Resolver(ResolverConfig),                       // placeholder; see below
 }
 
 pub enum CacheConfig { Enabled, Disabled }
@@ -206,35 +358,53 @@ pub enum ConditionValue {
     List(Vec<ConditionValue>),
 }
 
-pub struct ResolverConfig { ... }      // §22 — extractor specifics.
+pub struct ResolverConfig {}           // placeholder — carries no fields yet
 ```
+
+The `resolver { ... }` block parses: the grammar captures its body as opaque
+text up to the closing brace, and the parser produces an empty
+`ResolverConfig`. Nothing downstream reads it. A schema may therefore declare a
+resolver block without effect; the resolver's real knobs live in
+`[extractors.resolver]` configuration, not in the DSL.
 
 The `ExtractorField` flat-enum shape makes the AST easy to
 serialise and validate. The order in which fields appear in the
 source DSL is preserved in the `Vec<ExtractorField>`; the validator
 normalises (e.g., rejects duplicate `model:` declarations).
 
-## 6. Stability + rkyv
+### 5a. `CostBudget` is declarative
 
-The AST is **value-typed** (no rkyv on brain-core / brain-protocol
-side); a separate rkyv shape lives in `brain-metadata` as the
-persisted `SchemaVersionRow` (see [§05](./05_versioning.md) §2).
+`CostBudget` is a full citizen of the AST — parsed, rendered back to
+DSL text, and duplicate-checked like every other field — but nothing
+downstream acts on the figure it carries. The materializer reads the
+field and logs that an extractor declaring one does not get a ceiling:
+*"extractor declares cost_budget; the field is not enforced — spend is
+recorded, not capped."*
 
-Storage and wire layers don't share the AST verbatim — they each
-project to their own representation:
+That is a decision about what Brain is, not an unfinished feature. A
+per-call gate has to refuse a model call on an *estimate* of what it
+will cost, and refusing a call is rationing a key that belongs to the
+tenant, not to Brain. Under BYOK that is not Brain's to do. So the
+spend is **recorded** instead: `cost_micro_usd` on the extraction's row
+in the audit table for the extractor tiers, and the `llm_spend` ledger
+keyed `(namespace, stage)` for the model-backed stages that write no
+audit row. A declared budget is therefore documentation of intent that
+an operator can reconcile against those records.
 
-- **Wire** ([`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md)): `SchemaUploadRequest.source: String` (DSL
-  text) + `Vec<EntityTypeDef>` / `Vec<PredicateDef>` etc. for
-  programmatic uploads.
-- **Storage**: parsed AST is re-projected into the
-  existing `EntityTypeDefinition` / `PredicateDefinition` /
-  `RelationTypeDefinition` rows + a `SchemaVersionRow` archive of
-  the full document.
+The `cost_budget_ms` in the query planner is an unrelated knob with the
+same first word: a latency estimate for one query, which *is* enforced
+— over it, the planner refuses the plan with `PlanError::QueryTooExpensive`
+([12.03](../12_query_optimizer/03_cost_estimation.md)), which reaches the
+client as `InvalidArgument` (0x0040). It budgets milliseconds of Brain's own
+CPU, not a tenant's money.
 
-This indirection keeps the AST flexible (fields may be added without
-breaking on-disk format) and lets the persisted row carry
-constraint context the live rows don't (e.g., the source DSL
-text).
+## 6. Wire and storage
+
+Native uploads carry DSL text in `schema_document`. A read of a declared
+overlay renders its typed declarations as DSL. The exact-space declaration
+store and schema WAL retain the typed overlay, including detector groups and
+predicate metadata. Registry rows provide IDs and projections. Vocabulary
+membership comes from the active declarations ([activation](./05_versioning.md)).
 
 ## 7. Field-order semantics
 
@@ -242,26 +412,17 @@ For `ExtractorField` and `AttributeDecl`, source order matters in
 exactly one place: validation diagnostics quote the line a problem
 appears on. Storage-side reads + writes don't depend on order.
 
-A client-side schema builder is order-agnostic; the round-trip
-`build()` → DSL text → parse may reorder fields (canonical form is
-defined in [§05](./05_versioning.md) §6).
+Canonical rendering sorts unordered declaration sets and predicate alternatives.
+Detector labels, predicate roles and inverse mappings retain their order across
+a parse → render → parse round-trip. See
+[canonical identity](./05_versioning.md#3-effective-schema-identity).
 
 ## 8. Tests
 
-~10 unit tests cover:
-
-- Constructor defaults (`AttributeDecl` with all-default modifiers).
-- Round-trip serde (Schema → JSON → Schema).
-- Discriminant byte stability for `StatementKindAst`,
-  `CardinalityAst`, `ExtractorKindAst`.
-- `ObjectTypeDecl::Entity { entity_type: "Person" }` resolves to
-  the same wire shape as `Entity<Person>`.
-
-## 9. Open questions
-
-See [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md). Notably:
-
-- Q1 — should `Schema` carry a `parent_version` field for diff
-  computation? Deferred per the no-migration scope of v1.
-- Q2 — multi-document schemas (one big document vs many small
-  documents per namespace).
+The AST module's own test is a serde round-trip over a full document — one
+namespace carrying an entity type with a `required unique indexed` attribute,
+two predicates, a relation type and a pattern extractor — asserting
+`Schema -> JSON -> Schema` is an identity and that the item count survives.
+The `schema_declarations` target covers shared parse/render/parse behavior and checks
+that typed role mappings survive the DSL round-trip and that dangling references
+fail validation.

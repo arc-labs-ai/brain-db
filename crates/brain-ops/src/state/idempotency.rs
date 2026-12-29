@@ -91,6 +91,8 @@ fn edge_kind_byte(k: brain_core::EdgeKind) -> u8 {
         brain_core::EdgeKind::Supports => 5,
         brain_core::EdgeKind::References => 6,
         brain_core::EdgeKind::PartOf => 7,
+        brain_core::EdgeKind::Supersedes => 8,
+        brain_core::EdgeKind::ContinuedBy => 9,
     }
 }
 

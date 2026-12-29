@@ -1,6 +1,6 @@
 # 12. Query Optimizer
 
-> **TL;DR.** The query planner picks a strategy (exact vs HNSW, ef_search level, fan-out, filter order, inline-text vs IDs) using simple decision rules — no cost-based optimization, no query rewriting, planning budget under 50 µs. The executor runs the strategy: embed the cue, search HNSW, read the arena and metadata in parallel, merge results, marshal the response. Hosts the VSA algebra module (bind/bundle/unbind over HRR vectors) used in PLAN and REASON. Predictable latency, no surprise plans.
+> **TL;DR.** Four verbs — ENCODE, FORGET, PLAN and REASON — have a planning function that validates the request, bounds its estimated cost and returns a plan struct. **RECALL has none: it plans inside its own handler.** Planning is decision-rule based — no cost-based optimization, no query rewriting — and its budget is a design target of under 100 µs, not a measurement. The executor runs PLAN and REASON: embed the cue, search HNSW, read metadata, fuse the lanes, marshal the response. The crate also hosts the VSA module: the 512-dim HRR algebra (bind / bundle / unbind), whose executor consumer is REASON, and a 384-dim semantic-centroid helper both PLAN and REASON use. Predictable latency, no surprise plans.
 
 ## Status
 
@@ -36,37 +36,42 @@ This document specifies how Brain plans and executes requests. It bridges betwee
 
 - **Connection management.** Defined in [04. Wire Protocol](../04_wire_protocol/00_purpose.md).
 - **Operation semantics.** Defined in [05. Operations](../05_operations/00_purpose.md).
-- **Sharding decisions.** Defined in [16. Sharding & Clustering](../16_sharding/00_purpose.md).
+- **Sharding decisions.** Defined in [16. Sharding](../16_sharding/00_purpose.md).
 - **Background work.** Defined in [15. Background Workers](../15_background_workers/00_purpose.md).
 
 ## 1. The role of planning
 
-A request like "RECALL with this cue, K=10, kind=Episodic" can be satisfied many ways. The planner picks one:
+A planning function answers a narrow set of questions about the request it is handed:
 
-- Use exact (brute-force) search? Or HNSW?
-- ef_search = 64 (fast) or 128 (more recall)?
-- Fan out to all shards or just the agent's shard?
-- Pre-filter on metadata or post-filter?
-- Return text inline or just IDs?
+- Is the request well-formed and within its declared bounds?
+- Does the cost model's estimate fit the budget, or is the request refused as too expensive?
+- How deep and how wide may a traversal run (PLAN / REASON)?
+- Which sub-RECALLs does the plan embed, and with what limit?
 
-The planner makes these decisions based on:
-- The request's parameters.
-- The shard's current state (size, recent activity).
-- Cost estimates.
-- Quality requirements (the client's K and confidence).
+Three decisions a reader might expect here are made elsewhere or not at all. A
+RECALL's HNSW beam (`ef`) is resolved in the semantic retriever, not by the
+planner. There is no exact / brute-force search to choose HNSW over. And
+`include_text` is not a choice: RECALL forces it on for every request.
+
+The inputs are the request's own parameters and the planner context — a
+`PlannerConfig` and a `ShardStats`. The planner reads no storage.
 
 ## 2. The role of execution
 
 Once the plan is chosen, the executor runs it:
 
 - Issue read transactions on the metadata store.
-- Call the embedder to compute query vectors.
+- Call the embedder to compute the query vector.
 - Call HNSW search.
-- Read the arena.
+- Fuse the per-retriever lanes.
 - Apply filters.
 - Marshal results into a response.
 
-The executor handles concurrency: subqueries to multiple shards run in parallel; embedding and HNSW search overlap; result merging happens as data arrives.
+The executor handles concurrency: a namespace-scoped recall's per-shard
+subqueries run in parallel, and the lanes of one recall are joined rather than
+awaited in turn. Embedding and HNSW search do not overlap — the search needs the
+vector the embed produced. The arena is not on this path: it is read once per
+restart, to rebuild the HNSW.
 
 ## 3. The pipeline shape
 
@@ -93,16 +98,19 @@ The executor handles concurrency: subqueries to multiple shards run in parallel;
 [Connection layer]
 ```
 
-The planner and executor are Brain's "brain" — where strategy is chosen and orchestrated.
+Only PLAN and REASON traverse the whole shape. ENCODE and FORGET call their
+planning function as a validation and bounds gate and then do the work in their
+own handler; RECALL plans and executes entirely inside its handler (§8).
 
 ## 4. Latency budget
 
-For a typical RECALL with K=10:
+Every figure in this table is a **design target**, not a measurement. No
+percentile in this chapter has been measured. For a typical RECALL with K=10:
 
 | Stage | Latency budget |
 |---|---|
 | Validate + parse | < 10 µs |
-| Plan | < 50 µs |
+| Plan | < 100 µs |
 | Embed cue | 5-10 ms |
 | HNSW search | 1-2 ms |
 | Metadata lookup (per result) | 1-5 µs × K |
@@ -114,7 +122,7 @@ The embedder dominates. Other stages are a small fraction of the total. The plan
 
 ## 5. Throughput target
 
-Per shard, sustained throughput:
+Design targets, not measurements. Per shard, sustained throughput:
 
 - ENCODE: ~1K-5K/sec (limited by group commit and embedder).
 - RECALL: ~5K-20K/sec (limited by embedder and HNSW).
@@ -133,10 +141,12 @@ The planner is intentionally simple compared to a SQL query optimizer. Brain doe
 Instead, Brain uses:
 
 - Decision rules: "if the request has X, do Y".
-- A small cost estimator for picking ef_search and over_factor.
+- A small cost estimator that bounds a request against a budget, and that offers
+  `pick_ef` and `over_factor` helpers. Nothing on the RECALL path calls either;
+  their live callers are PATH and REASON planning.
 - Predictable execution.
 
-This keeps planning fast (< 50 µs) and predictable (no surprise latency from the planner).
+The target is planning under 100 µs with no surprise latency from the planner.
 
 ## 7. The "no surprise" principle
 
@@ -146,7 +156,11 @@ When the planner has multiple options, it picks based on simple, stable rules. A
 
 ## 8. The relationship to operations
 
-The five core operations (ENCODE, RECALL, PLAN, REASON, FORGET) are different shapes of requests. Each has its own planning rules. Subsequent files cover each.
+Four of the five core operations — ENCODE, FORGET, PLAN and REASON — have a
+planning function under `crates/brain-planner/src/planner/`. RECALL does not:
+its planning lives in `crates/brain-ops/src/handlers/recall.rs`, and where that
+handler and a standalone planning function would disagree, the handler's rule is
+the one that holds. Subsequent files cover each.
 
 Brain also has admin operations (snapshots, recover, stats). These are more straightforward — typically a single operation against the storage layer with light planning.
 
@@ -157,7 +171,7 @@ A request can fail at many stages: validation, embedding, search, storage. The e
 - Catch the error.
 - Map it to a wire-protocol error code.
 - Build an error response.
-- Log details (with trace context).
+- Log details (with trace session).
 
 The error response is sent on the same stream as the request. The client sees a structured error.
 
@@ -173,9 +187,9 @@ They're also where most of Brain's runtime cost is — embedding and search, bot
 
 ## 11. VSA algebra
 
-The planner crate also hosts the **VSA algebra module** — Vector-Symbolic Architecture primitives used to bind / bundle / unbind typed predicates over Holographic Reduced Representation (HRR) vectors. VSA ships as a callable algebra module (see [`./06_vsa_algebra.md`](./06_vsa_algebra.md)).
+The planner crate also hosts the **VSA module** — Vector-Symbolic Architecture primitives that bind / bundle / unbind typed predicates over 512-dim Holographic Reduced Representation (HRR) vectors, plus a 384-dim semantic-centroid helper that shares the bundling algebra but works in the embedding space (see [`./06_vsa_algebra.md`](./06_vsa_algebra.md)).
 
-The module is **wired into REASON's executor** as an automatic internal re-rank nudge (analogical inference, see [`01_architecture/03_primitives.md`](../01_architecture/03_primitives.md) §4.2 and [`06_vsa_algebra.md`](./06_vsa_algebra.md) §6). PLAN integration was never proposed and remains out of scope. The module also ships the deterministic codebook, bind/bundle/unbind operators, and the `analogy_query` API exposed directly for tools and experimentation.
+The module is **wired into REASON's executor** as an automatic internal re-rank nudge (analogical inference, see [`01_architecture/03_primitives.md`](../01_architecture/03_primitives.md) §4.2 and [`06_vsa_algebra.md`](./06_vsa_algebra.md) §6). PLAN has no HRR-algebra tie-in and none is proposed; what it does use from the same module is the 384-dim semantic-centroid helper, a different thing ([`06_vsa_algebra.md`](./06_vsa_algebra.md) §7). The module also ships the `bind` / `bundle` / `unbind` operators, a codebook that reproduces byte-identically for a given seed, and the `analogy_query` entry point, callable directly from in-process consumers and tests.
 
 ---
 

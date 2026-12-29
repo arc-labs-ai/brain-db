@@ -1,6 +1,4 @@
-//! Per-operation request metrics.
-//!
-//! mandates three families:
+//! Per-operation request metrics. Three families:
 //!
 //! - `brain_request_total{op=, status=}` — counter, every completed
 //!   request bumps once.
@@ -9,11 +7,10 @@
 //! - `brain_request_active{op=}` — gauge, incremented when a request
 //!   begins dispatch and decremented when its response frame is sent.
 //!
-//! The spec also lists a `shard=` label on these families. We omit
-//! it deliberately: the dispatch path doesn't know the target shard
-//! until *after* validation, and emitting a partial `shard="?"` label
-//! would corrupt PromQL `sum by (shard)` queries. Per-shard request
-//! counts can be derived from worker / connection metrics.
+//! None of the three carries a `shard=` label: the dispatch path does
+//! not know the target shard until after validation, so a partial
+//! `shard="?"` would corrupt PromQL `sum by (shard)`. Per-shard
+//! request counts come from the worker / connection families instead.
 //!
 //! ## RAII timing
 //!
@@ -64,6 +61,10 @@ const N_OP_STATUS: usize = OP_LABELS.len() * STATUS_LABELS.len();
 /// instance per server, shared via `Arc` across the connection layer
 /// and the admin exposition path.
 pub struct RequestMetrics {
+    classifier: Option<std::sync::Arc<crate::extraction_worker_client::ExtractionWorkerMetrics>>,
+    ingress_refusals: [Counter; 513],
+    malformed_trace_contexts: Counter,
+    scrape_timeouts: Counter,
     /// `op × status` → counter. Indexed by `op_idx * 3 + status_idx`.
     totals: Vec<Counter>,
     /// One histogram per op. Sized 10 — one per `OP_LABELS` entry.
@@ -87,10 +88,63 @@ impl RequestMetrics {
             active.push(Gauge::new());
         }
         Self {
+            classifier: None,
+            ingress_refusals: std::array::from_fn(|_| Counter::new()),
+            malformed_trace_contexts: Counter::new(),
+            scrape_timeouts: Counter::new(),
             totals,
             durations,
             active,
         }
+    }
+
+    #[must_use]
+    pub fn with_extraction_worker(
+        mut self,
+        classifier: std::sync::Arc<crate::extraction_worker_client::ExtractionWorkerMetrics>,
+    ) -> Self {
+        self.classifier = Some(classifier);
+        self
+    }
+
+    pub fn expose_extraction_worker(&self, out: &mut String) {
+        if let Some(classifier) = &self.classifier {
+            classifier.expose(out);
+        }
+    }
+
+    pub fn record_ingress_refusal(&self, opcode: u16) {
+        #[cfg(feature = "telemetry")]
+        self.ingress_refusals[usize::from(opcode).min(512)].inc();
+        #[cfg(not(feature = "telemetry"))]
+        {
+            let _opcode = opcode;
+        }
+    }
+
+    pub fn ingress_refusals(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.ingress_refusals
+            .iter()
+            .enumerate()
+            .map(|(index, counter)| (index, counter.get()))
+    }
+
+    pub fn record_malformed_trace_context(&self) {
+        #[cfg(feature = "telemetry")]
+        self.malformed_trace_contexts.inc();
+    }
+
+    pub fn malformed_trace_contexts(&self) -> u64 {
+        self.malformed_trace_contexts.get()
+    }
+
+    pub fn record_scrape_timeout(&self) {
+        #[cfg(feature = "telemetry")]
+        self.scrape_timeouts.inc();
+    }
+
+    pub fn scrape_timeouts(&self) -> u64 {
+        self.scrape_timeouts.get()
     }
 
     /// Read a counter by `(op_idx, status_idx)`. Intended for

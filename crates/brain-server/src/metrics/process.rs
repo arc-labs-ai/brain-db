@@ -1,6 +1,5 @@
 //! Process-level resource metrics, sourced from `/proc/self/*`.
 //!
-//!
 //! - `process_cpu_seconds_total` — counter, derived from
 //!   `/proc/self/stat` field 14 (utime) + field 15 (stime), in clock
 //!   ticks; divided by `sysconf(_SC_CLK_TCK)`.
@@ -110,15 +109,11 @@ fn capture_open_fds() -> Option<u64> {
 /// User-space clock-tick frequency, used to convert
 /// `/proc/self/stat` jiffies to seconds.
 ///
-/// Hardcoded to 100 — the de-facto modern Linux default
-/// (`CONFIG_HZ_100`). Calling `sysconf(_SC_CLK_TCK)` would be
-/// authoritative but requires `unsafe`, which is reserved
-/// to `crates/brain-storage`. On a 250 Hz or 1000 Hz kernel the
-/// absolute `process_cpu_seconds_total` value is wrong by a fixed
-/// factor; PromQL `rate()` is unaffected (it's scaled the same way).
-///
-/// A safe sysconf wrapper (e.g. `rustix`) or a build-script probe
-/// would let us read the real value.
+/// Hardcoded to 100, the de-facto modern Linux default
+/// (`CONFIG_HZ_100`); `sysconf(_SC_CLK_TCK)` is never consulted. On a
+/// 250 Hz or 1000 Hz kernel the absolute
+/// `process_cpu_seconds_total` value is wrong by a fixed factor;
+/// PromQL `rate()` is unaffected, being scaled the same way.
 const CLOCK_TICKS_PER_SEC: i64 = 100;
 
 fn clock_ticks_per_sec() -> i64 {

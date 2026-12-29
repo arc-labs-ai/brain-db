@@ -1,7 +1,11 @@
 //! Workspace-wide error type and result alias.
 //!
-//! The variant set mirrors the wire-protocol error codes. Keep them
-//! aligned.
+//! Thirteen broad classes, not a mirror of the 69 wire error codes:
+//! `brain-protocol`'s `ErrorCodeWire` is the surface a client sees. Each
+//! crate below the wire carries its own error type instead, so this one
+//! has no production construction site — the single
+//! `From<ProtocolError>` impl, which collapses a protocol error to
+//! `Internal` or `InvalidArgument`, is exercised only by tests.
 
 use thiserror::Error;
 

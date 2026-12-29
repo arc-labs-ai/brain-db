@@ -1,38 +1,147 @@
-//! System schema bootstrap.
-//!
-//! At `MetadataDb::open`, this module:
-//!
-//! 1. Parses + validates the embedded [`SYSTEM_SCHEMA_SOURCE`].
-//! 2. Reads the current active version for the `brain:` namespace.
-//! 3. If unset (fresh DB), runs `schema_upload` to persist + fan
-//!    out into the entity_type / predicate / relation_type /
-//!    extractor intern paths.
-//! 4. If already active (existing DB), reconciles the embedded
-//!    extractor definitions against `EXTRACTORS_TABLE` so a
-//!    codebase upgrade that adds a built-in extractor back-fills
-//!    on next open. Same-content rows no-op; missing rows land;
-//!    diverged rows surface as a hard error so an operator-visible
-//!    upgrade conflict isn't silently overwritten.
-//!
-//! Parse / validate failures **panic** — the source is
-//! `include_str!()` content; a failure is a build bug, not a
-//! runtime condition.
+//! Default extraction configuration and generic graph vocabulary.
 
-use brain_protocol::schema::{parse_schema, validate_system_schema, ValidatedSchema};
-use redb::{Database, ReadableDatabase, WriteTransaction};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
-use crate::schema::apply::{apply_schema_definitions, SchemaApplyError};
-use crate::schema::store::{schema_active, schema_upload, SchemaStoreError};
+use brain_protocol::schema::{
+    parse_schema, render_schema_verified, validate_system_schema, ExtractorField, ParseError,
+    SchemaItem, ValidatedSchema, ValidationErrors,
+};
+use redb::{Database, ReadableTable, TableHandle, WriteTransaction};
 
-/// The embedded system-schema DSL source. Single source of truth
-/// for the built-in `brain:*` types.
+use crate::schema::apply::{apply_schema_definitions, resolve_redeclarations, SchemaApplyError};
+use crate::schema::store::{schema_active_wtxn, schema_upload, SchemaStoreError};
+use crate::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
+use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
+use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
+use crate::tables::scope::{DeclScope, SPACE_BASE};
+
+/// Embedded detector, extractor and generic graph declarations.
 pub const SYSTEM_SCHEMA_SOURCE: &str = include_str!("schema.brain");
 
 /// The namespace name the system schema declares. Reserved.
+// protocol-token: Brain's reserved system namespace
 pub const SYSTEM_SCHEMA_NAMESPACE: &str = "brain";
+
+const ASSERTION_COMPOSER: &str = "llm_predicate";
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum SystemDeclarationError {
+    #[error("embedded system schema: {0}")]
+    Parse(#[from] ParseError),
+    #[error("embedded system schema failed validation: {0:?}")]
+    Validation(ValidationErrors),
+    #[error("embedded system schema cannot be rendered as equivalent DSL")]
+    Render,
+    #[error("embedded system schema has no assertion composition prompt")]
+    MissingComposePrompt,
+    #[error("embedded effective schema: {0}")]
+    Baseline(Arc<ActiveSchemaError>),
+}
+
+#[derive(Debug)]
+pub struct SystemDeclarations {
+    registry: ValidatedSchema,
+    baseline: Arc<SystemSchemaBaseline>,
+    compose_prompt: Box<str>,
+}
+
+impl SystemDeclarations {
+    /// Declarations registered for explicit system operations.
+    pub fn schema(&self) -> &ValidatedSchema {
+        &self.registry
+    }
+
+    /// Default span detection and extraction configuration for an exact space.
+    pub fn baseline(&self) -> &Arc<SystemSchemaBaseline> {
+        &self.baseline
+    }
+
+    pub fn compose_prompt(&self) -> &str {
+        &self.compose_prompt
+    }
+
+    fn load() -> Result<Arc<Self>, SystemDeclarationError> {
+        let schema = parse_schema(SYSTEM_SCHEMA_SOURCE)?;
+        let schema = validate_system_schema(&schema).map_err(SystemDeclarationError::Validation)?;
+        render_schema_verified(schema.as_schema()).ok_or(SystemDeclarationError::Render)?;
+        let compose_prompt = schema
+            .as_schema()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SchemaItem::Extractor(extractor) if extractor.name == ASSERTION_COMPOSER => {
+                    extractor.fields.iter().find_map(|field| match field {
+                        ExtractorField::Prompt(prompt) => Some(prompt.as_str()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .ok_or(SystemDeclarationError::MissingComposePrompt)?
+            .into();
+        let baseline =
+            SystemSchemaBaseline::new(schema.as_schema(), SchemaSnapshotLimits::EMBEDDED)
+                .map_err(|error| SystemDeclarationError::Baseline(Arc::new(error)))?;
+        Ok(Arc::new(Self {
+            registry: schema,
+            baseline: Arc::new(baseline),
+            compose_prompt,
+        }))
+    }
+}
+
+pub fn system_declarations() -> Result<Arc<SystemDeclarations>, SystemDeclarationError> {
+    static SYSTEM: OnceLock<Result<Arc<SystemDeclarations>, SystemDeclarationError>> =
+        OnceLock::new();
+    SYSTEM.get_or_init(SystemDeclarations::load).clone()
+}
+
+/// A system vocabulary row identified by its qualified name and registry ID.
+#[derive(Debug)]
+pub struct SystemItem {
+    qname: String,
+    id: u32,
+}
+
+impl SystemItem {
+    pub fn qname(&self) -> &str {
+        &self.qname
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn incompatible(
+        &self,
+        field: &'static str,
+        stored: impl fmt::Display,
+        embedded: impl fmt::Display,
+    ) -> SystemSchemaError {
+        SystemSchemaError::Incompatible {
+            item: Box::new(SystemItem {
+                qname: self.qname.clone(),
+                id: self.id,
+            }),
+            field,
+            stored: stored.to_string().into_boxed_str(),
+            embedded: embedded.to_string().into_boxed_str(),
+        }
+    }
+}
+
+impl fmt::Display for SystemItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (id {})", self.qname, self.id)
+    }
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum SystemSchemaError {
+    #[error(transparent)]
+    Declaration(#[from] SystemDeclarationError),
+
     #[error("redb transaction error: {0}")]
     Transaction(#[from] redb::TransactionError),
 
@@ -48,15 +157,22 @@ pub enum SystemSchemaError {
     #[error("namespace registry: {0}")]
     Namespace(#[from] crate::namespace::NamespaceOpError),
 
-    #[error("system extractor upgrade: {0}")]
-    ExtractorUpgrade(#[from] crate::extractor::ops::ExtractorOpError),
+    #[error("system extractor reconciliation: {0}")]
+    ExtractorReconcile(#[from] crate::extractor::ops::ExtractorOpError),
 
-    /// A stored `brain:` definition diverges from the embedded
-    /// schema during reconciliation. Surfaced so an operator-edited
-    /// `schema.brain` that breaks a prior definition (entity type,
-    /// predicate, relation type, or extractor) isn't silently
-    /// overwritten. Bumping the schema version (via a real
-    /// SCHEMA_UPLOAD) is the recovery path.
+    #[error(
+        "{item}: field {field} is {stored} in storage and {embedded} in the embedded seed; the data dir was written by an incompatible build"
+    )]
+    Incompatible {
+        item: Box<SystemItem>,
+        field: &'static str,
+        stored: Box<str>,
+        embedded: Box<str>,
+    },
+
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+
     #[error("reconciliation of embedded system schema failed: {0}")]
     Reconcile(#[from] SchemaApplyError),
 }
@@ -67,7 +183,7 @@ pub enum SystemSchemaError {
 pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
     // Ensure every metadata table is materialized before any read.
     // In production this is a no-op (MetadataDb::open already runs
-    // open_or_init_schema which calls materialize_all_tables), but
+    // materialize_all_tables), but
     // direct callers (tests, internal tooling) get the same shape
     // without each site having to remember the dance. The op is
     // idempotent — see `materialize_all_tables_is_idempotent`.
@@ -77,81 +193,171 @@ pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
         wtxn.commit()?;
     }
 
-    let schema = parse_schema(SYSTEM_SCHEMA_SOURCE)
-        .expect("system schema must parse — include_str!() content is compile-time");
-    let validated = validate_system_schema(&schema).unwrap_or_else(|errs| {
-        panic!(
-            "system schema must validate — include_str!() content is compile-time. Errors: {errs:?}"
-        )
-    });
-
-    let active = {
-        let rtxn = db.begin_read()?;
-        schema_active(&rtxn, SYSTEM_SCHEMA_NAMESPACE)?
-    };
-
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
 
     let wtxn = db.begin_write()?;
-    // Seed the reserved `brain` system namespace at id 0 so every shard
-    // has the tenant boundary's system slot present from byte zero.
-    // Idempotent on reopen.
-    crate::namespace::seed_system_namespace(&wtxn, now)?;
-    match active {
-        None => {
-            schema_upload(&wtxn, &validated, now)?;
-        }
-        Some(version) => {
-            reconcile_system_schema(&wtxn, &validated, version, now)?;
-        }
-    }
+    seed_system_schema_in(&wtxn, now)?;
     wtxn.commit()?;
     Ok(())
 }
 
-/// Re-apply the embedded schema's full vocabulary against the stored
-/// `brain:` namespace on every reopen so a codebase upgrade that adds
-/// entity types, predicates, relation types, or extractors back-fills
-/// the missing rows. Same-content rows no-op (the intern paths are
-/// idempotent at the active version); genuinely diverged rows surface
-/// as an error so an operator-edited definition isn't silently
-/// overwritten.
+/// Seed the system schema inside the caller's write transaction, or reconcile
+/// it when the store already has an active `brain:` version. Every table must
+/// already be materialized.
 ///
-/// The earlier reconcile path covered extractors only, which meant a
-/// DB seeded before the rich entity-type vocabulary landed never grew
-/// the new `brain:` entity types. The classifier reads those types as
-/// its GLiNER label set, so a stale snapshot produced zero labels and
-/// the extraction pipeline yielded zero entities. Re-applying the whole
-/// definition set closes that gap.
+/// The rows written depend only on the embedded source, the store's prior
+/// contents and `now_unix_nanos`: a fixed time over the same prior contents
+/// writes the same ids and bytes. A store that already holds this schema
+/// written at `now_unix_nanos` is left unchanged.
+pub fn seed_system_schema_in(
+    wtxn: &WriteTransaction,
+    now_unix_nanos: u64,
+) -> Result<(), SystemSchemaError> {
+    let system = system_declarations()?;
+    let validated = system.schema();
+
+    match schema_active_wtxn(wtxn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))? {
+        None => {
+            // SPACE_BASE: the built-ins are the whole deployment's, not any
+            // one space's. See the note on the other apply call below.
+            schema_upload(
+                wtxn,
+                validated,
+                crate::tables::scope::SPACE_BASE,
+                now_unix_nanos,
+            )?;
+        }
+        Some(version) => {
+            reconcile_system_schema(wtxn, validated, version, now_unix_nanos)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reconcile the stored `brain:` vocabulary with the embedded definitions
+/// at the active schema revision.
 fn reconcile_system_schema(
     wtxn: &WriteTransaction,
     validated: &ValidatedSchema,
     schema_version: u32,
     now_unix_nanos: u64,
 ) -> Result<(), SystemSchemaError> {
-    upgrade_system_extractors(wtxn, validated, schema_version)?;
-    apply_schema_definitions(wtxn, validated, schema_version, now_unix_nanos)?;
+    check_system_vocabulary(wtxn, validated, now_unix_nanos)?;
+    reconcile_system_extractors(wtxn, validated, schema_version)?;
+    // SPACE_BASE, always: the built-ins belong to the system namespace as a
+    // whole and must be visible from every space in every tenant. An
+    // overlay row for them would be unreachable by anyone else.
+    apply_schema_definitions(
+        wtxn,
+        validated,
+        crate::tables::scope::SPACE_BASE,
+        schema_version,
+        now_unix_nanos,
+    )?;
     Ok(())
 }
 
-/// Bring the built-in `brain:` extractor rows up to the compiled definitions.
-///
-/// The system extractors (e.g. the LLM tier's prompt and output schema) are
-/// code, not operator data: nobody can edit the reserved `brain` namespace —
-/// user uploads to it are rejected. But the runtime extractors are
-/// materialised from these stored rows, so without this a changed built-in
-/// definition could never reach an existing database, and the strict
-/// divergence check below would even refuse to open it. Rows are replaced in
-/// place (same id), so audit rows and mention provenance keep resolving.
-fn upgrade_system_extractors(
+/// Declared identity constraints must match before registry projections are
+/// reconciled. Undeclared rows can be adopted, and mutable fields restamped.
+fn check_system_vocabulary(
+    wtxn: &WriteTransaction,
+    validated: &ValidatedSchema,
+    now_unix_nanos: u64,
+) -> Result<(), SystemSchemaError> {
+    let declarations = resolve_redeclarations(wtxn, validated, SPACE_BASE, now_unix_nanos)?;
+    let mut predicates = declarations.predicates.into_iter();
+    let mut relations = declarations.relation_types.into_iter();
+    let predicate_index = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+    let predicate_rows = wtxn.open_table(PREDICATES_TABLE)?;
+    let relation_index = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+    let relation_rows = wtxn.open_table(RELATION_TYPES_TABLE)?;
+
+    for declaration in &validated.as_schema().items {
+        match declaration {
+            SchemaItem::Predicate(_) => {
+                let embedded = predicates.next().expect("resolved predicate declaration");
+                let qname = format!("{SYSTEM_SCHEMA_NAMESPACE}:{}", embedded.name);
+                let Some(id) = predicate_index.get(&(SPACE_BASE, qname.as_str()))? else {
+                    continue;
+                };
+                let id = id.value();
+                let row = predicate_rows
+                    .get(&id)?
+                    .ok_or_else(|| {
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({SPACE_BASE:?}, {qname:?}) points to missing {} key {id}",
+                            PREDICATES_BY_SCOPE_TABLE.name(),
+                            PREDICATES_TABLE.name(),
+                        ))
+                    })?
+                    .value();
+                if !row.origin().is_schema_declared() {
+                    continue;
+                }
+
+                let item = SystemItem { qname, id };
+                if let Some(error) = crate::schema::predicate::first_constraint_mismatch(
+                    &row,
+                    embedded.kind_constraint,
+                    embedded.object_constraint,
+                    embedded.subject_entity_type_id,
+                    embedded.is_stateful,
+                    |field, stored, embedded| item.incompatible(field, stored, embedded),
+                ) {
+                    return Err(error);
+                }
+            }
+            SchemaItem::RelationType(_) => {
+                let embedded = relations
+                    .next()
+                    .expect("resolved relation type declaration");
+                let qname = format!("{SYSTEM_SCHEMA_NAMESPACE}:{}", embedded.name);
+                let Some(id) = relation_index.get(&(SPACE_BASE, qname.as_str()))? else {
+                    continue;
+                };
+                let id = id.value();
+                let row = relation_rows
+                    .get(&id)?
+                    .ok_or_else(|| {
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({SPACE_BASE:?}, {qname:?}) points to missing {} key {id}",
+                            RELATION_TYPES_BY_SCOPE_TABLE.name(),
+                            RELATION_TYPES_TABLE.name(),
+                        ))
+                    })?
+                    .value();
+                if !row.origin().is_schema_declared() {
+                    continue;
+                }
+
+                let item = SystemItem { qname, id };
+                if let Some(error) = crate::relation::types::first_constraint_mismatch(
+                    &row,
+                    embedded.from_type,
+                    embedded.to_type,
+                    embedded.cardinality,
+                    embedded.is_symmetric,
+                    |field, stored, embedded| item.incompatible(field, stored, embedded),
+                ) {
+                    return Err(error);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Restore the compiled definitions while preserving the extractor IDs
+/// referenced by audit rows and mention provenance.
+fn reconcile_system_extractors(
     wtxn: &WriteTransaction,
     validated: &ValidatedSchema,
     schema_version: u32,
 ) -> Result<(), SystemSchemaError> {
-    use brain_protocol::schema::SchemaItem;
     let schema = validated.as_schema();
     for item in &schema.items {
         let SchemaItem::Extractor(e) = item else {
@@ -159,7 +365,7 @@ fn upgrade_system_extractors(
         };
         let blob = serde_json::to_vec(e)
             .map_err(|err| SchemaApplyError::ExtractorEncode(err.to_string()))?;
-        let kind = crate::schema::apply::map_extractor_kind(e.kind);
+        let kind = crate::schema_extractor_kind::extractor_kind(e.kind);
         crate::extractor::ops::extractor_replace_system_definition(
             wtxn,
             &schema.namespace,
@@ -176,13 +382,14 @@ fn upgrade_system_extractors(
 mod tests {
     use super::*;
     use crate::extractor::ops::ExtractorOpError;
-    use crate::schema::store::{schema_get, schema_list};
-    use brain_core::EntityType;
+    use crate::schema::store::{schema_active, schema_get, schema_list};
+    use redb::ReadableDatabase;
+    use redb::{ReadableTable, ReadableTableMetadata};
+    use std::collections::BTreeMap;
 
     #[test]
     fn system_schema_parses_and_validates() {
-        let schema = parse_schema(SYSTEM_SCHEMA_SOURCE).expect("system schema parses");
-        let _ = validate_system_schema(&schema).expect("system schema validates under system mode");
+        system_declarations().expect("system schema parses, validates and renders");
     }
 
     #[test]
@@ -197,18 +404,22 @@ mod tests {
     }
 
     #[test]
-    fn seed_first_open_creates_brain_v1() {
+    fn seed_first_open_creates_system_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
         let db = Database::create(&path).unwrap();
         seed_system_schema(&db).unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        assert_eq!(schema_active(&rtxn, "brain").unwrap(), Some(1));
-        let row = schema_get(&rtxn, "brain", 1).unwrap().unwrap();
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("brain")).unwrap(),
+            Some(1)
+        );
+        let row = schema_get(&rtxn, DeclScope::base("brain"), 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(row.namespace, "brain");
         assert_eq!(row.version, 1);
-        assert_eq!(row.validator_version, 1);
     }
 
     #[test]
@@ -224,29 +435,111 @@ mod tests {
             seed_system_schema(&db).unwrap();
 
             let rtxn = db.begin_read().unwrap();
-            let list = schema_list(&rtxn, "brain").unwrap();
+            let list = schema_list(&rtxn, DeclScope::base("brain")).unwrap();
             assert_eq!(list.len(), 1, "reopen must not create v2");
             assert_eq!(list[0].version, 1);
         }
     }
 
     #[test]
-    fn person_resolves_to_id_one() {
+    fn detector_hints_do_not_seed_entity_types() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
         let db = Database::create(&path).unwrap();
         seed_system_schema(&db).unwrap();
 
-        // Verify the Person entity-type row exists at PERSON_ID.
         use crate::tables::entity_type::ENTITY_TYPES_TABLE;
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let row = t
-            .get(&EntityType::PERSON_ID.raw())
+        assert!(t.is_empty().unwrap());
+    }
+
+    #[test]
+    fn system_schema_composes_detection_only_defaults_and_user_labels() {
+        use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds};
+        use crate::space_schema::ActiveSchemaSnapshot;
+        use brain_core::nodes::assertion_derivation::SchemaViewLimits;
+        use brain_core::{EntityTypeId, SpaceId};
+        use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let system = system_declarations().unwrap();
+        let limits = SchemaSnapshotLimits::EMBEDDED;
+        let compile = |snapshot: &ActiveSchemaSnapshot, entities| {
+            ActiveVocabulary::from_snapshot(
+                snapshot,
+                &DeclaredSchemaIds::new(entities, BTreeMap::new(), BTreeMap::new()),
+                SchemaViewLimits {
+                    max_entries: 80,
+                    max_text_bytes: 4096,
+                },
+            )
             .unwrap()
-            .unwrap()
-            .value();
-        assert_eq!(row.name, "Person");
+        };
+        let default = compile(
+            &system.baseline().initial(identity).unwrap(),
+            BTreeMap::new(),
+        );
+        let prompts = |vocabulary: &ActiveVocabulary| {
+            vocabulary
+                .detection_labels()
+                .groups()
+                .iter()
+                .flat_map(|group| {
+                    group
+                        .labels
+                        .iter()
+                        .map(|label| (label.prompt.to_string(), label.entity_type))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let expected = BTreeMap::from([
+            ("named person".into(), None),
+            ("named organisation or group".into(), None),
+            ("named place".into(), None),
+            ("named thing or product".into(), None),
+            ("date or time expression".into(), None),
+            ("quantity".into(), None),
+        ]);
+        assert_eq!(prompts(&default), expected);
+
+        let overlay = parse_schema(
+            r#"
+namespace clinic
+define entity_type Clinician { gliner_label: "named person" }
+define entity_type Medication { gliner_label: "medication" }
+define label_group devices { kind: Entity labels: [thing: "medical device"] }
+"#,
+        )
+        .unwrap();
+        let composed = ActiveSchemaSnapshot::compose(
+            identity,
+            1,
+            Arc::clone(system.baseline()),
+            Some(&overlay),
+            limits,
+        )
+        .unwrap();
+        let clinician = EntityTypeId::from(1);
+        let medication = EntityTypeId::from(2);
+        let vocabulary = compile(
+            &composed,
+            BTreeMap::from([
+                ("clinic:Clinician".into(), clinician),
+                ("clinic:Medication".into(), medication),
+            ]),
+        );
+        let mut expected = expected;
+        expected.insert("named person".into(), Some(clinician));
+        expected.remove("named thing or product");
+        expected.insert("medical device".into(), None);
+        expected.insert("medication".into(), Some(medication));
+        assert_eq!(prompts(&vocabulary), expected);
     }
 
     #[test]
@@ -258,10 +551,9 @@ mod tests {
 
         let rtxn = db.begin_read().unwrap();
         let all = crate::extractor::ops::extractor_list(&rtxn).unwrap();
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 2);
         let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"entity_mentions"));
-        assert!(names.contains(&"gliner"));
+        assert!(names.contains(&"classifier"));
         assert!(names.contains(&"llm_predicate"));
         for ext in &all {
             assert_eq!(ext.namespace, "brain");
@@ -276,84 +568,52 @@ mod tests {
         seed_system_schema(&db).unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let entity_mentions =
-            crate::extractor::ops::extractor_lookup_by_qname(&rtxn, "brain", "entity_mentions")
-                .unwrap()
-                .expect("entity_mentions registered");
-        let gliner = crate::extractor::ops::extractor_lookup_by_qname(&rtxn, "brain", "gliner")
-            .unwrap()
-            .expect("gliner registered");
-        let llm_predicate =
-            crate::extractor::ops::extractor_lookup_by_qname(&rtxn, "brain", "llm_predicate")
-                .unwrap()
-                .expect("llm_predicate registered");
-        assert_eq!(entity_mentions.id().raw(), 1);
-        assert_eq!(gliner.id().raw(), 2);
-        assert_eq!(llm_predicate.id().raw(), 3);
+        let classifier = crate::extractor::ops::extractor_lookup_by_qname(
+            &rtxn,
+            DeclScope::base("brain"),
+            "classifier",
+        )
+        .unwrap()
+        .expect("classifier registered");
+        let llm_predicate = crate::extractor::ops::extractor_lookup_by_qname(
+            &rtxn,
+            DeclScope::base("brain"),
+            "llm_predicate",
+        )
+        .unwrap()
+        .expect("llm_predicate registered");
+        assert_eq!(classifier.id().raw(), 1);
+        assert_eq!(llm_predicate.id().raw(), 2);
     }
 
     #[test]
-    fn system_schema_entity_type_ids_are_stable() {
-        use crate::tables::entity_type::ENTITY_TYPES_TABLE;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        let db = Database::create(&path).unwrap();
-        seed_system_schema(&db).unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        for (expected_id, name) in [
-            (1u32, "Person"),
-            (2, "Organization"),
-            (3, "Project"),
-            (4, "Event"),
-            (5, "Place"),
-            (6, "Concept"),
-        ] {
-            let row = t
-                .get(&expected_id)
-                .unwrap()
-                .unwrap_or_else(|| panic!("EntityTypeId({expected_id}) ({name}) missing"))
-                .value();
-            assert_eq!(row.name, name, "id {expected_id}");
-        }
-    }
-
-    #[test]
-    fn system_schema_predicate_ids_are_stable() {
-        use crate::schema::predicate::predicate_lookup_by_qname;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        let db = Database::create(&path).unwrap();
-        seed_system_schema(&db).unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        // Predicates are an OPEN vocabulary: the seed declares ONLY the five
-        // `behavior_*` predicates (resolved by qname by MATERIALIZE_PROCEDURAL).
-        // Every domain predicate is coined on the fly at write time and is
-        // deliberately absent from the seed.
-        for (expected_id, name) in [
-            (1u32, "behavior_tone"),
-            (2, "behavior_style"),
-            (3, "behavior_avoids"),
-            (4, "behavior_prefers"),
-            (5, "behavior_constraint"),
-        ] {
-            let row = predicate_lookup_by_qname(&rtxn, "brain", name)
-                .unwrap()
-                .unwrap_or_else(|| panic!("brain:{name} predicate missing"));
-            assert_eq!(row.id.raw(), expected_id, "brain:{name}");
-        }
-
-        // A removed domain predicate must NOT be pre-seeded.
-        assert!(
-            predicate_lookup_by_qname(&rtxn, "brain", "works_at")
-                .unwrap()
-                .is_none(),
-            "brain:works_at must not be seeded — predicates are open-vocab"
+    fn system_schema_declares_only_detection_extraction_generic_relation_and_holding() {
+        let system = system_declarations().unwrap();
+        let items = &system.schema().as_schema().items;
+        assert_eq!(items.len(), 7);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, SchemaItem::DetectionLabelGroup(_)))
+                .count(),
+            3
         );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, SchemaItem::Extractor(_)))
+                .count(),
+            2
+        );
+        assert!(items.iter().any(|item| matches!(item, SchemaItem::RelationType(relation) if relation.name == "related_to")));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            SchemaItem::Predicate(predicate)
+                if predicate.name == "holds"
+                    && predicate.kind == brain_protocol::schema::StatementKindAst::Fact
+                    && predicate.stateful == Some(false)
+                    && !predicate.volatile
+        )));
     }
 
     #[test]
@@ -364,24 +624,24 @@ mod tests {
         seed_system_schema(&db).unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let row =
-            crate::extractor::ops::extractor_lookup_by_qname(&rtxn, "brain", "entity_mentions")
-                .unwrap()
-                .unwrap();
+        let row = crate::extractor::ops::extractor_lookup_by_qname(
+            &rtxn,
+            DeclScope::base("brain"),
+            "llm_predicate",
+        )
+        .unwrap()
+        .expect("brain:llm_predicate registered");
         let ast: brain_protocol::schema::ExtractorDef =
-            serde_json::from_slice(&row.definition_blob).expect("decode AST");
-        assert_eq!(ast.name, "entity_mentions");
-        assert!(
-            matches!(
-                ast.target,
-                brain_protocol::schema::ExtractorTarget::EntityOrStatement
-            ),
-            "entity_mentions targets the union of entity + statement kinds",
+            serde_json::from_slice(&row.definition_blob).expect("decode brain:llm_predicate AST");
+        let model = ast.fields.iter().find_map(|field| match field {
+            brain_protocol::schema::ExtractorField::Model(model) => Some(model.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            model,
+            Some("gpt-6-luna"),
+            "brain:llm_predicate stored model"
         );
-        let has_patterns = ast.fields.iter().any(
-            |f| matches!(f, brain_protocol::schema::ExtractorField::Patterns(p) if p.len() == 2),
-        );
-        assert!(has_patterns);
     }
 
     #[test]
@@ -397,17 +657,14 @@ mod tests {
 
         let rtxn = db.begin_read().unwrap();
         let all = crate::extractor::ops::extractor_list(&rtxn).unwrap();
-        assert_eq!(all.len(), 3, "reopen must not duplicate built-ins");
+        assert_eq!(all.len(), 2, "reopen must not duplicate built-ins");
     }
 
-    /// Reconciliation back-fills a built-in extractor row that's
-    /// missing on reopen. Simulates the upgrade-time silent drift
-    /// case: a deployment booted under a prior codebase version
-    /// that pre-dated the row's introduction; the new boot picks
-    /// it up.
+    /// Reopening restores a missing built-in extractor and its name index.
     #[test]
     fn reconciliation_backfills_missing_extractor() {
-        use crate::tables::extractor::{EXTRACTORS_BY_QNAME_TABLE, EXTRACTORS_TABLE};
+        use crate::tables::extractor::{EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE};
+        use crate::tables::scope::SPACE_BASE;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
@@ -415,15 +672,14 @@ mod tests {
             let db = Database::create(&path).unwrap();
             seed_system_schema(&db).unwrap();
 
-            // Manually drop the `gliner` row + its qname index
-            // entry to simulate a DB that pre-dates that extractor's
-            // addition. The schema-active row stays as-is so the
-            // reconcile branch (not the seed branch) fires on
-            // reopen.
+            // Remove the classifier and its name index from a seeded store.
             let wtxn = db.begin_write().unwrap();
             let removed_id = {
-                let mut idx = wtxn.open_table(EXTRACTORS_BY_QNAME_TABLE).unwrap();
-                let guard = idx.remove(&"brain:gliner").unwrap().unwrap();
+                let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
+                let guard = idx
+                    .remove(&(SPACE_BASE, "brain:classifier"))
+                    .unwrap()
+                    .unwrap();
                 guard.value()
             };
             {
@@ -433,16 +689,20 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        // Reopen — reconcile should re-intern `gliner`.
+        // Reopen — reconcile should re-intern `classifier`.
         let db = Database::open(&path).unwrap();
         seed_system_schema(&db).unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let restored = crate::extractor::ops::extractor_lookup_by_qname(&rtxn, "brain", "gliner")
-            .unwrap()
-            .expect("gliner restored by reconciliation");
+        let restored = crate::extractor::ops::extractor_lookup_by_qname(
+            &rtxn,
+            DeclScope::base("brain"),
+            "classifier",
+        )
+        .unwrap()
+        .expect("classifier restored by reconciliation");
         assert_eq!(restored.namespace, "brain");
-        assert_eq!(restored.name, "gliner");
+        assert_eq!(restored.name, "classifier");
     }
 
     /// Reconciliation is a no-op when the table already matches
@@ -472,12 +732,8 @@ mod tests {
         );
     }
 
-    /// A diverged BUILT-IN extractor row (same qname, different
-    /// definition_blob) is restored to the compiled definition on reopen, in
-    /// place (same id). System extractors are code: the runtime is built from
-    /// these rows, and the reserved `brain` namespace cannot be uploaded to,
-    /// so refusing (the old contract) left a changed built-in prompt unable
-    /// to ever reach an existing database.
+    /// Reopening restores the compiled definition while preserving the
+    /// built-in extractor's ID.
     #[test]
     fn reconciliation_restores_a_diverged_system_extractor_in_place() {
         use crate::tables::extractor::{ExtractorDefinition, EXTRACTORS_TABLE};
@@ -490,7 +746,8 @@ mod tests {
             let compiled = {
                 let rtxn = db.begin_read().unwrap();
                 let t = rtxn.open_table(EXTRACTORS_TABLE).unwrap();
-                t.get(&1u32).unwrap().unwrap().value()
+                let guard = t.get(&1u32).unwrap().unwrap();
+                guard.value()
             };
             let wtxn = db.begin_write().unwrap();
             {
@@ -498,8 +755,8 @@ mod tests {
                 let tampered = ExtractorDefinition::new(
                     brain_core::ExtractorId::from(1),
                     "brain".into(),
-                    "entity_mentions".into(),
-                    brain_core::ExtractorKind::Pattern,
+                    "classifier".into(),
+                    brain_core::ExtractorKind::Classifier,
                     1,
                     b"tampered-definition".to_vec(),
                     0,
@@ -511,7 +768,7 @@ mod tests {
         };
 
         let db = Database::open(&path).unwrap();
-        seed_system_schema(&db).expect("a diverged built-in is upgraded, not refused");
+        seed_system_schema(&db).expect("reconcile the built-in definition");
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(EXTRACTORS_TABLE).unwrap();
         let row = t.get(&1u32).unwrap().unwrap().value();
@@ -535,68 +792,5 @@ mod tests {
         )
         .expect_err("user namespace");
         assert!(matches!(err, ExtractorOpError::NotSystemNamespace(_)));
-    }
-
-    /// Regression for the `entities=0` extraction bug: a DB seeded
-    /// before the full entity-type vocabulary landed (simulated here
-    /// by deleting the entity-type rows) must have those types
-    /// back-filled on reopen. The classifier reads them as its GLiNER
-    /// label set — a stale, empty snapshot yielded zero spans and the
-    /// pipeline persisted zero entities.
-    #[test]
-    fn reopen_backfills_missing_entity_types() {
-        use crate::tables::entity_type::ENTITY_TYPES_TABLE;
-        use redb::ReadableTable;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        {
-            let db = Database::create(&path).unwrap();
-            seed_system_schema(&db).unwrap();
-
-            // Simulate a stale seed: wipe every entity-type row while
-            // leaving the active schema-version row intact, so the next
-            // open takes the reconcile (Some(version)) branch with an
-            // empty entity-type table.
-            let wtxn = db.begin_write().unwrap();
-            {
-                let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-                let keys: Vec<u32> = t.iter().unwrap().map(|e| e.unwrap().0.value()).collect();
-                for k in keys {
-                    t.remove(&k).unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-
-            // Confirm the table really is empty before reopen.
-            let rtxn = db.begin_read().unwrap();
-            let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-            assert_eq!(t.iter().unwrap().count(), 0, "precondition: types wiped");
-        }
-
-        // Reopen takes the reconcile branch and must back-fill.
-        let db = Database::open(&path).unwrap();
-        seed_system_schema(&db).unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let names: Vec<String> = t
-            .iter()
-            .unwrap()
-            .map(|e| e.unwrap().1.value().name)
-            .collect();
-        for expected in [
-            "Person",
-            "Organization",
-            "Project",
-            "Event",
-            "Place",
-            "Concept",
-        ] {
-            assert!(
-                names.iter().any(|n| n == expected),
-                "entity type {expected} must be back-filled on reopen; got {names:?}",
-            );
-        }
     }
 }

@@ -1,0 +1,15 @@
+{
+  "envelope": {},
+  "body": {
+    "memory_id": 90741964512250256923566561981804856388,
+    "limit": 2,
+    "min_score": 0.5,
+    "same_speaker": true,
+    "act_as": {
+      "namespace": "tenant",
+      "space": "support-bot:user123",
+      "subject": "reader",
+      "grant": 2
+    }
+  }
+}

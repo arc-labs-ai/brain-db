@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! WAL retention worker tests.
 //!
 //! Guards which WAL segments may be deleted: `decide_deletions` keeps any
@@ -8,13 +7,12 @@
 //! rejecting source skips deletion, and a failing list surfaces as a
 //! `WorkerError`. Source behaviour is faked to isolate the policy wiring.
 
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_ops::OpsContext;
 use brain_workers::wal_retention::{CheckpointFuture, DeleteFuture, SegmentListFuture};
 use brain_workers::{
     decide_deletions, CheckpointDesc, DisabledWalRetentionSource, SegmentDesc, WalRetentionSource,
@@ -28,38 +26,40 @@ use parking_lot::Mutex;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
     }
 }
 
-fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
+fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let _metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     (
-        Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,
     )
 }
 
 async fn run_one(
     worker: &WalRetentionWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -248,7 +248,7 @@ fn rejecting_source_makes_worker_skip_deletion() {
 }
 
 // ===========================================================================
-// Cycle (4).
+// Cycle (6).
 // ===========================================================================
 
 #[test]
@@ -308,6 +308,74 @@ fn failed_list_source_propagates_as_worker_error() {
     });
 }
 
+const DELETE_BUDGET: Duration = Duration::from_millis(50);
+
+struct SlowListingSource {
+    listed: Result<Vec<SegmentDesc>, &'static str>,
+    deleted: Arc<Mutex<Vec<u64>>>,
+}
+
+impl WalRetentionSource for SlowListingSource {
+    fn current_checkpoint(&self) -> CheckpointFuture<'_> {
+        Box::pin(async { Ok(CheckpointDesc { durable_lsn: 1000 }) })
+    }
+
+    fn list_segments(&self) -> SegmentListFuture<'_> {
+        Box::pin(async {
+            glommio::timer::sleep(DELETE_BUDGET * 2).await;
+            match &self.listed {
+                Ok(segments) => Ok(segments.clone()),
+                Err(message) => Err(WalRetentionSourceError::Failed((*message).into())),
+            }
+        })
+    }
+
+    fn delete_segment(&self, segment_id: u64) -> DeleteFuture<'_> {
+        Box::pin(async move {
+            self.deleted.lock().push(segment_id);
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn slow_failed_listing_returns_worker_error_without_deleting() {
+    glommio_run(|| async {
+        let (ops, _td) = make_ops_context();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let worker = WalRetentionWorker::new(Arc::new(SlowListingSource {
+            listed: Err("io: boom"),
+            deleted: deleted.clone(),
+        }));
+        let mut config = worker.config();
+        config.max_runtime = DELETE_BUDGET;
+        let result = run_one(&worker.with_config(config), ops).await;
+        assert!(
+            matches!(&result, Err(brain_workers::WorkerError::Ops(message)) if message == "wal list: io: boom"),
+            "unexpected cycle result: {result:?}"
+        );
+        assert!(deleted.lock().is_empty());
+    });
+}
+
+#[test]
+fn slow_successful_listing_still_retires_oldest_segment() {
+    glommio_run(|| async {
+        let (ops, _td) = make_ops_context();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let worker = WalRetentionWorker::new(Arc::new(SlowListingSource {
+            listed: Ok(vec![seg(1, 0, 500), seg(2, 500, 800), seg(3, 800, 1500)]),
+            deleted: deleted.clone(),
+        }));
+        let mut config = worker.config();
+        config.max_runtime = DELETE_BUDGET;
+        config.batch_size = 1;
+        let processed = run_one(&worker.with_config(config), ops).await.unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(deleted.lock().as_slice(), &[1]);
+    });
+}
+
 // ===========================================================================
 // Worker integration (1).
 // ===========================================================================
@@ -325,6 +393,56 @@ fn retention_buffer_keeps_segments_under_cutoff() {
         let processed = run_one(&worker, ops).await.unwrap();
         // seg 1 (last=500) < 600 → deletable; seg 2 (last=800) not.
         assert_eq!(processed, 1);
+    });
+}
+
+struct PendingListing(flume::Sender<()>);
+
+impl WalRetentionSource for PendingListing {
+    fn current_checkpoint(&self) -> CheckpointFuture<'_> {
+        Box::pin(async { Ok(CheckpointDesc { durable_lsn: 1000 }) })
+    }
+
+    fn list_segments(&self) -> SegmentListFuture<'_> {
+        Box::pin(async {
+            self.0.send_async(()).await.unwrap();
+            std::future::pending().await
+        })
+    }
+
+    fn delete_segment(&self, _: u64) -> DeleteFuture<'_> {
+        panic!("an interrupted scan must not start a deletion")
+    }
+}
+
+#[test]
+fn shutdown_interrupts_pending_segment_listing() {
+    glommio_run(|| async {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use futures_lite::FutureExt;
+
+        let (ops, _td) = make_ops_context();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctx = WorkerContext {
+            ops,
+            shutdown: shutdown.clone(),
+        };
+        let (entered_tx, entered_rx) = flume::bounded(1);
+        let worker = WalRetentionWorker::new(Arc::new(PendingListing(entered_tx)));
+        let stop = async {
+            entered_rx.recv_async().await.unwrap();
+            shutdown.store(true, Ordering::Relaxed);
+        };
+        let joined = futures_lite::future::zip(worker.run_cycle(&ctx), stop);
+        let (result, ()) = async { Some(joined.await) }
+            .or(async {
+                glommio::timer::sleep(Duration::from_secs(1)).await;
+                None
+            })
+            .await
+            .expect("worker did not stop");
+        assert_eq!(result.unwrap(), 0);
     });
 }
 

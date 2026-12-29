@@ -11,12 +11,21 @@
 use brain_core::EdgeKind;
 use brain_protocol::envelope::request::ObservationInput;
 
-use super::common::RecallSubStep;
+use super::common::{RecallSubStep, SessionScope};
 use super::path::{EvidenceResponseStep, TraversalStep};
 use super::recall::EmbeddingStep;
 
 #[derive(Debug, Clone)]
 pub struct ReasonPlan {
+    /// Membership restricts evidence: committed and pending memories, typed
+    /// statements, and entity name mentions must belong to a listed session.
+    /// Empty admits every session.
+    /// Memory-id seeds are subject to the same scope. Memory relations and
+    /// entity identities carry no session: relations remain traversable and
+    /// identities remain usable; displayed names use scoped mentions. Predicate
+    /// definitions, lookup indexes and contradiction membership records are also
+    /// sessionless structure and remain available under any evidence scope.
+    pub session_scope: SessionScope,
     pub observation: ObservationInput,
     pub depth: u32,
     pub confidence_threshold: f32,

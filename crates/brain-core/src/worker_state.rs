@@ -16,7 +16,7 @@ use crate::MemoryId;
 // Identifiers.
 // ---------------------------------------------------------------------------
 
-/// UUIDv7 identifier for a single backfill / migration request.
+/// UUIDv7 identifier for a single backfill request.
 /// Lets operators cancel + look up by id.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BackfillId(pub Uuid);
@@ -146,7 +146,9 @@ pub struct BackfillProgress {
     pub request_id: Option<BackfillId>,
     /// Items marked `Completed` during this run (including dry-run).
     pub completed: u64,
-    /// Items that hit `MAX_ATTEMPTS` failures.
+    /// Memory and extractor pairs whose checkpoint failed
+    /// `MAX_ATTEMPTS_PER_ITEM` times, plus one when the run ended because
+    /// more than `MAX_ATTEMPTS_PER_ITEM` consecutive steps faulted.
     pub failed: u64,
     /// Items whose checkpoint was already `Completed` from a prior
     /// run (resume path).
@@ -156,8 +158,9 @@ pub struct BackfillProgress {
     pub last_processed_memory_id: Option<MemoryId>,
     /// `true` iff the worker is mid-run.
     pub running: bool,
-    /// Estimated wall-time remaining at the worker's current
-    /// throughput. `None` until the worker has processed > 50 items.
+    /// Estimated wall-time remaining. Always `None`: the backfill worker
+    /// computes no throughput estimate, and the admin status route reports
+    /// `eta_secs: null`.
     pub eta: Option<Duration>,
 }
 

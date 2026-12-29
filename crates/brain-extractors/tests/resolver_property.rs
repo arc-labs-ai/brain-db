@@ -20,11 +20,34 @@ use brain_core::{Entity, EntityId, EntityType};
 use brain_extractors::resolver::{
     resolve_or_create, Resolution, ResolutionTier, DEFAULT_FUZZY_THRESHOLD,
 };
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::MetadataDb;
 use proptest::collection::vec as pvec;
 use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
+
+/// The key source these tests name entities under: a fixed name-tag key, so a
+/// tag computed in one transaction matches one computed in the next, plus the
+/// fixture subject's data key.
+fn keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
+
+/// The subject every surface form in these tests is attributed to, with the
+/// keys that read what it wrote. An entity row holds no name: every spelling
+/// is a mention sealed under one subject's data key, so a resolver pass names
+/// a subject or it records nothing.
+fn mctx(
+    k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys,
+) -> brain_extractors::resolver::MentionContext<'_> {
+    brain_extractors::resolver::MentionContext {
+        keys: k,
+        subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        session: brain_core::SessionId::NONE,
+        memory_id: brain_core::MemoryId::from_raw(1),
+    }
+}
 
 /// Fixed (namespace, space) scope for resolver tests.
 fn test_scope() -> brain_metadata::RowScope {
@@ -35,7 +58,11 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 
 fn open_db() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().unwrap();
-    let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        test_scope().namespace_id,
+    )
+    .with_entity_keys(std::sync::Arc::new(keys()));
     (dir, db)
 }
 
@@ -53,7 +80,16 @@ fn replay(seq: &[(String, &str)]) -> Vec<(String, EntityId)> {
         if normalize_name(sf).is_empty() {
             continue;
         }
-        let res = resolve_or_create(&wtxn, test_scope(), sf, qname, 0.9, NOW + i as u64).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&keys()),
+            test_scope(),
+            sf,
+            qname,
+            0.9,
+            NOW + i as u64,
+        )
+        .unwrap();
         out.push((sf.clone(), res.entity_id));
     }
     wtxn.commit().unwrap();
@@ -93,7 +129,7 @@ proptest! {
     /// merging behaviour).
     #[test]
     fn replay_on_fresh_db_is_deterministic(
-        seq in pvec(("[a-zA-Z ]{2,12}", prop::sample::select(vec!["brain:Person", "brain:Organization"])), 1..16)
+        seq in pvec(("[a-zA-Z ]{2,12}", prop::sample::select(vec!["fixture:Person", "fixture:Organization"])), 1..16)
     ) {
         let seq: Vec<(String, &str)> = seq.into_iter().collect();
         let a = replay(&seq);
@@ -106,13 +142,13 @@ proptest! {
     #[test]
     fn same_surface_form_resolves_to_same_id(
         sf in "[a-zA-Z]{3,10}( [a-zA-Z]{3,10})?",
-        qname in prop::sample::select(vec!["brain:Person", "brain:Organization"])
+        qname in prop::sample::select(vec!["fixture:Person", "fixture:Organization"])
     ) {
         let (_dir, db) = open_db();
         let wtxn = db.write_txn().unwrap();
-        let r1 = resolve_or_create(&wtxn, test_scope(), &sf, qname, 0.9, NOW).unwrap();
-        let r2 = resolve_or_create(&wtxn, test_scope(), &sf, qname, 0.9, NOW + 1).unwrap();
-        let r3 = resolve_or_create(&wtxn, test_scope(), &sf, qname, 0.9, NOW + 2).unwrap();
+        let r1 = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), &sf, qname, 0.9, NOW).unwrap();
+        let r2 = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), &sf, qname, 0.9, NOW + 1).unwrap();
+        let r3 = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), &sf, qname, 0.9, NOW + 2).unwrap();
         prop_assert_eq!(r1.entity_id, r2.entity_id);
         prop_assert_eq!(r2.entity_id, r3.entity_id);
         prop_assert_eq!(r1.tier, ResolutionTier::Created);
@@ -132,35 +168,84 @@ proptest! {
         leading_pad in 0usize..4,
         trailing_pad in 0usize..4,
     ) {
-        let (_dir, db) = open_db();
-        let base = format!("{first} {second}");
-        let mut variants = vec![
-            base.clone(),
-            base.to_uppercase(),
-            base.to_lowercase(),
-            // Extra whitespace between the two words (collapses to one).
-            format!("{first}{}{second}", " ".repeat(extra_spaces)),
-            // Leading + trailing whitespace.
-            format!("{}{base}{}", " ".repeat(leading_pad), " ".repeat(trailing_pad)),
-            // Mixed case on the second word.
-            format!("{first} {}", second.to_uppercase()),
-        ];
-        // De-dup the input variants but preserve order.
-        variants.dedup();
-
-        let wtxn = db.write_txn().unwrap();
-        let mut ids = Vec::new();
-        for (i, v) in variants.iter().enumerate() {
-            if normalize_name(v).is_empty() { continue; }
-            let r = resolve_or_create(&wtxn, test_scope(), v, "brain:Person", 0.9, NOW + i as u64).unwrap();
-            ids.push(r.entity_id);
-        }
-        wtxn.commit().unwrap();
-        let first_id = ids[0];
-        for id in &ids[1..] {
-            prop_assert_eq!(*id, first_id);
-        }
+        variants_collide(&first, &second, extra_spaces, leading_pad, trailing_pad)?;
     }
+}
+
+/// Every case, spacing and padding variant of `first second` resolves to the
+/// entity the first variant created.
+fn variants_collide(
+    first: &str,
+    second: &str,
+    extra_spaces: usize,
+    leading_pad: usize,
+    trailing_pad: usize,
+) -> Result<(), TestCaseError> {
+    let (_dir, db) = open_db();
+    let base = format!("{first} {second}");
+    let mut variants = vec![
+        base.clone(),
+        base.to_uppercase(),
+        base.to_lowercase(),
+        // Extra whitespace between the two words (collapses to one).
+        format!("{first}{}{second}", " ".repeat(extra_spaces)),
+        // Leading + trailing whitespace.
+        format!(
+            "{}{base}{}",
+            " ".repeat(leading_pad),
+            " ".repeat(trailing_pad)
+        ),
+        // Mixed case on the second word.
+        format!("{first} {}", second.to_uppercase()),
+    ];
+    // De-dup the input variants but preserve order.
+    variants.dedup();
+
+    let wtxn = db.write_txn().unwrap();
+    let mut ids = Vec::new();
+    for (i, v) in variants.iter().enumerate() {
+        if normalize_name(v).is_empty() {
+            continue;
+        }
+        let r = resolve_or_create(
+            &wtxn,
+            &mctx(&keys()),
+            test_scope(),
+            v,
+            "fixture:Person",
+            0.9,
+            NOW + i as u64,
+        )
+        .unwrap();
+        ids.push(r.entity_id);
+    }
+    wtxn.commit().unwrap();
+    let first_id = ids[0];
+    for id in &ids[1..] {
+        prop_assert_eq!(*id, first_id);
+    }
+    Ok(())
+}
+
+/// A name whose words repeat one letter, all lower case, with one extra
+/// space between the words, still lands every variant on one entity.
+#[test]
+fn a_repeated_letter_lowercase_name_collides_across_spacing_variants() {
+    variants_collide("aaa", "aaa", 1, 0, 0).unwrap();
+}
+
+/// A replay whose only surface form is whitespace records nothing, and does
+/// so identically on every fresh database.
+#[test]
+fn a_whitespace_only_replay_is_deterministic_and_empty() {
+    let seq = vec![("  ".to_owned(), "fixture:Person")];
+    let a = replay(&seq);
+    let b = replay(&seq);
+    assert!(
+        a.is_empty(),
+        "a whitespace-only surface form resolves to nothing"
+    );
+    assert_eq!(equivalence_classes(&a), equivalence_classes(&b));
 }
 
 // ---------------------------------------------------------------------------
@@ -240,14 +325,33 @@ fn alias_lookup_normalises_case() {
     let target = e.id;
     {
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &keys(),
+            test_scope(),
+            &e,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::NONE,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
     for variant in ["priya", "PRIYA", "Priya", "  PrIyA  "] {
         let wtxn = db.write_txn().unwrap();
         let Resolution {
             entity_id, tier, ..
-        } = resolve_or_create(&wtxn, test_scope(), variant, "brain:Person", 0.7, NOW + 1).unwrap();
+        } = resolve_or_create(
+            &wtxn,
+            &mctx(&keys()),
+            test_scope(),
+            variant,
+            "fixture:Person",
+            0.7,
+            NOW + 1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         assert_eq!(entity_id, target, "{variant} should resolve to target");
         assert_eq!(tier, ResolutionTier::Alias, "{variant} should be tier-2");
@@ -265,7 +369,7 @@ proptest! {
     fn whitespace_only_surface_forms_are_rejected(ws in "[ \\t\\n]{1,16}") {
         let (_dir, db) = open_db();
         let wtxn = db.write_txn().unwrap();
-        let res = resolve_or_create(&wtxn, test_scope(), &ws, "brain:Person", 0.5, NOW);
+        let res = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), &ws, "fixture:Person", 0.5, NOW);
         prop_assert!(res.is_err(), "whitespace-only surface form must error, not panic");
     }
 }

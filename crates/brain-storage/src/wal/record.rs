@@ -67,23 +67,6 @@ pub const FOOTER_LEN: usize = 8;
 /// Maximum payload size (default 16 MiB).
 pub const MAX_PAYLOAD: u32 = 16 * 1024 * 1024;
 
-/// `flags` bit marking a record as a **subscribe-replay change-feed
-/// event**, not a state mutation.
-///
-/// Typed-graph ops are WAL-logged twice: once as the durable write
-/// record (rkyv-encoded row / first-class payload, the source of truth
-/// recovery replays into the metadata store) and once as a CBOR-encoded
-/// `GraphEventPayload` so subscribe-replay can reconstruct the change
-/// feed after a restart. Both records carry the same `WalRecordKind`
-/// (e.g. `EntityCreate`), so the kind byte alone can't tell them apart.
-///
-/// The event record sets this flag. Recovery skips flagged records (the
-/// durable record already carries the state; replaying the CBOR body as
-/// a row would fail decode and, if it didn't, would duplicate the row).
-/// Subscribe-replay does the inverse — it projects flagged records into
-/// change-feed events and ignores the unflagged durable records.
-pub const FLAG_SUBSCRIBE_EVENT: u8 = 0x01;
-
 /// In-memory representation of one WAL record.
 ///
 /// Holds every header field so encode/decode is a lossless round-trip.
@@ -400,7 +383,7 @@ mod tests {
 
     #[test]
     fn crc_mismatch_on_header_corruption() {
-        let rec = sample(WalRecordKind::Forget, vec![9; 16]);
+        let rec = sample(WalRecordKind::Link, vec![9; 16]);
         let mut buf = rec.encode();
         // Flip a bit in the timestamp field (offset 16..24).
         buf[20] ^= 0x10;
@@ -424,8 +407,7 @@ mod tests {
             Err(WalRecordError::UnknownRecordType(0))
         );
 
-        // A reserved-future byte (0x7F — inside the reserved v1-minor band
-        // 0x52..=0x7F, unallocated) likewise rejected.
+        // An unassigned record kind is also rejected.
         buf[8] = 0x7F;
         let crc = crc32c::crc32c(&buf[..HEADER_LEN]);
         buf[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
@@ -433,6 +415,21 @@ mod tests {
             WalRecord::decode_one(&buf),
             Err(WalRecordError::UnknownRecordType(0x7F))
         );
+    }
+
+    #[test]
+    fn memories_retired_lifecycle_wal_kinds() {
+        for tag in [0x02, 0x64] {
+            let mut buf = sample(WalRecordKind::Encode, vec![]).encode();
+            buf[8] = tag;
+            let crc = crc32c::crc32c(&buf[..HEADER_LEN]);
+            buf[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&crc.to_le_bytes());
+
+            assert_eq!(
+                WalRecord::decode_one(&buf),
+                Err(WalRecordError::UnknownRecordType(tag))
+            );
+        }
     }
 
     #[test]
@@ -480,7 +477,7 @@ mod tests {
     #[test]
     fn back_to_back_records_decode_in_sequence() {
         let r1 = sample(WalRecordKind::Encode, vec![1; 10]);
-        let r2 = sample(WalRecordKind::Forget, vec![2; 30]);
+        let r2 = sample(WalRecordKind::Link, vec![2; 30]);
         let r3 = sample(WalRecordKind::CheckpointEnd, vec![]);
         let mut buf = Vec::new();
         r1.encode_into(&mut buf);
@@ -524,11 +521,15 @@ mod tests {
             old_version: 7,
             new_version: 8,
             memory_id: brain_core::MemoryId::pack(1, 0xCAFE, 7),
+            at_unix_nanos: 1_700_000_000_000_000_002,
         });
         let record = WalRecord::from_typed(Lsn(1), 0, 1234, 0xAA, &payload);
         assert_eq!(record.kind, WalRecordKind::Reclaim);
+        assert_eq!(record.payload.len(), 40);
+        assert_eq!(record.encoded_len(), HEADER_LEN + 40 + FOOTER_LEN);
 
         let buf = record.encode();
+        assert_eq!(buf.len(), record.encoded_len());
         let DecodeOutcome::Record { record: back, .. } = WalRecord::decode_one(&buf).unwrap()
         else {
             panic!("expected Record");
@@ -539,7 +540,7 @@ mod tests {
 
     #[test]
     fn graph_payload_round_trips_through_framing() {
-        // Sub-task 15.2: a opaque-body record carries an opaque body
+        // An opaque-body record carries an opaque body
         // through the full framing layer (header + payload + footer +
         // CRC). The framing is byte-identical to substrate records; only
         // the `record_type` byte and body interpretation differ.

@@ -40,16 +40,6 @@ const OPCODES: &[Opcode] = &[
     Opcode::Ping,
     Opcode::ClientPong,
     Opcode::Bye,
-    Opcode::AdminStatsReq,
-    Opcode::AdminSnapshotReq,
-    Opcode::AdminRestoreReq,
-    Opcode::AdminIntegrityCheckReq,
-    Opcode::AdminMigrateEmbeddingsReq,
-    Opcode::AdminCreateContextReq,
-    Opcode::AdminRenameContextReq,
-    Opcode::AdminMoveMemoryReq,
-    Opcode::AdminReclassifyReq,
-    Opcode::AdminListTombstonedReq,
 ];
 
 fuzz_target!(|data: &[u8]| {

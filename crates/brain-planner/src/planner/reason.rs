@@ -9,7 +9,7 @@ use crate::context::PlannerContext;
 use crate::cost;
 use crate::error::PlanError;
 use crate::plan::{
-    common::RecallSubStep,
+    common::{RecallSubStep, SessionScope},
     path::{EvidenceResponseStep, TraversalStep},
     reason::{
         default_contradicts_edge_kinds, default_supports_edge_kinds, AggregationStep, ReasonPlan,
@@ -17,13 +17,15 @@ use crate::plan::{
     recall::{
         AnnSearchStep, EmbeddingStep, FilterStep, MergeStep, MetadataLookupStep, ShardSearchStep,
     },
-    ExecutionPlan, FilterStage, SortKey,
+    FilterStage, SortKey,
 };
 
-pub fn plan_reason(req: &ReasonRequest, ctx: &PlannerContext) -> Result<ExecutionPlan, PlanError> {
-    Ok(ExecutionPlan::Reason(plan_reason_inner(req, ctx)?))
-}
-
+/// A session filter restricts committed and pending memories, typed statements,
+/// and entity name mentions, including memory-id seeds. Absent or empty lists
+/// admit all sessions. Memory relations and entity identities have no session: they
+/// remain available as graph structure under any filter; names use scoped mentions.
+/// Predicate definitions, lookup indexes and contradiction membership records
+/// are sessionless structure and remain available under any evidence scope.
 pub fn plan_reason_inner(
     req: &ReasonRequest,
     ctx: &PlannerContext,
@@ -60,6 +62,14 @@ pub fn plan_reason_inner(
     };
 
     Ok(ReasonPlan {
+        session_scope: SessionScope(
+            req.session_filter
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        ),
         observation: req.observation.clone(),
         depth: req.depth,
         confidence_threshold: req.confidence_threshold,
@@ -181,23 +191,34 @@ mod tests {
             session_filter: None,
             max_inferences: 5,
             budget_wall_time_ms: 100,
-            request_id: None,
             txn_id: None,
             act_as: None,
             trace: false,
         }
     }
 
-    fn unwrap_reason(plan: ExecutionPlan) -> ReasonPlan {
-        match plan {
-            ExecutionPlan::Reason(p) => p,
-            other => panic!("expected Reason, got {other:?}"),
-        }
+    #[test]
+    fn default_request_shape() {
+        assert_default_request_shape(base_request());
     }
 
     #[test]
-    fn default_request_shape() {
-        let plan = unwrap_reason(plan_reason(&base_request(), &PlannerContext::default()).unwrap());
+    fn empty_session_filter_keeps_default_request_shape() {
+        let mut r = base_request();
+        r.session_filter = Some(Vec::new());
+        assert_default_request_shape(r);
+    }
+
+    fn assert_default_request_shape(req: ReasonRequest) {
+        let plan = plan_reason_inner(&req, &PlannerContext::default()).unwrap();
+        assert_eq!(
+            plan.session_scope.0,
+            req.session_filter
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<brain_core::SessionId>>()
+        );
         assert!(plan.embedding.is_some());
         assert!(plan.base_recall.is_some());
         assert_eq!(plan.supports_traversal.max_depth, 3);
@@ -214,10 +235,27 @@ mod tests {
     }
 
     #[test]
+    fn scoped_request_keeps_default_request_shape() {
+        let mut r = base_request();
+        r.session_filter = Some(vec![7]);
+        assert_default_request_shape(r);
+    }
+
+    #[test]
+    fn scoped_memory_id_request_succeeds_without_recall() {
+        let mut r = base_request();
+        r.session_filter = Some(vec![7]);
+        r.observation = ObservationInput::ByMemoryId(MemoryId::from(7u128).raw());
+        let plan = plan_reason_inner(&r, &PlannerContext::default()).unwrap();
+        assert!(plan.base_recall.is_none());
+        assert_eq!(plan.session_scope, SessionScope(vec![7.into()]));
+    }
+
+    #[test]
     fn by_memory_id_skips_embedding() {
         let mut r = base_request();
         r.observation = ObservationInput::ByMemoryId(MemoryId::from(7u128).raw());
-        let plan = unwrap_reason(plan_reason(&r, &PlannerContext::default()).unwrap());
+        let plan = plan_reason_inner(&r, &PlannerContext::default()).unwrap();
         assert!(plan.embedding.is_none());
         assert!(plan.base_recall.is_none());
     }
@@ -226,7 +264,7 @@ mod tests {
     fn zero_depth_rejected() {
         let mut r = base_request();
         r.depth = 0;
-        match plan_reason(&r, &PlannerContext::default()) {
+        match plan_reason_inner(&r, &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, .. }) => assert_eq!(field, "depth"),
             other => panic!("expected InvalidParameters, got {other:?}"),
         }
@@ -236,7 +274,7 @@ mod tests {
     fn depth_over_max_rejected() {
         let mut r = base_request();
         r.depth = 11;
-        match plan_reason(&r, &PlannerContext::default()) {
+        match plan_reason_inner(&r, &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, .. }) => assert_eq!(field, "depth"),
             other => panic!("expected InvalidParameters, got {other:?}"),
         }
@@ -246,7 +284,7 @@ mod tests {
     fn confidence_out_of_range_rejected() {
         let mut r = base_request();
         r.confidence_threshold = 2.0;
-        match plan_reason(&r, &PlannerContext::default()) {
+        match plan_reason_inner(&r, &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, .. }) => {
                 assert_eq!(field, "confidence_threshold");
             }
@@ -258,7 +296,7 @@ mod tests {
     fn zero_max_inferences_rejected() {
         let mut r = base_request();
         r.max_inferences = 0;
-        match plan_reason(&r, &PlannerContext::default()) {
+        match plan_reason_inner(&r, &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, .. }) => {
                 assert_eq!(field, "max_inferences");
             }
@@ -270,7 +308,7 @@ mod tests {
     fn max_inferences_over_cap_rejected() {
         let mut r = base_request();
         r.max_inferences = 101;
-        match plan_reason(&r, &PlannerContext::default()) {
+        match plan_reason_inner(&r, &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, reason }) => {
                 assert_eq!(field, "max_inferences");
                 assert!(reason.contains("max_plan_results"));

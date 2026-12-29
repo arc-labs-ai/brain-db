@@ -14,9 +14,12 @@ the `RecallPlugin` lifecycle trait: `EnricherPlugin` mutates candidate
 `ConnectorPlugin` pulls raw memories from external sources (the trait only — no
 connectors ship in v1). Plugins are registered at compile time through
 `PluginRegistry`; dynamic loading is intentionally unsupported. Every plugin call
-runs on the writer's executor, must be synchronous and fast, and is wrapped in
-`catch_unwind` so failures and panics are logged and the pipeline continues
-fail-open with un-enriched items.
+runs on the writer's executor, must be synchronous and fast, and goes through
+`call_plugin`, which contains a panic with `brain_core::contain` and returns it as
+`PluginError::Panicked`. An enricher's error or panic is logged and the pipeline
+continues fail-open with the items as that enricher left them; a connector's
+error or panic is returned to the caller; a panicking `initialize` refuses the
+registration.
 
 ## Key modules
 

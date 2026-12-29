@@ -7,6 +7,7 @@
 //! Flat per document — namespaces don't nest. `Schema::namespace`
 //! qualifies every predicate / entity / relation declared inside.
 
+use brain_core::nodes::StructuralSlot;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -27,13 +28,11 @@ pub struct Schema {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaItem {
     EntityType(EntityTypeDef),
+    DetectionLabelGroup(DetectionLabelGroup),
     Predicate(PredicateDef),
     RelationType(RelationTypeDef),
     Extractor(ExtractorDef),
-    /// A user-declared statement kind — the expansion lever. Predicates are
-    /// open-vocab (never declared/gated); the schema instead declares the
-    /// *shape* of facts (cardinality / temporal / polarity) so the
-    /// classifier and the read engine treat them correctly.
+    /// A user-declared statement kind defines cardinality, time and polarity.
     Kind(KindDef),
 }
 
@@ -44,8 +43,37 @@ pub enum SchemaItem {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EntityTypeDef {
     pub name: String,
+    pub gliner_label: Option<String>,
     #[serde(default)]
     pub attributes: Vec<AttributeDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectionLabelGroup {
+    pub name: String,
+    pub kind: LabelGroupKind,
+    pub labels: Vec<DetectionLabelDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectionLabelDef {
+    pub key: String,
+    pub prompt: String,
+    pub entity_type: Option<String>,
+    /// The label names an agent: a referent that acts and holds. An entity
+    /// recorded under this label's key is an agent to every rule the schema
+    /// declares over agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LabelGroupKind {
+    Entity,
+    TimeExpression,
+    Quantity,
+    ActionState,
+    Qualifier,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,7 +90,7 @@ pub struct AttributeDecl {
     pub default: Option<LiteralValue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttrType {
     Text,
     Number,
@@ -98,16 +126,17 @@ pub struct PredicateDef {
     /// Local name; the qname is `{schema.namespace}:{name}`.
     pub name: String,
     pub kind: StatementKindAst,
-    /// Which entity type may be this predicate's SUBJECT.
-    ///
-    /// `None` (the field omitted) means any subject, which is how every
-    /// schema written before this field behaved — so adding it never
-    /// narrows an existing schema. Declaring it lets the store reject a
-    /// statement that hangs a predicate off the wrong kind of thing, which
-    /// `object` alone could never express.
+    /// An omitted subject admits any declared entity type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<SubjectTypeDecl>,
     pub object: ObjectTypeDecl,
+    /// Empty means the compact two-role subject/object shape.
+    pub roles: Vec<PredicateRoleDef>,
+    pub aliases: Vec<String>,
+    pub inverse: Option<PredicateInverseDef>,
+    pub relation: Option<PredicateRelationDef>,
+    /// Empty derives the applicable fact type from `kind`.
+    pub fact_types: Vec<FactTypeAst>,
     /// Explicit per-predicate supersession flag. When set, a new
     /// statement with the same `(subject, predicate)` tombstones the
     /// prior active one; when unset, observations accumulate. `None`
@@ -116,6 +145,24 @@ pub struct PredicateDef {
     /// natural semantics unless the schema author overrides them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stateful: Option<bool>,
+    /// The predicate's value legitimately changes over time, so a later
+    /// `valid_from` supersedes the earlier claim rather than contesting it.
+    ///
+    /// Defaults to `false`, and the default is not derived from any other
+    /// field: an undeclared predicate yields a contested conflict, never a
+    /// silent adoption of whichever claim arrived last. `stateful` is a
+    /// different question — it decides whether a new claim retires the prior
+    /// one on write — and a stateful predicate whose value cannot change
+    /// ("was born in") must stay non-volatile.
+    #[serde(default)]
+    pub volatile: bool,
+    /// An object whose recorded kind names an agent is held only by a
+    /// subject whose recorded kind names an agent: a claim whose subject is
+    /// recorded as a non-agent kind and whose object as an agent kind violates
+    /// the predicate's range. A subject or object with no recorded kind never
+    /// violates it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_holder: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Explicit time-to-live for statements of this predicate. When set, a
@@ -129,7 +176,126 @@ pub struct PredicateDef {
     pub retention: Option<DurationAst>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredicateRoleDef {
+    pub name: String,
+    pub multiplicity: RoleMultiplicity,
+    pub shape: RoleValueShape,
+    /// An unbound role specializes no structural slot.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_structural_slot"
+    )]
+    pub slot: Option<StructuralSlot>,
+    /// The declared role quantified by a binding to the quantity slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_of: Option<String>,
+}
+
+const STRUCTURAL_SLOT_NAMES: &[(StructuralSlot, &str)] = &[
+    (StructuralSlot::Subject, "subject"),
+    (StructuralSlot::Object, "object"),
+    (StructuralSlot::Recipient, "recipient"),
+    (StructuralSlot::Participant, "participant"),
+    (StructuralSlot::Content, "content"),
+    (StructuralSlot::Origin, "origin"),
+    (StructuralSlot::Destination, "destination"),
+    (StructuralSlot::Qualifiers, "qualifiers"),
+    (StructuralSlot::About, "about"),
+    (StructuralSlot::Location, "location"),
+    (StructuralSlot::Time, "time"),
+    (StructuralSlot::Reason, "reason"),
+    (StructuralSlot::Manner, "manner"),
+    (StructuralSlot::Condition, "condition"),
+    (StructuralSlot::Quantity, "quantity"),
+];
+
+pub fn structural_slot_name(slot: StructuralSlot) -> &'static str {
+    STRUCTURAL_SLOT_NAMES
+        .iter()
+        .find_map(|&(value, name)| (value == slot).then_some(name))
+        .expect("every structural slot has a DSL name")
+}
+
+pub fn structural_slot_from_name(name: &str) -> Option<StructuralSlot> {
+    STRUCTURAL_SLOT_NAMES
+        .iter()
+        .find_map(|&(slot, token)| (token == name).then_some(slot))
+}
+
+mod optional_structural_slot {
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{structural_slot_from_name, structural_slot_name, StructuralSlot};
+
+    pub fn serialize<S: Serializer>(
+        slot: &Option<StructuralSlot>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        slot.map(structural_slot_name).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<StructuralSlot>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|name| {
+                structural_slot_from_name(&name)
+                    .ok_or_else(|| D::Error::custom(format!("unknown structural slot {name:?}")))
+            })
+            .transpose()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoleMultiplicity {
+    Required,
+    Optional,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoleValueShape {
+    Entity(String),
+    Scalar(AttrType),
+    Quantity,
+    Union(Vec<RoleValueShape>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredicateInverseDef {
+    pub predicate: String,
+    /// Target role names in this predicate's canonical role order.
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredicateRelationDef {
+    pub relation_type: String,
+    pub from_role: String,
+    pub to_role: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FactTypeAst {
+    Event,
+    State,
+    Preference,
+    Attribute,
+    Relationship,
+    Rule,
+}
+
 impl PredicateDef {
+    #[must_use]
+    pub fn resolved_fact_types(&self) -> &[FactTypeAst] {
+        if self.fact_types.is_empty() {
+            self.kind.default_fact_types()
+        } else {
+            &self.fact_types
+        }
+    }
+
     /// Resolve the `stateful` flag against its kind-derived default.
     /// Only the single-valued kinds (Attribute, Directive) default to
     /// stateful — a newer value supersedes the prior one. Fact, Event and
@@ -162,6 +328,27 @@ pub enum StatementKindAst {
     Relation,
     Directive,
     Any,
+}
+
+impl StatementKindAst {
+    fn default_fact_types(self) -> &'static [FactTypeAst] {
+        match self {
+            Self::Fact => &[FactTypeAst::State],
+            Self::Preference => &[FactTypeAst::Preference],
+            Self::Event => &[FactTypeAst::Event],
+            Self::Attribute => &[FactTypeAst::Attribute],
+            Self::Relation => &[FactTypeAst::Relationship],
+            Self::Directive => &[FactTypeAst::Rule],
+            Self::Any => &[
+                FactTypeAst::Event,
+                FactTypeAst::State,
+                FactTypeAst::Preference,
+                FactTypeAst::Attribute,
+                FactTypeAst::Relationship,
+                FactTypeAst::Rule,
+            ],
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,10 +448,52 @@ pub struct RelationTypeDef {
     pub cardinality: CardinalityAst,
     #[serde(default)]
     pub symmetric: bool,
+    /// Declares this relation type a refinement hierarchy, at the trust tier
+    /// the declaration carries. An edge `A → B` of a hierarchy type means A is
+    /// finer than B, and that is what the refinement walk reads.
+    ///
+    /// `None` means the type is an ordinary edge and refines nothing. A
+    /// declared tier below `Asserted` is refused: a hierarchy edge changes how
+    /// truth resolves for the whole namespace, so an end user's observation
+    /// must not be able to alter contradiction semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hierarchy: Option<HierarchyTierAst>,
     #[serde(default)]
     pub properties: Vec<AttributeDecl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// The trust tier a hierarchy declaration is made at, as named in the DSL.
+/// Mirrors `brain_core::TrustTier`; only `Asserted` and `Curated` are legal
+/// on a hierarchy, and the lower two exist so the refusal can name the tier
+/// the author wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HierarchyTierAst {
+    Reported,
+    Observed,
+    Asserted,
+    Curated,
+}
+
+impl HierarchyTierAst {
+    /// Whether this tier may declare a hierarchy. Only `Asserted` and
+    /// `Curated` may.
+    #[must_use]
+    pub fn admits_hierarchy(self) -> bool {
+        matches!(self, Self::Asserted | Self::Curated)
+    }
+
+    /// The DSL spelling, for rendering and for error messages.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reported => "reported",
+            Self::Observed => "observed",
+            Self::Asserted => "asserted",
+            Self::Curated => "curated",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -452,6 +681,7 @@ mod tests {
             source: None,
             items: vec![
                 SchemaItem::EntityType(EntityTypeDef {
+                    gliner_label: None,
                     name: "Person".into(),
                     attributes: vec![AttributeDecl {
                         name: "email".into(),
@@ -463,6 +693,11 @@ mod tests {
                     }],
                 }),
                 SchemaItem::Predicate(PredicateDef {
+                    roles: Vec::new(),
+                    aliases: Vec::new(),
+                    inverse: None,
+                    relation: None,
+                    fact_types: Vec::new(),
                     subject: None,
                     name: "role".into(),
                     kind: StatementKindAst::Fact,
@@ -470,10 +705,17 @@ mod tests {
                         value_type: AttrType::Text,
                     },
                     stateful: None,
+                    volatile: false,
+                    agent_holder: false,
                     description: None,
                     retention: None,
                 }),
                 SchemaItem::Predicate(PredicateDef {
+                    roles: Vec::new(),
+                    aliases: Vec::new(),
+                    inverse: None,
+                    relation: None,
+                    fact_types: Vec::new(),
                     subject: None,
                     name: "prefers".into(),
                     kind: StatementKindAst::Preference,
@@ -481,15 +723,18 @@ mod tests {
                         value_type: AttrType::Text,
                     },
                     stateful: None,
+                    volatile: false,
+                    agent_holder: false,
                     description: None,
                     retention: None,
                 }),
                 SchemaItem::RelationType(RelationTypeDef {
-                    name: "reports_to".into(),
+                    name: "managed_by".into(),
                     from_type: "Person".into(),
                     to_type: "Person".into(),
                     cardinality: CardinalityAst::ManyToOne,
                     symmetric: false,
+                    hierarchy: None,
                     properties: vec![],
                     description: None,
                 }),

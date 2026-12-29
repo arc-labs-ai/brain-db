@@ -131,6 +131,10 @@ docker-verify:
     @devcontainer exec --workspace-folder . cargo test --workspace --doc
     @devcontainer exec --workspace-folder . cargo clippy --workspace --all-targets -- -D warnings
 
+# Verify new modules in the dev container. Pass an optional stage name.
+verify-new STAGE='all':
+    @just docker bash ./.claude/scripts/verify-new-modules.sh '{{STAGE}}'
+
 # Linux tests, scoped. Example: just docker-test -p brain-storage -p brain-server
 docker-test *ARGS:
     @devcontainer up --workspace-folder . >/dev/null
@@ -172,20 +176,23 @@ verify: fmt-check build clippy test check-skills
 # The production gate. Runs every check CI runs (`.github/workflows/ci.yml`)
 # locally in one command. Sequential link (`-j 1`) on the test sweep
 # matches CI's OOM-avoidance posture; if you have ≥ 16 GB free, drop
-# `-j 1` for faster local runs. Release-build smoke + doc build round
-# out the gates. The acceptance benches are not run here — they live
+# `-j 1` for faster local runs. The lockfile check is included, and the doc
+# build treats warnings as errors. Release-build smoke + doc build round out
+# the gates. The acceptance benches are not run here — they live
 # in the nightly perf workflow because they take 5–15 minutes each.
 prod-verify:
     cargo fmt --all -- --check
+    # Proves Cargo.lock agrees with [workspace.package] version for --locked builds.
+    cargo metadata --locked --format-version 1 > /dev/null
     cargo clippy --workspace --tests --all-features -- -D warnings
     cargo test --workspace --all-targets --no-fail-fast -j 1
     cargo test --workspace --doc
-    cargo doc --workspace --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
     cargo build --release --bin brain-server
     ./.claude/scripts/check-skills.sh
 
-# Run the acceptance benches (asserted p50/p99 from spec §16/02).
-# Same gates the nightly-perf workflow runs.
+# These benches report p50 measurements for an operator to read and run the
+# same two benches as the perf-bench workflow.
 prod-bench:
     cargo bench -p brain-planner --bench relation_traverse
     cargo bench -p brain-index --bench lexical_retrieve
@@ -247,37 +254,29 @@ spec-stats:
 
 # Build the production image. Uses BuildKit cache mounts — first build
 # takes ~15 min from cold; subsequent builds reuse the cargo cache.
-image TAG="latest":
-    DOCKER_BUILDKIT=1 docker build -t brain:{{TAG}} .
+image:
+    docker compose build
 
-# Run the production image with a named volume for data. Foreground;
-# Ctrl-C stops it. Smoke-test target after the image-build path.
+# Run the production image with named volumes for data and the destruction
+# log. Both must be named: the log is a replica and an anonymous volume dies
+# with --rm, which diverges the keystore from it. Foreground; Ctrl-C stops it.
 image-run TAG="latest":
+    @test -f .env || { echo "Missing .env. Copy .env.example to .env and fill in the required keys." >&2; exit 1; }
     @docker rm -f brain >/dev/null 2>&1 || true
-    docker run --rm --name brain \
+    docker run --rm --name brain --env-file .env \
         --security-opt seccomp=unconfined --ulimit memlock=-1 \
         -p 8080:8080 -p 9091:9091 \
         -v brain-data:/var/lib/brain/data \
-        -v brain-models:/var/lib/brain/models \
+        -v brain-destruction-log:/var/lib/brain/destruction-log \
         brain:{{TAG}}
 
-# Bring up the brain service via compose (config/docker-compose.yml).
+# Build and start the Brain service with Docker Compose.
 compose-up:
-    docker compose -f config/docker-compose.yml up -d --build
-    @echo
-    @echo "brain  data plane : 127.0.0.1:8080"
-    @echo "brain  health     : http://127.0.0.1:9091/healthz"
+    docker compose up -d --build
 
 # Tear down the compose stack. Pass `-v` to also drop data volumes.
 compose-down *ARGS:
-    docker compose -f config/docker-compose.yml down {{ARGS}}
-
-# Generate config/.env.eval (0600) from ~/.brain_llm_key. Sourced by
-# `docker-serve` inside the dev container to satisfy the mandatory [llm] api_key
-# (write-time HyPE). The key never touches argv or stdout — piped into the file.
-eval-env:
-    @umask 077 && printf 'BRAIN__LLM__API_KEY=%s\nBRAIN__LLM__MODEL=gpt-4o-mini\n' "$(cat ${HOME}/.brain_llm_key | tr -d '[:space:]')" > config/.env.eval && chmod 600 config/.env.eval
-    @echo "wrote config/.env.eval (0600) from ~/.brain_llm_key"
+    docker compose down {{ARGS}}
 
 # ONE container, native logs, ONE source of truth for models + data:
 #   1. Shared volumes — models come from the `brain-models` volume and data
@@ -298,11 +297,11 @@ eval-env:
 # writes persist across restarts (`docker volume rm brain-data` for a fresh DB).
 # Detached: `docker logs -f brain` to watch; `docker stop brain` for a graceful
 # stop (brain-server is `exec`'d, so it gets SIGTERM directly). Run the eval from
-# the HOST against 127.0.0.1:9090 (admin 127.0.0.1:9092, token eval-admin-secret).
+# the HOST against 127.0.0.1:9090 (admin 127.0.0.1:9092, token from .env).
 docker-serve:
     #!/usr/bin/env bash
     set -euo pipefail
-    test -f config/.env.eval || { echo "missing config/.env.eval — run: just eval-env"; exit 1; }
+    test -f .env || { echo "Missing .env. Copy .env.example to .env and fill in the required keys." >&2; exit 1; }
     # Stable tag (not parsed from `docker images` — that output is reformatted by
     # the rtk proxy and unscriptable). Tag once: docker tag <vsc-brain-…> brain-dev:latest
     IMG=brain-dev:latest
@@ -317,12 +316,12 @@ docker-serve:
     docker rm -f brain >/dev/null 2>&1 || true
     docker run -d --name brain --security-opt seccomp=unconfined \
       -p 127.0.0.1:9090:9090 -p 127.0.0.1:9091:9091 -p 127.0.0.1:9092:9092 \
-      -v "$PWD":/workspaces/brain -w /workspaces/brain --env-file config/.env.eval \
+      -v "$PWD":/workspaces/brain -w /workspaces/brain --env-file .env \
       -v brain-models:/root/.local/share/brain/models:ro \
       -v brain-data:/workspaces/brain/data \
       -e CARGO_HOME=/usr/local/cargo -e RUSTUP_HOME=/usr/local/rustup \
       -e BRAIN__SERVER__LISTEN_ADDR=0.0.0.0:9090 -e BRAIN__SERVER__METRICS_ADDR=0.0.0.0:9091 \
-      -e BRAIN__SERVER__ADMIN_ADDR=0.0.0.0:9092 -e BRAIN__ADMIN__TOKEN=eval-admin-secret \
+      -e BRAIN__SERVER__ADMIN_ADDR=0.0.0.0:9092 \
       "$IMG" bash -lc 'export PATH=/usr/local/cargo/bin:$PATH; cargo build --release --bin brain-server && exec ./target/release/brain-server --config config/dev.toml'
     echo "container 'brain' started (single, native logs). Watch: docker logs -f brain"
 
@@ -332,34 +331,29 @@ docker-serve:
 # `image-run` (the operator smoke test on Linux) in the ways Docker Desktop +
 # a dev laptop need:
 #   • --security-opt seccomp=unconfined  → io_uring works under Docker Desktop
-#   • bind-mounts the already-bootstrapped BGE model (no HuggingFace download)
-#   • env-disables the model-hungry tiers (rerank / classifier / llm) so the
-#     shard spawns embed-only instead of hard-failing
+#   • the image carries the classifier
+#   • embedding is an API call requiring BRAIN_EMBED_OPENAI_KEY in .env
 #   • PORT is a parameter (8080 is often taken locally; use 18080 etc.)
 # ─────────────────────────────────────────────────────────────────────────────
 
-# One command: compile the DB code (Linux builder stage) into the image,
-# then start the server in a container with the port bound. This is the
-# "spin up Linux → compile → serve" one-liner. `just up 18080` if 8080 is
-# taken. The compile step is cached, so re-runs after no code change are fast.
-up PORT="8080": image (serve-local PORT)
+# Build and start the Compose service. Pass a port to override BRAIN_WIRE_PORT.
+up PORT="":
+    if [ -n "{{PORT}}" ]; then export BRAIN_WIRE_PORT="{{PORT}}"; fi; just compose-up
 
 # Run the DB locally, detached, exposing the data plane on PORT (default 8080).
-# Prereqs: `just image` once, and `.devcontainer/bootstrap-model.sh --only embed`.
+# Prereqs: `just image` once and BRAIN_EMBED_OPENAI_KEY accepted by the embedding endpoint.
 # Example (8080 busy): `just serve-local 18080`   →  connect to 127.0.0.1:18080
 serve-local PORT="8080" TAG="latest":
+    @test -f .env || { echo "Missing .env. Copy .env.example to .env and fill in the required keys." >&2; exit 1; }
     @docker rm -f brain-local >/dev/null 2>&1 || true
-    docker run -d --name brain-local --security-opt seccomp=unconfined \
+    docker run -d --name brain-local --env-file .env --security-opt seccomp=unconfined \
         -p {{PORT}}:8080 -p 9091:9091 \
-        -v "$HOME/.local/share/brain/models/bge-small-en-v1.5:/models/bge-small-en-v1.5:ro" \
         -v brain-local-data:/var/lib/brain/data \
-        -e BRAIN_EMBED_MODEL_DIR=/models/bge-small-en-v1.5 \
-        -e BRAIN__SHARD__ARENA_CAPACITY_BYTES=256MiB \
-        -e BRAIN__RERANK__ENABLED=false \
-        -e BRAIN__EXTRACTORS__CLASSIFIER__ENABLED=false \
-        -e BRAIN__EXTRACTORS__LLM__ENABLED=false \
+        -v brain-local-destruction-log:/var/lib/brain/destruction-log \
         brain:{{TAG}}
     @echo "Brain DB starting on 127.0.0.1:{{PORT}} (health: http://127.0.0.1:9091/healthz)"
+    @echo "Embedding is an API call: BRAIN_EMBED_OPENAI_KEY must name a key the"
+    @echo "configured endpoint accepts, or the server exits before it listens."
     @echo "Connect a client:  export BRAIN_SERVER=127.0.0.1:{{PORT}}"
     @echo "Stop:  just serve-stop"
 

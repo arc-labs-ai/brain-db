@@ -4,9 +4,11 @@
 //! Unit tests in `crates/brain-protocol/src/schema/parser.rs` cover
 //! small grammar pieces; this file covers full schema documents.
 
+use brain_protocol::schema::ast::{LabelGroupKind, RoleMultiplicity, RoleValueShape};
 use brain_protocol::schema::{
-    parse_schema, AttrType, CardinalityAst, ExtractorField, ExtractorKindAst, ExtractorTarget,
-    LiteralValue, ObjectTypeDecl, ParseError, SchemaItem, StatementKindAst, TriggerExpr,
+    parse_schema, render_schema_verified, AttrType, CardinalityAst, ExtractorField,
+    ExtractorKindAst, ExtractorTarget, HierarchyTierAst, LiteralValue, ObjectTypeDecl, ParseError,
+    SchemaItem, StatementKindAst, TriggerExpr,
 };
 
 const FULL_SCHEMA: &str = r#"
@@ -18,6 +20,7 @@ namespace acme
 # ─── Entity types ─────────────────────────────────────────────
 
 define entity_type Person {
+    gliner_label: "person"
     attributes {
         email:       text optional unique
         role:        text optional
@@ -38,7 +41,10 @@ define entity_type Project {
 
 define predicate prefers {
     kind: Preference
+    subject: Entity<Person>
     object: Value<text>
+    roles: [subject: required Entity<Person>, object: required text, context: optional text]
+    fact_types: [Preference]
 }
 
 define predicate role {
@@ -53,7 +59,7 @@ define predicate scheduled {
 
 # ─── Relations ────────────────────────────────────────────────
 
-define relation_type reports_to {
+define relation_type managed_by {
     from: Person
     to: Person
     cardinality: many-to-one
@@ -95,10 +101,15 @@ define extractor preferences {
 
 define extractor reporting_lines {
     kind: classifier
-    target: relation reports_to
+    target: relation managed_by
     trigger: on encode where memory.text matches /.*report.*to.*/
-    model: "brain-reporting-line-classifier-v3"
+    model: "brain-reporting-line-classifier"
     confidence_threshold: 0.8
+}
+
+define label_group referents {
+    kind: Entity
+    labels: [person: "person" -> Person, project: "project" -> Project]
 }
 "#;
 
@@ -106,9 +117,28 @@ define extractor reporting_lines {
 fn full_schema_parses() {
     let schema = parse_schema(FULL_SCHEMA).expect("full schema parses");
     assert_eq!(schema.namespace, "acme");
-    // 2 entity types + 3 predicates + 2 relation types + 3 extractors.
-    assert_eq!(schema.items.len(), 10);
+    assert_eq!(schema.items.len(), 11);
     assert!(schema.source.is_some());
+
+    let Some(SchemaItem::DetectionLabelGroup(group)) = schema.items.last() else {
+        panic!("expected the referent label group");
+    };
+    assert_eq!(group.name, "referents");
+    assert_eq!(group.kind, LabelGroupKind::Entity);
+    let labels: Vec<_> = group
+        .labels
+        .iter()
+        .map(|label| (label.key.as_str(), label.entity_type.as_deref()))
+        .collect();
+    assert_eq!(
+        labels,
+        [("person", Some("Person")), ("project", Some("Project"))]
+    );
+
+    let rendered = render_schema_verified(&schema).expect("render the full schema");
+    let reparsed = parse_schema(&rendered).expect("rendered schema parses");
+    assert_eq!(reparsed.namespace, schema.namespace);
+    assert_eq!(render_schema_verified(&reparsed).unwrap(), rendered);
 }
 
 #[test]
@@ -118,6 +148,7 @@ fn entity_type_attributes() {
         panic!("expected first item to be Person entity type")
     };
     assert_eq!(person.name, "Person");
+    assert_eq!(person.gliner_label.as_deref(), Some("person"));
     assert_eq!(person.attributes.len(), 4);
     assert_eq!(person.attributes[0].name, "email");
     assert!(person.attributes[0].unique);
@@ -151,6 +182,11 @@ fn predicates_cover_all_kinds() {
     assert!(kinds.contains(&StatementKindAst::Preference));
     assert!(kinds.contains(&StatementKindAst::Fact));
     assert!(kinds.contains(&StatementKindAst::Event));
+    let roles = &preds[0].roles;
+    let role_names: Vec<_> = roles.iter().map(|role| role.name.as_str()).collect();
+    assert_eq!(role_names, ["subject", "object", "context"]);
+    assert_eq!(roles[0].shape, RoleValueShape::Entity("Person".into()));
+    assert_eq!(roles[2].multiplicity, RoleMultiplicity::Optional);
     for p in &preds {
         assert_eq!(
             p.object,
@@ -173,9 +209,9 @@ fn relations_with_properties_and_cardinality() {
         })
         .collect();
     assert_eq!(rels.len(), 2);
-    let reports_to = rels.iter().find(|r| r.name == "reports_to").unwrap();
-    assert_eq!(reports_to.cardinality, CardinalityAst::ManyToOne);
-    assert!(reports_to.properties.is_empty());
+    let managed_by = rels.iter().find(|r| r.name == "managed_by").unwrap();
+    assert_eq!(managed_by.cardinality, CardinalityAst::ManyToOne);
+    assert!(managed_by.properties.is_empty());
     let owns = rels.iter().find(|r| r.name == "owns").unwrap();
     assert_eq!(owns.cardinality, CardinalityAst::ManyToMany);
     assert_eq!(owns.properties.len(), 1);
@@ -293,7 +329,7 @@ fn classifier_extractor_with_matches_trigger() {
     assert_eq!(ext.kind, ExtractorKindAst::Classifier);
     assert!(matches!(
         ext.target,
-        ExtractorTarget::Relation { ref relation_type } if relation_type == "reports_to"
+        ExtractorTarget::Relation { ref relation_type } if relation_type == "managed_by"
     ));
     let trigger = ext
         .fields
@@ -347,4 +383,136 @@ fn syntax_error_reports_position() {
         }
         other => panic!("expected Syntax error, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// §6a / §6b — the two declared inputs the resolution ladder reads.
+// ---------------------------------------------------------------------------
+
+/// `volatile` is parsed from the declaration and never inferred. A predicate
+/// that declares `stateful: true` without `volatile` stays non-volatile:
+/// deriving volatility from supersession behaviour would let a later claim
+/// retire a fact that cannot change.
+#[test]
+fn volatile_is_declared_and_never_derived_from_stateful() {
+    let src = "namespace acme\n\
+               define predicate lives_in { kind: Fact object: Any volatile: true }\n\
+               define predicate born_in { kind: Fact object: Any stateful: true }\n\
+               define predicate role { kind: Fact object: Any }\n";
+    let schema = parse_schema(src).expect("parses");
+    let p = |name: &str| {
+        schema
+            .items
+            .iter()
+            .find_map(|i| match i {
+                SchemaItem::Predicate(p) if p.name == name => Some(p),
+                _ => None,
+            })
+            .expect("predicate present")
+    };
+    assert!(p("lives_in").volatile);
+    assert!(
+        !p("born_in").volatile,
+        "a stateful predicate must not become volatile by inference"
+    );
+    assert!(p("born_in").resolved_stateful());
+    assert!(!p("role").volatile, "the default is false");
+}
+
+/// `hierarchy` carries the tier it is declared at, and `false` is the
+/// explicit spelling of "not a hierarchy".
+#[test]
+fn hierarchy_carries_its_declared_tier() {
+    let src = "namespace acme\n\
+               define entity_type Place { }\n\
+               define relation_type within { from: Place to: Place cardinality: many-to-one hierarchy: curated }\n\
+               define relation_type near { from: Place to: Place cardinality: many-to-many hierarchy: false }\n\
+               define relation_type touches { from: Place to: Place cardinality: many-to-many }\n";
+    let schema = parse_schema(src).expect("parses");
+    let r = |name: &str| {
+        schema
+            .items
+            .iter()
+            .find_map(|i| match i {
+                SchemaItem::RelationType(r) if r.name == name => Some(r),
+                _ => None,
+            })
+            .expect("relation type present")
+    };
+    assert_eq!(r("within").hierarchy, Some(HierarchyTierAst::Curated));
+    assert_eq!(r("near").hierarchy, None);
+    assert_eq!(r("touches").hierarchy, None);
+}
+
+const MAX_NESTING_DEPTH: usize = 64;
+
+fn assert_json_depth_error(field: &str, open: char, suffix: &str) {
+    let prefix = format!("namespace t\ndefine extractor x {{ {field}");
+    let column = prefix.rsplit_once('\n').unwrap().1.len() + MAX_NESTING_DEPTH - 1;
+    for nested in [MAX_NESTING_DEPTH - 1, 2 * MAX_NESTING_DEPTH] {
+        let brackets = open.to_string().repeat(nested);
+        let src = format!("{prefix}{brackets}{suffix}");
+        match parse_schema(&src).unwrap_err() {
+            ParseError::BudgetExceeded { line, col, message } => {
+                assert_eq!((line, col), (2, column));
+                assert_eq!(
+                    message,
+                    format!("bracket nesting depth exceeds maximum of {MAX_NESTING_DEPTH}")
+                );
+            }
+            other => panic!("expected a nesting budget error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_hash() {
+    assert_json_depth_error("kind: llmschema: {#", '{', "");
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_slash() {
+    assert_json_depth_error("examples: [/", '[', "/]}");
+    assert_json_depth_error("examples: [/", '[', "");
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_consecutive_quotes() {
+    assert_json_depth_error("schema: {\"\"\"\"", '[', "\"\"\"}");
+}
+
+#[test]
+fn json_nesting_at_the_limit_parses() {
+    let depth = MAX_NESTING_DEPTH - 2;
+    let open = "[".repeat(depth);
+    let close = "]".repeat(depth);
+    let brackets_in_string = "[{".repeat(MAX_NESTING_DEPTH);
+    let src = format!(
+        r##"namespace t
+define extractor x {{
+    kind: llm
+    target: entity Person
+    schema # before colon
+    : # before body
+    {{"value": {open}"\"#/{brackets_in_string}"{close}}}
+}}"##
+    );
+    assert_eq!(parse_schema(&src).unwrap().items.len(), 1);
+}
+
+#[test]
+fn dsl_regex_and_heredoc_remain_opaque_after_json() {
+    let brackets = "[{(".repeat(MAX_NESTING_DEPTH);
+    let regex = r"\[\{\(".repeat(MAX_NESTING_DEPTH);
+    let src = format!(
+        r#"namespace t
+define extractor x {{
+    kind: llm
+    target: entity Person
+    examples: [{{}}]
+    patterns [ /{regex}/ ]
+    prompt: """{brackets}"""
+}}"#
+    );
+    assert_eq!(parse_schema(&src).unwrap().items.len(), 1);
 }
