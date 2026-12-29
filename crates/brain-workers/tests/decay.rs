@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Decay worker integration tests.
 //!
 //! Guards salience time-decay: salience follows an exponential half-life
@@ -8,17 +7,17 @@
 //! cap, the sub-threshold skip (no write for negligible change), and
 //! cursor advance/wrap so every row is eventually visited.
 
+use redb::ReadableTable;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::{
     decayed_salience, half_life_days, DecayWorker, Worker, WorkerConfig, WorkerContext, WorkerKind,
     WorkerScheduler, CONSOLIDATED_HALF_LIFE_DAYS, EPISODIC_HALF_LIFE_DAYS, SALIENCE_FLOOR,
@@ -35,11 +34,14 @@ const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -47,25 +49,24 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
     }
@@ -102,6 +103,8 @@ fn seed_memory(
             SessionId(1),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             kind,
             [0; 16],
             salience_initial,
@@ -123,7 +126,7 @@ fn read_salience(metadata: &SharedMetadataDb, id: MemoryId) -> f32 {
 
 async fn run_one_cycle(
     worker: &DecayWorker,
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -382,7 +385,7 @@ fn cycle_processed_count_feeds_scheduler_metrics() {
             max_runtime: Duration::from_secs(60),
         };
         sched
-            .register(Arc::new(DecayWorker::new().with_config(cfg)), fix.ctx)
+            .register(Rc::new(DecayWorker::new().with_config(cfg)), fix.ctx)
             .unwrap();
         let metrics = sched.metrics(WorkerKind::Decay.name()).unwrap();
         // Wait for the worker's first cycle to run.

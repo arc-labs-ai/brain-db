@@ -11,6 +11,32 @@
 //! Operators may override these at startup; the substrate uses
 //! `PlannerConfig::default()` if no overrides are provided.
 
+use crate::recall_limits::STATEMENT_CANDIDATES;
+
+/// Boot-resolved total candidate ceiling for statement retrieval.
+#[derive(Debug, Clone, Copy)]
+pub struct StatementCandidateLimit(u64);
+
+impl StatementCandidateLimit {
+    pub const fn new(total: u64) -> Self {
+        Self(if total > STATEMENT_CANDIDATES {
+            STATEMENT_CANDIDATES
+        } else {
+            total
+        })
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for StatementCandidateLimit {
+    fn default() -> Self {
+        Self::new(STATEMENT_CANDIDATES)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PlannerConfig {
     pub default_ef_search: usize,
@@ -18,6 +44,7 @@ pub struct PlannerConfig {
     pub max_candidates_per_search: usize,
     pub cost_budget_ms: f32,
     pub max_k: usize,
+    pub statement_candidates: StatementCandidateLimit,
     pub max_edges_per_encode: usize,
     /// PLAN / REASON traversal hard cap.
     pub max_traversal_depth: usize,
@@ -56,6 +83,7 @@ impl Default for PlannerConfig {
             max_candidates_per_search: 1000,
             cost_budget_ms: 1000.0,
             max_k: 1000,
+            statement_candidates: StatementCandidateLimit::default(),
             max_edges_per_encode: 64,
             max_traversal_depth: 10,
             max_plan_results: 100,

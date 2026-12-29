@@ -33,30 +33,21 @@ let old: Arc<MyType> = arcswap.swap(Arc::new(new_value));
 
 ## 3. The performance
 
-`load_full()`:
-- Returns a fresh Arc; the refcount is incremented.
-- ~50-100 ns on modern hardware.
+`load_full()` returns a fresh `Arc` with the refcount incremented; `load()` returns a cheaper `Guard<T>` that holds the reference for the guard's lifetime; `store()` is an atomic pointer write, after which the old `Arc`'s refcount drops and the value is freed when it reaches zero.
 
-`load()` (a "loose" load):
-- Returns a `Guard<T>` that's cheaper to acquire but holds a reference for the guard's lifetime.
-- ~10-20 ns.
-
-`store()`:
-- Atomic write; replaces the Arc.
-- The old Arc's refcount drops; freed when refcount reaches zero.
-- ~50-100 ns.
-
-For Brain's frequencies (millions of loads/sec, thousands of stores/sec), these costs are negligible.
+All three are tens of nanoseconds on modern hardware — the library's own characteristic, not something Brain has measured. What matters structurally is the asymmetry: loads are frequent (one per search) and stores are rare (one per index rebuild), which is exactly the workload `arc-swap` is built for.
 
 ## 4. Where Brain uses ArcSwap
 
-| Use site | Purpose |
-|---|---|
-| Per-shard HNSW reference | Publish HNSW state changes |
-| Per-shard configuration | Hot-reload settings |
-| Routing table | Cluster reconfiguration |
+| Use site | Purpose | Does it ever swap? |
+|---|---|---|
+| Per-shard vector index (`SharedHnsw.main`) | publish a new immutable generation | yes, on each flush rebuild |
+| Per-shard lexical index (`TantivyLexicalRetriever.inner`) | replace the open tantivy shard and its readers in one step | yes, on a hot index rebuild |
+| Routing table (`Topology.routing`) | atomic swap for a future cluster reconfiguration | **no** — built once at startup |
 
-These are read-mostly: reads happen per-request; stores happen rarely (publication, config reload, rebalancing).
+**Configuration is not an `ArcSwap` use site.** There is no hot-reload: every value is read once at startup and kept for the life of the process.
+
+All three are read-mostly: loads happen per request, stores only on a rebuild.
 
 ## 5. The HNSW use case
 
@@ -109,7 +100,7 @@ For Brain's HNSW:
 - The guard's lifetime bounds how long the reference is held.
 - Cheaper acquisition but harder ergonomics.
 
-Brain uses `load_full()` mostly. The 50 ns overhead is invisible compared to the work that follows.
+Brain uses both, by site. The index's read path uses `load()` and holds the guard for the search, which is the hot path and the one worth the cheaper acquisition. The routing table uses `load_full()` per request, where the refcount bump is invisible next to the space-id hash and shard lookup that follow.
 
 ## 8. The "store_full" alternative
 
@@ -143,11 +134,9 @@ This gives predictable read latency. No "wait for the writer to finish" stalls.
 
 ## 11. The cost model
 
-For Brain's typical frequency:
-- Reads (load_full): ~10K/sec/shard. ~1 ms total CPU time.
-- Stores: ~100/sec/shard (publications). ~0.01 ms total CPU time.
+Loads scale with request rate; stores happen only on an index rebuild, so on the order of one per five-minute maintenance cycle at most — not hundreds per second.
 
-The library's overhead is < 1% of Brain's total cost.
+No figure here has been measured. The library's overhead is negligible by construction: a load is an atomic read plus a refcount bump, against a search that visits hundreds of graph nodes.
 
 ## 12. The memory cost
 
@@ -161,37 +150,33 @@ For Brain's number of ArcSwaps (a handful per shard): negligible memory.
 
 ## 13. The interaction with cloning
 
-For HNSW, full deep-cloning is expensive. Brain does not clone the HNSW on every store; Brain uses structural sharing where possible.
+**Brain neither clones nor structurally shares the index.** A publish builds a whole new graph from the live vector set and swaps the pointer; the previous generation is not read, not cloned, and shares nothing with its replacement.
 
-When a major change requires a new HNSW (e.g., a maintenance rebuild), the new HNSW is built in the background, then a single ArcSwap.store publishes it. The old HNSW lives until refcounts drop.
+That is what makes the refcount sufficient for reclamation: with nothing reachable from both generations, the only question is when the last reader lets go, and `Arc` answers it exactly (§2 under Reclamation).
+
+The cost is therefore the build, not the store. Routine inserts avoid it entirely by answering from the pending tier instead of publishing.
 
 ## 14. The "stuck reader" risk
 
 If a reader holds an Arc forever (a leak or a stuck task), the underlying state is never freed. Memory grows.
 
-Brain mitigates by:
-- Bounded read transaction lifetime.
-- Task timeouts.
-- Periodic monitoring of refcounts (an unusual count is a warning signal).
+What bounds this is structural rather than monitored: a search takes its reference and drops it when the search returns, so no reader holds a generation across requests, and each publish leaves at most **one** superseded generation behind. A slow reader costs one extra copy of the graph, not accumulating garbage.
 
-For typical workloads, readers complete in milliseconds; the issue doesn't arise.
+**There is no mitigation beyond that.** No task timeout exists, and nothing monitors refcounts or warns on an unusual one. A genuinely stuck reader holds its generation until the shard restarts; see [`05_failure_modes.md`](05_failure_modes.md) §3.
 
 ## 15. The thread-safety properties
 
 ArcSwap is `Send + Sync`. It can be shared across threads.
 
-In Brain, ArcSwaps are typically per-shard; they're accessed only by the shard's executor's tasks. Brain does not usually share them across shards.
+In Brain the index `ArcSwap`s are per-shard and accessed only by that shard's executor's tasks.
 
-For routing tables (which all shards consult), there's a shared ArcSwap. Loads from many threads concurrently are fine.
+The routing table is the exception: one `ArcSwap` in `Topology`, loaded by every connection task on every request. Concurrent loads from many threads are exactly what the primitive is for. Nothing stores to it (§4).
 
 ## 16. The library's stability
 
-ArcSwap is a mature library:
-- v1.x stable for years.
-- Used by many crates (tokio, etc.).
-- Well-tested.
+`arc-swap` is a mature, widely used 1.x library, and Brain pins a specific version in `Cargo.toml`.
 
-Brain pins to a specific version in `Cargo.toml`.
+Leaning on a library here rather than hand-rolling is the whole point of §2's argument: the two primitives Brain's concurrency rests on are `ArcSwap` and `Arc`, and neither is Brain's code to get right. Nothing else lock-free is hand-rolled, which is also why there is no model-checked test suite for one ([`01_principles.md`](01_principles.md) §13).
 
 ## 17. The alternatives considered
 

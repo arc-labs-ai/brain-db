@@ -4,7 +4,7 @@
 
 Brain is pre-release. Security fixes land on the latest `0.x`
 release and nowhere else — there is no backport window, because
-pre-1.0 changes are made in place with no compatibility shims.
+Format cutovers require a fresh data root.
 Run the newest tag.
 
 | Version | Supported |
@@ -98,16 +98,26 @@ checklist:
   the admin HTTP surface, and treat every minted key as a capability
   grant — scope and rotate them deliberately.
 - **The admin bootstrap secret is required at startup.** Set
-  `[admin] token` (or `BRAIN__ADMIN__TOKEN`) before starting the
-  server — the admin listener mints and revokes data-plane API keys,
-  so it must never run unauthenticated. If the secret is unset, the
-  server refuses to start (a hard error and nonzero exit) rather than
-  come up open. Every `/v1/*` admin call must present that secret as
-  `Authorization: Bearer <token>`; a missing or wrong token is
-  rejected. `/healthz`, `/readyz`, and `/metrics` are intentionally
+  `BRAIN__ADMIN__TOKEN` in `.env` for the Docker launchers. When
+  launching the binary directly, set it in the process environment or
+  set `[admin] token` in the selected TOML file. Every `/v1/*` admin
+  call must present that secret as `Authorization: Bearer <token>`.
+  The server rejects missing or incorrect tokens.
+  `/healthz`, `/readyz`, and `/metrics` are intentionally
   unauthenticated by design and live on the separate public listener
   (`server.metrics_addr`, default `127.0.0.1:9091`) — they carry no
   sensitive data.
+- **Boot preflight requires both credentials.** Supply a nonblank admin
+  token and an embedding API key through the nonblank variable named by
+  `[embedder] key_env` or the readable, nonempty file named by
+  `[embedder] key_file`. Before startup side effects, the server reports
+  all missing settings in one error and exits without exposing secret
+  values. Compiled defaults have the lowest priority, followed by the
+  selected TOML and nonblank `BRAIN__` environment overrides. The TOML path
+  comes from `--config`, then `BRAIN_CONFIG`, then `config/dev.toml`.
+  Empty and whitespace-only overrides count as unset. Unknown `BRAIN__`
+  keys fail startup by name. Launchers pass `.env` values through the
+  process environment. The server never reads `.env` directly.
 - **Enable TLS across a trust boundary.** Set `[server.tls] enabled =
   true` with `cert` and `key` paths whenever traffic leaves the host
   or trusted LAN. Without TLS, wire frames (including API-key tokens)
@@ -124,11 +134,18 @@ checklist:
   model above). Restrict OS-level access to the data dir and the
   process accordingly.
 - **Size the per-shard storage caps to your host.** `[shard]`
-  `arena_capacity_bytes`, `wal_segment_size_bytes` and
-  `wal_retention_segments` are the per-shard ceilings on resident
-  vectors and on-disk WAL, and they are multiplied by
-  `[storage] shard_count`. Set them so the whole shard tier fits the
-  box with headroom.
+  `arena_capacity_bytes` caps resident vector capacity, and
+  `wal_segment_size_bytes` controls WAL segment rollover size. The total
+  WAL checkpoint threshold is compiled in at 1 GiB per shard
+  (`WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`, with a hardcoded
+  256 MiB constant); it is not configurable or a strict disk ceiling.
+  Rollover above the threshold forces a checkpoint; a failed checkpoint
+  leaves the WAL over the threshold and the next rollover retries it.
+  Retention deletes non-active segments whose last LSN is below
+  `durable_lsn`, with zero extra LSN margin. The highest-sequence active
+  segment is never deleted and remains indefinitely without a rollover.
+  Multiply per-shard storage budgets by `[storage] shard_count` and
+  provision the whole shard tier with headroom.
 - **Know which limits you cannot set.** The connection-layer bounds —
   process-wide and per-IP connection caps (4096 / 64), the 16 MiB − 1
   payload ceiling, per-connection stream cap (1024), and the

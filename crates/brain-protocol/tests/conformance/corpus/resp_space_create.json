@@ -1,8 +1,75 @@
 {
-  "space": "support-bot:user123",
-  "created": true,
-  "created_at_unix_nanos": 1700000000000000000,
-  "last_active_unix_nanos": 1700000000000000000,
-  "memory_count": 0,
-  "session_count": 1
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 112,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "space": "support-bot:user123",
+    "created": true,
+    "created_at_unix_nanos": 1700000000000000000,
+    "last_active_unix_nanos": 1700000000000000000,
+    "memory_count": 0,
+    "session_count": 1
+  }
 }

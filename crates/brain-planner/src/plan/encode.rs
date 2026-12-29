@@ -23,6 +23,7 @@ pub struct EncodePlan {
     pub shard: ShardId,
     pub idempotency_check: IdempotencyCheckStep,
     pub embedding: EmbeddingStep,
+    pub created_at: Option<brain_core::nodes::CreatedAt>,
     pub context_resolution: ContextResolutionStep,
     pub allocation: SlotAllocationStep,
     pub wal_append: WalAppendStep,
@@ -82,7 +83,7 @@ pub struct EdgeStep {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeResponseStep {
-    /// Always `true` in v1 — the response carries the persistent
+    /// Always `true`. The response carries the persistent
     /// `MemoryId` the client uses for future references.
     pub persistent_id: bool,
 }

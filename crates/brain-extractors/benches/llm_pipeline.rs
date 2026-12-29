@@ -89,7 +89,7 @@ fn ok_response(content: &str, tokens: u64) -> LlmResponse {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
         cost_micro_usd: tokens * 2,
-        model_version: "bench-mock-v1".into(),
+        model_version: "bench-mock".into(),
     }
 }
 
@@ -109,15 +109,15 @@ fn build_memory() -> Memory {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(memory_text().into()),
-        created_at_unix_ms: 0,
+        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
+        source_context: None,
     }
 }
 
 fn target() -> ExtractorTarget {
     ExtractorTarget::Entity {
-        entity_type: "brain:Person".into(),
+        entity_type: "fixture:Person".into(),
     }
 }
 
@@ -129,7 +129,6 @@ fn build_extractor(
         ExtractorId::from(EXT_ID),
         "bench:llm".into(),
         target(),
-        1,
         Arc::new(brain_llm::FixedResolver::new(client)),
         "claude-haiku-4-5".into(),
         cache,
@@ -149,6 +148,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: reg,
@@ -230,9 +230,9 @@ fn bench_llm_mock_miss(c: &mut Criterion) {
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 text: Some(format!("{} iteration={counter}", memory_text())),
-                created_at_unix_ms: 0,
+                ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                 last_accessed_at_unix_ms: 0,
-                occurred_at_unix_nanos: None,
+                source_context: None,
             };
             let r = block_on(ext.run(&ctx(&reg), black_box(&mem)));
             black_box(r);

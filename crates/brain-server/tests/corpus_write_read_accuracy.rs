@@ -1,7 +1,6 @@
 //! Live full-pipeline corpus write→read — the end-to-end accuracy gate.
 //!
-//! Boots a REAL single-shard server (real BGE embedder + pattern + GLiNER
-//! classifier + gpt-4o-mini LLM extractor tiers, **rerank OFF** on purpose:
+//! Boots a REAL single-shard server (a real hosted embedder + pattern + the classifier + gpt-4o-mini LLM extractor tiers, **rerank OFF** on purpose:
 //! grounded memory must be accurate without a cross-encoder), ENCODEs 10
 //! deliberately-hard memories over the wire, waits for the async extraction
 //! workers to drain, then — over the SAME space connection — issues a battery
@@ -45,13 +44,13 @@
 //!   - temporal forms: ISO date, month+year, bare year, relative phrase,
 //!   - length: one-clause directives through a multi-clause biography.
 //!
-//! Gated: runs only when `BRAIN_LIVE_LLM_API_KEY` + `BRAIN_EMBED_MODEL_DIR` are set
-//! (CI skips). The GLiNER model is auto-discovered from the XDG model dir.
-//! Run inside the devcontainer:
+//! Gated: runs only when `BRAIN_LIVE_LLM_API_KEY` + `BRAIN_EMBED_OPENAI_KEY` are
+//! set (CI skips). `BRAIN_EMBED_BASE_URL` selects the embedding host and
+//! defaults to OpenAI's. The classifier model is auto-discovered from the XDG
+//! model dir. Run inside the devcontainer:
 //!
 //! ```text
 //! set -a; . /root/.brain-secrets.env; set +a
-//! BRAIN_EMBED_MODEL_DIR=/root/.local/share/brain/models/bge-small-en-v1.5 \
 //! BRAIN_CORPUS_DATA_DIR=/tmp/brain-corpus-read \
 //! cargo test -p brain-server --test corpus_write_read_accuracy -- --ignored --nocapture
 //! ```
@@ -68,7 +67,8 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, RequestBody};
-use brain_protocol::envelope::response::{AnswerKindWire, RecallResponseFrame, ResponseBody};
+use brain_protocol::envelope::response::{RecallResponseFrame, ResponseBody};
+use brain_protocol::ops::memory::AnswerShapeWire;
 use brain_protocol::Frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -88,9 +88,9 @@ const CORPUS: &[&str] = &[
     "Dr. Elena Fernández founded NeuraCorp in Berlin in March 2019 and is its chief executive.",
     // 2. Medical-domain Facts; disease as an entity-object.
     "Metformin lowers blood glucose and is the first-line treatment for type 2 diabetes.",
-    // 3. Coined possessive subject ("Maria's daughter"); Preference (loves)
+    // 3. Coined possessive subject ("Neria's daughter"); Preference (loves)
     //    + Fact (vegetarian).
-    "Maria's daughter is vegetarian and loves classic science-fiction films.",
+    "Neria's daughter is vegetarian and loves classic science-fiction films.",
     // 4. Source-memory subject; two Directives; negation.
     "Always reply to me concisely and never use emojis.",
     // 5. CJK subject; accented place; Event with an ISO date; attend relation.
@@ -102,7 +102,7 @@ const CORPUS: &[&str] = &[
      English and Spanish fluently, and was awarded the Breakthrough Prize in 2022.",
     // 7. Numeric/literal value-objects (height, weight) must stay Values, not
     //    minted entities; completion Event (bare year).
-    "The Eiffel Tower stands 330 meters tall, weighs 10,100 tonnes, and was completed in 1889.",
+    "The Vellin Tower stands 330 meters tall, weighs 10,100 tonnes, and was completed in 1889.",
     // 8. First-person source-memory subject; Preferences (prefer/dislike) +
     //    health Fact (allergy); negation.
     "I prefer dark-roast coffee, I dislike crowded restaurants, and I am allergic to peanuts.",
@@ -126,7 +126,9 @@ where
         .read_exact(&mut header)
         .await
         .map_err(|e| format!("header read: {e}"))?;
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("decode header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -150,13 +152,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "corpus-e2e".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -197,9 +194,8 @@ async fn encode_round_trip(
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -249,16 +245,26 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> RecallResp
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
         include_text: true,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         // Empty + include_other_spaces=false ⇒ server scopes to the
         // calling connection's space (the [7;16] write space).
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
+        time_window: None,
     };
     send_frame(
         client,
@@ -286,11 +292,32 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> RecallResp
 // Real embedder + admin-metrics polling.
 // ---------------------------------------------------------------------------
 
-fn build_real_dispatcher(model_dir: PathBuf) -> Arc<dyn Dispatcher> {
-    let cfg = brain_embed::EmbedderConfig::new(model_dir);
-    let handle = brain_embed::ModelHandle::load(&cfg).expect("load BGE embed model");
-    let cpu = brain_embed::CpuDispatcher::new(handle);
-    Arc::new(brain_embed::CachingDispatcher::new(cpu, 4096))
+/// The embedder a real deployment runs: one OpenAI-compatible endpoint,
+/// measured before a vector is stored.
+///
+/// The vector space is the endpoint's own answer, so the probe runs here
+/// exactly as it does at boot: nothing is assumed on an endpoint's behalf,
+/// because a stored vector carries the fingerprint of the space it came from.
+async fn build_real_dispatcher(base_url: &str, api_key: String) -> Arc<dyn Dispatcher> {
+    let endpoint = brain_llm::EmbedEndpoint::new(
+        "openai",
+        base_url,
+        "text-embedding-3-small",
+        brain_embed::VECTOR_DIM as u32,
+    )
+    .expect("a well-formed embedding endpoint");
+    let provider =
+        brain_llm::OpenAiEmbeddings::new(endpoint, api_key).expect("a non-empty embedding key");
+    let transport: Arc<dyn brain_llm::EmbedTransport> = Arc::new(brain_llm::ReqwestTransport::new(
+        brain_llm::Provider::OpenAi.name(),
+        brain_llm::OpenAiEmbeddings::AUTH,
+    ));
+    let identity = match brain_llm::probe_endpoint(&provider, transport.as_ref()).await {
+        brain_llm::KeyCheck::Ok(caps) => caps.vector_space.identity(),
+        other => panic!("the embedding endpoint did not answer the startup probe: {other:?}"),
+    };
+    let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &identity);
+    Arc::new(api)
 }
 
 /// Sum of `brain_extractor_items_written_total` across kinds, scraped from the
@@ -332,16 +359,18 @@ async fn scrape_lines(admin_addr: std::net::SocketAddr, prefix: &str) -> Vec<Str
 }
 
 #[tokio::test]
-#[ignore = "live: requires BRAIN_LIVE_LLM_API_KEY + BRAIN_EMBED_MODEL_DIR; writes a real corpus to BRAIN_CORPUS_DATA_DIR then reads it back"]
+#[ignore = "live: requires BRAIN_LIVE_LLM_API_KEY + BRAIN_EMBED_OPENAI_KEY; writes a real corpus to BRAIN_CORPUS_DATA_DIR then reads it back"]
 async fn corpus_write_then_read_is_accurate() {
     let Ok(openai_key) = std::env::var("BRAIN_LIVE_LLM_API_KEY") else {
         eprintln!("skip: BRAIN_LIVE_LLM_API_KEY unset");
         return;
     };
-    let Ok(model_dir) = std::env::var("BRAIN_EMBED_MODEL_DIR") else {
-        eprintln!("skip: BRAIN_EMBED_MODEL_DIR unset");
+    let Ok(embed_key) = std::env::var("BRAIN_EMBED_OPENAI_KEY") else {
+        eprintln!("skip: BRAIN_EMBED_OPENAI_KEY unset");
         return;
     };
+    let embed_base_url = std::env::var("BRAIN_EMBED_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
     let data_dir = PathBuf::from(
         std::env::var("BRAIN_CORPUS_DATA_DIR").unwrap_or_else(|_| "/tmp/brain-corpus-data".into()),
     );
@@ -349,8 +378,10 @@ async fn corpus_write_then_read_is_accurate() {
     let _ = std::fs::remove_dir_all(&data_dir);
     std::fs::create_dir_all(&data_dir).expect("create data dir");
 
-    println!("== booting real-tier server (BGE + GLiNER + gpt-4o-mini) ==");
-    let dispatcher = build_real_dispatcher(PathBuf::from(model_dir));
+    println!(
+        "== booting real-tier server (hosted embeddings + the extraction model + gpt-4o-mini) =="
+    );
+    let dispatcher = build_real_dispatcher(&embed_base_url, embed_key).await;
     // Registered the way a tenant would, for the namespace this test mints
     // its key under.
     let server = start_full_pipeline_in(
@@ -502,11 +533,11 @@ async fn read_phase(client: &mut TcpStream) {
             },
         },
         ReadCase {
-            cue: "how tall is the Eiffel Tower",
+            cue: "how tall is the Vellin Tower",
             grade: Grade::Precise { expect: "330" },
         },
         ReadCase {
-            cue: "when was the Eiffel Tower completed",
+            cue: "when was the Vellin Tower completed",
             grade: Grade::Precise { expect: "1889" },
         },
         ReadCase {
@@ -569,13 +600,13 @@ async fn read_phase(client: &mut TcpStream) {
         let frame = recall(client, recall_sid, case.cue).await;
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        // The router returns ONLY memories. `Single` means it committed to
-        // one memory as THE answer; `Many` is a candidate set; `None` is an
+        // The router returns ONLY memories. `Singular` means it committed to
+        // one claim as THE answer; `Passages` is a candidate set; `Empty` is an
         // empty result.
-        let committed_single = matches!(frame.answer_kind, AnswerKindWire::Single);
+        let committed_single = matches!(frame.shape, AnswerShapeWire::Singular);
         let memory_texts: Vec<String> = frame.memories.iter().map(|m| m.text.clone()).collect();
 
-        let answer = format!("{:?}", frame.answer_kind);
+        let answer = format!("{:?}", frame.shape);
         let top: String = memory_texts.first().cloned().unwrap_or_default();
         let top_disp: String = top.chars().take(26).collect();
 

@@ -1,4 +1,7 @@
 {
-  "namespace": "org",
-  "version": 3
+  "envelope": {},
+  "body": {
+    "namespace": "org",
+    "version": 3
+  }
 }

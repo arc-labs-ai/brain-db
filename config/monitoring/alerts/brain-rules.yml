@@ -14,22 +14,22 @@ groups:
   - name: brain-critical
     rules:
       - alert: BrainSubstrateDown
-        expr: up{job="brain-server"} == 0
+        expr: up{job="brain-server"} == 0 or absent(up{job="brain-server"})
         for: 1m
         labels:
           severity: critical
         annotations:
           summary: "Brain server is unreachable"
           description: >-
-            No successful scrape of {{ $labels.instance }} for 1m — the server
+            No successful scrape of the Brain target for 1m — the server
             is down, wedged, or fail-stopped. Brain halts the process on a
             fail-stop invariant violation (CRC mismatch, WAL fsync failure),
             so a hard halt surfaces here as a scrape failure.
 
       - alert: BrainHighErrorRate
         expr: |
-          sum(rate(brain_request_total{status="error"}[5m]))
-            / clamp_min(sum(rate(brain_request_total[5m])), 1) > 0.05
+          sum(rate(brain_requests_total{outcome="failed"}[5m]))
+            / clamp_min(sum(rate(brain_requests_total[5m])), 1) > 0.05
         for: 5m
         labels:
           severity: critical
@@ -47,7 +47,7 @@ groups:
           description: >-
             Worker {{ $labels.worker }} on shard {{ $labels.shard }} reported
             cycle errors in the last 15m. The always-on set includes
-            correctness workers (ForgetCascade, SchemaMigration, StatementEmbed);
+            correctness workers (ForgetCascade, SchemaMigration);
             errors here degrade durability/correctness posture.
 
       # The derivation backlog is only observable while every shard reports it.
@@ -84,13 +84,30 @@ groups:
   - name: brain-high
     rules:
       - alert: BrainHighLatency
-        expr: histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket[5m]))) > 50
+        expr: histogram_quantile(0.99, sum by (le) (rate(brain_operation_duration_seconds_bucket[5m]))) > 0.05
         for: 10m
         labels:
           severity: high
         annotations:
           summary: "Brain p99 request latency above 50ms"
           description: "p99 request latency has exceeded the 50ms target for 10m."
+
+      - alert: BrainExtractionWorkerModelLoadFailures
+        expr: increase(brain_extraction_worker_model_load_failures_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: high
+        annotations:
+          summary: "Extraction worker model load failed"
+          description: "The extraction worker reported model-load failures on {{ $labels.instance }}."
+
+      - alert: BrainExtractionWorkerRestarting
+        expr: increase(brain_extraction_worker_restarts_total[15m]) >= 3
+        labels:
+          severity: high
+        annotations:
+          summary: "Extraction worker is restarting repeatedly"
+          description: "The extraction worker restarted at least three times in 15m on {{ $labels.instance }}."
 
       - alert: BrainWorkerStuck
         expr: sum(rate(brain_worker_cycles_total[15m])) == 0
@@ -168,38 +185,6 @@ groups:
 
   - name: brain-medium
     rules:
-      - alert: BrainHighTombstoneRatio
-        expr: brain_hnsw_tombstone_ratio > 0.3
-        for: 30m
-        labels:
-          severity: medium
-        annotations:
-          summary: "HNSW tombstone ratio above 30%"
-          description: "Index is accumulating tombstones — recall latency/quality will degrade until maintenance compacts it."
-
-      - alert: BrainArenaNearCapacity
-        expr: brain_arena_used_bytes / clamp_min(brain_arena_capacity_bytes, 1) > 0.9
-        for: 15m
-        labels:
-          severity: medium
-        annotations:
-          summary: "Arena above 90% capacity"
-          description: >-
-            Shard {{ $labels.shard }} arena is over 90% full. When the arena
-            fills, encodes fail — provision more capacity or age out memories.
-
-      - alert: BrainStatementEmbedErrors
-        expr: increase(brain_statement_embed_errors_total[15m]) > 0
-        for: 15m
-        labels:
-          severity: medium
-        annotations:
-          summary: "Statement-embed worker is failing"
-          description: >-
-            The StatementEmbedWorker hit embedder batch failures on shard
-            {{ $labels.shard }} in the last 15m — new statements are not
-            entering the statement HNSW, so graph recall degrades.
-
       - alert: BrainConnectionsChurning
         expr: rate(brain_connections_closed_total[5m]) > 20
         for: 10m
@@ -265,9 +250,8 @@ groups:
             attempts in the last 15m — traces are not reaching the collector.
 
       # Headroom ahead of the starvation case above: under 10% of the budget
-      # still admittable. The 10% figure mirrors the 90%-full convention
-      # BrainArenaNearCapacity already uses in this file — a house convention,
-      # not a measured bound. The `> 0` arm leaves the fully-parked case to
+      # still admittable. The 10% figure is a house convention, not a
+      # measured bound. The `> 0` arm leaves the fully-parked case to
       # BrainDerivationAdmissionStarved so one condition does not notify
       # twice, and clamp_min guards the division if the budget gauge is
       # momentarily absent.
@@ -285,3 +269,43 @@ groups:
             Less than a tenth of the derivation byte budget is admittable.
             Batches are starting to queue on admission; if this persists it
             becomes BrainDerivationAdmissionStarved and then backlog growth.
+
+  - name: brain-phase5-alerts
+    rules:
+      - alert: BrainUnattributedMemoryGrowing
+        expr: >-
+            brain:memory_unattributed_bytes > 1.2 * (brain:memory_unattributed_bytes offset 6h)
+            and brain:memory_unattributed_bytes > 128 * 1024 * 1024
+        for: 30m
+        labels:
+          severity: medium
+        annotations:
+          summary: "Unattributed memory is growing (brain-memory-growth)"
+          description: "Unattributed resident memory exceeds 128 MiB and has grown more than 20% over six hours. Open brain-memory-growth."
+
+      - alert: BrainRecallStageSlow
+        expr: brain:recall_stage_duration_ms:p99_5m > 500
+        for: 10m
+        labels:
+          severity: medium
+        annotations:
+          summary: "RECALL stage latency is high (brain-drilldown)"
+          description: "A RECALL stage has a five-minute p99 above 500 ms. Open brain-drilldown."
+
+      - alert: BrainEncodeStageSlow
+        expr: brain:encode_stage_duration_ms:p99_5m > 5000
+        for: 10m
+        labels:
+          severity: medium
+        annotations:
+          summary: "ENCODE stage latency is high (brain-drilldown)"
+          description: "An ENCODE stage has a five-minute p99 above 5000 ms. Open brain-drilldown."
+
+      - alert: BrainRefusalRateHigh
+        expr: brain:refusal_ratio:rate5m > 0.05
+        for: 10m
+        labels:
+          severity: medium
+        annotations:
+          summary: "Request refusal ratio is high (brain-overview)"
+          description: "The five-minute ratio of refusals to requests exceeds 5%. Open brain-overview."

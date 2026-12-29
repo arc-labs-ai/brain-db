@@ -12,8 +12,9 @@
 //!   `budget=1 s`, …).
 //! - [`ShardStats`] — per-shard state the cost model consults.
 //! - [`PlannerContext`] = (config, stats).
-//! - [`PlanError`] — `QueryTooExpensive` + `InvalidParameters` +
-//!   `Unsupported` (catch-all for not-yet-supported shapes).
+//! - [`PlanError`] — exactly three failures: `QueryTooExpensive`,
+//!   `InvalidParameters`, and `Unsupported` for a request shape the
+//!   planner has no variant for.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -30,8 +31,12 @@ pub mod executor;
 pub mod explain;
 pub mod plan;
 pub mod planner;
+pub mod query;
+mod recall_limits;
+pub mod resolution;
 pub mod retrieval;
 pub mod stats;
+mod stats_provider;
 pub mod vsa;
 
 pub use config::PlannerConfig;
@@ -65,7 +70,12 @@ pub use planner::encode::{
 pub use planner::forget::plan_forget_inner;
 pub use planner::path::plan_path_inner;
 pub use planner::reason::plan_reason_inner;
+pub use resolution::{
+    read_cell, resolve, Answer, CellReading, DeclaredCell, DisplacingState, DropReason,
+    EmptyReason, EvidenceGap, Refusal, Resolution, Shape, ShapeOutcome, ShapeReason, Want,
+};
 pub use stats::ShardStats;
+pub use stats_provider::{Precision, RecallEstimates, StatsDimension, StatsProvider};
 
 /// Compile-time guard: every plan type must be `Send + Sync` so the
 /// executor can move plans across async-task boundaries (Glommio

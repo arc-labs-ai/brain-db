@@ -8,16 +8,21 @@
 use std::collections::{HashMap, HashSet};
 
 use brain_core::PredicateId;
-use brain_core::{Predicate, StatementKind};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use brain_core::{Predicate, StatementKind, StatementObject};
+use brain_protocol::schema::validator::validate_predicate_name;
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
 
 use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
+use crate::tables::entity::EntityMetadata;
 use crate::tables::predicate::{
-    PredicateDefinition, SchemaOrigin, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE,
-    PREDICATE_EMBEDDINGS_TABLE, PREDICATE_ID_HIGH_WATER_TABLE,
+    PredicateDefinition, PredicateSurfaceKind, SchemaOrigin, PREDICATES_BY_SCOPE_TABLE,
+    PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE, PREDICATE_ID_HIGH_WATER_TABLE,
+    PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::scope::{space_chain, DeclScope, SPACE_BASE};
-use crate::tables::statement::STATEMENTS_BY_PREDICATE_ID_TABLE;
+use crate::tables::statement::{
+    decode_object, StatementMetadata, STATEMENTS_BY_PREDICATE_ID_TABLE,
+};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -32,7 +37,9 @@ pub enum PredicateOpError {
     Table(#[from] redb::TableError),
 
     #[error("invalid predicate identifier: {reason}")]
-    InvalidIdentifier { reason: &'static str },
+    InvalidIdentifier {
+        reason: std::borrow::Cow<'static, str>,
+    },
 
     #[error("predicate {qname:?} already exists with id {existing_id:?} but constraints differ")]
     AlreadyExists {
@@ -48,6 +55,14 @@ pub enum PredicateOpError {
     /// orphan reclamation. Carries that error's message.
     #[error("dependency failed: {0}")]
     Dependency(String),
+
+    /// Refuses allocating a predicate id in a store that has issued one but
+    /// holds no id mark: the mark is written with the first id, so its absence
+    /// there means it was lost, and allocating could reissue an id that a
+    /// registry row, embedding, statement or contradiction record still
+    /// carries.
+    #[error("the predicate id mark is missing from a store that has issued predicate ids")]
+    IdMarkLost,
 }
 
 // ---------------------------------------------------------------------------
@@ -104,6 +119,31 @@ impl From<u8> for ObjectConstraint {
     }
 }
 
+/// Whether a stored statement satisfies the declared kind and object constraints.
+pub fn statement_conforms(
+    entities: &impl ReadableTable<[u8; 16], EntityMetadata>,
+    kind: Option<StatementKind>,
+    object: ObjectConstraint,
+    row: &StatementMetadata,
+) -> Result<bool, PredicateOpError> {
+    if kind.is_some_and(|kind| Some(kind) != row.kind())
+        || (object.object_type_byte != 0 && object.object_type_byte != row.object_discriminant)
+    {
+        return Ok(false);
+    }
+    if object.entity_type_id == 0 {
+        return Ok(true);
+    }
+    let Some(StatementObject::Entity(id)) = decode_object(&row.object_blob) else {
+        return Ok(false);
+    };
+    let entity = entities.get(id.to_bytes())?;
+    Ok(entity.is_some_and(|entity| {
+        let entity = entity.value();
+        entity.scope() == row.scope() && entity.entity_type_id == object.entity_type_id
+    }))
+}
+
 /// One predicate declaration an incoming schema document re-states, resolved
 /// to the exact storage form an intern would write. A replace preserves a
 /// re-stated declaration so statements already written against it keep
@@ -137,131 +177,88 @@ fn row_matches_constraints(
     subject_entity_type_id: u32,
     is_stateful: bool,
 ) -> bool {
-    // Schema version is judged separately so an unchanged declaration can
-    // advance versions without changing its id. Subject type is compared
-    // because it changes which statements the declaration permits.
-    row.kind_constraint == crate::tables::predicate::encode_kind_constraint(kind_constraint)
-        && row.object_type_constraint_byte == object_constraint.object_type_byte
-        && row.object_entity_type_id == object_constraint.entity_type_id
-        && row.subject_entity_type_id == subject_entity_type_id
-        && row.is_stateful == is_stateful
+    first_constraint_mismatch(
+        row,
+        kind_constraint,
+        object_constraint,
+        subject_entity_type_id,
+        is_stateful,
+        |_, _, _| (),
+    )
+    .is_none()
+}
+
+/// Report the first semantic constraint that differs from the declaration.
+pub fn first_constraint_mismatch<T>(
+    row: &PredicateDefinition,
+    kind_constraint: Option<StatementKind>,
+    object_constraint: ObjectConstraint,
+    subject_entity_type_id: u32,
+    is_stateful: bool,
+    report: impl FnOnce(&'static str, &dyn std::fmt::Display, &dyn std::fmt::Display) -> T,
+) -> Option<T> {
+    let kind = crate::tables::predicate::encode_kind_constraint(kind_constraint);
+    if row.kind_constraint != kind {
+        return Some(report(
+            "kind",
+            &KindConstraintDisplay(row.kind_constraint),
+            &KindConstraintDisplay(kind),
+        ));
+    }
+    if row.object_type_constraint_byte != object_constraint.object_type_byte {
+        return Some(report(
+            "object",
+            &row.object_type_constraint_byte,
+            &object_constraint.object_type_byte,
+        ));
+    }
+    if row.object_entity_type_id != object_constraint.entity_type_id {
+        return Some(report(
+            "object entity type",
+            &row.object_entity_type_id,
+            &object_constraint.entity_type_id,
+        ));
+    }
+    if row.subject_entity_type_id != subject_entity_type_id {
+        return Some(report(
+            "subject entity type",
+            &row.subject_entity_type_id,
+            &subject_entity_type_id,
+        ));
+    }
+    if row.is_stateful != is_stateful {
+        return Some(report("stateful", &row.is_stateful, &is_stateful));
+    }
+    None
+}
+
+struct KindConstraintDisplay(u8);
+
+impl std::fmt::Display for KindConstraintDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match crate::tables::predicate::decode_kind_constraint(self.0) {
+            Some(kind) => write!(f, "{kind:?}"),
+            None if self.0 == 0 => f.write_str("Any"),
+            None => write!(f, "unknown kind ({})", self.0),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Identifier validation.
 // ---------------------------------------------------------------------------
 
-/// Max length for `namespace`.
-pub const NAMESPACE_MAX_LEN: usize = 32;
-/// Max length for `name`.
-pub const NAME_MAX_LEN: usize = 64;
-
-/// Validate a namespace segment of a predicate qname. Conservative
-/// grammar: `[a-z][a-z0-9_]*`, ASCII only, no leading digit, no `:`
-/// (qname separator). Empty is rejected.
 fn validate_namespace(s: &str) -> Result<(), PredicateOpError> {
-    validate_identifier(s, NAMESPACE_MAX_LEN, "namespace")
+    brain_core::validate_namespace_name(s).map_err(|err| PredicateOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 /// Validate a name segment of a predicate qname.
-///
-/// Predicate names are an OPEN vocabulary coined from arbitrary-domain,
-/// arbitrary-language source text (`作用于`, `wirkt_gegen`, `5ht2a_agonist`,
-/// `inhibits`). The grammar is therefore **structural-safety only**, not an
-/// ASCII/English grammar: any-script letters and digits plus `_`/`-` are
-/// accepted; only characters that would break the qname or the store are
-/// rejected (the `:` qname separator, whitespace, control chars). This keeps
-/// the write path from rejecting — and thereby dropping — a genuine non-English
-/// or symbol-bearing relation. Length is bounded by code points, not bytes, so
-/// a multibyte name isn't unfairly clipped.
 fn validate_name(s: &str) -> Result<(), PredicateOpError> {
-    if s.is_empty() {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name must not be empty",
-        });
-    }
-    if s.chars().count() > NAME_MAX_LEN {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name exceeds 64 characters",
-        });
-    }
-    let mut saw_alnum = false;
-    let mut first = true;
-    for c in s.chars() {
-        // Structural hazards: `:` splits the qname; whitespace/control break
-        // storage, logging, and embedding-phrase derivation.
-        if c == ':' || c.is_whitespace() || c.is_control() {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name must not contain ':', whitespace, or control characters",
-            });
-        }
-        let is_alnum = c.is_alphanumeric();
-        if is_alnum {
-            saw_alnum = true;
-        }
-        // A leading connector (`_`/`-`) reads as a malformed fragment, not a
-        // relation; require the name to start with an actual letter/digit.
-        if first && !is_alnum {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name must start with a letter or digit",
-            });
-        }
-        // Body: letters/digits of any script, plus the two connectors a
-        // coined relation legitimately uses.
-        if !is_alnum && c != '_' && c != '-' {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: "name may contain only letters, digits, '_', or '-'",
-            });
-        }
-        first = false;
-    }
-    if !saw_alnum {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: "name must contain at least one letter or digit",
-        });
-    }
-    Ok(())
-}
-
-fn validate_identifier(s: &str, max: usize, label: &'static str) -> Result<(), PredicateOpError> {
-    if s.is_empty() {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must not be empty",
-                _ => "name must not be empty",
-            },
-        });
-    }
-    if s.len() > max {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace exceeds 32 chars",
-                _ => "name exceeds 64 chars",
-            },
-        });
-    }
-    let mut chars = s.chars();
-    let first = chars.next().expect("non-empty checked above");
-    if !first.is_ascii_lowercase() {
-        return Err(PredicateOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must start with [a-z]",
-                _ => "name must start with [a-z]",
-            },
-        });
-    }
-    for c in std::iter::once(first).chain(chars) {
-        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if !ok {
-            return Err(PredicateOpError::InvalidIdentifier {
-                reason: match label {
-                    "namespace" => "namespace must match [a-z][a-z0-9_]*",
-                    _ => "name must match [a-z][a-z0-9_]*",
-                },
-            });
-        }
-    }
-    Ok(())
+    validate_predicate_name(s).map_err(|err| PredicateOpError::InvalidIdentifier {
+        reason: format!("name {err}").into(),
+    })
 }
 
 /// Canonical qname: `"namespace:name"`.
@@ -314,9 +311,73 @@ pub fn predicate_retention_seconds(
     id: PredicateId,
 ) -> Result<u64, PredicateOpError> {
     let t = rtxn.open_table(PREDICATES_TABLE)?;
-    Ok(t.get(&id.raw())?
+    let seconds = t
+        .get(&id.raw())?
         .map(|g| g.value().retention_seconds)
-        .unwrap_or(0))
+        .unwrap_or(0);
+    Ok(seconds)
+}
+
+/// Declare whether a predicate's value legitimately changes over time.
+///
+/// A volatile predicate lets the resolution ladder's world-time rung settle a
+/// disagreement by recency: a later `valid_from` supersedes the earlier claim.
+/// A non-volatile predicate reaching that rung from two different writer
+/// channels is a dispute and the cell is contested.
+///
+/// The flag is declared per predicate and never inferred. `stateful` is a
+/// different question — whether a new claim retires the prior one on write —
+/// and a stateful predicate whose value cannot change ("was born in") must
+/// stay non-volatile, because superseding by recency there would retire a fact
+/// that cannot have changed.
+///
+/// Called from schema-apply after the predicate is interned, so a
+/// re-declaration that drops `volatile:` clears the flag. Idempotent; a no-op
+/// when the value is already current. Errors if the predicate row is absent.
+pub fn predicate_set_volatile(
+    wtxn: &WriteTransaction,
+    id: PredicateId,
+    volatile: bool,
+) -> Result<(), PredicateOpError> {
+    let mut t = wtxn.open_table(PREDICATES_TABLE)?;
+    let Some(mut row) = t.get(&id.raw())?.map(|g| g.value()) else {
+        return Err(PredicateOpError::NotFound(id));
+    };
+    if row.is_volatile == volatile {
+        return Ok(());
+    }
+    row.is_volatile = volatile;
+    t.insert(&id.raw(), &row)?;
+    Ok(())
+}
+
+/// Whether a predicate was declared volatile. A missing predicate is not
+/// volatile — an undeclared predicate contests rather than overwriting.
+///
+/// For callers that hold no `Predicate`. [`predicate_get`] projects the flag as
+/// `volatile`, so a caller that already has the predicate reads it from there
+/// instead of paying a second row read.
+pub fn predicate_is_volatile(
+    rtxn: &ReadTransaction,
+    id: PredicateId,
+) -> Result<bool, PredicateOpError> {
+    let t = rtxn.open_table(PREDICATES_TABLE)?;
+    let volatile = t.get(&id.raw())?.is_some_and(|g| g.value().is_volatile);
+    Ok(volatile)
+}
+
+/// Write-transaction counterpart to [`predicate_is_volatile`].
+///
+/// The statement write path resolves the flag inside the transaction that is
+/// writing the claim, so an upload and a statement in one transaction cannot
+/// disagree about whether the predicate may change.
+pub fn predicate_is_volatile_wtxn(
+    wtxn: &WriteTransaction,
+    id: PredicateId,
+) -> Result<bool, PredicateOpError> {
+    let t = wtxn.open_table(PREDICATES_TABLE)?;
+    let volatile = t.get(&id.raw())?.is_some_and(|g| g.value().is_volatile);
+    Ok(volatile)
 }
 
 /// Resolve `qname` through the scope chain, read txn.
@@ -327,7 +388,7 @@ fn scope_get_rtxn(
 ) -> Result<Option<u32>, PredicateOpError> {
     let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -342,7 +403,7 @@ fn scope_get_wtxn(
 ) -> Result<Option<u32>, PredicateOpError> {
     let idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -360,7 +421,7 @@ fn scope_remove(
     space: [u8; 16],
 ) -> Result<(), PredicateOpError> {
     let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    idx.remove(&(qname, space))?;
+    idx.remove(&(space, qname))?;
     Ok(())
 }
 
@@ -372,7 +433,7 @@ fn scope_remove(
 ///
 /// The row is gone, so the entry naming it must go — and ONLY that entry.
 /// One qname can have SEVERAL rows, one per scope that declared it, so
-/// clearing every `(qname, *)` entry would orphan a sibling scope's row: the
+/// clearing every entry for the qname would orphan a sibling scope's row: the
 /// row would survive with nothing resolving to it, and that scope's
 /// declaration would silently disappear.
 fn scope_remove_entry(
@@ -380,20 +441,9 @@ fn scope_remove_entry(
     qname: &str,
     id: u32,
 ) -> Result<(), PredicateOpError> {
-    let owned: Vec<[u8; 16]> = {
-        let idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-        let mut out = Vec::new();
-        for entry in idx.range((qname, [0u8; 16])..=(qname, [0xFFu8; 16]))? {
-            let (k, v) = entry?;
-            if v.value() == id {
-                out.push(k.value().1);
-            }
-        }
-        out
-    };
     let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    for sp in owned {
-        idx.remove(&(qname, sp))?;
+    for entry in idx.extract_if(.., |key, value| key.1 == qname && value == id)? {
+        entry?;
     }
     Ok(())
 }
@@ -409,22 +459,23 @@ fn scope_get_exact_wtxn(
     space: [u8; 16],
 ) -> Result<Option<u32>, PredicateOpError> {
     let idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    let got = idx.get(&(qname, space))?.map(|g| g.value());
+    let got = idx.get(&(space, qname))?.map(|g| g.value());
     Ok(got)
 }
 
 /// The id of `qname` in any space, if some space declares it.
 ///
-/// `qname` leads the index key, so one predicate's copies across spaces are
-/// a contiguous range and this is a short scan rather than a table walk.
+/// The namespace-wide base is the lowest space, so a qname declared both
+/// tenant-wide and in a space answers with the tenant-wide id.
 fn scope_any_rtxn(rtxn: &ReadTransaction, qname: &str) -> Result<Option<u32>, PredicateOpError> {
     let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    let first = idx
-        .range((qname, [0u8; 16])..=(qname, [0xFFu8; 16]))?
-        .next()
-        .transpose()?
-        .map(|(_, v)| v.value());
-    Ok(first)
+    for entry in idx.iter()? {
+        let (key, value) = entry?;
+        if key.value().1 == qname {
+            return Ok(Some(value.value()));
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve a predicate as `space` sees it: the space's own declaration when
@@ -452,12 +503,9 @@ pub fn predicate_lookup_by_qname(
     Ok(row.as_ref().map(PredicateDefinition::to_predicate))
 }
 
-/// The predicate ids `space` resolves that version `version` declares.
-///
-/// Membership is judged over what the scope RESOLVES, not over every row in
-/// the namespace. A base row and a sibling space's overlay can both record
-/// the same declaring version, so filtering by version alone would admit
-/// another space's vocabulary into this one's strict check.
+/// The schema-declared predicates resolved by the scope.
+/// Local declarations are active through the requested version. A space
+/// inherits its base declarations independently of the space's version.
 ///
 /// # Errors
 /// `InvalidIdentifier` for a malformed namespace, and redb storage failures.
@@ -471,7 +519,7 @@ pub fn predicates_active_for_schema(
     let resolved = resolved_predicate_ids(rtxn, space)?;
     let t = rtxn.open_table(PREDICATES_TABLE)?;
     let mut out = HashSet::new();
-    for id in resolved.into_values() {
+    for (id, declaring_space) in resolved.into_values() {
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
             continue;
         };
@@ -479,7 +527,7 @@ pub fn predicates_active_for_schema(
             continue;
         }
         if let SchemaOrigin::SchemaDeclared { version: v_decl } = row.origin() {
-            if v_decl == version {
+            if declaring_space != space || v_decl <= version {
                 out.insert(PredicateId::from(row.predicate_id));
             }
         }
@@ -487,25 +535,24 @@ pub fn predicates_active_for_schema(
     Ok(out)
 }
 
-/// Every qname `space` resolves, mapped to the id it resolves to.
+/// Every qname `space` resolves, mapped to its id and declaring space.
 ///
-/// The index is keyed `(qname, space)` and [`SPACE_BASE`] is the all-zero —
-/// hence lowest — space, so for one qname the base entry is visited before
-/// any overlay. The base therefore fills a slot and the overlay replaces it,
-/// which is the narrowest-wins order [`space_chain`] states.
+/// The namespace base fills each qname's slot and the space's own overlay
+/// replaces it, which is the narrowest-wins resolution [`space_chain`] states.
 fn resolved_predicate_ids(
     rtxn: &ReadTransaction,
     space: [u8; 16],
-) -> Result<HashMap<String, u32>, PredicateOpError> {
+) -> Result<HashMap<String, (u32, [u8; 16])>, PredicateOpError> {
     let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-    let mut out: HashMap<String, u32> = HashMap::new();
-    for entry in idx.iter()? {
-        let (k, v) = entry?;
-        let (qname, sp) = k.value();
-        if sp == space {
-            out.insert(qname.to_string(), v.value());
-        } else if sp == SPACE_BASE {
-            out.entry(qname.to_string()).or_insert(v.value());
+    let mut out: HashMap<String, (u32, [u8; 16])> = HashMap::new();
+    for sp in [SPACE_BASE, space] {
+        for entry in idx.range((sp, "")..)? {
+            let (k, v) = entry?;
+            let (ksp, qname) = k.value();
+            if ksp != sp {
+                break;
+            }
+            out.insert(qname.to_string(), (v.value(), sp));
         }
     }
     Ok(out)
@@ -536,17 +583,14 @@ pub fn predicate_list(
     Ok(out)
 }
 
-/// Render the active predicates as a prompt block for the LLM extractor's
-/// `{DECLARED_PREDICATES}` placeholder. Each predicate becomes one bullet
-/// line of the form `qname (Kind, single|set): description`. This makes the
-/// extractor's closed vocabulary track the **active schema** at runtime —
-/// the seeded system core together with any predicates a user declared via
-/// `SCHEMA_UPLOAD` — so a user's declared predicate appears here
-/// automatically with no system-schema edits.
+/// Render the active predicates as a prompt block — one bullet line per
+/// predicate, of the form `qname (Kind, single|set): description`,
+/// ordered by namespace then name so the block is deterministic.
 ///
-/// Predicates whose name starts with `behavior_` are excluded; they are
-/// procedural-memory sinks materialized by `MATERIALIZE_PROCEDURAL`, not
-/// extraction targets, and listing them only invites mis-mapping.
+/// No production call site. The LLM extractor prompt has no
+/// `{DECLARED_PREDICATES}` placeholder: its predicate vocabulary comes
+/// from `{CANDIDATE_PREDICATES}`, which the extractor worker fills from
+/// `predicate_consolidation_candidates_rtxn`.
 pub fn render_declared_predicates_block(
     rtxn: &ReadTransaction,
 ) -> Result<String, PredicateOpError> {
@@ -556,9 +600,6 @@ pub fn render_declared_predicates_block(
     preds.sort_by(|a, b| (a.namespace.as_str(), a.name.as_str()).cmp(&(&b.namespace, &b.name)));
     let mut out = String::new();
     for p in &preds {
-        if p.name.starts_with("behavior_") {
-            continue;
-        }
         let kind = match p.kind_constraint {
             Some(StatementKind::Fact) => "Fact",
             Some(StatementKind::Preference) => "Preference",
@@ -588,8 +629,8 @@ pub fn render_declared_predicates_block(
 }
 
 /// Store the semantic embedding for a predicate. Called when a predicate
-/// is first interned at extraction time. `vec` is the BGE-small output
-/// (384 dims); stored as little-endian `f32` bytes. Idempotent overwrite.
+/// is first interned at extraction time. `vec` is the engine's stored-width output
+/// (`VECTOR_DIM` dims); stored as little-endian `f32` bytes. Idempotent overwrite.
 pub fn predicate_embedding_put(
     wtxn: &WriteTransaction,
     predicate_id: PredicateId,
@@ -638,12 +679,11 @@ fn qname_is_declared(rtxn: &ReadTransaction, qname: &str) -> Result<bool, Predic
     // Declared as a relation type in ANY space counts, for the same reason
     // it does for predicates below.
     if let Ok(idx) = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE) {
-        if idx
-            .range((qname, [0u8; 16])..=(qname, [0xFFu8; 16]))?
-            .next()
-            .is_some()
-        {
-            return Ok(true);
+        for entry in idx.iter()? {
+            let (key, _) = entry?;
+            if key.value().1 == qname {
+                return Ok(true);
+            }
         }
     }
     // Declared in ANY space counts. The review queue asks whether a coined
@@ -679,10 +719,14 @@ fn name_is_declared_relation_type(
     };
     // Any scope: the question is whether this local name is spoken for as a
     // relation type, not which space spoke for it.
-    let found = idx
-        .range((q.as_str(), [0u8; 16])..=(q.as_str(), [0xFFu8; 16]))?
-        .next()
-        .is_some();
+    let mut found = false;
+    for entry in idx.iter()? {
+        let (key, _) = entry?;
+        if key.value().1 == q.as_str() {
+            found = true;
+            break;
+        }
+    }
     Ok(found)
 }
 
@@ -703,11 +747,12 @@ fn name_is_declared_relation_type(
 /// Composed inside the caller's write txn.
 pub fn predicate_review_record(
     wtxn: &WriteTransaction,
+    space: [u8; 16],
     qname: &str,
 ) -> Result<(), PredicateOpError> {
     let mut t = wtxn.open_table(crate::tables::predicate::PREDICATE_REVIEW_QUEUE_TABLE)?;
-    let prev = t.get(qname)?.map(|g| g.value()).unwrap_or(0);
-    t.insert(qname, &prev.saturating_add(1))?;
+    let prev = t.get(&(space, qname))?.map(|g| g.value()).unwrap_or(0);
+    t.insert(&(space, qname), &prev.saturating_add(1))?;
     Ok(())
 }
 
@@ -729,6 +774,10 @@ pub fn predicate_review_record(
 /// The row is left in place rather than deleted: this is a read-only call,
 /// and a name can become undeclared again if a schema drops it — at which
 /// point its history is worth keeping.
+///
+/// A name coined in several spaces is one row, its count the total number of
+/// sightings: the question the queue answers is which names the corpus keeps
+/// inventing, not which space invented one.
 pub fn predicate_review_list(
     rtxn: &ReadTransaction,
 ) -> Result<Vec<(String, u64)>, PredicateOpError> {
@@ -738,15 +787,17 @@ pub fn predicate_review_list(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut out: Vec<(String, u64)> = Vec::new();
+    let mut totals = std::collections::BTreeMap::<String, u64>::new();
     for entry in t.iter()? {
         let (k, v) = entry?;
-        let qname = k.value().to_string();
+        let qname = k.value().1.to_string();
         if qname_is_declared(rtxn, &qname)? {
             continue;
         }
-        out.push((qname, v.value()));
+        let total = totals.entry(qname).or_default();
+        *total = total.saturating_add(v.value());
     }
+    let mut out: Vec<(String, u64)> = totals.into_iter().collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(out)
 }
@@ -838,9 +889,8 @@ pub fn predicate_intern_with_subject(
     //    return existing id.
     // 2. Row's origin is `ImplicitFromWrite` → adopt it: upgrade
     //    to `SchemaDeclared` at this schema_version with the new
-    //    constraints. This is the schemaless-to-strict transition
-    //    that lets a deployment add a schema after open-vocabulary
-    //    use without losing data or rewriting predicate ids.
+    //    constraints. A space schema upload refuses rows that
+    //    violate the declaration before adopting the predicate.
     // 3. Constraints diverge AND the existing row is schema-
     //    declared → genuine conflict, error.
     let probed: Option<(u32, PredicateDefinition)> = {
@@ -851,8 +901,16 @@ pub fn predicate_intern_with_subject(
                 let t = wtxn.open_table(PREDICATES_TABLE)?;
                 let row = t
                     .get(&id_raw)?
-                    .map(|g| g.value())
-                    .expect("qname index points to a missing row — file is corrupt");
+                    .ok_or_else(|| {
+                        use redb::TableHandle;
+
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({space:?}, {q:?}) points to missing {} key {id_raw}",
+                            PREDICATES_BY_SCOPE_TABLE.name(),
+                            PREDICATES_TABLE.name(),
+                        ))
+                    })?
+                    .value();
                 Some((id_raw, row))
             }
         }
@@ -898,6 +956,7 @@ pub fn predicate_intern_with_subject(
                 schema_version,
                 description: description.to_string(),
                 is_stateful,
+                volatile: row.is_volatile,
             };
             let new_row = PredicateDefinition::from_predicate_with_origin(
                 &pred,
@@ -911,9 +970,8 @@ pub fn predicate_intern_with_subject(
             return Ok(PredicateId::from(id_raw));
         }
 
-        // Schemaless adoption path: rewrite the row with the new
-        // constraints, preserving the existing id so any in-flight
-        // statements that reference it stay valid.
+        // Preserve the predicate id when adopting an implicit binding.
+        // Space schema uploads refuse violating statements before adoption.
         if !row.origin().is_schema_declared() {
             let pred = Predicate {
                 id: PredicateId::from(id_raw),
@@ -926,6 +984,7 @@ pub fn predicate_intern_with_subject(
                 schema_version,
                 description: description.to_string(),
                 is_stateful,
+                volatile: row.is_volatile,
             };
             let new_row = PredicateDefinition::from_predicate_with_origin(
                 &pred,
@@ -958,6 +1017,7 @@ pub fn predicate_intern_with_subject(
         schema_version,
         description: description.to_string(),
         is_stateful,
+        volatile: false,
     };
     let row = PredicateDefinition::from_predicate(&pred, now_unix_nanos);
 
@@ -967,7 +1027,7 @@ pub fn predicate_intern_with_subject(
     }
     {
         let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &row.predicate_id)?;
+        idx.insert(&(space, q.as_str()), &row.predicate_id)?;
     }
 
     Ok(PredicateId::from(next_id_raw))
@@ -985,11 +1045,8 @@ pub fn predicate_intern_with_subject(
 /// id — one id space serves every namespace and space in the store, which is
 /// the same space the superseded `max(existing) + 1` scan covered.
 ///
-/// With no mark stored the store predates the table, so the mark is seeded
-/// from the highest id anything in the store still witnesses, not merely the
-/// highest live registry key. A store may already have dropped its
-/// highest-numbered predicate while statements, contradiction records, or a
-/// leftover embedding still carry that number.
+/// A store with no mark has issued no predicate id; one with no mark that
+/// holds any row naming a predicate id lost its mark and is refused.
 fn predicate_next_id(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
     let stored: Option<u32> = wtxn
         .open_table(PREDICATE_ID_HIGH_WATER_TABLE)?
@@ -997,7 +1054,7 @@ fn predicate_next_id(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
         .map(|v| v.value());
     let high_water: u32 = match stored {
         Some(mark) => mark,
-        None => predicate_id_seed(wtxn)?,
+        None => unmarked_predicate_floor(wtxn)?,
     };
     let next = high_water
         .checked_add(1)
@@ -1009,43 +1066,23 @@ fn predicate_next_id(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
     Ok(next)
 }
 
-/// Find the highest predicate id that any durable table still witnesses.
-/// Stores without a high-water mark may have retired ids whose registry rows
-/// are gone, so a live registry row is not enough to identify the next safe
-/// number. The registry and embeddings count when they still have the
-/// highest witness, while statements and contradiction records pin ids that
-/// may outlive the registry row.
-fn predicate_id_seed(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
-    let mut seed: u32 = 0;
-    let highest_registry: Option<u32> = wtxn
-        .open_table(PREDICATES_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_registry {
-        seed = seed.max(v);
+/// The mark of a store with no predicate id mark: zero when no row names a
+/// predicate id. A registry row, an embedding, a statement or a contradiction
+/// record naming one means an id was issued and the mark that recorded it was
+/// lost, which is refused.
+fn unmarked_predicate_floor(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
+    let issued = !wtxn.open_table(PREDICATES_TABLE)?.is_empty()?
+        || !wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)?.is_empty()?
+        || !wtxn
+            .open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?
+            .is_empty()?
+        || !wtxn
+            .open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?
+            .is_empty()?;
+    if issued {
+        return Err(PredicateOpError::IdMarkLost);
     }
-    let highest_embedding: Option<u32> = wtxn
-        .open_table(PREDICATE_EMBEDDINGS_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_embedding {
-        seed = seed.max(v);
-    }
-    {
-        let t = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            seed = seed.max(k.value().2);
-        }
-    }
-    {
-        let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            seed = seed.max(k.value().1);
-        }
-    }
-    Ok(seed)
+    Ok(0)
 }
 
 /// Resolve a predicate in `scope`, coining it if nothing resolves.
@@ -1110,6 +1147,9 @@ pub fn predicate_intern_or_get(
         // Open-vocabulary intern defaults to cumulative; a subsequent
         // SCHEMA_UPLOAD can adopt and flip the flag.
         is_stateful: false,
+        // A schemaless writer declares no volatility. Undeclared means a
+        // later contradicting claim contests rather than superseding (§6b).
+        volatile: false,
     };
     let row = PredicateDefinition::from_predicate_with_origin(
         &pred,
@@ -1123,7 +1163,7 @@ pub fn predicate_intern_or_get(
     }
     {
         let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &row.predicate_id)?;
+        idx.insert(&(space, q.as_str()), &row.predicate_id)?;
     }
 
     // Reaching the mint branch means the qname was in no PREDICATE index,
@@ -1138,10 +1178,415 @@ pub fn predicate_intern_or_get(
     if !name_is_declared_relation_type(wtxn, namespace, name)? {
         // Composed inside the caller's write txn, so it commits with the
         // predicate or not at all.
-        predicate_review_record(wtxn, &q)?;
+        predicate_review_record(wtxn, space, &q)?;
     }
 
     Ok(PredicateId::from(next_id_raw))
+}
+
+/// Hex digits of the sense digest that end an open predicate name.
+const OPEN_PREDICATE_DIGEST_HEX: usize = 16;
+
+/// Separator between the readable stem and the sense digest.
+const OPEN_PREDICATE_SEPARATOR: &str = "--";
+
+/// The registry name of an open assertion predicate sense.
+///
+/// The name is `<stem>--<digest>`: the stem is the base form lowercased with
+/// every run of non-alphanumerics folded to `_`, and the digest is 16 hex
+/// digits of a keyed BLAKE3 hash over that stem and the exact definition. Two
+/// spellings of one base form with the same definition give the same name, so
+/// a fact citing a known relation by its recorded base form files under it;
+/// two senses that share a stem keep distinct names. The name fits the registry's 64-character
+/// limit.
+///
+/// - Chat "I moved to Velsa" (`move to`, "relocate one's home to a place") →
+///   `move_to--<digest>`.
+/// - Lab log "Sample S7 was split from S5" (`split from`, "is a portion divided
+///   off from a larger specimen") → `split_from--<digest>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPredicateName(String);
+
+impl OpenPredicateName {
+    /// Longest stem, in characters, that leaves room for the separator and digest.
+    const MAX_STEM_CHARS: usize = brain_protocol::schema::validator::SCHEMA_NAME_MAX_LEN
+        - OPEN_PREDICATE_SEPARATOR.len()
+        - OPEN_PREDICATE_DIGEST_HEX;
+
+    #[must_use]
+    pub fn new(base_form: &str, definition: &str) -> Self {
+        let stem = predicate_stem(base_form);
+        let mut hash = blake3::Hasher::new_derive_key("brain:open-predicate-sense");
+        hash.update(&(stem.len() as u64).to_be_bytes());
+        hash.update(stem.as_bytes());
+        hash.update(definition.as_bytes());
+        Self::digested(base_form, &hash)
+    }
+
+    /// The registry name of a stated property: the stem of the normalized
+    /// property name and a digest over that name alone, in a digest domain no
+    /// open sense shares.
+    ///
+    /// - Sensor "T-12 now reads 36.1 C" (`temperature reading`) →
+    ///   `temperature_reading--<digest>`.
+    /// - Contract "the renewal drops to $45,000 per year" (`annual price`) →
+    ///   `annual_price--<digest>`.
+    #[must_use]
+    pub fn property(property: &brain_core::nodes::StateProperty) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("brain:state-property");
+        hash.update(property.name().as_bytes());
+        Self::digested(property.name(), &hash)
+    }
+
+    fn digested(readable: &str, hash: &blake3::Hasher) -> Self {
+        let digest = hash.finalize();
+        let mut name = predicate_stem(readable);
+        name.push_str(OPEN_PREDICATE_SEPARATOR);
+        for byte in &digest.as_bytes()[..OPEN_PREDICATE_DIGEST_HEX / 2] {
+            use std::fmt::Write;
+            let _ = write!(name, "{byte:02x}");
+        }
+        Self(name)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Whether a claim of `predicate` states the value of a property of its
+/// subject: a schema predicate declared of the attribute kind, or the
+/// predicate a stated property is filed under — its name is the name of the
+/// property its description records, in the property digest domain no open
+/// sense shares.
+///
+/// - Chat "Leah also plays chess", filed under `hobby` → true.
+/// - Chat "Leah loves chess", filed under the sense `love` → false.
+#[must_use]
+pub fn files_property(predicate: &Predicate) -> bool {
+    predicate.kind_constraint == Some(StatementKind::Attribute)
+        || (predicate.namespace == crate::system_schema::SYSTEM_SCHEMA_NAMESPACE
+            && brain_core::nodes::StateProperty::new(
+                &predicate.description,
+                brain_core::nodes::PropertyValues::One,
+            )
+            .is_ok_and(|property| {
+                OpenPredicateName::property(&property).as_str() == predicate.name
+            }))
+}
+
+/// The readable stem of a predicate or open relation label: the text
+/// lowercased with every run of non-alphanumerics folded to `_`, at most the
+/// characters an open predicate name keeps. Two spellings of one wording share
+/// a stem, so a filter written either way matches the stored label.
+///
+/// - `Move to` and `move-to` → `move_to`.
+/// - `works at` → `works_at`.
+/// - A text with no alphanumerics → `open`.
+#[must_use]
+pub fn predicate_stem(text: &str) -> String {
+    let mut stem = String::new();
+    let mut chars = 0;
+    let mut gap = false;
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if chars == OpenPredicateName::MAX_STEM_CHARS {
+            break;
+        }
+        if c.is_alphanumeric() {
+            if gap && !stem.is_empty() {
+                stem.push('_');
+                chars += 1;
+                if chars == OpenPredicateName::MAX_STEM_CHARS {
+                    break;
+                }
+            }
+            gap = false;
+            stem.push(c);
+            chars += 1;
+        } else {
+            gap = true;
+        }
+    }
+    if stem.is_empty() {
+        stem.push_str("open");
+    }
+    stem
+}
+
+/// The start every open predicate name of `stem` shares: the stem and the
+/// separator before its sense digest. A name under it is an open name of
+/// exactly `stem` when [`predicate_surface`] reads `stem` back.
+///
+/// - `move_to` → `move_to--`, the start of `move_to--0a1b2c3d4e5f6071`.
+#[must_use]
+pub fn open_predicate_prefix(stem: &str) -> String {
+    format!("{stem}{OPEN_PREDICATE_SEPARATOR}")
+}
+
+/// The readable part of a predicate name: an open predicate name without its
+/// sense digest, any other name unchanged.
+///
+/// - `move_to--0a1b2c3d4e5f6071` → `move_to`.
+/// - `prefers` → `prefers`.
+#[must_use]
+pub fn predicate_surface(name: &str) -> &str {
+    let Some(stem_len) = name
+        .len()
+        .checked_sub(OPEN_PREDICATE_SEPARATOR.len() + OPEN_PREDICATE_DIGEST_HEX)
+    else {
+        return name;
+    };
+    let (stem, suffix) = name.split_at(stem_len);
+    match suffix.strip_prefix(OPEN_PREDICATE_SEPARATOR) {
+        Some(digest)
+            if !stem.is_empty()
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
+/// Give the implicit row `id_raw` to the write at `first_seen_lsn` when that
+/// write precedes the one the row records: the row takes its origin and time,
+/// and `declare` applies that write's own declaration. A declared row, or one
+/// an earlier write already registered, is left as it is.
+fn adopt_earlier_use(
+    wtxn: &WriteTransaction,
+    id_raw: u32,
+    first_seen_lsn: u64,
+    now_unix_nanos: u64,
+    declare: impl FnOnce(&mut PredicateDefinition),
+) -> Result<(), PredicateOpError> {
+    let mut table = wtxn.open_table(PREDICATES_TABLE)?;
+    let Some(mut row) = table.get(&id_raw)?.map(|g| g.value()) else {
+        return Ok(());
+    };
+    let SchemaOrigin::ImplicitFromWrite {
+        first_seen_lsn: recorded,
+    } = row.origin()
+    else {
+        return Ok(());
+    };
+    if first_seen_lsn >= recorded {
+        return Ok(());
+    }
+    let origin = SchemaOrigin::ImplicitFromWrite { first_seen_lsn };
+    row.origin_tag = origin.tag();
+    row.origin_payload = origin.payload();
+    row.created_at_unix_nanos = now_unix_nanos;
+    declare(&mut row);
+    table.insert(&id_raw, &row)?;
+    Ok(())
+}
+
+/// The predicate an open assertion sense projects under in one exact space.
+///
+/// The registry row is `brain:<OpenPredicateName>` bound in exactly `space`:
+/// one base form and definition map to one id per space, and no other space
+/// or the namespace base resolves it. The `brain` owner is reserved, so no
+/// user declaration can take the name. The row carries the definition as its
+/// description, no kind, object or subject constraint, and `ImplicitFromWrite`
+/// origin at `first_seen_lsn`, the origin of the write that coined it. A use
+/// from an earlier write than the row records takes the registration over:
+/// the row records that write's origin and time, so the registration is the
+/// earliest write's whatever order the uses commit in. A row already bound at
+/// that name whose description differs from `definition` is refused as a
+/// conflict.
+///
+/// # Errors
+/// [`PredicateOpError::AlreadyExists`] for a conflicting row, and storage errors.
+pub fn predicate_intern_open(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    base_form: &str,
+    definition: &str,
+    first_seen_lsn: u64,
+    now_unix_nanos: u64,
+) -> Result<PredicateId, PredicateOpError> {
+    let namespace = crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+    let name = OpenPredicateName::new(base_form, definition);
+    validate_name(name.as_str())?;
+    let q = qname(namespace, name.as_str());
+    if let Some(id_raw) = scope_get_exact_wtxn(wtxn, q.as_str(), space)? {
+        let matches = wtxn
+            .open_table(PREDICATES_TABLE)?
+            .get(&id_raw)?
+            .is_some_and(|row| row.value().description == definition);
+        if matches {
+            adopt_earlier_use(wtxn, id_raw, first_seen_lsn, now_unix_nanos, |_| {})?;
+            return Ok(PredicateId::from(id_raw));
+        }
+        return Err(PredicateOpError::AlreadyExists {
+            qname: q,
+            existing_id: PredicateId::from(id_raw),
+        });
+    }
+    let next_id_raw = predicate_next_id(wtxn)?;
+    let pred = Predicate {
+        id: PredicateId::from(next_id_raw),
+        namespace: namespace.to_owned(),
+        name: name.as_str().to_owned(),
+        kind_constraint: None,
+        object_type_constraint_byte: 0,
+        object_entity_type_id: 0,
+        subject_entity_type_id: 0,
+        schema_version: 0,
+        description: definition.to_owned(),
+        is_stateful: false,
+        volatile: false,
+    };
+    let row = PredicateDefinition::from_predicate_with_origin(
+        &pred,
+        now_unix_nanos,
+        SchemaOrigin::ImplicitFromWrite { first_seen_lsn },
+    );
+    wtxn.open_table(PREDICATES_TABLE)?
+        .insert(&row.predicate_id, &row)?;
+    wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
+        .insert(&(space, q.as_str()), &row.predicate_id)?;
+    Ok(pred.id)
+}
+
+/// Record the words a source wrote for the open predicate `id` of
+/// `base_form` in `space` ("won" for `win`), case-folded with `_` and `-`
+/// read as spaces, the form a recall cue's span is looked up in. Words that
+/// fold to the base form itself are found by the predicate's own name and
+/// are not recorded. Recording the same words again changes nothing.
+///
+/// # Errors
+/// Storage errors.
+pub fn predicate_record_surface(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    id: PredicateId,
+    base_form: &str,
+    surface: &str,
+) -> Result<(), PredicateOpError> {
+    let folded = surface_label(surface);
+    if folded.is_empty() || folded == surface_label(base_form) {
+        return Ok(());
+    }
+    wtxn.open_table(PREDICATE_SURFACES_TABLE)?.insert(
+        &(
+            space,
+            folded.as_str(),
+            PredicateSurfaceKind::Exact as u8,
+            id.raw(),
+        ),
+        &(),
+    )?;
+    Ok(())
+}
+
+/// Record proper word prefixes of an explicitly stated property's normalized
+/// predicate. They can name the property when the cue has no exact sense.
+pub fn predicate_record_property_prefixes(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    id: PredicateId,
+    base_form: &str,
+) -> Result<(), PredicateOpError> {
+    let label = surface_label(base_form);
+    let prefixes = brain_core::word_ranges(&label)
+        .map(|word| &label[..word.end])
+        .filter(|prefix| prefix.len() < label.len());
+    let mut table = wtxn.open_table(PREDICATE_SURFACES_TABLE)?;
+    for prefix in prefixes {
+        table.insert(
+            &(
+                space,
+                prefix,
+                PredicateSurfaceKind::PropertyPrefix as u8,
+                id.raw(),
+            ),
+            &(),
+        )?;
+    }
+    Ok(())
+}
+
+/// `words` as a predicate label: case-folded, with `_` and `-` read as
+/// spaces and runs of space collapsed.
+pub fn surface_label(words: &str) -> String {
+    crate::entity::ops::fold_name(&words.replace(['_', '-'], " "))
+}
+
+/// The predicate a stated property projects under in one exact space.
+///
+/// The registry row is `brain:<OpenPredicateName::property>` bound in exactly
+/// `space`: one normalized property name maps to one id per space. The row
+/// carries the property name as its description, no kind, object or subject
+/// constraint, and `ImplicitFromWrite` origin at `first_seen_lsn`, the origin
+/// of the write that coined it. The use from the earliest write declares the
+/// cardinality: a property holding one value at a time is stateful and
+/// volatile, so a later value supersedes an earlier one by world time; a
+/// property whose values accumulate is neither. A use from a later write
+/// resolves to the same row whatever cardinality it states; one from an
+/// earlier write than the row records re-declares the row with its own
+/// cardinality, origin and time, so the declaration is the earliest write's
+/// whatever order the uses commit in.
+///
+/// # Errors
+/// [`PredicateOpError::AlreadyExists`] when the name is bound to a row with
+/// another description, and storage errors.
+pub fn predicate_intern_property(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    property: &brain_core::nodes::StateProperty,
+    first_seen_lsn: u64,
+    now_unix_nanos: u64,
+) -> Result<PredicateId, PredicateOpError> {
+    let namespace = crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+    let name = OpenPredicateName::property(property);
+    validate_name(name.as_str())?;
+    let q = qname(namespace, name.as_str());
+    let single = property.values() == brain_core::nodes::PropertyValues::One;
+    if let Some(id_raw) = scope_get_exact_wtxn(wtxn, q.as_str(), space)? {
+        let matches = wtxn
+            .open_table(PREDICATES_TABLE)?
+            .get(&id_raw)?
+            .is_some_and(|row| row.value().description == property.name());
+        if matches {
+            adopt_earlier_use(wtxn, id_raw, first_seen_lsn, now_unix_nanos, |row| {
+                row.is_stateful = single;
+                row.is_volatile = single;
+            })?;
+            return Ok(PredicateId::from(id_raw));
+        }
+        return Err(PredicateOpError::AlreadyExists {
+            qname: q,
+            existing_id: PredicateId::from(id_raw),
+        });
+    }
+    let next_id_raw = predicate_next_id(wtxn)?;
+    let pred = Predicate {
+        id: PredicateId::from(next_id_raw),
+        namespace: namespace.to_owned(),
+        name: name.as_str().to_owned(),
+        kind_constraint: None,
+        object_type_constraint_byte: 0,
+        object_entity_type_id: 0,
+        subject_entity_type_id: 0,
+        schema_version: 0,
+        description: property.name().to_owned(),
+        is_stateful: single,
+        volatile: single,
+    };
+    let row = PredicateDefinition::from_predicate_with_origin(
+        &pred,
+        now_unix_nanos,
+        SchemaOrigin::ImplicitFromWrite { first_seen_lsn },
+    );
+    wtxn.open_table(PREDICATES_TABLE)?
+        .insert(&row.predicate_id, &row)?;
+    wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
+        .insert(&(space, q.as_str()), &row.predicate_id)?;
+    Ok(pred.id)
 }
 
 /// The id `namespace:name` resolves to from `space`.
@@ -1198,12 +1643,12 @@ pub fn predicate_alias_qname(
         match row {
             None => {
                 return Err(PredicateOpError::InvalidIdentifier {
-                    reason: "alias target predicate does not exist",
+                    reason: "alias target predicate does not exist".into(),
                 })
             }
             Some(row) if row.origin().is_schema_declared() => {
                 return Err(PredicateOpError::InvalidIdentifier {
-                    reason: "cannot alias onto a schema-declared predicate",
+                    reason: "cannot alias onto a schema-declared predicate".into(),
                 })
             }
             Some(_) => {}
@@ -1213,7 +1658,7 @@ pub fn predicate_alias_qname(
     let q = qname(namespace, name);
     {
         let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), SPACE_BASE), &target.raw())?;
+        idx.insert(&(SPACE_BASE, q.as_str()), &target.raw())?;
     }
     Ok(())
 }
@@ -1329,11 +1774,11 @@ pub fn predicate_schema_declared_victims(
     let idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
     let t = wtxn.open_table(PREDICATES_TABLE)?;
     let mut out = Vec::new();
-    for entry in idx.iter()? {
+    for entry in idx.range((space, "")..)? {
         let (k, v) = entry?;
-        let (q, sp) = k.value();
-        if sp != space {
-            continue;
+        let (ksp, q) = k.value();
+        if ksp != space {
+            break;
         }
         let id = v.value();
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -1527,6 +1972,22 @@ pub fn predicate_reclaim_orphans(
     if dry_run {
         return Ok(summary);
     }
+    let victim_qnames: std::collections::BTreeSet<String> =
+        victims.iter().map(|(_, q)| q.clone()).collect();
+    // The review queue is a shortlist of names worth promoting into a schema;
+    // a name with nothing left to promote does not belong on it, in any space
+    // that coined it.
+    let mut review_keys: Vec<([u8; 16], String)> = Vec::new();
+    {
+        let table = wtxn.open_table(crate::tables::predicate::PREDICATE_REVIEW_QUEUE_TABLE)?;
+        for entry in table.iter()? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if victim_qnames.contains(key.1) {
+                review_keys.push((key.0, key.1.to_owned()));
+            }
+        }
+    }
     for (id, q) in &victims {
         {
             let mut t = wtxn.open_table(PREDICATES_TABLE)?;
@@ -1537,12 +1998,10 @@ pub fn predicate_reclaim_orphans(
             let mut emb = wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)?;
             emb.remove(id)?;
         }
-        {
-            // The review queue is a shortlist of names worth promoting into a
-            // schema; a name with nothing left to promote does not belong on it.
-            let mut rq = wtxn.open_table(crate::tables::predicate::PREDICATE_REVIEW_QUEUE_TABLE)?;
-            rq.remove(q.as_str())?;
-        }
+    }
+    let mut rq = wtxn.open_table(crate::tables::predicate::PREDICATE_REVIEW_QUEUE_TABLE)?;
+    for (space, q) in review_keys {
+        rq.remove(&(space, q.as_str()))?;
     }
     Ok(summary)
 }
@@ -1554,8 +2013,16 @@ pub fn predicate_reclaim_orphans(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::space_stats::StatementWriteTransaction;
     use crate::tables::contradiction::{contradiction_outcome, ContradictionAudit};
+    use crate::tables::entity::ENTITIES_TABLE;
     use crate::tables::fresh_db;
+    use crate::tables::scope::RowScope;
+    use crate::tables::statement::{metadata_from_statement, OpenStatementRows};
+    use brain_core::{
+        EntityId, EntityTypeId, EvidenceRef, ExtractorId, Polarity, Statement, StatementId,
+        SubjectRef, TrustTier, WriterChannel,
+    };
     use redb::ReadableDatabase;
 
     const T0: u64 = 1_700_000_000_000_000_000;
@@ -1575,6 +2042,127 @@ mod tests {
 
     const SPACE_A: [u8; 16] = [0xA1; 16];
     const SPACE_B: [u8; 16] = [0xB2; 16];
+
+    fn stored_entity_statement_conforms(kind: StatementKind, object: ObjectConstraint) -> bool {
+        let (_dir, db) = open_db();
+        let scope = RowScope::from_bytes(7, SPACE_A);
+        let entity = EntityId::new();
+        let predicate = coin_at(&db, SPACE_A, "example", "related_to");
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(entity),
+            predicate,
+            StatementObject::Entity(entity),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        let row = metadata_from_statement(&statement, scope);
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        txn.open_table(ENTITIES_TABLE)
+            .unwrap()
+            .insert(
+                entity.to_bytes(),
+                EntityMetadata::new_identity(entity, scope, EntityTypeId::from(1), [1; 32]),
+            )
+            .unwrap();
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .put_graph_row(&row.statement_id_bytes, &row)
+            .unwrap();
+        txn.commit().unwrap();
+
+        let txn = db.begin_write().unwrap();
+        let entities = txn.open_table(ENTITIES_TABLE).unwrap();
+        let rows = txn.open_statement_rows().unwrap();
+        let stored = rows.get(row.statement_id_bytes).unwrap().unwrap().value();
+        statement_conforms(&entities, Some(kind), object, &stored).unwrap()
+    }
+
+    #[test]
+    fn a_row_of_another_kind_does_not_conform() {
+        assert!(!stored_entity_statement_conforms(
+            StatementKind::Preference,
+            ObjectConstraint::entity(1),
+        ));
+    }
+
+    #[test]
+    fn a_row_with_another_object_variant_does_not_conform() {
+        assert!(!stored_entity_statement_conforms(
+            StatementKind::Fact,
+            ObjectConstraint::from(3),
+        ));
+    }
+
+    #[test]
+    fn a_row_with_another_entity_type_does_not_conform() {
+        assert!(!stored_entity_statement_conforms(
+            StatementKind::Fact,
+            ObjectConstraint::entity(2),
+        ));
+    }
+
+    #[test]
+    fn a_row_matching_all_constraints_conforms() {
+        assert!(stored_entity_statement_conforms(
+            StatementKind::Fact,
+            ObjectConstraint::entity(1),
+        ));
+    }
+
+    fn open_at(
+        db: &redb::Database,
+        space: [u8; 16],
+        base_form: &str,
+        definition: &str,
+    ) -> PredicateId {
+        let wtxn = db.begin_write().unwrap();
+        let id = predicate_intern_open(&wtxn, space, base_form, definition, 7, T0).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    #[test]
+    fn open_sense_maps_to_one_predicate_per_space() {
+        let (_dir, db) = open_db();
+        let moved = open_at(&db, SPACE_A, "move to", "relocate one's home to a place");
+        assert_eq!(
+            open_at(&db, SPACE_A, "move to", "relocate one's home to a place"),
+            moved
+        );
+        let other_sense = open_at(&db, SPACE_A, "move to", "transfer an object to a place");
+        assert_ne!(other_sense, moved);
+        let other_space = open_at(&db, SPACE_B, "move to", "relocate one's home to a place");
+        assert_ne!(other_space, moved);
+        assert_ne!(other_space, other_sense);
+
+        let rtxn = db.begin_read().unwrap();
+        let row = predicate_get(&rtxn, moved).unwrap().unwrap();
+        assert_eq!(row.namespace, "brain");
+        assert_eq!(predicate_surface(&row.name), "move_to");
+        assert_eq!(row.description, "relocate one's home to a place");
+        assert_eq!(row.kind_constraint, None);
+    }
+
+    #[test]
+    fn open_predicate_name_is_a_bounded_valid_registry_name() {
+        let long = "x".repeat(300);
+        for base_form in ["move to", "überprüfen", "जाना", "  --  ", long.as_str()] {
+            let name = OpenPredicateName::new(base_form, "a sense");
+            validate_predicate_name(name.as_str()).unwrap();
+            assert!(name.as_str().chars().count() <= 64, "{}", name.as_str());
+            assert_ne!(predicate_surface(name.as_str()), name.as_str());
+        }
+        assert_eq!(predicate_surface("prefers"), "prefers");
+        assert_eq!(predicate_surface("works--at"), "works--at");
+    }
 
     fn intern_at(db: &redb::Database, space: [u8; 16], ns: &str, name: &str) -> PredicateId {
         let wtxn = db.begin_write().unwrap();
@@ -1607,6 +2195,81 @@ mod tests {
         let id = predicate_intern_or_get(&wtxn, DeclScope::space(ns, space), name, 0, T0).unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    #[test]
+    fn intern_obeys_namespace_name_rule() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        let err = predicate_intern(
+            &wtxn,
+            DeclScope::base("Acme"),
+            "is_a",
+            None,
+            ObjectConstraint::ANY,
+            1,
+            "",
+            false,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PredicateOpError::InvalidIdentifier { .. }));
+        let id = predicate_intern(
+            &wtxn,
+            DeclScope::base("acme-co"),
+            "is_a",
+            None,
+            ObjectConstraint::ANY,
+            1,
+            "",
+            false,
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(id.raw(), 1);
+
+        let rtxn = db.begin_read().unwrap();
+        let invalid_scope = DeclScope::base("Acme");
+        assert!(
+            scope_get_rtxn(&rtxn, &qname("Acme", "is_a"), invalid_scope.space_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            predicate_lookup_by_qname(&rtxn, DeclScope::base("acme-co"), "is_a")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A space that declares its own meaning for a name the tenant also
+    /// declares resolves ITS declaration. The two rows are both schema-declared
+    /// at the same version, so only the resolution order tells them apart.
+    #[test]
+    fn a_spaces_own_declaration_shadows_the_namespace_base() {
+        let (_dir, db) = open_db();
+        let base = intern_at(&db, SPACE_BASE, "acme", "stage");
+        let overlay = intern_at(&db, SPACE_A, "acme", "stage");
+        assert_ne!(base, overlay, "the overlay reused the base row");
+
+        let rtxn = db.begin_read().unwrap();
+        let active =
+            predicates_active_for_schema(&rtxn, DeclScope::space("acme", SPACE_A), 1).unwrap();
+        assert!(
+            active.contains(&overlay),
+            "the space resolved the tenant's declaration instead of its own"
+        );
+        assert!(
+            !active.contains(&base),
+            "the namespace base shadowed the space's own declaration"
+        );
+
+        let at_base = predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap();
+        assert!(
+            at_base.contains(&base) && !at_base.contains(&overlay),
+            "a namespace-wide read admitted a single space's declaration"
+        );
     }
 
     /// Without this preservation probe, replacing an unchanged declaration
@@ -2102,7 +2765,9 @@ mod tests {
     fn embedding_round_trips() {
         let (_dir, db) = open_db();
         let pid = PredicateId::from(42);
-        let vec: Vec<f32> = (0..384).map(|i| (i as f32) * 0.001 - 0.19).collect();
+        let vec: Vec<f32> = (0..brain_core::VECTOR_DIM)
+            .map(|i| (i as f32) * 0.001 - 0.19)
+            .collect();
         {
             let wtxn = db.begin_write().unwrap();
             predicate_embedding_put(&wtxn, pid, &vec).unwrap();
@@ -2110,7 +2775,7 @@ mod tests {
         }
         let rtxn = db.begin_read().unwrap();
         let got = predicate_embedding_get(&rtxn, pid).unwrap().unwrap();
-        assert_eq!(got.len(), 384);
+        assert_eq!(got.len(), brain_core::VECTOR_DIM);
         for (a, b) in got.iter().zip(vec.iter()) {
             assert!((a - b).abs() < 1e-9, "{a} != {b}");
         }
@@ -2356,6 +3021,17 @@ mod tests {
     }
 
     #[test]
+    fn name_length_is_limited_to_64_code_points() {
+        for letter in ["p", "作"] {
+            assert!(validate_name(&letter.repeat(64)).is_ok());
+            assert!(matches!(
+                validate_name(&letter.repeat(65)),
+                Err(PredicateOpError::InvalidIdentifier { reason }) if reason.contains("64")
+            ));
+        }
+    }
+
+    #[test]
     fn name_rejects_structural_hazards() {
         // Only structurally-unsafe names are rejected: the qname separator,
         // whitespace, and a leading connector.
@@ -2415,6 +3091,69 @@ mod tests {
     }
 
     #[test]
+    fn predicates_remain_active_after_later_declarations() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let first = intern_at(&db, SPACE_BASE, "acme", "first");
+        let wtxn = db.begin_write().unwrap();
+        let declare = |name, version| {
+            predicate_intern(&wtxn, scope, name, None, 0, version, "", false, T0).unwrap()
+        };
+        let second = declare("second", 2);
+        let third = declare("third", 3);
+        wtxn.commit().unwrap();
+        let overlay = intern_at(&db, SPACE_A, "acme", "overlay");
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            predicates_active_for_schema(&rtxn, scope, 2).unwrap(),
+            HashSet::from([first, second]),
+        );
+        let overlay_scope = DeclScope::space("acme", SPACE_A);
+        let inherited = HashSet::from([first, second, third, overlay]);
+        assert_eq!(
+            predicates_active_for_schema(&rtxn, overlay_scope, 1).unwrap(),
+            inherited,
+        );
+    }
+
+    #[test]
+    fn single_drop_removes_predicate_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let id = intern_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            predicate_drop_one(&wtxn, scope, "retired").unwrap(),
+            Some(id)
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(predicates_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn replace_removes_predicate_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        intern_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            predicate_drop_schema_declared(&wtxn, scope, &[]).unwrap(),
+            1
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(predicates_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn predicates_active_for_schema_excludes_implicit_rows() {
         let (_dir, db) = open_db();
         let wtxn = db.begin_write().unwrap();
@@ -2441,8 +3180,12 @@ mod tests {
         assert!(active.contains(&declared));
         assert!(!active.contains(&implicit));
 
-        let active_v3 = predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 3).unwrap();
-        assert!(active_v3.is_empty(), "no rows for unknown schema version");
+        let active_before_declaration =
+            predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap();
+        assert!(
+            active_before_declaration.is_empty(),
+            "the declaration starts at version 2"
+        );
     }
 
     #[test]
@@ -2838,7 +3581,7 @@ mod tests {
             let wtxn = db.begin_write().unwrap();
             // Record directly, as a pre-existing row from before the write
             // -time filter existed.
-            predicate_review_record(&wtxn, "mirror:requested").unwrap();
+            predicate_review_record(&wtxn, SPACE_BASE, "mirror:requested").unwrap();
             crate::relation::types::relation_type_intern(
                 &wtxn,
                 DeclScope::base("mirror"),
@@ -2861,16 +3604,100 @@ mod tests {
         );
     }
 
+    /// A relation type declared in ONE space still speaks for the local name.
+    /// The queue asks whether the name has a declaration anywhere, not which
+    /// scope made it, so a space's declaration disqualifies the candidate just
+    /// as the tenant's does.
+    #[test]
+    fn a_relation_type_declared_in_one_space_is_not_a_candidate() {
+        let (_dir, db) = open_db();
+        {
+            let wtxn = db.begin_write().unwrap();
+            predicate_review_record(&wtxn, SPACE_A, "mirror:scheduled").unwrap();
+            crate::relation::types::relation_type_intern(
+                &wtxn,
+                DeclScope::space("mirror", SPACE_A),
+                "scheduled",
+                None,
+                None,
+                brain_core::Cardinality::ManyToMany,
+                false,
+                1,
+                "",
+                0,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let rtxn = db.begin_read().unwrap();
+        assert!(
+            predicate_review_list(&rtxn).unwrap().is_empty(),
+            "a relation type declared in a space was listed as a coined predicate",
+        );
+    }
+
+    /// Coining a name a space declares as a relation type records no sighting
+    /// at all. The write-time filter asks whether the name is spoken for in any
+    /// scope, so a space's relation-type declaration keeps the queue clean
+    /// rather than relying on the read-time filter to hide the row.
+    #[test]
+    fn coining_a_name_a_space_declares_as_a_relation_type_records_no_sighting() {
+        let (_dir, db) = open_db();
+        {
+            let wtxn = db.begin_write().unwrap();
+            crate::relation::types::relation_type_intern(
+                &wtxn,
+                DeclScope::space("mirror", SPACE_A),
+                "escalated",
+                None,
+                None,
+                brain_core::Cardinality::ManyToMany,
+                false,
+                1,
+                "",
+                0,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        {
+            let wtxn = db.begin_write().unwrap();
+            predicate_intern_or_get(
+                &wtxn,
+                DeclScope::space("mirror", SPACE_A),
+                "escalated",
+                0,
+                T0,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let rtxn = db.begin_read().unwrap();
+        let sighted = match rtxn.open_table(crate::tables::predicate::PREDICATE_REVIEW_QUEUE_TABLE)
+        {
+            Ok(queue) => queue
+                .get(&(SPACE_A, qname("mirror", "escalated").as_str()))
+                .unwrap()
+                .is_some(),
+            Err(redb::TableError::TableDoesNotExist(_)) => false,
+            Err(e) => panic!("open review queue: {e}"),
+        };
+        assert!(
+            !sighted,
+            "a name already declared as a relation type was enqueued for review",
+        );
+    }
+
     #[test]
     fn review_list_orders_by_count_then_name() {
         let (_dir, db) = open_db();
         {
             let wtxn = db.begin_write().unwrap();
             for _ in 0..3 {
-                predicate_review_record(&wtxn, "brain:often").unwrap();
+                predicate_review_record(&wtxn, SPACE_BASE, "brain:often").unwrap();
             }
-            predicate_review_record(&wtxn, "brain:zeta").unwrap();
-            predicate_review_record(&wtxn, "brain:alpha").unwrap();
+            predicate_review_record(&wtxn, SPACE_BASE, "brain:zeta").unwrap();
+            predicate_review_record(&wtxn, SPACE_BASE, "brain:alpha").unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = db.begin_read().unwrap();
@@ -2945,70 +3772,24 @@ mod tests {
         );
     }
 
-    /// A store without a recorded high-water mark continues numbering above
-    /// every predicate already persisted on disk, avoiding identifier clashes.
-    #[test]
-    fn seeding_predicates_without_a_high_water_mark_continues_above_live_ids() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(7, "alpha"), (12, "beta")] {
-                let pred = Predicate {
-                    id: PredicateId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    kind_constraint: None,
-                    object_type_constraint_byte: 0,
-                    object_entity_type_id: 0,
-                    subject_entity_type_id: 0,
-                    schema_version: 0,
-                    description: String::new(),
-                    is_stateful: false,
-                };
-                let row = PredicateDefinition::from_predicate(&pred, T0);
-                {
-                    let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let next = intern_at(&db, SPACE_BASE, "acme", "gamma");
-        assert_eq!(
-            next.raw(),
-            13,
-            "a store without a mark must continue above its highest live identifier"
-        );
-        assert_ne!(
-            next.raw(),
-            7,
-            "the new identifier must not clash with seeded rows"
-        );
-        assert_ne!(
-            next.raw(),
-            12,
-            "the new identifier must not clash with seeded rows"
-        );
+    /// A row that names a predicate id, written alone into a store that has
+    /// no predicate id mark.
+    #[derive(Clone, Copy, Debug)]
+    enum PredicateWitness {
+        Registry,
+        Embedding,
+        Statement,
+        ContradictionRecord,
     }
 
-    /// A retired predicate identifier still carried by statements remains
-    /// unavailable when a store has no recorded high-water mark.
-    #[test]
-    fn seeding_predicates_without_a_high_water_mark_clears_a_dropped_but_referenced_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
+    fn write_predicate_witness(db: &redb::Database, witness: PredicateWitness) {
+        let wtxn = db.begin_write().unwrap();
+        match witness {
+            PredicateWitness::Registry => {
                 let pred = Predicate {
-                    id: PredicateId::from(id_raw),
+                    id: PredicateId::from(7),
                     namespace: "acme".to_string(),
-                    name: name.to_string(),
+                    name: "alpha".to_string(),
                     kind_constraint: None,
                     object_type_constraint_byte: 0,
                     object_entity_type_id: 0,
@@ -3016,82 +3797,32 @@ mod tests {
                     schema_version: 0,
                     description: String::new(),
                     is_stateful: false,
+                    volatile: false,
                 };
                 let row = PredicateDefinition::from_predicate(&pred, T0);
-                {
-                    let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
-                }
-            }
-            {
-                let mut idx = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE).unwrap();
-                for index in 0..3u8 {
-                    let mut stmt_bytes = [0u8; 16];
-                    stmt_bytes[15] = index;
-                    idx.insert(&(1u32, SPACE_BASE, 5u32, stmt_bytes), &())
-                        .unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let next = intern_at(&db, SPACE_BASE, "acme", "epsilon");
-        assert_eq!(
-            next.raw(),
-            6,
-            "a retired identifier that statements still carry must not be handed to a new name"
-        );
-        assert_ne!(
-            next.raw(),
-            5,
-            "a retired identifier that statements still carry must not be handed to a new name"
-        );
-    }
-
-    /// Every durable predicate witness contributes to the seed used without
-    /// a recorded high-water mark.
-    #[test]
-    fn seeding_predicates_without_a_high_water_mark_counts_every_table_that_witnesses_an_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
-                let pred = Predicate {
-                    id: PredicateId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    kind_constraint: None,
-                    object_type_constraint_byte: 0,
-                    object_entity_type_id: 0,
-                    subject_entity_type_id: 0,
-                    schema_version: 0,
-                    description: String::new(),
-                    is_stateful: false,
-                };
-                let row = PredicateDefinition::from_predicate(&pred, T0);
-                {
-                    let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
-                }
-            }
-            {
-                let mut t = wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE).unwrap();
-                t.insert(&7u32, &[1u8, 2u8][..]).unwrap();
-            }
-            {
-                let mut t = wtxn
-                    .open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                wtxn.open_table(PREDICATES_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &row)
                     .unwrap();
+                let q = qname("acme", "alpha");
+                wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .insert(&(SPACE_BASE, q.as_str()), &7u32)
+                    .unwrap();
+            }
+            PredicateWitness::Embedding => {
+                wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &[1u8, 2u8][..])
+                    .unwrap();
+            }
+            PredicateWitness::Statement => {
+                wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)
+                    .unwrap()
+                    .insert(&(1u32, SPACE_BASE, 5u32, [9u8; 16]), &())
+                    .unwrap();
+            }
+            PredicateWitness::ContradictionRecord => {
                 let audit = ContradictionAudit {
                     audit_id_bytes: [1u8; 16],
                     subject_bytes: [0u8; 16],
@@ -3101,17 +3832,66 @@ mod tests {
                     resolved_at_unix_nanos: None,
                     outcome: contradiction_outcome::PENDING,
                 };
-                t.insert(&([0u8; 16], 9u32), &audit).unwrap();
+                wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                    .unwrap()
+                    .insert(&(0u32, [0u8; 16], [0u8; 16], 9u32), &audit)
+                    .unwrap();
             }
-            wtxn.commit().unwrap();
         }
+        wtxn.commit().unwrap();
+    }
 
-        let next = intern_at(&db, SPACE_BASE, "acme", "zeta");
-        assert_eq!(
-            next.raw(),
-            10,
-            "a witness outside the registry still retires its identifier"
-        );
+    /// A store with no predicate id mark that holds any row naming a
+    /// predicate id lost its mark: the next declaration is refused and records
+    /// neither a mark nor a registry row, whichever table witnesses the
+    /// issued id.
+    #[test]
+    fn a_store_that_lost_its_predicate_mark_refuses_the_next_id_whatever_row_witnesses_one() {
+        for witness in [
+            PredicateWitness::Registry,
+            PredicateWitness::Embedding,
+            PredicateWitness::Statement,
+            PredicateWitness::ContradictionRecord,
+        ] {
+            let (_dir, db) = open_db();
+            write_predicate_witness(&db, witness);
+            let wtxn = db.begin_write().unwrap();
+            let refused = predicate_intern_with_subject(
+                &wtxn,
+                DeclScope::base("acme"),
+                "gamma",
+                Some(StatementKind::Fact),
+                ObjectConstraint::ANY,
+                0,
+                1,
+                "",
+                false,
+                T0,
+            );
+            assert!(
+                matches!(refused, Err(PredicateOpError::IdMarkLost)),
+                "{witness:?}: {refused:?}"
+            );
+            drop(wtxn);
+            let rtxn = db.begin_read().unwrap();
+            assert!(
+                rtxn.open_table(PREDICATE_ID_HIGH_WATER_TABLE)
+                    .unwrap()
+                    .get(&())
+                    .unwrap()
+                    .is_none(),
+                "{witness:?}"
+            );
+            let q = qname("acme", "gamma");
+            assert!(
+                rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .get(&(SPACE_BASE, q.as_str()))
+                    .unwrap()
+                    .is_none(),
+                "{witness:?}"
+            );
+        }
     }
 }
 
@@ -3142,9 +3922,10 @@ mod predicate_gc_tests {
     fn exists(db: &redb::Database, name: &str) -> bool {
         let rtxn = db.begin_read().unwrap();
         let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-        idx.get(&(qname("brain", name).as_str(), SPACE_BASE))
-            .unwrap()
-            .is_some()
+        let hit = idx
+            .get(&(SPACE_BASE, qname("brain", name).as_str()))
+            .unwrap();
+        hit.is_some()
     }
 
     fn reclaim(db: &redb::Database, now: u64, limit: usize) -> PredicateReclaimSummary {
@@ -3193,7 +3974,7 @@ mod predicate_gc_tests {
         let rtxn = db.begin_read().unwrap();
         let idx = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
         assert!(idx
-            .get(&(qname("acme", "manages").as_str(), SPACE_BASE))
+            .get(&(SPACE_BASE, qname("acme", "manages").as_str()))
             .unwrap()
             .is_some());
     }

@@ -1,0 +1,70 @@
+{
+  "envelope": {
+    "client_request_id": "supersede-sky"
+  },
+  "body": {
+    "memory_id": 554597137599862185103829565440,
+    "text": "the sky scatters sunlight",
+    "session_id": 1,
+    "source_context": {
+      "created_at": {
+        "value": {
+          "Civil": {
+            "year": 2022,
+            "month": 11,
+            "day": 11,
+            "hour": 0,
+            "minute": 6,
+            "second": 0,
+            "nanosecond": 0
+          }
+        },
+        "precision": "Minute",
+        "zone": null
+      },
+      "creator": "alice",
+      "submitter": "archive-import",
+      "audience": [
+        {
+          "agent": "Bo",
+          "primary": true
+        },
+        {
+          "agent": "Chen",
+          "primary": false
+        }
+      ],
+      "source": {
+        "id": "note-42",
+        "title": "Observations",
+        "part_of": "journal-7"
+      },
+      "attachments": [
+        {
+          "text": "Observation",
+          "media_type": "image/png"
+        }
+      ],
+      "lang": "en",
+      "region": "US",
+      "segments": [
+        {
+          "span": {
+            "start": 0,
+            "end": 25
+          },
+          "created_at": {
+            "value": {
+              "Instant": 1667000000000000000
+            },
+            "precision": "Second",
+            "zone": {
+              "offset": 0
+            }
+          },
+          "creator": "Morgan"
+        }
+      ]
+    }
+  }
+}

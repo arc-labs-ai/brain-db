@@ -63,7 +63,9 @@ where
         .read_exact(&mut header)
         .await
         .map_err(|e| format!("header read: {e}"))?;
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("decode header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -87,13 +89,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "e2e-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -137,9 +134,8 @@ async fn encode_round_trip(
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -150,14 +146,19 @@ async fn encode_round_trip(
             Opcode::EncodeReq.as_u16(),
             FLAG_EOS,
             stream_id,
-            RequestBody::Encode(req).encode(),
+            support_harness::operation_payload(&RequestBody::Encode(req), None),
         ),
     )
     .await;
     let resp = read_one_frame(client).await.expect("ENCODE response");
     let opcode = resp.header.opcode_u16();
     let memory_id = if opcode == Opcode::EncodeResp.as_u16() {
-        match ResponseBody::decode(Opcode::EncodeResp, &resp.payload).ok() {
+        match ResponseBody::decode(
+            Opcode::EncodeResp,
+            support_harness::operation_response(&resp.payload),
+        )
+        .ok()
+        {
             Some(ResponseBody::Encode(r)) => Some(r.memory_id),
             _ => None,
         }
@@ -178,14 +179,24 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
+        time_window: None,
     };
     send_frame(
         client,
@@ -193,15 +204,15 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
             Opcode::RecallReq.as_u16(),
             FLAG_EOS,
             stream_id,
-            RequestBody::Recall(req).encode(),
+            support_harness::operation_payload(&RequestBody::Recall(req), None),
         ),
     )
     .await;
     let resp = read_one_frame(client).await.expect("RECALL response");
-    // Single-frame EOS response in v1.
+    // Single-frame EOS response.
     assert!(
         resp.header.flags_u8() & FLAG_EOS != 0,
-        "RECALL response must carry EOS in v1"
+        "RECALL response must carry EOS"
     );
     resp.header.opcode_u16()
 }
@@ -210,7 +221,6 @@ async fn forget_round_trip(client: &mut TcpStream, stream_id: u32, memory_id: u1
     let req = ForgetRequest {
         memory_id,
         mode: ForgetMode::Soft,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         act_as: None,
     };
@@ -220,7 +230,7 @@ async fn forget_round_trip(client: &mut TcpStream, stream_id: u32, memory_id: u1
             Opcode::ForgetReq.as_u16(),
             FLAG_EOS,
             stream_id,
-            RequestBody::Forget(req).encode(),
+            support_harness::operation_payload(&RequestBody::Forget(req), None),
         ),
     )
     .await;
@@ -305,7 +315,7 @@ async fn encode_recall_forget_recall_round_trip() {
     );
 
     // FORGET (only if we got a memory_id). Routes to the memory's shard via
-    // `shard_for_memory(memory_id)` — exercises the memory-id routing path.
+    // Exercises a memory operation against the shard selected for its space.
     if let Some(memory_id) = encode_id {
         let forget_op = forget_round_trip(&mut client, 5, memory_id).await;
         assert!(

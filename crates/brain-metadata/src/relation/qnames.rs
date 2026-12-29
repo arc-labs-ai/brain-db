@@ -4,6 +4,7 @@
 //! [`crate::schema::qnames::PredicateQnames`]; the three cover the three
 //! registries a read path has to name.
 
+use redb::ReadableTable;
 use std::collections::HashMap;
 
 use brain_core::RelationTypeId;
@@ -57,8 +58,7 @@ impl RelationTypeQnames {
         let row: Option<RelationTypeDefinition> = rtxn
             .open_table(RELATION_TYPES_TABLE)
             .ok()
-            .and_then(|t| t.get(&id.raw()).ok().flatten())
-            .map(|g| g.value());
+            .and_then(|t| t.get(&id.raw()).ok().flatten().map(|g| g.value()));
         let qname = match row {
             Some(row) => row.to_relation_type().canonical(),
             None => {

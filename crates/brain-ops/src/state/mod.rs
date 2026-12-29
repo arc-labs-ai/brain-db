@@ -5,13 +5,11 @@
 //! several:
 //!
 //! - [`access_buffer`] — RECALL → boost-worker hand-off buffer.
+//! - [`ack_codec`] — binary codec for the `WriteAck` the durable
+//!   idempotency row stores.
 //! - [`idempotency`] — request-hash helpers for the unified write path.
 //! - [`txn_lens`] — `ExecutorContext` lens that layers an active txn's
 //!   buffered writes on committed state.
-//!
-//! Grouped here so `crates/brain-ops/src/` only contains top-level
-//! orchestration files (`lib.rs`, `dispatch.rs`, `error.rs`,
-//! `context.rs`, `test_support.rs`).
 
 pub mod access_buffer;
 pub mod ack_codec;

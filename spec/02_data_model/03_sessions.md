@@ -19,6 +19,21 @@ struct SessionMetadata {
 
 The scope — `(namespace_id, space_id, session_id)` — lives in the registry table's **key**, not in the row. A session row therefore cannot be read, listed or ranged into from another scope: the isolation is structural, not a filter applied after the fact.
 
+### Session ordinals and exchanges
+
+A generation's session registry assigns a strictly increasing ordinal when
+each new memory with an explicit nonzero session commits. This is commit order,
+independent of event time. Retries do not consume an ordinal. FORGET and
+session deletion preserve the ordinal high-water mark. The implicit default
+session assigns no ordinals. A write without a session produces a singleton
+exchange containing only the written memory.
+
+An exchange belongs to a single generation, session and custody subject.
+It contains an anchor and one or both of its immediate ordinal neighbours,
+ordered by ordinal. A missing ordinal or an ineligible neighbour leaves a
+gap. Only pairs and triples are stored. An anchor on its own is a recall
+projection.
+
 ## 2. A session is a grouping, not a boundary
 
 This is the one load-bearing fact about sessions, and the thing most easily got wrong.
@@ -39,7 +54,7 @@ This is a deliberate reversal of a server-allocated-handle design. A server-allo
 Two consequences follow:
 
 - There is **no session-name uniqueness rule and no normalization**, because there are no server-side names. `title` is display metadata attached to the registry row; it is never an identifier and nothing resolves through it.
-- `title` is capped at **256 bytes**, checked on `SESSION_CREATE` and refused above it with `InvalidRequest` (`crates/brain-ops/src/handlers/limits.rs:55`, enforced at `crates/brain-ops/src/handlers/session.rs:160`). The cap is the wire spec's identifier-ish field cap rather than a free-form text cap, because a title is a short label the caller reads back on every `SESSION_LIST` row — and because `SESSION_LIST` takes no limit argument, a title too large to frame would make the listing unreadable with nothing the client could pass to recover it.
+- `title` is capped at **256 UTF-8 bytes**. `SESSION_CREATE` refuses an oversized value with an invalid-field error naming `title` before appending a WAL record.
 - There is **no capacity limit and no allocator**. The id space is the full `u64`, there is no monotonic counter to exhaust, and a deleted session's id may be reused by the client if it wants.
 
 ## 4. The default session
@@ -61,9 +76,9 @@ The registry is **derived, recomputable view state**. Every row summarizes memor
 
 ## 6. Memory ↔ session relationship
 
-A memory's `session_id` is set at encode time. It is **not** mutable on the hot path, and it is not mutable by an application at all: an opcode is reserved for moving a memory between sessions (`0x0067`), but it is refused on the wire with the rest of the substrate admin set and has no route on the admin listener, so nothing reaches it today.
+A memory's `session_id` is fixed at encode time.
 
-Why it is kept off the hot path: most applications never need to move a memory at runtime, and exposing it there invites a mass-move from a logic bug. The practical consequence of it being unreachable is that a memory encoded into the wrong session stays there; the fix is to re-encode under the right id and forget the original.
+Brain offers no operation to move a memory between sessions. A memory encoded into the wrong session stays there. To correct it, re-encode the memory under the intended session ID and forget the original.
 
 ## 7. Querying by session
 
@@ -87,36 +102,49 @@ Session separation is structural, not score-mixing. There is no cross-session re
 
 Edges may cross session boundaries. A memory in one session may have a `DerivedFrom` edge pointing at a memory in another.
 
-One derivation stage deliberately does not cross: the **temporal-edge** worker writes `FollowedBy` edges from the space's previous memory *in the same session*, and `cross_session` is `false` by default. "What happened next" is a within-conversation question; chaining the last message of one conversation to the first of the next manufactures a sequence that did not exist.
+One derivation stage deliberately does not cross: the link pipeline's **succession** stage links each memory to its event-time neighbours *in the same session*, and `cross_session` is `false` by default. "What happened next" is a within-conversation question; chaining the last message of one conversation to the first of the next manufactures a sequence that did not exist.
 
 Cross-session edges are visible during graph traversal. A `RECALL` filtered to one session returns the edges themselves (with their target ids), but does not auto-load targets that fall outside the filter.
 
 ## 10. Deletion
 
-`SESSION_DELETE` (`0x0075`) is implemented, and it is a **cascade**, not an unlink:
+`SESSION_DELETE` (`0x0075`) drains the session's active memories through the
+space owner's write lane. Each synced batch lists up to 1,000 memory IDs
+and applies the FORGET cascade. The terminal transaction removes the drained
+session row and its LIST index entry. `existed` reports whether the session
+row existed, including an empty session. `memories_forgotten` counts the
+memories that the request tombstoned.
 
-- It enumerates the `(namespace, space)` memory timeline narrowed to that session and tombstones each memory through the single `submit(Write)` path.
-- Each `Tombstone` fans out post-commit to the same FORGET cascade that tears down the memory's backing entity / statement / relation rows. A session delete therefore reuses the forget machinery rather than re-implementing graph teardown — there is one code path for "this memory is gone", and it is already correct.
-- `hard = false` (the default) is a soft tombstone with the standard grace window; `hard = true` zeroes immediately.
-- The response reports `existed` and `memories_forgotten`.
+`hard = false` uses the normal soft-forget grace window. `hard = true`
+forgets immediately and is refused under a legal hold. An interrupted
+deletion allows ENCODE and RESTORE in that session. A retry drains those
+active memories too, if the original session still exists. Overlapping
+requests can each commit batches in the mode they requested. If another
+request finishes the deletion, a retry reports its own committed count
+and leaves any replacement session intact.
 
-Deleting a session with no registry row is a lenient success with `existed = false`, matching FORGET's idempotency.
+For native CBOR/TCP, a repeat with the same request ID binds to the original
+mutation within the write-idempotency window. CREATE returns its original
+timestamps and count with `created = false`, even if the session has since
+been removed. A DELETE retry leaves a replacement session with the same ID
+intact. Use a fresh request ID to operate on a replacement. Reusing a bound
+request ID with different inputs returns `IdempotencyConflict`. HTTP POST and
+DELETE use a fresh native request identity per call.
 
-The v1 cascade is synchronous: it tombstones every matching memory in one pass. A very large session delete should eventually chunk behind a resumable cursor.
-
-`SPACE_DELETE` (`0x0072`) is the same machinery without the session narrowing — GDPR erasure of every row under `(namespace, space)`, hard and immediate.
+`SPACE_DELETE` retires the generation, including all its session rows and
+request receipts.
 
 ## 11. Renaming
 
 There is nothing to rename. A session has no server-side name; `title` is a display field set at `SESSION_CREATE`. Changing how a session is labelled in a UI is a client concern.
 
-Opcodes are reserved for an operator-side session create and rename (`0x0065` / `0x0066`) whose payloads do carry a `name`. They are refused on the wire with the rest of the substrate admin set and have no route on the admin listener, so they are not a surface an application — or an operator — reaches today. Nothing in the client-facing model resolves a session through a name.
+Nothing in the client-facing model resolves a session through a name. Sessions cannot be renamed through either interface.
 
 ## 12. Statistics and listing
 
 Each session's registry row carries `created_at`, `last_active` and a denormalized `memory_count`. The counts are **display-only** and reconciled by the counter-reconciliation maintenance worker; nothing correctness-bearing reads them.
 
-`SESSION_LIST` (`0x0074`) returns one space's sessions **newest-first by `last_active`**. That ordering is not sorted at read time: a second table, `session_by_scope`, is keyed `(namespace_id, space_id, last_active, session_id)`, so a listing is a reverse range scan over the 20-byte `(namespace, space)` prefix. The ordering index exists because "my recent conversations" is the only listing anyone asks for, and paying for it at write time is cheaper than sorting a scope's sessions on every read.
+`SESSION_LIST` (`0x0074`) returns one space's sessions **newest-first by `last_active`**. Zero and values above 1,000 use a limit of 1,000. That ordering is not sorted at read time: a second table, `session_by_scope`, is keyed `(namespace_id, space_id, last_active, session_id)`, so a listing is a reverse range scan over the 20-byte `(namespace, space)` prefix. The ordering index exists because "my recent conversations" is the only listing anyone asks for, and paying for it at write time is cheaper than sorting a scope's sessions on every read.
 
 ## 13. Persistence
 

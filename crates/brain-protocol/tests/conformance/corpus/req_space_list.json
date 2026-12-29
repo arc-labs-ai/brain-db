@@ -1,3 +1,28 @@
 {
-  "limit": 100
+  "envelope": {},
+  "body": {
+    "limit": 100,
+    "cursor": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "spaces": [
+      "support-bot:user123",
+      "support-bot:user456"
+    ]
+  }
 }

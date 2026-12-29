@@ -2,8 +2,8 @@
 //!
 //! Exercises the resolver path that fires when the embedding tier
 //! lands a candidate in the ambiguous band (`[PARTIAL_MATCH_FLOOR,
-//! EMBED_RESOLVE_THRESHOLD)`). The disambiguator is faked so the
-//! tests pin the resolver's *act on the verdict* behaviour:
+//! embed_threshold)`). The disambiguator is faked so the tests pin the
+//! resolver's *act on the verdict* behaviour:
 //!
 //! - `Confirmed` -> alias onto the existing entity, tier =
 //!   `Disambiguated`, no merge proposal.
@@ -12,7 +12,7 @@
 //! - `Uncertain` -> mint a fresh entity, tier = `Created`, merge
 //!   proposal enqueued (existing fallback).
 //!
-//! The fakes deliberately bypass `BrainLlmDisambiguator` and the
+//! The fakes deliberately bypass `EntityDisambiguator` and the
 //! `LlmCandidateView` views — the production resolver's
 //! single-candidate confirmation calls its own one-line prompt grammar
 //! (`YES <conf>` / `NO` / `UNCERTAIN`), so the fake `LlmClient` just
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use brain_core::{Entity, EntityId, EntityType, EntityTypeId};
-use brain_embed::{Dispatcher, EmbedError};
+use brain_embed::Dispatcher;
 use brain_extractors::resolver::{
     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, EntityDisambiguator,
     LlmCandidateView, MatchVerdict, PrecomputedVerdicts, Resolution, ResolutionTier,
@@ -33,7 +33,7 @@ use brain_index::VECTOR_DIM;
 use brain_llm::client::LlmFuture;
 use brain_llm::types::{LlmRequest, LlmResponse};
 use brain_llm::LlmClient;
-use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
 
@@ -43,6 +43,28 @@ fn test_scope() -> RowScope {
 }
 use parking_lot::RwLock;
 use tempfile::TempDir;
+
+/// The key source these tests name entities under: a fixed name-tag key, so a
+/// tag computed in one transaction matches one computed in the next, plus the
+/// fixture subject's data key.
+fn keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
+
+/// The subject every surface form in these tests is attributed to, with the
+/// keys that read what it wrote. An entity row holds no name: every spelling
+/// is a mention sealed under one subject's data key, so a resolver pass names
+/// a subject or it records nothing.
+fn mctx(
+    k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys,
+) -> brain_extractors::resolver::MentionContext<'_> {
+    brain_extractors::resolver::MentionContext {
+        keys: k,
+        subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        session: brain_core::SessionId::NONE,
+        memory_id: brain_core::MemoryId::from_raw(1),
+    }
+}
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 
@@ -135,28 +157,39 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-            return Ok(v);
-        }
-        let h = blake3::hash(text.as_bytes());
-        let axis = (u32::from_le_bytes([
-            h.as_bytes()[0],
-            h.as_bytes()[1],
-            h.as_bytes()[2],
-            h.as_bytes()[3],
-        ]) as usize
-            % (VECTOR_DIM - 64))
-            + 64;
-        let mut v = [0.0_f32; VECTOR_DIM];
-        v[axis] = 1.0;
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                return Ok(v);
+            }
+            let h = blake3::hash(text.as_bytes());
+            let axis = (u32::from_le_bytes([
+                h.as_bytes()[0],
+                h.as_bytes()[1],
+                h.as_bytes()[2],
+                h.as_bytes()[3],
+            ]) as usize
+                % (VECTOR_DIM - 64))
+                + 64;
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[axis] = 1.0;
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -176,13 +209,16 @@ fn axis_pair(peak: usize, co: usize, peak_w: f32, co_w: f32) -> [f32; VECTOR_DIM
 
 fn fresh_db() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().unwrap();
-    let db = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        test_scope().namespace_id,
+    );
     (dir, db)
 }
 
 fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
     Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
     ))
 }
 
@@ -213,7 +249,17 @@ fn seed_entity(
         NOW,
     );
     let wtxn = db.write_txn().unwrap();
-    entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &keys(),
+        test_scope(),
+        &ent,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::NONE,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     hnsw.write().insert(id, &vector).unwrap();
     id
@@ -286,9 +332,10 @@ fn two_phase_resolve(
             let mut plan_staged = StagedEntityVectors::new();
             resolve_or_create_with_deps(
                 &plan_txn,
+                &mctx(&keys()),
                 test_scope(),
                 surface,
-                "brain:Person",
+                "fixture:Person",
                 0.9,
                 NOW + 1,
                 Some(embed_deps),
@@ -319,9 +366,10 @@ fn two_phase_resolve(
     let mut staged = StagedEntityVectors::new();
     let res = resolve_or_create_with_deps(
         &wtxn,
+        &mctx(&keys()),
         test_scope(),
         surface,
-        "brain:Person",
+        "fixture:Person",
         0.9,
         NOW + 1,
         Some(embed_deps),
@@ -374,7 +422,7 @@ fn auto_alias_rejected_by_disambiguator_creates_distinct_entity() {
 
     // The seed must NOT have picked up the surface form as an alias.
     let rtxn = db.read_txn().unwrap();
-    let seed = entity_get(&rtxn, seed_id).unwrap().unwrap();
+    let seed = entity_get(&rtxn, &keys(), seed_id).unwrap().unwrap();
     assert!(
         !seed.aliases.iter().any(|a| a == "Japan"),
         "distinct entity wrongly aliased onto seed; got {:?}",
@@ -418,7 +466,7 @@ fn auto_alias_confirmed_by_disambiguator_still_merges() {
     assert_eq!(backend.call_count(), 1);
 
     let rtxn = db.read_txn().unwrap();
-    let seed = entity_get(&rtxn, seed_id).unwrap().unwrap();
+    let seed = entity_get(&rtxn, &keys(), seed_id).unwrap().unwrap();
     assert!(
         seed.aliases.iter().any(|a| a == "Japan"),
         "confirmed match must alias onto seed; got {:?}",
@@ -428,8 +476,6 @@ fn auto_alias_confirmed_by_disambiguator_still_merges() {
 
 #[test]
 fn auto_alias_with_no_disambiguator_merges_on_threshold_alone() {
-    // Back-compat: when no disambiguator is wired, the cosine threshold
-    // stays the sole arbiter and the high-cosine match auto-aliases.
     let embedder = Arc::new(ScriptedEmbedder::new());
     let (_dir, mut db) = fresh_db();
     let hnsw = fresh_hnsw();
@@ -469,7 +515,7 @@ fn confirmed_verdict_aliases_onto_existing_entity() {
 
     // Alias landed on the existing entity.
     let rtxn = db.read_txn().unwrap();
-    let got = entity_get(&rtxn, closer_id).unwrap().unwrap();
+    let got = entity_get(&rtxn, &keys(), closer_id).unwrap().unwrap();
     assert!(
         got.aliases.iter().any(|a| a == "Acme Holdings"),
         "alias not written; got {:?}",

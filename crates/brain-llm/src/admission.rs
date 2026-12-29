@@ -7,16 +7,16 @@
 //! and thirty-two of each are not the same load.
 //!
 //! So nothing here counts tasks. Work is admitted while the bytes it holds fit
-//! a budget the machine decides, and a caller that cannot fit yet simply
-//! waits. Waiting is nearly free: a future parked on a permit owns no stack —
-//! unlike a goroutine — is not polled, and holds only itself. Millions may be
-//! created; the budget decides how many are *resident*, which is the only
-//! resource that was ever scarce.
+//! a budget `brain_core::bounds` resolves and installs, and a caller that
+//! cannot fit yet simply waits. Waiting is nearly free: a future parked on a
+//! permit owns no stack — unlike a goroutine — is not polled, and holds only
+//! itself. Millions may be created; the budget decides how many are
+//! *resident*, which is the only resource that was ever scarce.
 //!
 //! Nothing is refused. The durable extraction queue is the buffer, so pressure
 //! here defers work rather than losing it.
 //!
-//! ## One budget, two shapes of occupancy
+//! ## The shared provider and namespace-sweep budget
 //!
 //! A provider payload is not the only thing derivation keeps alive. Before any
 //! call, a batch assembles a working set — neighbour texts, a rolling summary,
@@ -24,18 +24,11 @@
 //! the whole preparation stage. That set is frequently larger than the request
 //! it feeds.
 //!
-//! Both are charged against the SAME budget, through the same semaphore.
-//! Giving preparation a second, independent budget would be the obvious shape
-//! and the wrong one: two budgets each sized against the machine can be full
-//! at the same time, so their sum exceeds the machine and the bound stops
-//! meaning anything. Worse, it would move unbounded growth out of a governed
-//! place into an ungoverned one the moment concurrency widened. One budget,
-//! drawn on by both, is the only arrangement where the number the machine
-//! handed us still describes the machine.
-//!
-//! The two shapes are metered apart — see [`crate::inflight`] — because the
-//! remedies differ. They are *admitted* together, because the memory does not
-//! care which of them spent it.
+//! Provider payloads and the namespace sweep's batch context draw on the same
+//! semaphore and have separate occupancy meters. Exact-space extraction
+//! reserves its preparation slots from the machine derivation budget before
+//! the remaining bytes are made available to this semaphore. This leaves
+//! payload capacity for attempts that hold preparation through settlement.
 
 use std::sync::OnceLock;
 
@@ -49,29 +42,16 @@ use crate::types::LlmRequest;
 /// that `acquire_many` takes.
 const BYTES_PER_PERMIT: u64 = 1024;
 
-/// Budget used when nothing configured one.
-///
-/// Deliberately modest: an unconfigured process is one whose memory nobody has
-/// measured, and the failure that matters is exhausting it. 64 MiB of
-/// resident derivation is enough to keep a small deployment busy and small
-/// enough that it cannot be the thing that kills the process.
-const DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-
 static ADMISSION: OnceLock<Admission> = OnceLock::new();
 
-/// Set the derivation budget. First call wins.
-///
-/// Must run before the first provider call, which in practice means during
-/// startup, before any shard is spawned. A later call is ignored rather than
-/// panicking: losing a tuning value is not worth refusing to serve, and the
-/// returned flag lets a caller log the fact.
-pub fn configure(budget_bytes: u64) -> bool {
-    ADMISSION.set(Admission::new(budget_bytes)).is_ok()
-}
-
-/// The live admission control.
+/// The live admission control, built on first use at the budget the resolved
+/// sizing table carries. The budget is fixed for the life of the process,
+/// because a bound that changed underneath its callers would make the same
+/// request admissible and then not.
 pub fn global() -> &'static Admission {
-    ADMISSION.get_or_init(|| Admission::new(DEFAULT_BUDGET_BYTES))
+    ADMISSION.get_or_init(|| {
+        Admission::new(brain_core::bounds::active().derivation_provider_budget_bytes())
+    })
 }
 
 /// Admit `request` when its payload fits the budget, accounting for it until
@@ -93,7 +73,7 @@ pub async fn reserve_prep(workload: &PrepWorkload) -> Reservation {
         .await
 }
 
-/// A byte budget for everything derivation holds at once.
+/// The byte pool shared by provider payloads and namespace-sweep preparation.
 #[derive(Debug)]
 pub struct Admission {
     permits: Semaphore,
@@ -102,7 +82,8 @@ pub struct Admission {
 }
 
 impl Admission {
-    fn new(budget_bytes: u64) -> Self {
+    /// A budget for everything derivation holds at once, in bytes.
+    pub fn new(budget_bytes: u64) -> Self {
         // At least one permit: a budget rounding to zero would admit nothing
         // and stall derivation completely, which is worse than overshooting a
         // tiny budget by one call.
@@ -198,11 +179,27 @@ pub struct Reservation {
 }
 
 #[cfg(test)]
+// Every test here admits work, which bumps the process-global meter, so each
+// holds `inflight::meter_exclusive` across its own reservations. That guard is
+// a test fixture rather than a resource any production path contends for.
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
     fn admission(budget: u64) -> &'static Admission {
         Box::leak(Box::new(Admission::new(budget)))
+    }
+
+    /// A budget the table does not carry is one no operator reading
+    /// `GET /v1/bounds` could account for.
+    #[test]
+    fn the_global_budget_reserves_exact_space_preparation_bytes() {
+        let bounds = brain_core::bounds::active();
+        let preparation_bytes = bounds.derivation_preparation_bytes * bounds.shards as u64;
+        assert_eq!(
+            global().budget_bytes() + preparation_bytes,
+            bounds.derivation_budget_bytes,
+        );
     }
 
     /// Long enough that a semaphore handoff would certainly have happened,
@@ -211,6 +208,7 @@ mod tests {
 
     #[tokio::test]
     async fn work_within_budget_is_admitted_immediately() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let _held = a.admit_bytes(4096).await;
         assert!(a.available_bytes() < a.budget_bytes());
@@ -218,6 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_budget_is_released_on_drop() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let before = a.available_bytes();
         {
@@ -229,6 +228,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_larger_than_the_whole_budget_runs_alone() {
+        let _sole = inflight::meter_exclusive();
         // The deadlock this exists to prevent: asking for more permits than
         // can ever exist waits forever. One oversized memory must not stop
         // derivation for every other memory.
@@ -241,6 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_zero_byte_request_still_takes_a_permit() {
+        let _sole = inflight::meter_exclusive();
         // Otherwise an empty prompt would be unbounded concurrency.
         let a = admission(1024 * 1024);
         let before = a.available_bytes();
@@ -250,6 +251,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_budget_that_rounds_to_zero_still_admits() {
+        let _sole = inflight::meter_exclusive();
         // A 100-byte budget must not stall derivation forever.
         let a = admission(100);
         let _held = a.admit_bytes(4096).await;
@@ -257,6 +259,7 @@ mod tests {
 
     #[tokio::test]
     async fn work_waits_when_the_budget_is_spent_and_proceeds_when_it_frees() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(8 * 1024);
         let first = a.admit_bytes(8 * 1024).await;
         // Nothing is left, so a second caller must park rather than proceed.
@@ -272,6 +275,7 @@ mod tests {
 
     #[tokio::test]
     async fn prep_within_budget_is_reserved_immediately() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let _held = a.reserve_prep_bytes(64 * 1024).await;
         assert!(a.available_bytes() < a.budget_bytes());
@@ -279,6 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_reservation_is_released_on_drop() {
+        let _sole = inflight::meter_exclusive();
         // Prep is released by the guard, not by the stage ending, so an
         // abandoned or panicking batch cannot leak the budget.
         let a = admission(1024 * 1024);
@@ -292,6 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_holder_can_still_afford_the_payload_it_prepared_for() {
+        let _sole = inflight::meter_exclusive();
         // The deadlock this guards: `drain_batch` holds its prep
         // reservation across its own provider calls, so the holder asks
         // this same budget for payload bytes BEFORE releasing. A prep
@@ -318,6 +324,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_reservation_larger_than_the_whole_budget_runs_alone() {
+        let _sole = inflight::meter_exclusive();
         // A batch whose neighbourhood outweighs the machine must still make
         // progress rather than parking on permits that can never exist.
         //
@@ -341,6 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn prep_spends_the_same_budget_a_payload_would() {
+        let _sole = inflight::meter_exclusive();
         // The load-bearing test. Against two independent budgets a payload
         // would be admitted instantly here, because the payload budget would
         // be untouched. It parks only because prep already spent THIS budget.
@@ -369,6 +377,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_payload_holds_prep_out_of_the_same_budget() {
+        let _sole = inflight::meter_exclusive();
         // The converse, for the same reason: widening prep must not be able to
         // sneak past a budget that in-flight payloads have already spent.
         let a = admission(64 * 1024);
@@ -388,6 +397,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_two_shapes_sum_to_one_budget() {
+        let _sole = inflight::meter_exclusive();
         // Neither alone fills the budget; together they exactly do, and a
         // third caller of either shape must wait. Two independent budgets
         // would admit all three.
@@ -407,6 +417,10 @@ mod tests {
     #[tokio::test]
     async fn each_shape_is_metered_to_its_own_pool() {
         // The budget cannot tell them apart; the operator must be able to.
+        //
+        // The meter is process-global and every sibling test that admits work
+        // bumps it, so this measurement holds the meter to itself.
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let meter = inflight::global();
         let before_llm = meter.llm().bytes();
@@ -431,6 +445,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_workload_is_priced_before_it_is_reserved() {
+        let _sole = inflight::meter_exclusive();
         // The seam a caller outside this crate uses: describe the batch, get
         // a guard sized to it.
         let a = admission(1024 * 1024);

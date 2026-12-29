@@ -43,6 +43,12 @@ pub enum ReadDegradeReason {
     RelationTypeQnameMissing = 1,
     /// A statement points at an evidence-overflow row the store no longer
     /// has, so the statement projects citing nothing.
+    ///
+    /// **A non-zero rate here is a storage fault, not an expected
+    /// post-restore artifact.** It was both while a replayed statement could
+    /// land citing a row no WAL record carried; the record now carries the
+    /// entries and replay writes the row under the id the statement pins, so
+    /// a clean replay cannot produce this.
     EvidenceOverflowMissing = 2,
 }
 

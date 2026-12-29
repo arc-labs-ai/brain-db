@@ -1,6 +1,8 @@
 # 17. Observability + Operations
 
-> **TL;DR.** What operators see and do. Metrics in OpenMetrics format, per-shard and per-operation but **never per-tenant** — a tenant label would multiply every series by the tenant count, so per-space questions are answered from logs and the audit trail instead. Structured logs (compact or JSON), OpenTelemetry traces, health endpoints, and the five golden signals. Reference dashboards and alert rules ship with Brain. Admin operations (stats, rebuild, snapshot, restore, worker control, configuration reload, audit query) flow over a separate admin HTTP listener with its own mandatory bearer token. Runbooks for common situations let an SRE diagnose without deep Brain expertise.
+> **TL;DR.** What operators see and do. **88 `brain_` metric families** plus six standard `process_` gauges, in Prometheus text format, per-shard and per-operation but **never per-tenant** — a tenant label would multiply every series by the tenant count, so per-space questions are answered from logs and the audit trail instead. Structured logs (compact or JSON, level from `[monitoring.logging] level` with `BRAIN_LOG` as the only override), OpenTelemetry traces, three health/metrics routes, and the five golden signals. Eight reference dashboards and one alert-rule file ship in `config/monitoring/`. Admin operations (rebuild, snapshot, restore, worker control, config, audit query, backfill, space delete) flow over a separate loopback admin listener with its own mandatory bearer token. Runbooks for common situations let an SRE diagnose without deep Brain expertise.
+>
+> **Every latency percentile in this chapter is a target. No p99 has ever been measured.**
 
 ## Status
 
@@ -68,23 +70,34 @@ These are standards that work with any modern stack.
 
 ## 4. The observability budget
 
-Observability has a cost (CPU, memory, network for emission). Brain's overhead:
+Observability has a cost (CPU, memory, network for emission). The figures below
+are **design budgets, not measurements** — none has been profiled:
 
-- Metrics: < 1% CPU.
-- Logs (at INFO level): < 1% CPU.
-- Traces (sampled): < 1% CPU.
+- Metrics: under 1% CPU. Every family is a fixed-cardinality counter, gauge or
+  fixed-bucket histogram, and the per-shard ones are read on scrape rather than
+  tracked continuously, so the cost lands on the scrape and scales with scrape
+  interval rather than with request rate.
+- Logs at `info`: under 1% CPU.
+- Traces, sampled: under 1% CPU.
 
-For a fully-instrumented deployment: < 5% overhead. Acceptable.
+Treat "under 5% for a fully-instrumented deployment" as the budget the design
+aims at, and measure it on your own workload before relying on it.
 
 ## 5. Self-observability
 
-Brain observes itself, on the admin listener
-(`crates/brain-server/src/admin/router.rs:33-56`):
+Brain observes itself. Three routes are **public and unauthenticated** on the
+metrics listener (`[server] metrics_addr`), and they are the whole of that
+listener (`crates/brain-server/src/admin/router.rs:31-36`):
 
-- `/healthz` — liveness, unauthenticated.
-- `/readyz` — readiness, which reports whether the shards are serving.
-- `/metrics` — the Prometheus exposition, on its own listener and port.
-- `POST /v1/diagnostics/debug-snapshot` — a state dump for an escalation.
+- `GET /healthz` — liveness. Plain text `ok`, always `200`.
+- `GET /readyz` — readiness. JSON either way; `200` only if the node has at
+  least one shard and every shard's executor is still draining.
+- `GET /metrics` — the Prometheus text exposition.
+
+One more is on the gated admin listener:
+
+- `GET /v1/diagnostics/debug-snapshot?shard=N` — a partial state dump for an
+  escalation. A **GET**, returning the dump in the response body.
 
 Operators can check Brain without external tooling. There is no HTML status
 page and no `/debug/*` tree; everything above returns JSON or the Prometheus
@@ -157,13 +170,20 @@ These complement system signals (CPU, memory, disk).
 
 ## 10. The "automation hooks"
 
-Observability signals can drive automation:
+Observability signals can drive automation outside Brain:
 
-- Auto-scale based on CPU.
-- Auto-restart on health failure.
-- Auto-rebalance on hot spots.
+- Auto-restart on `/readyz` failure, and draining on it — which is the one the
+  probe is designed for.
+- Capacity alarms on the arena and derivation-admission gauges.
 
-Brain emits signals; the automation platform (Kubernetes, etc.) acts on them.
+Two things automation **cannot** do here. There is no autoscaling to trigger:
+`shard_count` is fixed for the life of a data directory, and adding a shard
+answers `501`. And there is no rebalance to trigger on a hot spot — nothing in
+the engine moves a space or a shard, so a hot shard is answered by the space
+layout above Brain or by a bigger host (see
+[16.05 §12](../16_sharding/05_rebalancing_and_replication.md)).
+
+Brain emits signals; the automation platform acts on them, within those limits.
 
 ## 11. The "audit" requirement
 
@@ -221,11 +241,14 @@ Most issues should be diagnosable by an SRE familiar with general database opera
 
 For issues beyond runbook scope:
 
-- Detailed logs, at TRACE level if needed.
-- CPU profiling from **outside** the process, with `perf` against the named
-  shard threads. `POST /v1/diagnostics/profile` answers `501` — the in-process
-  Glommio profiler is not built, and there is no pprof endpoint.
-- `POST /v1/diagnostics/debug-snapshot` for a state dump.
+- Detailed logs, at `trace` if needed — set through
+  `[monitoring.logging] level` or `BRAIN_LOG`, and raisable on a running server
+  with `POST /v1/config?key=monitoring.logging.level&value=trace`, the one key
+  that is settable at runtime.
+- CPU profiling from **outside** the process, with `perf` against the
+  `brain-shard-<id>` threads. `POST /v1/diagnostics/profile` answers `501` —
+  the in-process Glommio profiler is not built, and there is no pprof endpoint.
+- `GET /v1/diagnostics/debug-snapshot?shard=N` for a state dump.
 - Direct admin access for inspecting state.
 - Engineering escalation if the issue is a Brain bug.
 

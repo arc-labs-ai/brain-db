@@ -6,5 +6,6 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    brain_core::abort_on_uncontained_panics();
     brain_server::run()
 }

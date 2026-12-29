@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Snapshot worker tests.
 //!
 //! Guards the retention policy (`decide_retention`: drop oldest past
@@ -7,20 +6,20 @@
 //! the count, and deletes expired snapshots via its source. Pins the
 //! failing-source -> `WorkerError` path and the skip-first-tick default.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::WriterHandle;
 use brain_workers::snapshot::{DeleteFuture, ListFuture, TakeFuture};
 use brain_workers::{
-    decide_retention, DisabledSnapshotSource, RetentionPolicy, SnapshotDesc, SnapshotId,
-    SnapshotSource, SnapshotSourceError, SnapshotWorker, Worker, WorkerConfig, WorkerContext,
-    WorkerKind,
+    decide_retention, CheckpointFuture, CheckpointSource, CheckpointWorker, DisabledSnapshotSource,
+    RetentionPolicy, SnapshotDesc, SnapshotId, SnapshotSource, SnapshotSourceError, SnapshotWorker,
+    WalProgress, Worker, WorkerConfig, WorkerContext, WorkerKind,
 };
 use parking_lot::Mutex;
 
@@ -32,45 +31,55 @@ const DAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
     }
 }
 
-fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
+fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, mut hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+
+    let mut parts = brain_workers::test_support::shard_parts(tempdir.path());
+
     // Seed one entry so the HNSW is non-empty: `do_snapshot_cycle` skips
     // empty-HNSW shards (no semantic state worth checkpointing), but these
     // tests exercise the retention path and need the cycle to actually
     // call the (mock) snapshot source.
-    hnsw_writer
+    parts
+        .hnsw_writer
         .insert(brain_core::MemoryId::pack(0, 1, 1), &[0.0; VECTOR_DIM])
         .unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let writer = Arc::new(RealWriterHandle::new(
+        parts.stores.clone(),
+        parts.hnsw_writer,
+    ));
+    // The writer and the executor over the one resolver.
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
         writer as Arc<dyn WriterHandle>,
     );
+
     (
-        Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,
     )
 }
 
 async fn run_one(
-    worker: &SnapshotWorker,
-    ops: Arc<OpsContext>,
+    worker: &dyn Worker,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -212,16 +221,18 @@ struct StubSource {
     next_id: AtomicU64,
     snapshots: Mutex<Vec<SnapshotDesc>>,
     deleted: Arc<Mutex<Vec<SnapshotId>>>,
-    take_age_offset_nanos: u64,
+    now: Cell<Option<u64>>,
+    checkpoints: Cell<u64>,
 }
 
 impl StubSource {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
             next_id: AtomicU64::new(1),
             snapshots: Mutex::new(Vec::new()),
             deleted: Arc::new(Mutex::new(Vec::new())),
-            take_age_offset_nanos: 0,
+            now: Cell::new(None),
+            checkpoints: Cell::new(0),
         })
     }
 }
@@ -229,7 +240,7 @@ impl StubSource {
 impl SnapshotSource for StubSource {
     fn take_snapshot(&self) -> TakeFuture<'_> {
         let id = SnapshotId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let taken_at = now_unix_nanos().saturating_sub(self.take_age_offset_nanos);
+        let taken_at = self.now.get().unwrap_or_else(now_unix_nanos);
         self.snapshots.lock().push(SnapshotDesc {
             id,
             taken_at_unix_nanos: taken_at,
@@ -271,11 +282,68 @@ fn failed_source_propagates_as_worker_error() {
         let (ops, _td) = make_ops_context();
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
         cfg.enabled = true;
-        let worker = SnapshotWorker::new(Arc::new(FailingSource)).with_config(cfg);
+        let worker = SnapshotWorker::new(Rc::new(FailingSource)).with_config(cfg);
         let r = run_one(&worker, ops).await;
         assert!(
             matches!(r, Err(brain_workers::WorkerError::Ops(_))),
             "Failed must surface, got {r:?}"
+        );
+    });
+}
+
+/// Holds more snapshots than retention allows, fails every take, and records
+/// every delete it is asked to perform.
+struct FailingTakeSource {
+    snapshots: Vec<SnapshotDesc>,
+    deleted: Arc<Mutex<Vec<SnapshotId>>>,
+}
+
+impl SnapshotSource for FailingTakeSource {
+    fn take_snapshot(&self) -> TakeFuture<'_> {
+        Box::pin(async {
+            Err(SnapshotSourceError::Failed(
+                "sync snapshots root: injected".into(),
+            ))
+        })
+    }
+    fn list_snapshots(&self) -> ListFuture<'_> {
+        let snaps = self.snapshots.clone();
+        Box::pin(async move { Ok(snaps) })
+    }
+    fn delete_snapshot(&self, id: SnapshotId) -> DeleteFuture<'_> {
+        self.deleted.lock().push(id);
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+#[test]
+fn failed_take_never_deletes_older_snapshots() {
+    glommio_run(|| async {
+        let (ops, _td) = make_ops_context();
+        let now = now_unix_nanos();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let source = Rc::new(FailingTakeSource {
+            snapshots: (1..=9u64)
+                .map(|i| snap(i, now.saturating_sub(i * DAY_NS)))
+                .collect(),
+            deleted: deleted.clone(),
+        });
+        let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
+        cfg.enabled = true;
+        let worker = SnapshotWorker::new(source as Rc<dyn SnapshotSource>)
+            .with_config(cfg)
+            .with_retention(RetentionPolicy {
+                max_count: 2,
+                max_age: Duration::from_secs(24 * 3600),
+            });
+        let r = run_one(&worker, ops).await;
+        assert!(
+            matches!(r, Err(brain_workers::WorkerError::Ops(_))),
+            "failed take must surface, got {r:?}"
+        );
+        assert!(
+            deleted.lock().is_empty(),
+            "older snapshots must be kept after a failed take"
         );
     });
 }
@@ -292,7 +360,7 @@ fn enabled_worker_takes_snapshot_and_reports_count() {
         let snaps = stub.clone();
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
         cfg.enabled = true;
-        let worker = SnapshotWorker::new(snaps as Arc<dyn SnapshotSource>).with_config(cfg);
+        let worker = SnapshotWorker::new(snaps as Rc<dyn SnapshotSource>).with_config(cfg);
         let processed = run_one(&worker, ops).await.unwrap();
         assert_eq!(processed, 1, "took 1 new snapshot, no retention deletions");
         assert_eq!(stub.snapshots.lock().len(), 1);
@@ -320,7 +388,7 @@ fn enabled_worker_deletes_old_snapshots_per_retention() {
         let snaps = stub.clone();
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
         cfg.enabled = true;
-        let worker = SnapshotWorker::new(snaps as Arc<dyn SnapshotSource>)
+        let worker = SnapshotWorker::new(snaps as Rc<dyn SnapshotSource>)
             .with_config(cfg)
             .with_retention(RetentionPolicy {
                 max_count: 7,
@@ -339,12 +407,12 @@ fn enabled_worker_deletes_old_snapshots_per_retention() {
 // ===========================================================================
 
 #[test]
-fn default_config_enabled_and_worker_skips_first_tick() {
+fn backups_default_to_an_hour_and_skip_the_first_tick() {
     glommio_run(|| async {
-        let cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
-        assert!(cfg.enabled, "Snapshot enabled by default post-Task-3");
-        // skip-first-tick is a Worker trait method, not a config knob.
-        let worker = SnapshotWorker::new(Arc::new(DisabledSnapshotSource));
+        let worker = SnapshotWorker::new(Rc::new(DisabledSnapshotSource));
+        assert!(worker.config().enabled);
+        // One hour is sixty minutes of sixty seconds.
+        assert_eq!(worker.config().interval, Duration::from_secs(60 * 60));
         assert!(
             brain_workers::Worker::skip_first_tick(&worker),
             "Snapshot worker skips its first tick"
@@ -364,4 +432,62 @@ where
         .expect("spawn glommio test executor")
         .join()
         .expect("test executor join")
+}
+
+impl CheckpointSource for StubSource {
+    fn checkpoint(&self) -> CheckpointFuture<'_> {
+        Box::pin(async move {
+            self.checkpoints.set(self.checkpoints.get() + 1);
+            Ok(())
+        })
+    }
+
+    fn wal_progress(&self) -> WalProgress {
+        // An unchanged process counter isolates the byte gate from the fake clock.
+        // Each poll sees a saturated amount of WAL awaiting checkpoint.
+        WalProgress {
+            appended_bytes: u64::MAX,
+            since_checkpoint_bytes: u64::MAX,
+        }
+    }
+}
+
+#[test]
+fn retained_backups_span_the_configured_cadence_under_replay_checkpoint_load() {
+    glommio_run(|| async {
+        let (ops, _td) = make_ops_context();
+        let source = StubSource::new();
+        let mut config = WorkerConfig::defaults_for(WorkerKind::Snapshot);
+        // Double the hourly default to exercise the supplied nondefault cadence.
+        config.interval *= 2;
+        let backup = SnapshotWorker::new(source.clone()).with_config(config.clone());
+        let checkpoint = CheckpointWorker::new(source.clone());
+        let interval = u64::try_from(backup.config().interval.as_nanos()).unwrap();
+        assert_eq!(backup.config().interval, config.interval);
+        let max_count = backup.retention().max_count;
+        // Run one cycle past capacity to prove the oldest bundle is retired.
+        let cycles = max_count + 1;
+        let start = now_unix_nanos() - (cycles as u64 - 1) * interval;
+        // Simulate all the replay polls in one interval of continuous backlog.
+        let polls = backup.config().interval.as_nanos() / checkpoint.config().interval.as_nanos();
+
+        for cycle in 0..cycles {
+            let before = source.next_id.load(Ordering::Relaxed);
+            for _ in 0..polls {
+                assert_eq!(run_one(&checkpoint, ops.clone()).await.unwrap(), 1);
+            }
+            assert_eq!(source.next_id.load(Ordering::Relaxed), before);
+            source.now.set(Some(start + cycle as u64 * interval));
+            run_one(&backup, ops.clone()).await.unwrap();
+        }
+
+        let snapshots = source.snapshots.lock();
+        assert_eq!(snapshots.len(), max_count);
+        assert_eq!(
+            snapshots.last().unwrap().taken_at_unix_nanos
+                - snapshots.first().unwrap().taken_at_unix_nanos,
+            (max_count as u64 - 1) * interval,
+        );
+        assert_eq!(u128::from(source.checkpoints.get()), cycles as u128 * polls);
+    });
 }

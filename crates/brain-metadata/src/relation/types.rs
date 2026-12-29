@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::RelationType;
 use brain_core::{Cardinality, EdgeKindRef, EntityTypeId, NodeRef, RelationTypeId};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use brain_protocol::schema::validator::validate_relation_type_name;
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, TableHandle, WriteTransaction};
 
 use crate::tables::edge::EDGES_TABLE;
 use crate::tables::relation::{RELATION_METADATA_TABLE, RELATION_TYPE_EMBEDDINGS_TABLE};
@@ -47,10 +48,46 @@ fn row_matches_constraints(
     cardinality: Cardinality,
     is_symmetric: bool,
 ) -> bool {
-    row.cardinality == cardinality.as_u8()
-        && (row.is_symmetric != 0) == is_symmetric
-        && row.from_entity_type_id == encode_entity_type_id(from_type)
-        && row.to_entity_type_id == encode_entity_type_id(to_type)
+    first_constraint_mismatch(
+        row,
+        from_type,
+        to_type,
+        cardinality,
+        is_symmetric,
+        |_, _, _| (),
+    )
+    .is_none()
+}
+
+/// Report the first semantic constraint that differs from the declaration.
+pub fn first_constraint_mismatch<T>(
+    row: &RelationTypeDefinition,
+    from_type: Option<EntityTypeId>,
+    to_type: Option<EntityTypeId>,
+    cardinality: Cardinality,
+    is_symmetric: bool,
+    report: impl FnOnce(&'static str, &dyn std::fmt::Display, &dyn std::fmt::Display) -> T,
+) -> Option<T> {
+    let expected_cardinality = cardinality.as_u8();
+    if row.cardinality != expected_cardinality {
+        return Some(report(
+            "cardinality",
+            &row.cardinality,
+            &expected_cardinality,
+        ));
+    }
+    if (row.is_symmetric != 0) != is_symmetric {
+        return Some(report("symmetric", &(row.is_symmetric != 0), &is_symmetric));
+    }
+    let expected_from = encode_entity_type_id(from_type);
+    if row.from_entity_type_id != expected_from {
+        return Some(report("from", &row.from_entity_type_id, &expected_from));
+    }
+    let expected_to = encode_entity_type_id(to_type);
+    if row.to_entity_type_id != expected_to {
+        return Some(report("to", &row.to_entity_type_id, &expected_to));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -66,7 +103,9 @@ pub enum RelationTypeOpError {
     Table(#[from] redb::TableError),
 
     #[error("invalid relation-type identifier: {reason}")]
-    InvalidIdentifier { reason: &'static str },
+    InvalidIdentifier {
+        reason: std::borrow::Cow<'static, str>,
+    },
 
     #[error(
         "relation type {qname:?} already exists with id {existing_id:?} but constraints differ"
@@ -75,70 +114,30 @@ pub enum RelationTypeOpError {
         qname: String,
         existing_id: RelationTypeId,
     },
+
+    /// Refuses allocating a relation-type id in a store that has issued one
+    /// but holds no id mark: the mark is written with the first id, so its
+    /// absence there means it was lost, and allocating could reissue an id
+    /// that a registry row, embedding, typed edge or relation record still
+    /// carries.
+    #[error("the relation-type id mark is missing from a store that has issued relation-type ids")]
+    IdMarkLost,
 }
 
 // ---------------------------------------------------------------------------
 // Identifier validation.
 // ---------------------------------------------------------------------------
 
-pub const NAMESPACE_MAX_LEN: usize = 32;
-pub const NAME_MAX_LEN: usize = 64;
-
 fn validate_namespace(s: &str) -> Result<(), RelationTypeOpError> {
-    validate_identifier(s, NAMESPACE_MAX_LEN, "namespace")
+    brain_core::validate_namespace_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 fn validate_name(s: &str) -> Result<(), RelationTypeOpError> {
-    validate_identifier(s, NAME_MAX_LEN, "name")
-}
-
-fn validate_identifier(
-    s: &str,
-    max: usize,
-    label: &'static str,
-) -> Result<(), RelationTypeOpError> {
-    if s.is_empty() {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must not be empty",
-                _ => "name must not be empty",
-            },
-        });
-    }
-    // Bounded by Unicode code points, not bytes, so a multibyte name
-    // (作用于, wirkt_gegen) isn't clipped far below the stated char limit —
-    // matching the predicate-name validator. 64 code points is ≤ 256 bytes,
-    // so it stays within the wire identifier bound.
-    if s.chars().count() > max {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace exceeds 32 chars",
-                _ => "name exceeds 64 chars",
-            },
-        });
-    }
-    let mut chars = s.chars();
-    let first = chars.next().expect("non-empty checked above");
-    if !first.is_ascii_lowercase() {
-        return Err(RelationTypeOpError::InvalidIdentifier {
-            reason: match label {
-                "namespace" => "namespace must start with [a-z]",
-                _ => "name must start with [a-z]",
-            },
-        });
-    }
-    for c in std::iter::once(first).chain(chars) {
-        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if !ok {
-            return Err(RelationTypeOpError::InvalidIdentifier {
-                reason: match label {
-                    "namespace" => "namespace must match [a-z][a-z0-9_]*",
-                    _ => "name must match [a-z][a-z0-9_]*",
-                },
-            });
-        }
-    }
-    Ok(())
+    validate_relation_type_name(s).map_err(|err| RelationTypeOpError::InvalidIdentifier {
+        reason: format!("name {err}").into(),
+    })
 }
 
 #[must_use]
@@ -168,7 +167,7 @@ fn scope_get_rtxn(
 ) -> Result<Option<u32>, RelationTypeOpError> {
     let idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -183,7 +182,7 @@ fn scope_get_wtxn(
 ) -> Result<Option<u32>, RelationTypeOpError> {
     let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -201,7 +200,7 @@ fn scope_get_exact_wtxn(
     space: [u8; 16],
 ) -> Result<Option<u32>, RelationTypeOpError> {
     let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-    let got = idx.get(&(qname, space))?.map(|g| g.value());
+    let got = idx.get(&(space, qname))?.map(|g| g.value());
     Ok(got)
 }
 
@@ -213,7 +212,7 @@ fn scope_remove(
     space: [u8; 16],
 ) -> Result<(), RelationTypeOpError> {
     let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-    idx.remove(&(qname, space))?;
+    idx.remove(&(space, qname))?;
     Ok(())
 }
 
@@ -222,7 +221,7 @@ fn scope_remove(
 ///
 /// The row is gone, so the entry naming it must go — and ONLY that entry.
 /// One qname can have SEVERAL rows, one per scope that declared it, so
-/// clearing every `(qname, *)` entry would orphan a sibling scope's row: the
+/// clearing every entry for the qname would orphan a sibling scope's row: the
 /// row would survive with nothing resolving to it, and that scope's
 /// declaration would silently disappear.
 fn scope_remove_entry(
@@ -230,20 +229,9 @@ fn scope_remove_entry(
     qname: &str,
     id: u32,
 ) -> Result<(), RelationTypeOpError> {
-    let owned: Vec<[u8; 16]> = {
-        let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-        let mut out = Vec::new();
-        for entry in idx.range((qname, [0u8; 16])..=(qname, [0xFFu8; 16]))? {
-            let (k, v) = entry?;
-            if v.value() == id {
-                out.push(k.value().1);
-            }
-        }
-        out
-    };
     let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-    for sp in owned {
-        idx.remove(&(qname, sp))?;
+    for entry in idx.extract_if(.., |key, value| key.1 == qname && value == id)? {
+        entry?;
     }
     Ok(())
 }
@@ -271,6 +259,31 @@ pub fn relation_type_lookup_by_qname(
     let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
     let row: Option<RelationTypeDefinition> = t.get(&id_raw)?.map(|g| g.value());
     Ok(row.as_ref().map(RelationTypeDefinition::to_relation_type))
+}
+
+/// The relation type `predicate`'s relationships are filed under as `space`
+/// sees it: the type declared under the predicate's own qualified name.
+/// A predicate whose name is no relation-type name declares none — an open
+/// predicate a write coins (`brain:live--<digest>`) files its relationships
+/// as labelled `related_to` edges — so it answers `None`, never an identifier
+/// error.
+///
+/// # Errors
+/// redb storage failures.
+pub fn relation_type_of_predicate(
+    rtxn: &ReadTransaction,
+    predicate: &brain_core::Predicate,
+    space: [u8; 16],
+) -> Result<Option<RelationType>, RelationTypeOpError> {
+    if validate_namespace(&predicate.namespace).is_err() || validate_name(&predicate.name).is_err()
+    {
+        return Ok(None);
+    }
+    relation_type_lookup_by_qname(
+        rtxn,
+        DeclScope::space(&predicate.namespace, space),
+        &predicate.name,
+    )
 }
 
 /// Write-transaction counterpart to [`relation_type_lookup_by_qname`].
@@ -310,44 +323,18 @@ pub fn relation_types_active_for_schema_wtxn(
     scope: DeclScope<'_>,
     version: u32,
 ) -> Result<HashSet<RelationTypeId>, RelationTypeOpError> {
-    let (namespace, space) = (scope.namespace(), scope.space_id());
-    validate_namespace(namespace)?;
-    let resolved = {
-        let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-        let mut out: HashMap<String, u32> = HashMap::new();
-        for entry in idx.iter()? {
-            let (k, v) = entry?;
-            let (qname, sp) = k.value();
-            if sp == space {
-                out.insert(qname.to_string(), v.value());
-            } else if sp == SPACE_BASE {
-                out.entry(qname.to_string()).or_insert(v.value());
-            }
-        }
-        out
-    };
-    let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
-    let mut out = HashSet::new();
-    for id in resolved.into_values() {
-        let Some(row) = t.get(&id)?.map(|g| g.value()) else {
-            continue;
-        };
-        if row.namespace != namespace {
-            continue;
-        }
-        if let RelationTypeOrigin::SchemaDeclared { version: v_decl } = row.origin() {
-            if v_decl == version {
-                out.insert(RelationTypeId::from(row.relation_type_id));
-            }
-        }
-    }
-    Ok(out)
+    validate_namespace(scope.namespace())?;
+    active_relation_type_ids(
+        &wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?,
+        &wtxn.open_table(RELATION_TYPES_TABLE)?,
+        scope,
+        version,
+    )
 }
 
-/// The relation-type ids `space` resolves that version `version` declares.
-///
-/// Membership is judged over what the scope RESOLVES, for the reason given
-/// on [`crate::schema::predicate::predicates_active_for_schema`].
+/// The schema-declared relation types resolved by the scope.
+/// Local declarations are active through the requested version. A space
+/// inherits its base declarations independently of the space's version.
 ///
 /// # Errors
 /// `InvalidIdentifier` for a malformed namespace, and redb storage failures.
@@ -356,46 +343,49 @@ pub fn relation_types_active_for_schema(
     scope: DeclScope<'_>,
     version: u32,
 ) -> Result<HashSet<RelationTypeId>, RelationTypeOpError> {
+    validate_namespace(scope.namespace())?;
+    active_relation_type_ids(
+        &rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?,
+        &rtxn.open_table(RELATION_TYPES_TABLE)?,
+        scope,
+        version,
+    )
+}
+
+fn active_relation_type_ids(
+    index: &impl ReadableTable<([u8; 16], &'static str), u32>,
+    rows: &impl ReadableTable<u32, RelationTypeDefinition>,
+    scope: DeclScope<'_>,
+    version: u32,
+) -> Result<HashSet<RelationTypeId>, RelationTypeOpError> {
     let (namespace, space) = (scope.namespace(), scope.space_id());
-    validate_namespace(namespace)?;
-    let resolved = resolved_relation_type_ids(rtxn, space)?;
-    let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
-    let mut out = HashSet::new();
-    for id in resolved.into_values() {
-        let Some(row) = t.get(&id)?.map(|g| g.value()) else {
+    let mut resolved = HashMap::new();
+    for sp in [SPACE_BASE, space] {
+        for entry in index.range((sp, "")..)? {
+            let (k, v) = entry?;
+            let (ksp, qname) = k.value();
+            if ksp != sp {
+                break;
+            }
+            resolved.insert(qname.to_string(), (v.value(), sp));
+        }
+    }
+
+    let mut active = HashSet::new();
+    for (id, declaring_space) in resolved.into_values() {
+        let Some(row) = rows.get(&id)?.map(|g| g.value()) else {
             continue;
         };
         if row.namespace != namespace {
             continue;
         }
         if let RelationTypeOrigin::SchemaDeclared { version: v_decl } = row.origin() {
-            if v_decl == version {
-                out.insert(RelationTypeId::from(row.relation_type_id));
+            if declaring_space != space || v_decl <= version {
+                active.insert(RelationTypeId::from(row.relation_type_id));
             }
         }
     }
-    Ok(out)
-}
-
-/// Every qname `space` resolves, mapped to the id it resolves to. Base
-/// before overlay, for the key-order reason given on
-/// [`crate::schema::predicate::predicates_active_for_schema`]'s helper.
-fn resolved_relation_type_ids(
-    rtxn: &ReadTransaction,
-    space: [u8; 16],
-) -> Result<HashMap<String, u32>, RelationTypeOpError> {
-    let idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-    let mut out: HashMap<String, u32> = HashMap::new();
-    for entry in idx.iter()? {
-        let (k, v) = entry?;
-        let (qname, sp) = k.value();
-        if sp == space {
-            out.insert(qname.to_string(), v.value());
-        } else if sp == SPACE_BASE {
-            out.entry(qname.to_string()).or_insert(v.value());
-        }
-    }
-    Ok(out)
+    Ok(active)
 }
 
 /// List relation types. `None` → all; `Some(ns)` → filtered.
@@ -471,8 +461,14 @@ pub fn relation_type_intern(
                 let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
                 let row = t
                     .get(&id_raw)?
-                    .map(|g| g.value())
-                    .expect("qname index points to a missing row — file is corrupt");
+                    .ok_or_else(|| {
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({space:?}, {q:?}) points to missing {} key {id_raw}",
+                            RELATION_TYPES_BY_SCOPE_TABLE.name(),
+                            RELATION_TYPES_TABLE.name(),
+                        ))
+                    })?
+                    .value();
                 Some((id_raw, row))
             }
         }
@@ -505,6 +501,7 @@ pub fn relation_type_intern(
                 is_symmetric,
                 schema_version,
                 description: description.to_string(),
+                hierarchy_tier: row.hierarchy_tier(),
             };
             let new_row = RelationTypeDefinition::from_relation_type_with_origin(
                 &rt,
@@ -529,6 +526,7 @@ pub fn relation_type_intern(
                 is_symmetric,
                 schema_version,
                 description: description.to_string(),
+                hierarchy_tier: row.hierarchy_tier(),
             };
             let new_row = RelationTypeDefinition::from_relation_type_with_origin(
                 &rt,
@@ -560,6 +558,7 @@ pub fn relation_type_intern(
         is_symmetric,
         schema_version,
         description: description.to_string(),
+        hierarchy_tier: None,
     };
     let row = RelationTypeDefinition::from_relation_type(&rt, now_unix_nanos);
 
@@ -569,7 +568,7 @@ pub fn relation_type_intern(
     }
     {
         let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &row.relation_type_id)?;
+        idx.insert(&(space, q.as_str()), &row.relation_type_id)?;
     }
 
     Ok(RelationTypeId::from(next_id_raw))
@@ -589,11 +588,8 @@ pub fn relation_type_intern(
 /// bare id — one id space serves every namespace and space in the store,
 /// which is the same space the superseded `max(existing) + 1` scan covered.
 ///
-/// With no mark stored the store predates the table, so the mark is seeded
-/// from the highest id anything in the store still witnesses, not merely the
-/// highest live registry key. A store may already have dropped its
-/// highest-numbered relation type while edges or relation metadata still
-/// carry that number.
+/// A store with no mark has issued no relation-type id; one with no mark that
+/// holds any row naming a relation-type id lost its mark and is refused.
 fn relation_type_next_id(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpError> {
     let stored: Option<u32> = wtxn
         .open_table(RELATION_TYPE_ID_HIGH_WATER_TABLE)?
@@ -601,7 +597,7 @@ fn relation_type_next_id(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpE
         .map(|v| v.value());
     let high_water: u32 = match stored {
         Some(mark) => mark,
-        None => relation_type_id_seed(wtxn)?,
+        None => unmarked_relation_type_floor(wtxn)?,
     };
     let next = high_water
         .checked_add(1)
@@ -613,50 +609,36 @@ fn relation_type_next_id(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpE
     Ok(next)
 }
 
-/// Find the highest relation-type id that any durable table still witnesses.
-/// Stores without a high-water mark may have retired ids whose registry rows
-/// are gone, so the registry alone cannot identify the next safe number.
-/// The registry and embeddings count when they still have the highest
-/// witness, while typed edges and relation sidecars pin ids that may outlive
-/// the registry row.
-fn relation_type_id_seed(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpError> {
-    let mut seed: u32 = 0;
-    let highest_registry: Option<u32> = wtxn
-        .open_table(RELATION_TYPES_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_registry {
-        seed = seed.max(v);
-    }
-    let highest_embedding: Option<u32> = wtxn
-        .open_table(RELATION_TYPE_EMBEDDINGS_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_embedding {
-        seed = seed.max(v);
-    }
-    {
-        let t = wtxn.open_table(EDGES_TABLE)?;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            let bytes = k.value();
-            if bytes.len() > NodeRef::BYTES {
-                if let Ok((EdgeKindRef::Typed(id), _)) =
-                    EdgeKindRef::decode_from(&bytes[NodeRef::BYTES..])
-                {
-                    seed = seed.max(id.raw());
-                }
+/// The mark of a store with no relation-type id mark: zero when no row names
+/// a relation-type id. A registry row, an embedding, a typed edge or a
+/// relation record naming one means an id was issued and the mark that
+/// recorded it was lost, which is refused.
+fn unmarked_relation_type_floor(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpError> {
+    let mut issued = !wtxn.open_table(RELATION_TYPES_TABLE)?.is_empty()?
+        || !wtxn
+            .open_table(RELATION_TYPE_EMBEDDINGS_TABLE)?
+            .is_empty()?
+        || !wtxn.open_table(RELATION_METADATA_TABLE)?.is_empty()?;
+    if !issued {
+        let edges = wtxn.open_table(EDGES_TABLE)?;
+        for entry in edges.iter()? {
+            let (key, _) = entry?;
+            let bytes = key.value();
+            if bytes.len() > NodeRef::BYTES
+                && matches!(
+                    EdgeKindRef::decode_from(&bytes[NodeRef::BYTES..]),
+                    Ok((EdgeKindRef::Typed(_), _))
+                )
+            {
+                issued = true;
+                break;
             }
         }
     }
-    {
-        let t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        for entry in t.iter()? {
-            let (_, value) = entry?;
-            seed = seed.max(value.value().relation_type_id);
-        }
+    if issued {
+        return Err(RelationTypeOpError::IdMarkLost);
     }
-    Ok(seed)
+    Ok(0)
 }
 
 /// Resolve a relation type in `scope`, coining it if nothing resolves.
@@ -702,6 +684,9 @@ pub fn relation_type_intern_or_get(
         is_symmetric: false,
         schema_version: 0,
         description: String::new(),
+        // A schemaless writer declares no hierarchy. Undeclared means
+        // contradiction, never refinement (§6a).
+        hierarchy_tier: None,
     };
     let row = RelationTypeDefinition::from_relation_type_with_origin(
         &rt,
@@ -715,7 +700,7 @@ pub fn relation_type_intern_or_get(
     }
     {
         let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &row.relation_type_id)?;
+        idx.insert(&(space, q.as_str()), &row.relation_type_id)?;
     }
     Ok(RelationTypeId::from(next_id_raw))
 }
@@ -742,11 +727,11 @@ pub fn relation_type_schema_declared_victims(
     let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
     let mut out = Vec::new();
-    for entry in idx.iter()? {
+    for entry in idx.range((space, "")..)? {
         let (k, v) = entry?;
-        let (q, sp) = k.value();
-        if sp != space {
-            continue;
+        let (ksp, q) = k.value();
+        if ksp != space {
+            break;
         }
         let id = v.value();
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -809,6 +794,44 @@ pub fn relation_type_id_by_qname(
     Ok(found)
 }
 
+/// Resolves a declared relation type in the exact user scope.
+pub fn relation_type_space_declared(
+    txn: &WriteTransaction,
+    scope: DeclScope<'_>,
+    name: &str,
+) -> Result<Option<RelationTypeId>, RelationTypeOpError> {
+    let qname = qname(scope.namespace(), name);
+    let Some(id) = scope_get_exact_wtxn(txn, &qname, scope.space_id())? else {
+        return Ok(None);
+    };
+    let table = txn.open_table(RELATION_TYPES_TABLE)?;
+    let declared = table
+        .get(id)?
+        .is_some_and(|row| row.value().origin().is_schema_declared());
+    Ok(declared.then(|| RelationTypeId::from(id)))
+}
+
+/// The reserved relation type `brain:name` when the system schema declares
+/// it. A reserved name the system schema does not declare is `None`, even
+/// when an open-vocabulary write coined a row under it.
+///
+/// # Errors
+/// `InvalidIdentifier` for an invalid name, and storage failures.
+pub fn relation_type_system_declared(
+    wtxn: &WriteTransaction,
+    name: &str,
+) -> Result<Option<RelationTypeId>, RelationTypeOpError> {
+    let scope = DeclScope::base(crate::system_schema::SYSTEM_SCHEMA_NAMESPACE);
+    let Some(id) = relation_type_id_by_qname(wtxn, scope, name)? else {
+        return Ok(None);
+    };
+    let row = wtxn
+        .open_table(RELATION_TYPES_TABLE)?
+        .get(&id.raw())?
+        .map(|g| g.value());
+    Ok(row.filter(|r| r.origin().is_schema_declared()).map(|_| id))
+}
+
 /// Drop a single schema-declared relation_type row identified by
 /// `(namespace, name)`. The scoped counterpart to
 /// [`relation_type_drop_schema_declared`], used by `SCHEMA_DROP` to
@@ -859,7 +882,7 @@ pub fn relation_type_drop_one(
 
 /// Store the semantic embedding for a relation type. Called when a
 /// relation type is first interned at extraction time. `vec` is the
-/// BGE-small output (384 dims); stored as little-endian `f32` bytes.
+/// Engine-stored output (`VECTOR_DIM` lanes); stored as little-endian `f32` bytes.
 /// Idempotent overwrite. Mirrors
 /// [`crate::schema::predicate::predicate_embedding_put`].
 pub fn relation_type_embedding_put(
@@ -962,6 +985,56 @@ mod tests {
         let got = scope_get_exact_wtxn(&wtxn, qname(ns, name).as_str(), space).unwrap();
         wtxn.commit().unwrap();
         got
+    }
+
+    #[test]
+    fn intern_obeys_namespace_name_rule() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        let err = relation_type_intern(
+            &wtxn,
+            DeclScope::base("Acme"),
+            "related_to",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RelationTypeOpError::InvalidIdentifier { .. }));
+        let id = relation_type_intern(
+            &wtxn,
+            DeclScope::base("acme-co"),
+            "related_to",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(id.raw(), 1);
+
+        let rtxn = db.begin_read().unwrap();
+        let invalid_scope = DeclScope::base("Acme");
+        assert!(scope_get_rtxn(
+            &rtxn,
+            &qname("Acme", "related_to"),
+            invalid_scope.space_id()
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme-co"), "related_to")
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Without this preservation probe, replacing an unchanged relation type
@@ -1086,13 +1159,55 @@ mod tests {
         );
     }
 
+    /// A replace narrows to the scope it names. Dropping one space's declared
+    /// relation types leaves the namespace base's and every sibling space's
+    /// standing, whichever side of the named space their ids fall on.
+    #[test]
+    fn dropping_one_spaces_relation_types_leaves_every_other_scope_standing() {
+        let (_dir, db) = open_db();
+        let base = rt_at(&db, SPACE_BASE, "acme", "owns");
+        let below = rt_at(&db, [1u8; 16], "acme", "owns");
+        let named = rt_at(&db, SP_A, "acme", "owns");
+        let above = rt_at(&db, SP_B, "acme", "owns");
+
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_type_drop_schema_declared(&wtxn, DeclScope::space("acme", SP_A), &[]).unwrap(),
+            1,
+            "a space replace removed more than the space's own declaration"
+        );
+        wtxn.commit().unwrap();
+
+        assert_eq!(
+            rt_declares_exactly(&db, SP_A, "acme", "owns"),
+            None,
+            "the named space's relation type survived its replace"
+        );
+        assert_eq!(
+            rt_declares_exactly(&db, SPACE_BASE, "acme", "owns"),
+            Some(base.raw()),
+            "the namespace base's relation type was removed by a space's replace"
+        );
+        assert_eq!(
+            rt_declares_exactly(&db, [1u8; 16], "acme", "owns"),
+            Some(below.raw()),
+            "a space below the named one lost its relation type"
+        );
+        assert_eq!(
+            rt_declares_exactly(&db, SP_B, "acme", "owns"),
+            Some(above.raw()),
+            "a space above the named one lost its relation type"
+        );
+        assert_ne!(named.raw(), base.raw(), "the overlay reused the base row");
+    }
+
     /// Without selective preservation, an omitted relation type would be
     /// removed while the re-stated type remained available.
     #[test]
     fn a_replace_that_omits_a_relation_type_retires_its_identifier() {
         let (_dir, db) = open_db();
         let owns = rt_at(&db, SPACE_BASE, "acme", "owns");
-        let reports = rt_at(&db, SPACE_BASE, "acme", "reports_to");
+        let reports = rt_at(&db, SPACE_BASE, "acme", "managed_by");
         let wtxn = db.begin_write().unwrap();
         assert_eq!(
             relation_type_drop_schema_declared(
@@ -1116,7 +1231,7 @@ mod tests {
             Some(owns.raw())
         );
         assert_eq!(
-            rt_declares_exactly(&db, SPACE_BASE, "acme", "reports_to"),
+            rt_declares_exactly(&db, SPACE_BASE, "acme", "managed_by"),
             None
         );
         let next = rt_at(&db, SPACE_BASE, "acme", "escalates_to");
@@ -1432,7 +1547,7 @@ mod tests {
         let _ = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1473,7 +1588,7 @@ mod tests {
         let id = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1532,7 +1647,7 @@ mod tests {
         let v1_id = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1545,7 +1660,7 @@ mod tests {
         let v2_id = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1578,7 +1693,7 @@ mod tests {
         let _ = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::ManyToOne,
@@ -1591,7 +1706,7 @@ mod tests {
         let err = relation_type_intern(
             &wtxn,
             DeclScope::base("acme"),
-            "reports_to",
+            "managed_by",
             Some(EntityTypeId(1)),
             Some(EntityTypeId(1)),
             Cardinality::OneToOne, // changed
@@ -1604,6 +1719,98 @@ mod tests {
         matches!(err, RelationTypeOpError::AlreadyExists { .. })
             .then_some(())
             .expect("expected AlreadyExists");
+    }
+
+    #[test]
+    fn relation_types_remain_active_after_later_declarations() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let first = rt_at(&db, SPACE_BASE, "acme", "first");
+        let wtxn = db.begin_write().unwrap();
+        let declare = |name, version| {
+            relation_type_intern(
+                &wtxn,
+                scope,
+                name,
+                None,
+                None,
+                Cardinality::ManyToMany,
+                false,
+                version,
+                "",
+                RT_NOW,
+            )
+            .unwrap()
+        };
+        let second = declare("second", 2);
+        let third = declare("third", 3);
+        assert_eq!(
+            relation_types_active_for_schema_wtxn(&wtxn, scope, 2).unwrap(),
+            HashSet::from([first, second]),
+        );
+        wtxn.commit().unwrap();
+        let overlay = rt_at(&db, SP_A, "acme", "overlay");
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            relation_types_active_for_schema(&rtxn, scope, 2).unwrap(),
+            HashSet::from([first, second]),
+        );
+        let overlay_scope = DeclScope::space("acme", SP_A);
+        let inherited = HashSet::from([first, second, third, overlay]);
+        assert_eq!(
+            relation_types_active_for_schema(&rtxn, overlay_scope, 1).unwrap(),
+            inherited,
+        );
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_types_active_for_schema_wtxn(&wtxn, overlay_scope, 1).unwrap(),
+            inherited,
+        );
+    }
+
+    #[test]
+    fn single_drop_removes_relation_type_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        let id = rt_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_type_drop_one(&wtxn, scope, "retired").unwrap(),
+            Some(id)
+        );
+
+        assert!(relation_types_active_for_schema_wtxn(&wtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(relation_types_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn replace_removes_relation_type_from_active_schema() {
+        let (_dir, db) = open_db();
+        let scope = DeclScope::base("acme");
+        rt_at(&db, SPACE_BASE, "acme", "retired");
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_type_drop_schema_declared(&wtxn, scope, &[]).unwrap(),
+            1
+        );
+
+        assert!(relation_types_active_for_schema_wtxn(&wtxn, scope, 2)
+            .unwrap()
+            .is_empty());
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(relation_types_active_for_schema(&rtxn, scope, 2)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1631,6 +1838,41 @@ mod tests {
         let active = relation_types_active_for_schema(&rtxn, DeclScope::base("acme"), 5).unwrap();
         assert!(active.contains(&declared));
         assert!(!active.contains(&implicit));
+    }
+
+    /// A space that declares its own meaning for a relation name the tenant
+    /// also declares resolves ITS declaration. Both rows are schema-declared at
+    /// the same version, so only the resolution order tells them apart, and
+    /// both the read-txn and write-txn readers answer the same way.
+    #[test]
+    fn a_spaces_own_relation_declaration_shadows_the_namespace_base() {
+        let (_dir, db) = open_db();
+        let base = rt_at(&db, SPACE_BASE, "acme", "owns");
+        let overlay = rt_at(&db, SP_A, "acme", "owns");
+        assert_ne!(base, overlay, "the overlay reused the base row");
+
+        let rtxn = db.begin_read().unwrap();
+        let active =
+            relation_types_active_for_schema(&rtxn, DeclScope::space("acme", SP_A), 1).unwrap();
+        assert!(
+            active.contains(&overlay),
+            "the space resolved the tenant's declaration instead of its own"
+        );
+        assert!(
+            !active.contains(&base),
+            "the namespace base shadowed the space's own declaration"
+        );
+        drop(rtxn);
+
+        let wtxn = db.begin_write().unwrap();
+        let active_wtxn =
+            relation_types_active_for_schema_wtxn(&wtxn, DeclScope::space("acme", SP_A), 1)
+                .unwrap();
+        assert!(
+            active_wtxn.contains(&overlay) && !active_wtxn.contains(&base),
+            "a composing write resolved a different declaration than a read"
+        );
+        wtxn.commit().unwrap();
     }
 
     #[test]
@@ -1713,190 +1955,167 @@ mod tests {
         );
     }
 
-    /// A store without a recorded high-water mark continues numbering above
-    /// every relation type already persisted on disk, avoiding identifier clashes.
-    #[test]
-    fn seeding_relation_types_without_a_high_water_mark_continues_above_live_ids() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(7, "alpha"), (12, "beta")] {
-                let relation_type = RelationType {
-                    id: RelationTypeId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    from_type: None,
-                    to_type: None,
-                    cardinality: Cardinality::ManyToMany,
-                    is_symmetric: false,
-                    schema_version: 0,
-                    description: String::new(),
-                };
-                let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
-                {
-                    let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let next = rt_at(&db, SPACE_BASE, "acme", "gamma");
-        assert_eq!(
-            next.raw(),
-            13,
-            "a store without a mark must continue above its highest live identifier"
-        );
-        assert_ne!(
-            next.raw(),
-            7,
-            "the new identifier must not clash with seeded rows"
-        );
-        assert_ne!(
-            next.raw(),
-            12,
-            "the new identifier must not clash with seeded rows"
-        );
+    /// A row that names a relation-type id, written alone into a store that
+    /// has no relation-type id mark.
+    #[derive(Clone, Copy, Debug)]
+    enum RelationTypeWitness {
+        Registry,
+        Embedding,
+        TypedEdge,
+        RelationRecord,
     }
 
-    /// A retired relation-type identifier still carried by an edge remains
-    /// unavailable when a store has no recorded high-water mark.
-    #[test]
-    fn seeding_relation_types_without_a_high_water_mark_clears_a_dropped_but_referenced_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
+    fn write_witness(db: &redb::Database, witness: RelationTypeWitness) {
+        let wtxn = db.begin_write().unwrap();
+        match witness {
+            RelationTypeWitness::Registry => {
                 let relation_type = RelationType {
-                    id: RelationTypeId::from(id_raw),
+                    id: RelationTypeId::from(7),
                     namespace: "acme".to_string(),
-                    name: name.to_string(),
+                    name: "alpha".to_string(),
                     from_type: None,
                     to_type: None,
                     cardinality: Cardinality::ManyToMany,
                     is_symmetric: false,
                     schema_version: 0,
                     description: String::new(),
+                    hierarchy_tier: None,
                 };
                 let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
-                {
-                    let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
-                }
+                wtxn.open_table(RELATION_TYPES_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &row)
+                    .unwrap();
+                let q = qname("acme", "alpha");
+                wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .insert(&(SPACE_BASE, q.as_str()), &7u32)
+                    .unwrap();
             }
-            {
-                let key = crate::tables::edge::EdgeKey {
-                    from: NodeRef::Entity(brain_core::EntityId::from_bytes([1u8; 16])),
-                    kind: EdgeKindRef::Typed(RelationTypeId::from(5)),
-                    to: NodeRef::Entity(brain_core::EntityId::from_bytes([2u8; 16])),
-                    disambiguator: [3u8; 16],
-                }
-                .encode();
-                let mut t = wtxn.open_table(EDGES_TABLE).unwrap();
-                t.insert(
-                    key.as_slice(),
-                    &crate::tables::edge::EdgeData::new(1.0, 0, 0, 0),
+            RelationTypeWitness::Embedding => {
+                wtxn.open_table(RELATION_TYPE_EMBEDDINGS_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &[1u8, 2u8][..])
+                    .unwrap();
+            }
+            RelationTypeWitness::TypedEdge => {
+                write_edge(&wtxn, EdgeKindRef::Typed(RelationTypeId::from(5)));
+            }
+            RelationTypeWitness::RelationRecord => {
+                let relation = brain_core::Relation::new_root(
+                    brain_core::RelationId::from_bytes([4; 16]),
+                    RelationTypeId::from(9),
+                    brain_core::EntityId::from_bytes([1; 16]),
+                    brain_core::EntityId::from_bytes([2; 16]),
+                    0.0,
+                    Vec::new(),
+                    brain_core::ExtractorId::from(0),
+                    0,
+                    false,
+                );
+                let metadata = crate::tables::relation::metadata_from_relation(
+                    &relation,
+                    crate::tables::scope::RowScope::new(
+                        brain_core::NamespaceId::SYSTEM,
+                        brain_core::SpaceId::from([0; 16]),
+                    ),
+                    &crate::tables::relation::RelationAttribution::Unattributed,
                 )
                 .unwrap();
+                wtxn.open_table(RELATION_METADATA_TABLE)
+                    .unwrap()
+                    .insert(&[4u8; 16], &metadata)
+                    .unwrap();
             }
-            wtxn.commit().unwrap();
         }
-
-        let next = rt_at(&db, SPACE_BASE, "acme", "epsilon");
-        assert_eq!(
-            next.raw(),
-            6,
-            "a retired identifier that edges still carry must not be handed to a new name"
-        );
-        assert_ne!(
-            next.raw(),
-            5,
-            "a retired identifier that edges still carry must not be handed to a new name"
-        );
+        wtxn.commit().unwrap();
     }
 
-    /// Every durable relation-type witness contributes to the seed used
-    /// without a recorded high-water mark.
-    #[test]
-    fn seeding_relation_types_without_a_high_water_mark_counts_every_table_that_witnesses_an_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
-                let relation_type = RelationType {
-                    id: RelationTypeId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    from_type: None,
-                    to_type: None,
-                    cardinality: Cardinality::ManyToMany,
-                    is_symmetric: false,
-                    schema_version: 0,
-                    description: String::new(),
-                };
-                let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
-                {
-                    let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
-                }
-            }
-            {
-                let mut t = wtxn.open_table(RELATION_TYPE_EMBEDDINGS_TABLE).unwrap();
-                t.insert(&7u32, &[1u8, 2u8][..]).unwrap();
-            }
-            {
-                let metadata = crate::tables::relation::RelationMetadata {
-                    namespace_id: 0,
-                    space_id_bytes: [0u8; 16],
-                    session_id: 0,
-                    from_tag: 0,
-                    from_bytes: [0u8; 16],
-                    to_tag: 0,
-                    to_bytes: [0u8; 16],
-                    relation_type_id: 9,
-                    chain_root_bytes: [0u8; 16],
-                    properties_blob: Vec::new(),
-                    version: 0,
-                    confidence: 0.0,
-                    extractor_id: 0,
-                    extracted_at_unix_nanos: 0,
-                    valid_from_unix_nanos: None,
-                    valid_to_unix_nanos: None,
-                    superseded_by_bytes: None,
-                    supersedes_bytes: None,
-                    evidence_inline: Vec::new(),
-                    tombstoned: 0,
-                    tombstoned_at_unix_nanos: None,
-                    is_current: 0,
-                    is_symmetric: 0,
-                    flags: 0,
-                };
-                let mut t = wtxn.open_table(RELATION_METADATA_TABLE).unwrap();
-                t.insert(&[4u8; 16], &metadata).unwrap();
-            }
+    fn write_edge(wtxn: &redb::WriteTransaction, kind: EdgeKindRef) {
+        let key = crate::tables::edge::EdgeKey {
+            from: NodeRef::Entity(brain_core::EntityId::from_bytes([1u8; 16])),
+            kind,
+            to: NodeRef::Entity(brain_core::EntityId::from_bytes([2u8; 16])),
+            disambiguator: [3u8; 16],
+        }
+        .encode();
+        wtxn.open_table(EDGES_TABLE)
+            .unwrap()
+            .insert(
+                key.as_slice(),
+                &crate::tables::edge::EdgeData::new(1.0, 0, 0, 0),
+            )
+            .unwrap();
+    }
+
+    fn try_declare(db: &redb::Database, name: &str) -> Result<RelationTypeId, RelationTypeOpError> {
+        let wtxn = db.begin_write().unwrap();
+        let declared = relation_type_intern(
+            &wtxn,
+            DeclScope::base("acme"),
+            name,
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            RT_NOW,
+        );
+        if declared.is_ok() {
             wtxn.commit().unwrap();
         }
+        declared
+    }
 
-        let next = rt_at(&db, SPACE_BASE, "acme", "zeta");
-        assert_eq!(
-            next.raw(),
-            10,
-            "a witness outside the registry still retires its identifier"
-        );
+    fn stored_mark(db: &redb::Database) -> Option<u32> {
+        let rtxn = db.begin_read().unwrap();
+        let table = rtxn.open_table(RELATION_TYPE_ID_HIGH_WATER_TABLE).unwrap();
+        table.get(&()).unwrap().map(|value| value.value())
+    }
+
+    /// A store with no relation-type id mark that holds any row naming a
+    /// relation-type id lost its mark: the next declaration is refused and
+    /// records neither a mark nor a registry row, whichever table witnesses
+    /// the issued id.
+    #[test]
+    fn a_store_that_lost_its_relation_type_mark_refuses_the_next_id_whatever_row_witnesses_one() {
+        for witness in [
+            RelationTypeWitness::Registry,
+            RelationTypeWitness::Embedding,
+            RelationTypeWitness::TypedEdge,
+            RelationTypeWitness::RelationRecord,
+        ] {
+            let (_dir, db) = open_db();
+            write_witness(&db, witness);
+            let refused = try_declare(&db, "gamma");
+            assert!(
+                matches!(refused, Err(RelationTypeOpError::IdMarkLost)),
+                "{witness:?}: {refused:?}"
+            );
+            assert_eq!(stored_mark(&db), None, "{witness:?}");
+            let rtxn = db.begin_read().unwrap();
+            let q = qname("acme", "gamma");
+            assert!(
+                rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .get(&(SPACE_BASE, q.as_str()))
+                    .unwrap()
+                    .is_none(),
+                "{witness:?}"
+            );
+        }
+    }
+
+    /// An edge of a built-in kind names no relation-type id, so an unmarked
+    /// store holding only such edges has issued none and numbers from one.
+    #[test]
+    fn built_in_edges_alone_leave_an_unmarked_store_numbering_relation_types_from_one() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        write_edge(&wtxn, EdgeKindRef::Mentions);
+        wtxn.commit().unwrap();
+        assert_eq!(try_declare(&db, "gamma").unwrap().raw(), 1);
+        assert_eq!(stored_mark(&db), Some(1));
     }
 }

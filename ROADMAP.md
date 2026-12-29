@@ -28,7 +28,7 @@ follow-up, never a v1.0 blocker. See
   recall@K, system scenarios and restart-recovery. It runs today; what is
   deferred is a quiet run on reference hardware (16-core x86_64, 64 GiB RAM,
   NVMe SSD) with the wall-time numbers captured.
-- **Classifier inference latency on reference hardware.** The GLiNER forward
+- **Classifier inference latency on reference hardware.** The model forward
   pass (DeBERTa-v3 backbone → projection → label MLP → BiLSTM → markerV0 span
   head → einsum scoring → sigmoid decode) is implemented, validated against
   real weights and dispatched live. On the dev box (aarch64, `opt-level=2`) it
@@ -118,10 +118,9 @@ cannot satisfy.
 - **Multi-region active-active.** Cross-region writes with replication.
 - **Federated knowledge graphs.** Cross-node entity and statement queries — a
   different system from Brain's local-first design.
-- **Embedding-model migration.** An offline re-embed path behind the reserved
-  `ADMIN_MIGRATE_EMBEDDINGS` opcode, plus a register-model /
-  retire-fingerprint admin surface. Today a model change means a fresh
-  deployment and a re-ingest.
+- **Embedding-model migration.** An offline re-embed path on the HTTP
+  admin listener, plus register-model / retire-fingerprint operator routes.
+  Today a model change means a fresh deployment and a re-ingest.
 - **A query language.** The wire protocol is typed RPC; a SQL-like text
   language would be a separate, much larger effort.
 

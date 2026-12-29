@@ -21,7 +21,7 @@ use brain_core::{
     RelationId, SessionId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
     SubjectRef, TombstoneReason,
 };
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::relation::ops::relation_reference_count_by_type;
 use brain_metadata::relation::types::{
     relation_type_drop_one, relation_type_id_by_qname, relation_type_lookup_by_qname,
@@ -31,6 +31,8 @@ use brain_metadata::schema::predicate::{
     predicate_drop_one, predicate_id_by_qname, predicate_intern_or_get, predicate_lookup_by_qname,
 };
 use brain_metadata::schema::store::{schema_upload, schema_upload_with_mode, SourceMode};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::RelationAttribution;
 use brain_metadata::{
     relation_create, relation_get, relation_list_from, relation_list_to, relation_supersede,
     relation_tombstone, statement_create, statement_get, statement_list, statement_list_page,
@@ -51,7 +53,10 @@ fn scope() -> RowScope {
 
 fn open_db() -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("md.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    );
     (dir, db)
 }
 
@@ -85,10 +90,10 @@ fn schema(predicates: &[&str], relations: &[&str], changed: Option<&str>) -> Val
 fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.write_txn().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -96,22 +101,61 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
             normalize_name(name),
             NOW,
         ),
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        SessionId::NONE,
+        brain_core::MemoryId::from_raw(1),
+        NOW,
     )
     .unwrap();
     wtxn.commit().unwrap();
     id
 }
 
-fn statement_for(predicate: brain_core::PredicateId, subject: EntityId) -> Statement {
+fn statement_for(
+    wtxn: &redb::WriteTransaction,
+    predicate: brain_core::PredicateId,
+    subject: EntityId,
+) -> Statement {
+    let memory = MemoryId::pack(1, SessionId::NONE.into(), 0);
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope().namespace(),
+        scope().space(),
+        SessionId::NONE,
+        memory.slot(),
+        memory.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        NOW,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope().namespace_id,
+        scope().space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
     Statement::new_root(
         StatementId::new(),
         StatementKind::Preference,
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text("value".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            memory,
+            brain_core::SourceGroup::from_group_id(1),
             1.0,
             0,
             ExtractorId::default(),
@@ -548,12 +592,12 @@ fn apply(
             Ok(format!("id={:?} force={force}", got.map(|x| x.raw())))
         }
         Op::CreateStatement { name } => {
-            let w = db.write_txn().unwrap();
+            let w = db.statement_write_txn().unwrap();
             let pid = predicate_intern_or_get(&w, DeclScope::base(NS), PREDICATES[name], 0, NOW)
                 .map_err(model_rejection)?;
-            let s = statement_for(pid, entities[0]);
-            let id = statement_create(&w, scope(), SessionId::DEFAULT, &s, NOW)
-                .map_err(model_rejection)?;
+            let s = statement_for(&w, pid, entities[0]);
+            let id =
+                statement_create(&w, scope(), SessionId::NONE, &s, NOW).map_err(model_rejection)?;
             w.commit().unwrap();
             model.statements.push((id, qname(PREDICATES[name])));
             Ok(format!("sid={id:?} pid={}", pid.raw()))
@@ -566,8 +610,15 @@ fn apply(
                 return Ok("type absent; skipped".into());
             };
             let r = relation_for(ty, entities[0], entities[1]);
-            let id = relation_create(&w, scope(), SessionId::DEFAULT, &r, NOW)
-                .map_err(model_rejection)?;
+            let id = relation_create(
+                &w,
+                scope(),
+                &RelationAttribution::Unattributed,
+                SessionId::NONE,
+                &r,
+                NOW,
+            )
+            .map_err(model_rejection)?;
             w.commit().unwrap();
             model.relations.push((id, qname(RELATIONS[name])));
             Ok(format!("rid={id:?} type={}", ty.raw()))
@@ -587,8 +638,8 @@ fn apply(
             let mut next = row.clone();
             next.id = StatementId::new();
             drop(rtxn);
-            let w = db.write_txn().unwrap();
-            let id = statement_supersede(&w, scope(), SessionId::DEFAULT, old, &next, NOW)
+            let w = db.statement_write_txn().unwrap();
+            let id = statement_supersede(&w, scope(), SessionId::NONE, old, &next, NOW)
                 .map_err(model_rejection)?;
             w.commit().unwrap();
             model.statements.push((id, written));
@@ -610,8 +661,16 @@ fn apply(
             next.id = RelationId::new();
             drop(rtxn);
             let w = db.write_txn().unwrap();
-            let id = relation_supersede(&w, scope(), SessionId::DEFAULT, old, &next, NOW)
-                .map_err(model_rejection)?;
+            let id = relation_supersede(
+                &w,
+                scope(),
+                &RelationAttribution::Unattributed,
+                SessionId::NONE,
+                old,
+                &next,
+                NOW,
+            )
+            .map_err(model_rejection)?;
             w.commit().unwrap();
             model.relations.push((id, written));
             Ok(format!("old={old:?} new={id:?}"))
@@ -624,7 +683,7 @@ fn apply(
             else {
                 return Ok("no statement; skipped".into());
             };
-            let w = db.write_txn().unwrap();
+            let w = db.statement_write_txn().unwrap();
             statement_tombstone(&w, id, TombstoneReason::UserRequest, NOW)
                 .map_err(model_rejection)?;
             w.commit().unwrap();
@@ -694,10 +753,10 @@ fn dropping_the_highest_numbered_predicate_then_declaring_a_new_one_leaves_old_r
     w.commit().unwrap();
     let mut model = Model::default();
     for name in ["prefers", "likes"] {
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         let p = predicate_intern_or_get(&w, DeclScope::base(NS), name, 0, NOW).unwrap();
-        let s = statement_for(p, subject);
-        let id = statement_create(&w, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+        let s = statement_for(&w, p, subject);
+        let id = statement_create(&w, scope(), SessionId::NONE, &s, NOW).unwrap();
         w.commit().unwrap();
         model.statements.push((id, qname(name)));
     }
@@ -723,7 +782,7 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
     let w = db.write_txn().unwrap();
     schema_upload(&w, &initial, brain_metadata::tables::scope::SPACE_BASE, NOW).unwrap();
     w.commit().unwrap();
-    let w = db.write_txn().unwrap();
+    let w = db.statement_write_txn().unwrap();
     let p = predicate_id_by_qname(&w, DeclScope::base(NS), "prefers")
         .unwrap()
         .unwrap();
@@ -733,15 +792,16 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
     let sid = statement_create(
         &w,
         scope(),
-        SessionId::DEFAULT,
-        &statement_for(p, subject),
+        SessionId::NONE,
+        &statement_for(&w, p, subject),
         NOW,
     )
     .unwrap();
     let rid = relation_create(
         &w,
         scope(),
-        SessionId::DEFAULT,
+        &RelationAttribution::Unattributed,
+        SessionId::NONE,
         &relation_for(r, subject, other),
         NOW,
     )
@@ -792,3 +852,11 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
         qname("works_at")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

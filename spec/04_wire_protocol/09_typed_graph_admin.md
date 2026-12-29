@@ -1,8 +1,8 @@
 # 04.09 Typed-Graph Operation Frames
 
-Request/response body schemas for the typed-graph "operation" opcodes — schema management (`0x0120–0x0126`), SUBSCRIBE event payloads carrying typed-graph deltas, the schema-optional / schemaless dispatch gate, query introspection (`0x0161–0x0162`), and admin operations (`0x0170–0x0177`). These opcodes orchestrate the noun-frame surface defined in [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md).
+Request/response body schemas for the typed-graph "operation" opcodes — schema management (`0x0120–0x0126`), SUBSCRIBE event payloads carrying typed-graph deltas, the schema-optional / schemaless dispatch gate, query introspection (`0x0161–0x0162`), and admin operations (`0x0170–0x0172` and `0x0178`). These opcodes orchestrate the noun-frame surface defined in [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md).
 
-Brain's wire protocol — 32-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the operation opcodes.
+Brain's wire protocol — 31-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the operation opcodes.
 
 Cross-references:
 - [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md) — entity / statement / relation noun frames.
@@ -29,7 +29,12 @@ Request/response body schemas for every opcode in the `0x0120–0x012F` schema r
 
 Responses live at `0x01A0–0x01A7` (low byte with high bit set).
 
-All payloads follow the CBOR field-schema conventions in [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md).
+All operation bodies follow the CBOR field-schema conventions in
+[`./08_typed_graph_frames.md`](./08_typed_graph_frames.md). The request envelope
+carries the optional `idempotency_key`. The response envelope carries
+`server_request_id` and `receipt`. A replay returns the original answer and
+original `server_request_id`, with `replayed=true` in the receipt. See
+[`01_design.md`](01_design.md) §16–17.
 
 ### SCHEMA_UPLOAD (0x0120)
 
@@ -39,8 +44,6 @@ All payloads follow the CBOR field-schema conventions in [`./08_typed_graph_fram
 pub struct SchemaUploadRequest {
     pub schema_document: String,       // DSL source text per §21
     pub dry_run: bool,                 // identical to SCHEMA_VALIDATE when true
-    pub allow_breaking: bool,          // false = reject if migration would be required
-    pub request_id: WireUuid,
     pub act_as: Option<ActAs>,         // effective identity; the namespace checks bind to it
     pub scope: SchemaScope,            // WHERE the declarations land; always encoded
 }
@@ -67,9 +70,8 @@ case, and the reason the opt-in is explicit rather than inferred from
 Semantics:
 
 1. Parse `schema_document` per the §21 grammar. Syntax errors → `SCHEMA_INVALID` with line/column in `ErrorDetails`.
-2. Diff against current schema. If breaking changes are present and `allow_breaking = false`, return `SCHEMA_MIGRATION_REQUIRED`.
-3. If `dry_run`, return validation result without persisting.
-4. Otherwise commit the new schema version inside a redb transaction: writes to the `schemas` table, allocates a fresh `schema_version`, increments the registry, fires `SCHEMA_UPDATED` event (see §"SUBSCRIBE events" below).
+2. If `dry_run`, return validation result without persisting.
+3. Otherwise commit the new schema version inside a redb transaction: writes to the `schemas` table, allocates a fresh `schema_version`, increments the registry, fires `SCHEMA_UPDATED` event (see §"SUBSCRIBE events" below).
 
 <!-- Scope of the overlay, stated precisely so nobody reads more into it. -->
 **What `scope: Space` does and does not isolate.** The overlay covers every
@@ -85,7 +87,8 @@ itself alone and a namespace-wide lookup is never answered from one space's
 private declaration.
 
 **Which operations carry `scope`.** `SCHEMA_UPLOAD`, `SCHEMA_VALIDATE`,
-`SCHEMA_REPLACE` and `SCHEMA_DROP` all do, always on the wire. `SCHEMA_GET`
+`SCHEMA_REPLACE` and `SCHEMA_DROP` all do. Only `SCHEMA_VALIDATE` permits
+omission. `SCHEMA_GET`
 and `SCHEMA_LIST` do not, and the asymmetry is the point: a write has to say
 where it lands, because inferring the scope from `act_as.space` would turn
 every ordinary namespace-wide upload into a per-space overlay — nearly every
@@ -99,7 +102,7 @@ undeclared and predicts the wrong next version. REPLACE and DROP carry it
 because a narrowing reaches exactly the declarations the named scope made:
 dropping at the base leaves every space's overlay standing, and dropping in a
 space leaves the tenant's base standing.
-5. Existing entities / statements / relations remain valid against the *old* schema version until a migration pass re-validates them. Migration policy is in [`../03_schema/`](../03_schema/00_purpose.md).
+Existing statements remain queryable. Requested classification is computed from the active schema.
 
 #### Response — `SchemaUploadResponse`
 
@@ -108,8 +111,6 @@ pub struct SchemaUploadResponse {
     pub namespace: String,             // the namespace the upload resolved to
     pub schema_version: u32,           // 0 if the upload was rejected
     pub validation_errors: Vec<SchemaValidationError>,
-    pub backward_compatible: bool,
-    pub migration_summary_blob: Vec<u8>,   // JSON-encoded migration summary; empty when there is none
 }
 
 pub struct SchemaValidationError {
@@ -124,14 +125,12 @@ pub struct SchemaValidationError {
 
 Every schema response carries `namespace`, because under `act_as` the namespace a request resolved to is not the one the connection is bound to, and a client that cannot see which namespace it just wrote has no way to confirm the delegation landed where it meant.
 
-`SchemaValidationError` carries a stable `code` alongside the human `message`: the message is for an operator, the code is what a client branches on. The codes are the `ValidationErrorCode` set — `NamespaceMissing`, `NamespaceInvalidIdentifier`, `DuplicateDefinition`, `UnresolvedTypeRef`, `PredicateKindObjectMismatch`, `RelationCardinalitySymmetricInvalid`, `ExtractorMissingRequired`, `ExtractorDuplicateField`, `ExtractorInvalidConfig`, `AttributeUniqueOnRefType`, `DefaultIncompatibleWithType`, `NameInvalidIdentifier`, `NameTooLong`.
+`SchemaValidationError` carries a stable `code` alongside the human `message`: the message is for an operator, the code is what a client branches on. The codes are the `ValidationErrorCode` set — `NamespaceMissing`, `NamespaceInvalidIdentifier`, `DuplicateDefinition`, `UnresolvedTypeRef`, `PredicateKindObjectMismatch`, `RelationCardinalitySymmetricInvalid`, `RelationHierarchyTierTooLow`, `ExtractorMissingRequired`, `ExtractorDuplicateField`, `ExtractorInvalidConfig`, `AttributeUniqueOnRefType`, `DefaultIncompatibleWithType`, `NameInvalidIdentifier`, `NameTooLong`.
 
-The migration summary travels as an opaque JSON **blob** rather than a typed field set. It is diagnostic output for an operator, its shape follows the diff rather than a fixed schema, and freezing it into wire types would mean a protocol change every time the diff gains a category.
 
 #### Errors
 
 - `SCHEMA_INVALID` — parse or validation failure (severity ≥ 2 in any error).
-- `SCHEMA_MIGRATION_REQUIRED` — breaking change with `allow_breaking = false`.
 - `INVALID_ARGUMENT` — `schema_document` empty or > 1 MiB (per [`./07_error_handling.md`](./07_error_handling.md)).
 
 ### SCHEMA_GET (0x0121)
@@ -154,13 +153,10 @@ pub struct SchemaGetResponse {
     pub schema_version: u32,
     pub schema_document: String,       // the merged schema for this version, rendered back to DSL
     pub uploaded_at_unix_nanos: u64,
-    pub validator_version: u32,
 }
 ```
 
 `schema_document` is the merged schema for this version, rendered back to DSL from the stored AST — not the single document that produced it. `SCHEMA_UPLOAD` is additive, so any one upload is a fragment of what a version declares; rendering from the AST is what makes the returned document re-uploadable as a whole. If the AST holds something the DSL cannot express, the stored upload text is returned instead, and a version with neither is returned as the empty string.
-
-`validator_version` records which validator admitted the document, so a re-validation under a newer validator can be told apart from the original acceptance.
 
 #### Errors
 
@@ -174,7 +170,7 @@ pub struct SchemaGetResponse {
 pub struct SchemaListRequest {
     pub namespace: String,             // empty = the effective caller's own namespace
     pub limit: u32,                    // 1..=100
-    pub cursor: Vec<u8>,               // opaque keyset cursor
+    pub cursor: Vec<u8>,               // opaque keyset cursor, empty on the first page
     pub act_as: Option<ActAs>,
 }
 ```
@@ -193,14 +189,18 @@ pub struct SchemaListResponseFrame {
 pub struct SchemaListItem {
     pub schema_version: u32,
     pub uploaded_at_unix_nanos: u64,
-    pub validator_version: u32,
     pub has_source_text: bool,         // whether SCHEMA_GET can return verbatim DSL for this version
 }
 ```
 
 Stream contract: same as `ENTITY_LIST` ([`./08_typed_graph_frames.md`](./08_typed_graph_frames.md)) — streaming with EOS on the final frame, `is_final` mirroring the EOS flag.
 
-There is no per-version `change_summary`. A listing is an index, not a changelog: the summary a version carries is the migration blob on the upload that created it, and re-deriving a prose diff at list time would mean re-parsing every stored version on every page.
+
+The schema continuation comprises a one-byte base or overlay segment, the
+16-byte space ID, the little-endian `u32` schema revision and the exact
+namespace bytes. A foreign scope, truncated prefix or unknown segment is
+refused (`crates/brain-ops/src/handlers/schema.rs:432`). Start with an empty
+cursor after a coordinated reset.
 
 ### SCHEMA_VALIDATE (0x0123)
 
@@ -210,8 +210,11 @@ There is no per-version `change_summary`. A listing is an index, not a changelog
 pub struct SchemaValidateRequest {
     pub schema_document: String,
     pub act_as: Option<ActAs>,
+    pub scope: Option<SchemaScope>,
 }
 ```
+
+When the request addresses an exact space, omission selects that space.
 
 #### Response — `SchemaValidateResponse`
 
@@ -235,17 +238,18 @@ The version field is named `would_be_version`, not `schema_version` set to 0. A 
 
 ```rust
 pub struct ExtractorListRequest {
+    pub limit: u32,                    // 1..=EXTRACTOR_LIST_MAX_LIMIT (1000)
+    pub cursor: Vec<u8>,               // empty, or the previous page's next_cursor
     pub act_as: Option<ActAs>,         // extractors are listed for the effective namespace and space
 }
 ```
 
-#### Response — streaming, per-item `ExtractorListItem`
+#### Response — one page, qualified-name order
 
 ```rust
 pub struct ExtractorListResponseFrame {
     pub items: Vec<ExtractorListItem>,
-    pub total: u32,
-    pub is_final: bool,
+    pub next_cursor: Vec<u8>,          // empty when the listing is exhausted
 }
 
 pub struct ExtractorListItem {
@@ -258,7 +262,8 @@ pub struct ExtractorListItem {
 }
 ```
 
-The listing is registry metadata, not run statistics: there are no lifetime counters or last-run timestamps on it. Per-run outcomes are reported where they happen — on the `StageCompleted` event and in the extraction audit rows — rather than accumulated into a row that a listing would have to keep hot.
+The listing carries registry metadata. Per-run outcomes are available in the
+settlement journal's lifecycle events and in extraction audit rows.
 
 Cross-ref: [`../11_extractors/00_purpose.md`](../11_extractors/00_purpose.md) defines the tier model.
 
@@ -270,13 +275,23 @@ runtime (no wire op). `EXTRACTOR_LIST` remains for read-only introspection.
 
 ### Schema authorization
 
-All schema-namespace opcodes (`0x0120–0x0123`) require **admin** permissions in the agent's `SpacePermissions` (see [`04_handshake.md`](./04_handshake.md)). `SCHEMA_GET`, `SCHEMA_LIST`, `EXTRACTOR_LIST` are readable by any authenticated agent. `SCHEMA_REPLACE` (`0x0127`) is admin-only and destructive; the handler rejects the call unless `force_drop_existing` is exactly `true` (see [`./03_opcodes.md`](./03_opcodes.md) §2.1).
+Each schema opcode carries its own required permission bit from the minted key, and they are not all `ADMIN`:
+
+| Opcode | Required bit |
+|---|---|
+| `SCHEMA_UPLOAD` (`0x0120`) | `SCHEMA_UPLOAD` — an additive merge, so a routine schema-writer key suffices |
+| `SCHEMA_GET` (`0x0121`), `SCHEMA_LIST` (`0x0122`), `SCHEMA_VALIDATE` (`0x0123`) | `RECALL` — readable by any key that can read |
+| `EXTRACTOR_LIST` (`0x0124`) | `ADMIN` — **not** readable by an ordinary authenticated caller |
+| `SCHEMA_DROP` (`0x0125`) | `ADMIN` — it narrows a declaration destructively |
+| `SCHEMA_REPLACE` (`0x0127`) | `ADMIN`, and the handler additionally rejects the call unless `force_drop_existing` is exactly `true` (see [`./03_opcodes.md`](./03_opcodes.md) §2.1) |
+
+The split is deliberate: a key that may add declarations must not be able to drop or narrow a namespace. Note that `SpacePermissions` in `AUTH_OK` ([`04_handshake.md`](./04_handshake.md) §5.3) surfaces `can_admin` but has no boolean for the `SCHEMA_UPLOAD` bit, so a client cannot read its schema-write capability off the handshake — it discovers it by being refused.
 
 Unauthorized requests return substrate `ErrorCategory::Authorization` with code `AdminPermissionRequired`.
 
 ### Schema cross-shard semantics
 
-Schema is a **cluster-wide** concept; `SCHEMA_UPLOAD` on any shard takes effect across all shards. The implementation routes the upload through a coordinated commit on an authoritative shard (see §"Multi-shard schema state" below).
+Schema is **server-wide**: `SCHEMA_UPLOAD` on any shard takes effect across every shard of that server. (There is no cluster — Brain is a single server with many shards; replication and multi-node deployment are not shipped.) The implementation routes the upload through a coordinated commit on an authoritative shard (see §"Multi-shard schema state" below).
 
 `SCHEMA_LIST` / `SCHEMA_GET` are local reads — every shard holds an identical registry copy. Inconsistencies (a shard with a stale registry) are recovery bugs, not client-facing concerns.
 
@@ -308,10 +323,12 @@ Cross-references:
 | `RELATION_SUPERSEDED` | `RELATION_SUPERSEDE` (0x0152) | Relation |
 | `RELATION_TOMBSTONED` | `RELATION_TOMBSTONE` (0x0153) | Relation |
 | `SCHEMA_UPDATED` | `SCHEMA_UPLOAD` (0x0120) / `SCHEMA_REPLACE` (0x0127) / `SCHEMA_DROP` (0x0125) | Schema |
-| `STAGE_COMPLETED` | each async write-derivation worker | Write pipeline |
 | `EDGE_ADDED` / `EDGE_REMOVED` / `EDGE_SUPERSEDED` | `LINK` / `UNLINK` and the relation ops | Edges |
 
-Extraction does **not** emit its own event pair. It reports through `STAGE_COMPLETED` with `stage_kind = Extractor`, carrying entity/statement/relation counts, a `StageAuditStatus`, and a `StageOutcome` that separates *ran and found nothing* (`Empty`) from *could not run* (`Failed`) — a distinction a completed/failed event pair could not express, since both of those cases produce zero counts.
+Extraction reports its verdict in the `extracted` field of lifecycle `Completed` for the
+`Extraction` obligation. A zero yield is a completed verdict. Extraction
+failures carry a cause in lifecycle `Failed{stage, cause}` and in `Halted`
+when it names that failure. Extraction audit rows also record per-run outcomes.
 
 Substrate event types (`ENCODED`, `FORGOTTEN`, `LINKED`, etc.) remain as defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) and are not duplicated here.
 
@@ -322,22 +339,22 @@ Every event rides as a `SUBSCRIBE_EVENT` frame (opcode `0x00B0`) with body shape
 ```rust
 pub struct SubscriptionEvent {
     pub event_type: EventType,
-    pub memory_id: WireMemoryId,        // 0 when not memory-scoped
+    pub memory_id: Option<WireMemoryId>, // omitted when no memory is known
     pub session_id: u64,                // 0 = the default session
     pub text: String,                   // human-readable summary; may be empty
     pub kind: MemoryKindWire,           // for cognitive events; ignored for typed-graph
     pub salience: f32,                  // for cognitive events; 0.0 for typed-graph
     pub timestamp_unix_nanos: u64,      // server clock at emission
-    pub lsn: u64,                       // monotonic per-shard LSN; subscriber resumes by LSN
+    pub lsn: u64,                       // ordinary event WAL position
     pub graph_payload: Option<GraphEventPayload>,  // see below
     pub edge_payload: Option<EdgeEventPayload>,    // EdgeAdded / EdgeRemoved / EdgeSuperseded
-    pub stage_kind: Option<StageKind>,             // StageCompleted only
-    pub stage_outcome: Option<StageOutcome>,       // StageCompleted only
-    pub stage_payload: Option<StagePayload>,       // StageCompleted only
+    pub journal: Option<SubscriptionJournalEvent>, // lifecycle and other journal events
 }
 ```
 
-One envelope carries every event family; the four optional sidecars are populated per family and omitted otherwise. For cognitive events all four are `None` and the standard fields carry the data. The envelope and the full `EventType` discriminant table are defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) §43.
+The `graph_payload`, `edge_payload` and `journal` fields carry family-specific
+data. Ordinary cognitive events carry their data in the standard fields.
+See the [event envelope and discriminants](./05_frame_layouts.md#43-subscribe_event-0xb0).
 
 ### `GraphEventPayload` union
 
@@ -359,7 +376,8 @@ pub enum GraphEventPayload {
 }
 ```
 
-Each variant is a CBOR map. The union is named for the layer it describes — the typed graph — and carries no extraction variants; extraction reports through `StageCompleted` (see the event type table above).
+Each variant is a CBOR map. Extraction progress is carried in the
+[`journal` field](./05_frame_layouts.md#432-write-progress).
 
 #### Entity events
 
@@ -414,6 +432,7 @@ pub struct StatementCreatedEvent {
     pub subject: WireUuid,
     pub predicate: String,
     pub confidence: f32,
+    pub polarity: Polarity,             // positive | negative
 }
 
 pub struct StatementSupersededEvent {
@@ -464,23 +483,12 @@ Events are emitted **after** the originating opcode's redb commit has succeeded.
 3. Event broadcast to the per-shard subscription registry.
 4. ACK to the originating opcode's response stream.
 
-If a subscriber is slow or backpressured, the event is buffered up to `max_inflight` (per the subscriber's `SUBSCRIBE_REQ.max_inflight`). Exceeding the buffer triggers per-subscriber back-pressure handling — not a substrate-wide stall.
+#### Delivery and resume
 
-#### Ordering within a shard
-
-Subscribers see one LSN stream per shard, substrate and typed-graph events interleaved. The stream has two phases and they carry different guarantees.
-
-**Replay** — everything from the requested `from_lsn` up to the WAL tail — is strictly ordered. The segment is walked record by record, so the client sees those events in the order the WAL holds them.
-
-**The live tail is ordered with detection.** The shard WAL stamps an LSN on every record, including row writes that publish no event, so the LSNs a subscriber sees are sparse: on receiving LSN 11, a client cannot tell whether 10 is a notification still in flight or a row write that will never arrive. Nothing on the source side can decide when such a gap closes, so the stream neither buffers nor reorders. An event arriving below the highest LSN already delivered terminates the subscription with `ERROR(Overloaded)` and the client resubscribes from a known LSN — the same contract a subscriber gets when it lags past the broadcast buffer. The client is told, never silently reordered.
-
-**Events carrying `lsn == 0` are bus-only.** They have no WAL record, cannot be replayed, are exempt from the ordering check, and never move the subscription's resume point.
-
-Cross-shard ordering is **not** guaranteed. Subscribers that need a cross-shard total order use the connection layer's fan-in semantics; the per-shard LSN is the local order signal.
-
-#### Idempotency on resume
-
-Subscribers resume by replaying from `from_lsn` (carried in `SUBSCRIBE_REQ`). Brain's LSN allocator (per shard, monotonic) guarantees that re-delivery matches the original byte stream — same `SubscriptionEvent` body, same `lsn`. Clients should dedupe locally if they reprocess on resume.
+Typed-graph change events are live only. The settlement journal delivers
+lifecycle events in cursor order within a space generation. Resume retained
+journal entries with `from_cursor`. See
+[SUBSCRIBE delivery and retention](../05_operations/05_subscribe.md#2-starting-resuming-and-closing).
 
 #### No "intermediate state" events
 
@@ -514,9 +522,11 @@ Events are forward-only from their introduction; there is **no retroactive emiss
 
 ### Memory layer ↔ typed graph event correlation
 
-When an extractor processes a freshly encoded memory it emits `STAGE_COMPLETED` with `stage_kind = Extractor`, whose `memory_id` correlates back to the `ENCODED` event for the same memory. Subscribers that want the chain "memory encoded → extractor ran → entities created" subscribe to both event families and join on `memory_id`. A subscription scoped with `filter.memory_ids = [that id]` narrows the stream to exactly one write's derivation.
-
-Brain's `lsn` is shared across substrate and typed-graph events on the same shard, so the chain is replayable in causal order.
+Scope SUBSCRIBE to the effective space and `filter.memory_ids = [that id]`.
+To follow a specific write, match the lifecycle `write_lsn` to the write
+response's `lsn`. Read the extraction verdict from the `extracted` field of
+`Completed` for the `Extraction` obligation. Resume retained progress with
+`from_cursor`, and stop waiting for the write at `Settled` or `Halted`.
 
 ### Event envelope shape
 
@@ -624,15 +634,6 @@ The capability is **per-connection**; if a `SCHEMA_UPLOAD` commits mid-connectio
 
 Reconnect after schema change is **client-driven**; the server does not push schema-version-bumped frames to existing connections (other than the `SCHEMA_UPDATED` SUBSCRIBE event, which clients may use as a reconnect signal).
 
-### Migration vs declaration
-
-`SCHEMA_UPLOAD` is used both for:
-
-- **Initial declaration** — transition from "no schema" to "schema declared". The state machine in §"The schema declaration trigger".
-- **Schema evolution** — issuing a new `schema_version` against an already-declared deployment.
-
-The wire shape is identical (`SchemaUploadRequest`). The server's behavior diverges only in (a) the migration summary the response carries and (b) whether `SCHEMA_UPDATED` event is emitted (always emitted for evolution; not emitted for initial declaration since no subscribers can have been waiting).
-
 ## Query introspection frames
 
 Request/response body schemas for `0x0161`/`0x0162` — the query-introspection
@@ -645,8 +646,8 @@ primary read; it returns the answer as a membership shape (Single / Many / None
 not a ranked candidate list. `QUERY_EXPLAIN` renders the planner's execution
 plan without running it; `QUERY_TRACE` executes and returns the per-retriever
 candidate breakdown for diagnosing "why did the engine rank it this way." Both
-accept the internal `QueryRequest` (retriever selection, fusion overrides,
-filters) precisely because they are diagnostic tools. Structured typed-graph
+carry `QueryRequest`. EXPLAIN supports the exact-space passage subset
+described under [QUERY_EXPLAIN](#query_explain-0x0161). Structured typed-graph
 lookup is served by the LIST ops (`STATEMENT_LIST`, `RELATION_LIST_FROM/TO`,
 `ENTITY_RESOLVE` / `ENTITY_LIST`), not a fused ranked list.
 
@@ -664,8 +665,8 @@ Cross-references:
 Responses live at `0x01E1–0x01E2`.
 
 `RECALL_REQ` (`0x0021`) runs the retrieval path by default in every deployment
-(see §"Schema-optional mode" §"RECALL routing"). The engine that
-`QUERY_EXPLAIN` / `QUERY_TRACE` introspect is the same one `RECALL` runs on.
+(see §"Schema-optional mode" §"RECALL routing"). `QUERY_EXPLAIN` uses the
+exact-space passage RECALL binding and physical lowering.
 
 ### Shared query types
 
@@ -694,7 +695,6 @@ pub struct QueryRequest {
     pub limit: u32,
     pub retrievers: RetrieverSelection,
     pub fusion_config: Option<FusionConfig>,
-    pub request_id: RequestId,
 }
 
 pub enum RetrieverSelection {
@@ -717,12 +717,13 @@ pub struct QueryExplainRequest { pub query: QueryRequest, pub act_as: Option<Act
 pub struct QueryTraceRequest   { pub query: QueryRequest, pub act_as: Option<ActAs> }
 ```
 
-Semantics (this request is the introspection input to `QUERY_EXPLAIN` / `QUERY_TRACE`, never a client read):
+For the EXPLAIN subset and limit semantics, see [QUERY_EXPLAIN](#query_explain-0x0161).
+The following options describe QUERY_TRACE:
 
-- There is **no query DSL**. The input is the same structured filter set the read pipeline already takes — text cue plus entity / predicate / kind / time / confidence conditions — so EXPLAIN and TRACE describe the real planner rather than a parallel language.
+- There is **no query DSL**. The input is the same structured filter set the read pipeline already takes — text cue plus entity / predicate / kind / time / confidence conditions — so TRACE describes the planner through structured inputs.
 - `retrievers` is a sum type, not three booleans: `Auto` lets the planner choose the lanes, `Explicit` pins them. An empty `Explicit` list is `InvalidArgument` — disabling every lane is not a query.
 - `fusion_config` overrides the RRF constant and the per-lane weights, for isolating one lane's contribution to the ranking. `None` uses the deployment's configured fusion settings.
-- `limit` is the **final fused** cap. Per-retriever depth is derived from it by the planner; `QUERY_EXPLAIN` ignores it (no execution).
+- `limit` is the **final fused** cap. Per-retriever depth is derived from it by the planner.
 
 #### `QueryResult` — streamed per-frame item
 
@@ -780,50 +781,56 @@ A `QueryResultItem.contributing_retrievers = vec![0b011]` means semantic + lexic
 
 ### QUERY_EXPLAIN (0x0161)
 
-Returns the planner's execution plan **without running it**. Useful for debugging and cost-bounded clients.
+Returns a physical plan for exact-space passage RECALL in the effective
+caller's active space generation. The operation requires RECALL permission
+and applies the shared `act_as` rules. Planning reads one read snapshot of
+the space's records for its statistics, the same statistics RECALL plans
+against. EXPLAIN writes nothing and executes no part of the plan. It makes no
+payload-key or embedding-provider calls.
 
 #### Request
 
-`QueryRequest`. `include_trace` and `top_k` are ignored.
+`QueryExplainRequest` wraps the shared `QueryRequest`. The supported passage
+options are the text cue, limit, session filter and `Auto` retriever selection.
+The cue uses RECALL validation and trimming. A zero limit selects 50 and a
+limit above 1000 is capped at 1000. An omitted or empty session list selects
+all sessions in the effective space. A nonempty list is limited to 1024
+entries. A blank cue requires a session filter.
 
 #### Response — `QueryExplainResponse`
 
 ```rust
 pub struct QueryExplainResponse {
-    pub plan: QueryPlan,
-    pub estimated_cost: PlanCost,
-    pub estimated_wall_time_ms: u32,
-    pub warnings: Vec<String>,              // planner notes, cost surprises, etc.
-}
-
-pub struct QueryPlan {
-    pub steps: Vec<QueryPlanStep>,
-}
-
-pub struct QueryPlanStep {
-    pub step_index: u32,
-    pub operation: String,                  // e.g. "SemanticRetrieve(entity_hnsw, k=40)"
-    pub input_cardinality_estimate: u32,
-    pub output_cardinality_estimate: u32,
-    pub cost: f32,                          // matched §07 cost model
-}
-
-pub struct PlanCost {
-    pub vector_search_ms: u32,
-    pub tantivy_query_ms: u32,
-    pub graph_walk_ms: u32,
-    pub fusion_ms: u32,
-    pub total_ms: u32,
+    pub plan_text: String,
+    pub estimated_cost_ms: f32,
 }
 ```
 
+`plan_text` shows the physical operators, access strategies, operator budgets,
+effective limit and estimates labelled `exact`, `estimated` or `unknown`.
+The text omits cue and memory content and secrets. For a cue, the plan shows
+the lexical fallback and marks the conditional exact-vector access and
+fusion as `estimated/deferred` pending embedding availability.
+`estimated_cost_ms` is the cost model's estimate for the plan without
+embedding ([`../12_query_optimizer/03_cost_estimation.md`](../12_query_optimizer/03_cost_estimation.md)),
+and the plan text shows it as `cost=<ms>ms`. For a cue, the conditional plan
+shows its own cost with the embedding charged as a cache miss, since EXPLAIN
+does not embed.
+
 #### Errors
 
-Same as `QUERY` minus the timeout / over-budget set (no execution happens).
+Unsupported options return typed InvalidRequest (`0x0040`). This includes
+explicit retriever selection, a fusion override, graph anchoring and
+statement-only filters or flags. Existing scope, permission and input
+validation errors apply. A plan RECALL would refuse as over its cost budget is
+refused with the same error. EXPLAIN is admitted to the space like RECALL: when
+the space cannot be made resident or its owner is busy, it is refused as
+`Overloaded` with a retry delay, as RECALL is, and an expired deadline refuses
+it as RECALL's does.
 
 ### QUERY_TRACE (0x0162)
 
-Executes the plan `QUERY_EXPLAIN` would render and returns the results **plus
+Executes the diagnostic retrieval query and returns the results **plus
 per-retriever debug info**. Treats `include_trace = true` internally regardless
 of the request's setting. Operator diagnostic only — not a client read.
 
@@ -864,7 +871,7 @@ pub struct RetrieverTrace {
 - `QUERY_OVER_BUDGET` (substrate `ResourceExhausted`) — per-shard memory or candidate-pool cap blown. Frame stream ends without an EOS tail; an `ERROR` frame closes the stream.
 - `PredicateNotInSchema` (0x004B) — strict mode only; `filters.predicate_filter` contains a qname not declared in the active schema.
 - `RelationTypeNotInSchema` (0x004C) — strict mode only; the DSL or graph step referenced an unknown relation type.
-- `ShardUnavailable` (0x0090) — a required retriever component is not currently servable (e.g. inside a transaction, during index rebuild).
+- `ShardUnavailable` (0x0090) — a required retriever component is not currently servable (e.g. during index rebuild).
 - `INVALID_ARGUMENT` — DSL parse failure, `top_k > 1000`, all retrievers disabled.
 
 #### Cancellation
@@ -879,19 +886,16 @@ production read path is `RECALL` (`0x0021`).
 
 ### Idempotency for the introspection ops
 
-`QUERY_TRACE` with `request_id != [0;16]` populates the idempotency cache (same
-shape as substrate; 24h TTL). Cached responses are byte-identical, **including**
-the full streamed result sequence. Re-issuing the same `request_id` replays the
-entire stream from cache — useful for reproducibility in test suites. An
-operator wanting **fresh** trace output every time passes `request_id = [0;16]`.
+Reissuing `QUERY_TRACE` executes the read again. If the request carries an
+envelope `idempotency_key` already recorded for the space, the receipt store
+retains the first receipt for that key.
 `QUERY_EXPLAIN` does not execute, so idempotency is moot.
 
 ### Introspection transactions
 
-`QueryRequest.txn_id != [0;16]` makes `QUERY_TRACE` observe a read snapshot that
-includes the transaction's pending writes — same semantics as substrate
-`RecallRequest.txn_id`. This lets an operator trace how the engine would rank a
-transaction's not-yet-committed state.
+`QueryRequest` has no `txn_id` field. Native dispatch handles `QUERY_TRACE`
+outside the transaction path. Only [transactional RECALL](../05_operations/04_transactions.md#5-operation-semantics-within-a-transaction)
+sees pending writes.
 
 ### Multi-shard fan-out
 
@@ -912,9 +916,9 @@ When a shard fails during a multi-shard query the planner returns a partial resu
 
 ## Admin frames
 
-Request/response body schemas for `0x0170–0x0177` — typed-graph admin operations. These are operator-facing: index rebuilds, ambiguity resolution, audit inspection, backfill, job status.
+Request/response body schemas for `0x0170–0x0172` and `0x0178` — the typed-graph admin operations. These are operator-facing and non-operational: entity-ambiguity resolution through the merge-review queue, and contradiction-audit inspection. Index rebuilds, backfill and job status use the [HTTP admin listener](../05_operations/06_admin.md).
 
-All opcodes in this range require **admin** permissions (per §"Schema authorization" above). Authorization failures return `AdminPermissionRequired` (substrate `Authorization`).
+Every operation here requires the `ADMIN` permission bit (per §"Schema authorization" above). A caller whose key lacks it is refused by `enforce_permission` with `PermissionDenied` (`0x0030`); `AdminPermissionRequired` (`0x0031`) exists in the error enum and nothing raises it.
 
 Cross-references:
 - [`../11_extractors/00_purpose.md`](../11_extractors/00_purpose.md) — extractor backfill semantics.
@@ -925,11 +929,109 @@ Cross-references:
 
 | Opcode | Name | Section |
 |---|---|---|
+| `0x0170` | `ADMIN_LIST_MERGE_PROPOSALS` | "ADMIN_LIST_MERGE_PROPOSALS" |
+| `0x0171` | `ADMIN_APPROVE_MERGE` | "ADMIN_APPROVE_MERGE" |
+| `0x0172` | `ADMIN_REJECT_MERGE` | "ADMIN_REJECT_MERGE" |
 | `0x0178` | `ADMIN_LIST_PENDING_CONTRADICTIONS` | "ADMIN_LIST_PENDING_CONTRADICTIONS" |
 
-Responses live at `0x01F0–0x01FF`; this one's is `0x01F8`. `0x0170`–`0x0177` are unallocated.
+Responses live at `0x01F0–0x01FF`: `0x01F0`, `0x01F1`, `0x01F2` and `0x01F8`. `0x0173`–`0x0177` are unallocated.
 
-The typed-graph admin range holds exactly one operation, and it is the only `ADMIN_*` opcode the dispatcher serves. The substrate admin range (`0x00xx`) holds the numbers for everything else — backfill at `0x006E` / `0x006F`, snapshots, restore, integrity check and embedding migration at `0x0061`–`0x0064` — and every one of them is **refused on the wire**, because the operator surface is the HTTP admin listener. This one is dispatched because it is a per-shard read of this shard's own contradiction audit, not an operational command. See [`03_opcodes.md`](03_opcodes.md) §1.6, [`05_frame_layouts.md`](05_frame_layouts.md) §35, and [`../05_operations/06_admin.md`](../05_operations/06_admin.md) for the route table.
+The four typed-graph admin operations act on a shard's reconciliation state. The substrate admin opcodes `0x0061–0x006F` and `0x00E1–0x00EF` are retired and reserved; `0x0060` / `0x00E0` carry space status. Frames carrying them return `BadOpcode`, and the connection stays open. Operator actions use the [HTTP admin listener](../05_operations/06_admin.md).
+
+### ADMIN_LIST_MERGE_PROPOSALS (0x0170)
+
+Lists the caller's Pending entity-merge proposals — the candidate pairs the
+resolver scored in the partial-match band and parked rather than merging (rows
+in `merge_review_queue`; see
+[`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md)
+§"Confidence-banded behavior"). Scoped to the caller's `(namespace, space)`: a
+proposal belongs to the scope the resolver parked it under, so the listing
+reaches no other tenant's queue. Admin-only.
+
+Request body (CBOR map):
+
+```
+{ limit: u32 }   // 0 = server default (256)
+```
+
+Response (`0x01F0`, single frame — the review queue is small, not streamed):
+
+```
+{ proposals: [ MergeProposalView ] }
+
+MergeProposalView {
+    proposal_id:              bytes[16],
+    source_entity:            bytes[16],
+    candidate_entity:         bytes[16],
+    confidence:               f32,   // resolver score when the proposal was parked
+    tier_that_proposed:       u8,
+    status:                   u8,    // only Pending rows are returned
+    proposed_at_unix_nanos:   u64,
+    last_recheck_confidence:  f32,   // 0 until a resolver sweep has visited it
+    last_recheck_unix_nanos:  u64,   // 0 likewise
+    resolved_at_unix_nanos:   u64,   // 0 while the proposal is Pending
+}
+```
+
+`source_entity` and `candidate_entity` are not survivor and merged; which of
+the two survives is decided only if the proposal is approved. The two
+`last_recheck_*` fields are what show an operator why a proposal is sticking in
+Pending — the score the last resolver sweep computed, and when.
+
+### ADMIN_APPROVE_MERGE (0x0171)
+
+Applies a Pending proposal. The underlying entity merge and the proposal's
+terminal stamp land in one transaction, so a proposal is never marked decided
+without its merge. Admin-only.
+
+Request body (CBOR map):
+
+```
+{
+    proposal_id: bytes[16],
+}
+```
+
+Response (`0x01F1`):
+
+```
+{
+    proposal_id: bytes[16],
+    audit_id:    bytes[16],   // the merge_log row the merge wrote
+}
+```
+
+Refused when the proposal is unknown to the caller's `(namespace, space)`, and
+when it is already terminal — `AutoApplied`, `Approved`, `Rejected`, `Expired`
+or `Dismissed`. The terminal check runs inside the write transaction before the
+merge, so a refused approve writes nothing; an unknown proposal answers as not
+found, and a terminal one as `INTERNAL_ERROR` naming the proposal and its
+status byte. The
+merged entity stays unmerge-able for the standard grace window; see
+[`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md)
+§"Entity merge".
+
+### ADMIN_REJECT_MERGE (0x0172)
+
+Stamps a Pending proposal `Rejected`. The source and candidate entities are
+left untouched and stay separate. Admin-only.
+
+Request body (CBOR map):
+
+```
+{
+    proposal_id: bytes[16],
+}
+```
+
+Response (`0x01F2`):
+
+```
+{ proposal_id: bytes[16] }
+```
+
+Refused on the same two conditions as `ADMIN_APPROVE_MERGE`: a proposal outside
+the caller's scope, or one already terminal.
 
 ### ADMIN_LIST_PENDING_CONTRADICTIONS (0x0178)
 
@@ -963,7 +1065,7 @@ currently-live contradictions.
 
 ### Backfill runs
 
-Backfill is the one long-running admin operation, and it does not use a generic "job" surface. It is driven by `POST /v1/backfill` (submit, returning the run id), `GET /v1/backfill` (progress) and `DELETE /v1/backfill/{id}` (cancel); the `ADMIN_BACKFILL` opcodes `0x006E` / `0x006F` are allocated and refused, like the rest of the substrate admin range. The request names a `BackfillScope` (`All`, or an inclusive `MemoryId` range) and a list of `extractor_ids`, and the response returns a `backfill_id` plus an immediate `BackfillProgress` snapshot. `ADMIN_BACKFILL_CANCEL` (`0x006F`) stops an in-flight run by that id and returns the final snapshot.
+Backfill runs use the HTTP admin listener. `POST /v1/backfill` submits a run and returns its id, `GET /v1/backfill` reports progress, and `DELETE /v1/backfill/{id}` cancels the run and returns the final progress snapshot. The substrate backfill opcodes are reserved and return `BadOpcode` without closing the connection.
 
 ```
 BackfillProgress {

@@ -1,5 +1,5 @@
-//! CausalEdgeWorker — derives `Caused` substrate edges from extractor-
-//! produced causal statements (`caused_by`, `triggered`, `led_to`, …).
+//! CausalEdgeWorker derives `Caused` substrate edges from committed
+//! extractor statements with explicitly configured predicates.
 //!
 //! ## Why this exists
 //!
@@ -19,7 +19,7 @@
 //!    pushes the `StatementId` onto a per-shard `flume::Sender`.
 //!    Non-blocking; full channel drops with a counter bump. The
 //!    extractor's own commit never depends on the worker.
-//! 2. This worker drains the receiver each `interval_ms`. Per
+//! 2. This worker drains the receiver when work arrives. Per
 //!    statement: fetch the row, walk the evidence (effect side),
 //!    walk `STATEMENTS_BY_SUBJECT` keyed on the object entity to find
 //!    cause-side statements, intersect their evidence (cause side),
@@ -33,28 +33,16 @@
 //!
 //! ## Predicate-whitelist resolver
 //!
-//! Predicates are deployment-shaped: a no-schema build never
-//! declares `brain:caused_by`, so the worker must gracefully no-op on
-//! deployments without a causal vocabulary. On first cycle the worker
-//! opens a read txn and runs `predicate_lookup_by_qname` for each
-//! configured qname; the resolved set is cached in a `OnceLock<…>` so
-//! subsequent cycles skip the lookup. An empty resolved set means the
-//! worker drains the queue and skips every entry with
+//! Only explicitly configured predicates that resolve against the schema
+//! qualify for causal inference. An empty resolved set means the worker
+//! drains the queue and skips every entry with
 //! `CausalSkipReason::NonCausalPredicate`.
 //!
-//! ## What's *not* in scope
-//!
-//! - LLM-judge causal inference. The worker only fires on
-//!   extractor-asserted causal statements; the LLM-judge path is a v2
-//!   item.
-//! - Multi-hop causal closure. If A caused B and B caused C, this
-//!   worker does not auto-derive A→C. That's a REASON-verb concern,
-//!   not a write-time materialisation.
-//! - Supersession-driven retraction. When a causal statement is
-//!   superseded the original edge persists. Tracked as a known v1
-//!   limitation; edge_scrub can be extended later.
+//! The worker derives edges from direct extractor assertions. Superseding a
+//! statement leaves its materialized edge in place.
 
 use brain_metadata::DeclScope;
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -76,8 +64,6 @@ use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_ops::{
     CausalEdgeEnqueue, CausalEdgeMetrics, CausalSkipReason, Phase, RealWriterHandle, Write, WriteId,
 };
-use futures_lite::FutureExt;
-use glommio::timer::sleep;
 use tracing::{trace, warn};
 
 use super::Scope;
@@ -90,9 +76,9 @@ use crate::worker::Worker;
 /// `plans/causal-edge-worker-impl.md`.
 #[derive(Clone, Debug)]
 pub struct CausalEdgeKnobs {
-    /// Predicate qnames whose presence triggers causal-edge derivation.
-    /// Each entry is a `(namespace, name)` pair. Substrate-only
-    /// deployments leave this empty and the worker no-ops by design.
+    /// Explicitly configured predicate qnames eligible for causal-edge
+    /// derivation. Each entry is a `(namespace, name)` pair. An empty
+    /// list permits no causal-edge derivation.
     pub whitelist_qnames: Vec<(String, String)>,
     /// Minimum statement confidence. Below this, no edge — causal
     /// inference at low confidence produces more noise than signal.
@@ -109,30 +95,17 @@ pub struct CausalEdgeKnobs {
     pub max_related_statements_per_entity: usize,
 }
 
-pub const DEFAULT_MIN_CONFIDENCE: f32 = 0.6;
-pub const DEFAULT_MAX_EFFECT_MEMORIES: usize = 3;
-pub const DEFAULT_MAX_CAUSE_MEMORIES: usize = 3;
-pub const DEFAULT_MAX_RELATED_STATEMENTS: usize = 5;
-
-/// The starter whitelist. Operators who declare these predicates in
-/// their schema get causal-edge inference for free. Brain ships these
-/// as defaults because they're the predicate names extractors most
-/// commonly emit for English causal phrasing.
-pub const DEFAULT_WHITELIST_QNAMES: &[(&str, &str)] = &[
-    ("brain", "caused_by"),
-    ("brain", "triggered"),
-    ("brain", "led_to"),
-    ("brain", "resulted_in"),
-    ("brain", "because_of"),
-];
+pub use brain_core::worker_defaults::{
+    CAUSAL_MAX_CAUSE_MEMORIES as DEFAULT_MAX_CAUSE_MEMORIES,
+    CAUSAL_MAX_EFFECT_MEMORIES as DEFAULT_MAX_EFFECT_MEMORIES,
+    CAUSAL_MAX_RELATED_STATEMENTS as DEFAULT_MAX_RELATED_STATEMENTS,
+    CAUSAL_MIN_CONFIDENCE as DEFAULT_MIN_CONFIDENCE,
+};
 
 impl Default for CausalEdgeKnobs {
     fn default() -> Self {
         Self {
-            whitelist_qnames: DEFAULT_WHITELIST_QNAMES
-                .iter()
-                .map(|(ns, name)| ((*ns).to_owned(), (*name).to_owned()))
-                .collect(),
+            whitelist_qnames: Vec::new(),
             min_confidence: DEFAULT_MIN_CONFIDENCE,
             max_effect_memories_per_statement: DEFAULT_MAX_EFFECT_MEMORIES,
             max_cause_memories_per_statement: DEFAULT_MAX_CAUSE_MEMORIES,
@@ -144,12 +117,11 @@ impl Default for CausalEdgeKnobs {
 pub struct CausalEdgeWorker {
     config: WorkerConfig,
     knobs: CausalEdgeKnobs,
-    queue: flume::Receiver<CausalEdgeEnqueue>,
+    queue: crate::worker::ReadyQueue<CausalEdgeEnqueue>,
     metrics: Arc<CausalEdgeMetrics>,
     /// Cached predicate-id set, resolved lazily on the first cycle.
-    /// An empty resolved set is a valid steady state when no schema
-    /// has declared any causal predicate — the worker drains the queue
-    /// without writing.
+    /// The worker drains the queue without writing when no configured
+    /// predicate resolves.
     resolved: OnceLock<HashSet<PredicateId>>,
 }
 
@@ -159,7 +131,7 @@ impl CausalEdgeWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::CausalEdge),
             knobs: CausalEdgeKnobs::default(),
-            queue,
+            queue: crate::worker::ReadyQueue::new(queue),
             metrics: Arc::new(CausalEdgeMetrics::new()),
             resolved: OnceLock::new(),
         }
@@ -254,6 +226,18 @@ impl Worker for CausalEdgeWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(self.config.interval.max(std::time::Duration::from_secs(60)))
+    }
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        if self.config.batch_size == 0 || self.config.max_runtime.is_zero() {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(self.queue.wait())
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -276,8 +260,13 @@ async fn do_causal_edge_cycle(
     // the worker is built before the metadata DB is wired up with the
     // schema's predicates. First cycle resolves once and caches.
     if worker.resolved.get().is_none() {
-        let metadata = ctx.ops.executor.metadata.clone();
-        let resolved = resolve_whitelist(&metadata, &worker.knobs.whitelist_qnames)?;
+        let mut resolved = HashSet::new();
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            resolved.extend(resolve_whitelist(
+                &metadata,
+                &worker.knobs.whitelist_qnames,
+            )?);
+        }
         let count = resolved.len() as u64;
         let _ = worker.resolved.set(resolved);
         worker.metrics.set_whitelist_resolved(count);
@@ -296,32 +285,12 @@ async fn do_causal_edge_cycle(
         if ctx.is_shutdown() {
             break;
         }
-        // First iteration blocks on the queue (raced against the
-        // tick interval). The queue's wake fires when the
-        // ExtractorWorker fans out a causal statement, so the
-        // statement-commit→edge-derive path has no per-interval
-        // latency floor. Subsequent iterations drain without
-        // blocking so a burst batches into one cycle.
-        let statement_id = if processed == 0 {
-            let recv = async { worker.queue.recv_async().await.ok() };
-            let tick = async {
-                sleep(cfg.interval).await;
-                None
-            };
-            match recv.or(tick).await {
-                Some(item) => item,
-                None => break,
-            }
-        } else {
-            match worker.queue.try_recv() {
-                Ok(item) => item,
-                Err(_) => break,
-            }
+        let Some(statement_id) = worker.queue.pop() else {
+            break;
         };
         processed += 1;
         if whitelist.is_empty() {
-            // No causal vocabulary on this deployment — drain and
-            // skip. Substrate-only steady state.
+            // No configured predicate resolved, so skip every entry.
             worker
                 .metrics
                 .inc_skip(CausalSkipReason::NonCausalPredicate);
@@ -411,7 +380,22 @@ fn collect_pairs_for_statement(
     pairs: &mut Vec<(MemoryId, MemoryId, f32)>,
     spaces: &mut HashMap<MemoryId, Scope>,
 ) -> Result<Option<CausalSkipReason>, WorkerError> {
-    let metadata = ctx.ops.executor.metadata.clone();
+    let metadata = ctx
+        .ops
+        .executor
+        .stores
+        .sweep_targets()
+        .into_iter()
+        .find(|store| {
+            store
+                .read_txn()
+                .ok()
+                .and_then(|rtxn| statement_get(&rtxn, sid).ok().flatten())
+                .is_some()
+        });
+    let Some(metadata) = metadata else {
+        return Ok(Some(CausalSkipReason::StatementMissing));
+    };
     let rtxn = metadata
         .read_txn()
         .map_err(|e| WorkerError::Ops(format!("causal_edge read_txn: {e:?}")))?;
@@ -434,8 +418,23 @@ fn collect_pairs_for_statement(
         return Ok(Some(CausalSkipReason::LowConfidence));
     }
 
+    // Evidence and related statements are addressed in the statement's scope.
+    let stmt_scope = {
+        use brain_metadata::tables::statement::OpenStatementRows;
+        let table = rtxn
+            .open_statement_rows()
+            .map_err(|e| WorkerError::Ops(format!("open STATEMENTS_TABLE: {e}")))?;
+        let row = table
+            .get(&sid.to_bytes())
+            .map_err(|e| WorkerError::Ops(format!("STATEMENTS_TABLE.get: {e}")))?;
+        let Some(row) = row else {
+            return Ok(Some(CausalSkipReason::StatementMissing));
+        };
+        row.value().scope()
+    };
     let effect_memories = top_evidence_memory_ids(
         &rtxn,
+        stmt_scope,
         &statement.evidence,
         knobs.max_effect_memories_per_statement,
     )?;
@@ -477,25 +476,6 @@ fn collect_pairs_for_statement(
         }
     };
 
-    // The processed statement's `(namespace, space)` scope, read from
-    // its row, so the related-statement walk stays within this tenant.
-    let stmt_scope = {
-        use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
-        rtxn.open_table(STATEMENTS_TABLE)
-            .ok()
-            .and_then(|t| {
-                t.get(&sid.to_bytes()).ok().flatten().map(|g| {
-                    let m: StatementMetadata = g.value();
-                    brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
-                })
-            })
-            .unwrap_or_else(|| {
-                brain_metadata::RowScope::from_bytes(
-                    brain_core::NamespaceId::SYSTEM.raw(),
-                    [0u8; 16],
-                )
-            })
-    };
     let related = related_statements_for_entity(
         &rtxn,
         stmt_scope,
@@ -508,8 +488,12 @@ fn collect_pairs_for_statement(
 
     let mut produced = 0usize;
     for r in &related {
-        let cause_memories =
-            top_evidence_memory_ids(&rtxn, &r.evidence, knobs.max_cause_memories_per_statement)?;
+        let cause_memories = top_evidence_memory_ids(
+            &rtxn,
+            stmt_scope,
+            &r.evidence,
+            knobs.max_cause_memories_per_statement,
+        )?;
         for cm in &cause_memories {
             for em in &effect_memories {
                 if cm == em {
@@ -537,6 +521,7 @@ fn collect_pairs_for_statement(
 /// presence here would write an edge that immediately dangles.
 fn top_evidence_memory_ids(
     rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     evidence: &EvidenceRef,
     cap: usize,
 ) -> Result<Vec<MemoryId>, WorkerError> {
@@ -549,7 +534,7 @@ fn top_evidence_memory_ids(
             .map(|e| (e.memory_id, e.confidence_milli))
             .collect(),
         EvidenceRef::Overflow(oid) => {
-            let loaded = evidence_overflow_load(rtxn, *oid)
+            let loaded = evidence_overflow_load(rtxn, scope, *oid)
                 .map_err(|e| WorkerError::Ops(format!("evidence_overflow_load: {e}")))?;
             loaded
                 .unwrap_or_default()
@@ -581,7 +566,7 @@ fn top_evidence_memory_ids(
         // For now: presence is sufficient — slot reclamation removes
         // tombstoned rows after grace, so a present row is live or
         // within grace. Edge writes against tombstoned-but-present
-        // memories are tolerable in v1 (edge_scrub cleans them).
+        // memories can remain until edge scrubbing.
         out.push(mid);
     }
     Ok(out)
@@ -630,7 +615,7 @@ fn hash_causal_batch(pairs: &[(MemoryId, MemoryId, f32)]) -> [u8; 32] {
     let mut sorted: Vec<(MemoryId, MemoryId)> = pairs.iter().map(|(c, e, _)| (*c, *e)).collect();
     sorted.sort();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"causal_edge:caused:v1");
+    hasher.update(b"causal_edge:caused");
     for (c, e) in &sorted {
         hasher.update(&c.to_be_bytes());
         hasher.update(&e.to_be_bytes());
@@ -724,16 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn default_whitelist_starts_at_five_brain_predicates() {
-        let knobs = CausalEdgeKnobs::default();
-        assert_eq!(
-            knobs.whitelist_qnames.len(),
-            DEFAULT_WHITELIST_QNAMES.len(),
-            "default whitelist matches DEFAULT_WHITELIST_QNAMES"
-        );
-        for (ns, name) in &knobs.whitelist_qnames {
-            assert_eq!(ns, "brain");
-            assert!(!name.is_empty());
-        }
+    fn default_whitelist_is_empty() {
+        assert!(CausalEdgeKnobs::default().whitelist_qnames.is_empty());
     }
 }

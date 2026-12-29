@@ -2,8 +2,7 @@
 //!
 //! Generic over the inbound body type so handlers can be tested
 //! against synthetic bodies (e.g. `Full<Bytes>`) without needing a
-//! real `hyper::body::Incoming`. Generic-over-Body is the
-//! approach implemented here.
+//! real `hyper::body::Incoming`.
 
 use std::future::Future;
 

@@ -1,8 +1,8 @@
 //! Span constructors — OTel HTTP server semantic-convention compliant.
 //!
-//! Attribute names follow `opentelemetry.io/docs/specs/semconv/http/`.
-//! picks the server-side subset; field names here mirror
-//! those exactly so a Jaeger / Tempo backend can join correctly.
+//! Attribute names follow `opentelemetry.io/docs/specs/semconv/http/`
+//! — the server-side subset. Field names mirror the convention
+//! exactly so a Jaeger / Tempo backend can join correctly.
 
 use std::net::SocketAddr;
 

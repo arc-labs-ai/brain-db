@@ -1,14 +1,10 @@
 //! `NodeRef` — a discriminated reference to either a substrate memory or
 //! a opaque-body entity.
 //!
-//! Brain v1 stored substrate edges and opaque-body relations in
-//! separate redb tables. Every node a substrate edge could touch was a
-//! `MemoryId`; every node a typed relation could touch was an
-//! `EntityId`. When mention edges (`Memory →(mentions)→ Entity`) arrive,
-//! the two-table split cannot represent them without a third table. The
-//! unified edge layer keys both endpoints as `NodeRef` so a single table
-//! holds memory-to-memory, entity-to-entity, and memory-to-entity edges
-//! without inventing a new vocabulary per node-kind combination.
+//! The unified edge layer keys both endpoints as `NodeRef`, so one table
+//! holds memory-to-memory edges, entity-to-entity typed relations, and
+//! the memory-to-entity mention edges that span the two — no vocabulary
+//! per node-kind combination, and no separate table per edge family.
 //!
 //! ## Byte layout (stable)
 //!

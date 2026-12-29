@@ -1,12 +1,79 @@
 {
-  "capabilities": {
-    "rerank": true,
-    "llm_extractor": false,
-    "classifier_extractor": true,
-    "pattern_extractor": true,
-    "schema_namespaces": [
-      "org"
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
     ],
-    "vector_dim": 384
+    "receipt": {
+      "op": 50,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "capabilities": {
+      "rerank": true,
+      "llm_extractor": false,
+      "classifier_extractor": true,
+      "pattern_extractor": true,
+      "schema_namespaces": [
+        "org"
+      ],
+      "vector_dim": 384
+    }
   }
 }

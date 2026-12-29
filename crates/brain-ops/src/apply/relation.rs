@@ -3,28 +3,33 @@
 //! Covers UpsertRelation, Tombstone(Relation), and
 //! Supersede(Relation).
 
+#[cfg(test)]
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{Relation, RelationId};
+use brain_metadata::entity::{
+    duplicates::MergeProposalError, ops::EntityOpError, trigram::TrigramOpError,
+};
 use brain_metadata::relation::ops::{
     relation_create, relation_supersede, relation_tombstone, RelationOpError,
 };
 use brain_metadata::relation::types::{relation_type_intern_or_get, RelationTypeOpError};
+use brain_metadata::tables::edge::EdgeOpError;
+use brain_metadata::tables::entity_mention::MentionStorageError;
 use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use brain_metadata::tables::relation_type::{RelationTypeDefinition, RELATION_TYPES_TABLE};
 use brain_metadata::DeclScope;
+use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
 use super::{ApplyError, RedbFault};
+use crate::error::mention_cap_reason;
 use crate::write::{
     Phase, PhaseAck, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write,
 };
 
-/// Tenant wall for a relation mutation. Loads the sidecar row inside the
-/// wtxn and confirms it belongs to the caller's `(namespace, space)`
-/// scope; a row owned by another tenant (or a missing one) reads as
-/// NotFound — no existence leak. Mirrors the memory-layer wall in
-/// `apply_tombstone_memory`: `relation::ops` mutators look the sidecar up
-/// by global id alone, so the apply layer is the atomic last line of
-/// defense against a cross-tenant `RelationId`.
+/// Loads the relation row in the write transaction and checks the caller's
+/// exact `(namespace, space)` scope. Missing and out-of-scope rows both
+/// return `NotFound`.
 fn relation_scope_guard(
     wtxn: &WriteTransaction,
     id: RelationId,
@@ -49,72 +54,131 @@ fn relation_scope_guard(
     }
 }
 
-/// Classify a [`RelationTypeOpError`] for the wire. A qname already taken by
-/// a differently-constrained relation type is the caller racing committed state;
-/// everything else is the engine's own fault.
+/// Incompatible redeclarations are refused as `StateConflict`. Invalid
+/// identifiers are `InvalidRequest`. redb faults retain their retry
+/// classification as `Storage`.
 fn relation_type_op_err(ctx: &'static str, e: RelationTypeOpError) -> ApplyError {
-    use brain_metadata::relation::types::RelationTypeOpError as E;
-    let detail = format!("{ctx}: {e}");
+    use RelationTypeOpError as E;
     match e {
-        E::AlreadyExists { .. } => ApplyError::Conflict(detail),
-        _ => ApplyError::Metadata(detail),
+        E::AlreadyExists { .. } => {
+            ApplyError::Refused(WriteRefusal::StateConflict(format!("{ctx}: {e}")))
+        }
+        E::InvalidIdentifier { .. } => ApplyError::InvalidRequest(format!("{ctx}: {e}")),
+        E::Storage(e) => ApplyError::storage(ctx, &e),
+        E::Table(e) => ApplyError::storage(ctx, &e),
+        E::IdMarkLost => ApplyError::Invariant(format!("{ctx}: {e}")),
     }
 }
 
-/// Classify a [`RelationOpError`] for the wire. A missing relation or a missing
-/// endpoint entity is the caller pointing at something that is not there, and a
-/// tombstoned, superseded, already-existing or cardinality-blocked target is the
-/// caller racing committed state — neither can succeed on a retry of the same
-/// request. Redb failures retain their retry classification. Everything else is
-/// the engine's own fault. An undeclared relation type, a malformed argument,
-/// and a supersede or endpoint whose type does not match are the caller's
-/// input to fix.
-///
-/// The classification per variant is the one the relation read path already
-/// publishes in `handlers::relation::map_relation_op_error`, so a client sees
-/// the same verdict whichever side of the write boundary produced it.
+/// Missing relations, missing or tombstoned entities, and missing hierarchy
+/// types are `NotFound` tagged "relation", "entity", and "relation_type".
+/// Merged entities and duplicate names are refused as `EntityMergeConflict`
+/// and `NameTaken`. Unknown relation types, invalid arguments or properties,
+/// endpoint and type mismatches, hierarchy cycle or tier violations, and
+/// entity type or name requirements are `InvalidRequest`. Duplicate or
+/// terminal relations and cardinality violations are `Conflict`. Key faults,
+/// redirect cycles, and oversized hierarchy searches are `Invariant`.
+/// Declaration failures use the relation type classifier. redb faults
+/// retain their retry classification as `Storage`.
 fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
-    use brain_metadata::relation::ops::RelationOpError as E;
+    use brain_metadata::schema::hierarchy::HierarchyError as H;
+    use RelationOpError as E;
     let detail = format!("{ctx}: {e}");
     match e {
         E::NotFound(_) => ApplyError::NotFound {
             what: "relation",
             detail,
         },
-        E::UnknownEntity(_) => ApplyError::NotFound {
-            what: "entity",
+        E::UnknownEntity(_)
+        | E::EntityOp(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {
+            ApplyError::NotFound {
+                what: "entity",
+                detail,
+            }
+        }
+        E::Hierarchy(H::NotFound(_)) => ApplyError::NotFound {
+            what: "relation_type",
             detail,
         },
         E::AlreadyExists(_)
         | E::AlreadySuperseded(..)
         | E::AlreadyTombstoned(_)
         | E::CardinalityViolation { .. } => ApplyError::Conflict(detail),
-        E::Storage(ref se) => ApplyError::Storage {
-            fault: se.storage_fault(),
+        E::Storage(ref e)
+        | E::EdgeOp(EdgeOpError::Storage(ref e))
+        | E::Hierarchy(H::Storage(ref e))
+        | E::EntityOp(
+            EntityOpError::Storage(ref e)
+            | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e))
+            | EntityOpError::MentionStorage(MentionStorageError::Storage(ref e))
+            | EntityOpError::MergeProposal(MergeProposalError::Storage(ref e)),
+        ) => ApplyError::Storage {
+            fault: e.storage_fault(),
+            detail,
+        },
+        E::Table(ref e)
+        | E::EdgeOp(EdgeOpError::Table(ref e))
+        | E::Hierarchy(H::Table(ref e))
+        | E::EntityOp(
+            EntityOpError::Table(ref e)
+            | EntityOpError::TrigramOp(TrigramOpError::Table(ref e))
+            | EntityOpError::MentionStorage(MentionStorageError::Table(ref e))
+            | EntityOpError::MergeProposal(MergeProposalError::Table(ref e)),
+        ) => ApplyError::Storage {
+            fault: e.storage_fault(),
             detail,
         },
         E::UnknownRelationType(_)
         | E::InvalidArgument(_)
         | E::TypeMismatch { .. }
         | E::EndpointMismatch
-        | E::EndpointTypeViolation { .. } => ApplyError::InvalidRequest(detail),
+        | E::EndpointTypeViolation { .. }
+        | E::Properties(_)
+        | E::Hierarchy(
+            H::WouldCloseCycle { .. } | H::AlreadyCyclic { .. } | H::TierTooLow { .. },
+        )
+        | E::EntityOp(EntityOpError::UnknownEntityType(_) | EntityOpError::Unnamed(_)) => {
+            ApplyError::InvalidRequest(detail)
+        }
+        E::EntityOp(EntityOpError::MentionCap { max, .. }) => {
+            ApplyError::InvalidRequest(mention_cap_reason(max))
+        }
+        E::EntityOp(EntityOpError::Merged { .. }) => {
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(detail))
+        }
+        E::EntityOp(EntityOpError::DuplicateNameTag { .. }) => ApplyError::Refused(
+            WriteRefusal::NameTaken(format!("{ctx}: canonical name is taken")),
+        ),
         E::RelationTypeOp(inner) => relation_type_op_err(ctx, inner),
-        _ => ApplyError::Metadata(detail),
+        E::EdgeKey(_)
+        | E::EdgeOp(EdgeOpError::KeyDecode(_))
+        | E::Hierarchy(H::KeyDecode(_) | H::SearchTooLarge(_))
+        | E::EntityOp(
+            EntityOpError::Key(_)
+            | EntityOpError::MergeRedirectCycle(_)
+            | EntityOpError::MentionStorage(_)
+            | EntityOpError::MentionIndexCorrupt
+            | EntityOpError::MergeProposal(MergeProposalError::UnknownRule(_)),
+        ) => ApplyError::Invariant(detail),
     }
 }
 
 pub fn apply_upsert_relation(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
     let Phase::UpsertRelation {
         id,
+        subject,
         ty,
         session,
         from,
         to,
+        polarity,
+        modality,
         confidence,
         evidence_memories,
         is_symmetric,
@@ -163,22 +227,49 @@ pub fn apply_upsert_relation(
         *is_symmetric
     };
 
-    let mut r = Relation::new_root(
-        *id,
-        resolved_ty,
-        *from,
-        *to,
-        *confidence,
-        evidence_memories.clone(),
-        *extractor,
+    // A relation row belongs to the subject whose memory asserted it. With
+    // no subject the edge is still written and its properties are refused,
+    // because a property blob with no subject has no key an erasure reaches.
+    // In the knowledge space the row belongs to the tenant instead: whoever
+    // wrote it, it names no end user and seals under the space-level key.
+    let attribution = match (subject, keys) {
+        (_, Some(k)) if scope.is_knowledge_space() => {
+            brain_metadata::tables::relation::RelationAttribution::Tenant { keys: k }
+        }
+        (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
+            subject: *s,
+            keys: k,
+        },
+        _ => brain_metadata::tables::relation::RelationAttribution::Unattributed,
+    };
+    let relation = Relation {
+        asserted_by: attribution.subject(),
+        polarity: *polarity,
+        modality: *modality,
+        properties_blob: properties_blob.clone(),
+        valid_from_unix_nanos: *valid_from_unix_nanos,
+        valid_to_unix_nanos: *valid_to_unix_nanos,
+        ..Relation::new_root(
+            *id,
+            resolved_ty,
+            *from,
+            *to,
+            *confidence,
+            evidence_memories.clone(),
+            *extractor,
+            *extracted_at_unix_nanos,
+            effective_is_symmetric,
+        )
+    };
+    let stored_id = relation_create(
+        wtxn,
+        scope,
+        &attribution,
+        *session,
+        &relation,
         *extracted_at_unix_nanos,
-        effective_is_symmetric,
-    );
-    r.properties_blob = properties_blob.clone();
-    r.valid_from_unix_nanos = *valid_from_unix_nanos;
-    r.valid_to_unix_nanos = *valid_to_unix_nanos;
-    let stored_id = relation_create(wtxn, scope, *session, &r, *extracted_at_unix_nanos)
-        .map_err(|e| relation_op_err("relation_create", e))?;
+    )
+    .map_err(|e| relation_op_err("relation_create", e))?;
     // Ack the row `relation_create` actually settled on, not the phase's
     // minted id: the function has three exits — a fresh insert at the
     // minted id, a cardinality supersession, and a content-dedup no-op
@@ -209,6 +300,7 @@ fn lookup_is_symmetric_in_wtxn(
 
 pub fn apply_supersede_relation(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -216,6 +308,7 @@ pub fn apply_supersede_relation(
     let Phase::Supersede {
         target,
         replacement,
+        subject,
         at_unix_nanos,
     } = phase
     else {
@@ -234,13 +327,31 @@ pub fn apply_supersede_relation(
     // from touching any table when the target is foreign / absent.
     relation_scope_guard(wtxn, *old_id, write)?;
     // Explicit RELATION_SUPERSEDE carries no session on the phase; the
-    // replacement row lands in the default session.
+    // replacement row carries no session. A knowledge-space row
+    // belongs to the tenant, so it names no end user whoever wrote it.
+    let attribution = match (subject, keys) {
+        (_, Some(k)) if scope.is_knowledge_space() => {
+            brain_metadata::tables::relation::RelationAttribution::Tenant { keys: k }
+        }
+        (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
+            subject: *s,
+            keys: k,
+        },
+        _ => brain_metadata::tables::relation::RelationAttribution::Unattributed,
+    };
+    // The replacement is stored under this attribution, so it carries this
+    // subject — not whatever the handler left on the phase's relation.
+    let replacement_row = Relation {
+        asserted_by: attribution.subject(),
+        ..new_relation.as_ref().clone()
+    };
     relation_supersede(
         wtxn,
         scope,
-        brain_core::SessionId::DEFAULT,
+        &attribution,
+        brain_core::SessionId::NONE,
         *old_id,
-        new_relation.as_ref(),
+        &replacement_row,
         *at_unix_nanos,
     )
     .map_err(|e| relation_op_err("relation_supersede", e))?;
@@ -281,7 +392,7 @@ mod tenant_wall_tests {
     use brain_core::{
         Cardinality, Entity, EntityId, EntityType, ExtractorId, RelationTypeId, SessionId,
     };
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::relation::ops::{relation_create, relation_get};
     use brain_metadata::relation::types::relation_type_intern;
     use brain_metadata::{MetadataDb, RowScope};
@@ -302,7 +413,10 @@ mod tenant_wall_tests {
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         (dir, db)
     }
 
@@ -320,7 +434,17 @@ mod tenant_wall_tests {
             NOW,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &e,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::NONE,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -365,7 +489,15 @@ mod tenant_wall_tests {
         let ty = intern_type(db, "knows");
         let r = fresh_rel(ty, from, to);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, scope_a(), SessionId::DEFAULT, &r, NOW).unwrap();
+        relation_create(
+            &wtxn,
+            scope_a(),
+            &brain_metadata::tables::relation::RelationAttribution::Unattributed,
+            SessionId::NONE,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         (r.id, ty, from, to)
     }
@@ -407,11 +539,17 @@ mod tenant_wall_tests {
         let phase = Phase::Supersede {
             target: SupersedeTarget::Relation(old_id),
             replacement: SupersedeReplacement::Relation(Box::new(replacement)),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             at_unix_nanos: NOW + 1_000,
         };
         let wtxn = db.write_txn().unwrap();
-        let err = apply_supersede_relation(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
-            .expect_err("tenant B must not supersede tenant A's relation");
+        let err = apply_supersede_relation(
+            &wtxn,
+            Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+            &phase,
+            &write_for(scope_b(), phase.clone()),
+        )
+        .expect_err("tenant B must not supersede tenant A's relation");
         assert!(matches!(
             err,
             ApplyError::NotFound {
@@ -465,9 +603,9 @@ mod content_dedup_tests {
     //! RELATION_GET that cannot find it.
     use super::*;
     use brain_core::{Entity, EntityId, EntityType, ExtractorId, RelationTypeId, SessionId};
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::relation::ops::relation_get;
-    use brain_metadata::{MetadataDb, RowScope};
+    use brain_metadata::RowScope;
     use tempfile::TempDir;
 
     use crate::write::{Phase, PhaseAck, Write, WriteId};
@@ -485,9 +623,12 @@ mod content_dedup_tests {
         Phase::UpsertRelation {
             id: RelationId::new(),
             ty,
-            session: SessionId::DEFAULT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            session: SessionId::NONE,
             from,
             to,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             confidence: 0.9,
             evidence_memories: Vec::new(),
             is_symmetric: false,
@@ -510,7 +651,10 @@ mod content_dedup_tests {
     #[test]
     fn repeating_an_identical_edge_acks_the_relation_that_already_exists() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
 
         let put_entity = |name: &str| {
@@ -523,7 +667,17 @@ mod content_dedup_tests {
                 normalize_name(name),
                 NOW,
             );
-            entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                scope,
+                &e,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                SessionId::NONE,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -545,7 +699,8 @@ mod content_dedup_tests {
             let write = Write::single(WriteId::new(), scope.space(), phase.clone())
                 .with_namespace(scope.namespace());
             let wtxn = db.write_txn().unwrap();
-            let ack = apply_upsert_relation(&wtxn, phase, &write).expect("apply must succeed");
+            let ack =
+                apply_upsert_relation(&wtxn, None, phase, &write).expect("apply must succeed");
             wtxn.commit().unwrap();
             match ack {
                 PhaseAck::UpsertedRelation(id, _) => id,
@@ -590,7 +745,7 @@ mod missing_endpoint_tests {
     //! and retries forever.
     use super::*;
     use brain_core::{Entity, EntityId, EntityType, ExtractorId, RelationTypeId, SessionId};
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::{MetadataDb, RowScope};
     use tempfile::TempDir;
 
@@ -606,9 +761,12 @@ mod missing_endpoint_tests {
         Phase::UpsertRelation {
             id: RelationId::new(),
             ty,
-            session: SessionId::DEFAULT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            session: SessionId::NONE,
             from,
             to,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             confidence: 0.9,
             evidence_memories: Vec::new(),
             is_symmetric: false,
@@ -632,7 +790,17 @@ mod missing_endpoint_tests {
             normalize_name(name),
             NOW,
         );
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &e,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::NONE,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -646,9 +814,38 @@ mod missing_endpoint_tests {
     }
 
     #[test]
+    fn dispatch_refuses_invalid_relation_type_intern_hint() {
+        let dir = TempDir::new().unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
+        let mut phase = upsert_phase(RelationTypeId::from(0), EntityId::new(), EntityId::new());
+        let Phase::UpsertRelation {
+            relation_type_intern_hint,
+            ..
+        } = &mut phase
+        else {
+            unreachable!("fixture builds UpsertRelation")
+        };
+        *relation_type_intern_hint = Some(("test".into(), String::new()));
+        let scope = scope();
+        let write = Write::single(WriteId::new(), scope.space(), phase.clone())
+            .with_namespace(scope.namespace());
+        let wtxn = db.statement_write_txn().unwrap();
+        assert!(matches!(
+            crate::apply::dispatch(&wtxn, &db, &phase, &write),
+            Err(ApplyError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
     fn missing_from_entity_is_not_found() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
         let to = put_entity(&db, "grace");
         let from = EntityId::new();
@@ -657,7 +854,7 @@ mod missing_endpoint_tests {
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
         let wtxn = db.write_txn().unwrap();
-        let err = apply_upsert_relation(&wtxn, &phase, &write)
+        let err = apply_upsert_relation(&wtxn, None, &phase, &write)
             .expect_err("a missing from entity must be rejected as not found");
         assert!(
             matches!(err, ApplyError::NotFound { what: "entity", .. }),
@@ -672,7 +869,10 @@ mod missing_endpoint_tests {
     #[test]
     fn missing_to_entity_is_not_found() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
         let from = put_entity(&db, "ada");
         let to = EntityId::new();
@@ -681,7 +881,7 @@ mod missing_endpoint_tests {
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
         let wtxn = db.write_txn().unwrap();
-        let err = apply_upsert_relation(&wtxn, &phase, &write)
+        let err = apply_upsert_relation(&wtxn, None, &phase, &write)
             .expect_err("a missing to entity must be rejected as not found");
         assert!(
             matches!(err, ApplyError::NotFound { what: "entity", .. }),
@@ -698,6 +898,63 @@ mod missing_endpoint_tests {
 mod tests {
     use super::*;
     use brain_core::{EntityId, EntityTypeId, RelationTypeId};
+
+    #[test]
+    fn relation_entity_lifecycle_errors_are_classified() {
+        let id = EntityId::new();
+        assert!(matches!(
+            relation_op_err(
+                "relation_create",
+                RelationOpError::EntityOp(EntityOpError::Tombstoned(id))
+            ),
+            ApplyError::NotFound { what: "entity", .. }
+        ));
+        assert!(matches!(
+            relation_op_err(
+                "relation_create",
+                RelationOpError::EntityOp(EntityOpError::Merged {
+                    id,
+                    into: EntityId::new(),
+                })
+            ),
+            ApplyError::Refused(WriteRefusal::EntityMergeConflict(_))
+        ));
+    }
+
+    #[test]
+    fn relation_type_redeclaration_is_a_state_conflict() {
+        use brain_core::Cardinality;
+        use brain_metadata::relation::types::relation_type_intern;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
+        let wtxn = db.write_txn().unwrap();
+        let declare = |symmetric| {
+            relation_type_intern(
+                &wtxn,
+                DeclScope::base("test"),
+                "knows",
+                None,
+                None,
+                Cardinality::ManyToMany,
+                symmetric,
+                1,
+                "",
+                1,
+            )
+        };
+
+        declare(false).unwrap();
+        let error = declare(true).unwrap_err();
+        assert!(matches!(
+            relation_type_op_err("relation_type_intern", error),
+            ApplyError::Refused(WriteRefusal::StateConflict(_))
+        ));
+    }
 
     /// Every relation refusal the caller can fix must leave the apply layer as
     /// an invalid request. Flattened into `Metadata` it becomes an engine
@@ -728,5 +985,327 @@ mod tests {
                 "{rendered} must classify as an invalid request, got {mapped:?}"
             );
         }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod subject_tests {
+    //! A relation row belongs to the subject whose memory asserted it. The
+    //! domain `Relation.subject` and the stored row must agree in both
+    //! directions through the apply path, and the refusal of properties with
+    //! no contributing subject must stay reachable from it.
+    use super::*;
+    use brain_core::{Cardinality, Entity, EntityId, EntityType, ExtractorId, RelationTypeId};
+    use brain_core::{Relation, SessionId};
+    use brain_metadata::entity::ops::normalize_name;
+    use brain_metadata::relation::ops::relation_get;
+    use brain_metadata::relation::types::relation_type_intern;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::{MetadataDb, RowScope};
+    use tempfile::TempDir;
+
+    use crate::write::{Phase, SupersedeReplacement, SupersedeTarget, Write, WriteId};
+
+    const NOW: u64 = 1_700_000_000_000_000_000;
+    const PROPERTIES: &[u8] = b"{\"since\":2020}";
+
+    fn scope() -> RowScope {
+        RowScope::from_bytes(1, [0xC3; 16])
+    }
+
+    fn write_for(phase: Phase) -> Write {
+        write_in(scope(), phase)
+    }
+
+    fn write_in(scope: RowScope, phase: Phase) -> Write {
+        Write::single(WriteId::new(), scope.space(), phase).with_namespace(scope.namespace())
+    }
+
+    fn knowledge_scope() -> RowScope {
+        RowScope::from_bytes(1, brain_metadata::knowledge_space(1))
+    }
+
+    struct Fixture {
+        _dir: TempDir,
+        db: MetadataDb,
+        ty: RelationTypeId,
+        from: EntityId,
+        to: EntityId,
+    }
+
+    fn fixture() -> Fixture {
+        fixture_in(scope())
+    }
+
+    /// Entities and the relation type, planted in `scope`. A knowledge-space
+    /// entity names no end user, so its mention carries none.
+    fn fixture_in(scope: RowScope) -> Fixture {
+        let dir = TempDir::new().unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
+        let wtxn = db.write_txn().unwrap();
+        let put = |name: &str| {
+            let id = EntityId::new();
+            let e = Entity::new_active(
+                id,
+                EntityType::PERSON_ID,
+                name.into(),
+                normalize_name(name),
+                NOW,
+            );
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                scope,
+                &e,
+                (!scope.is_knowledge_space()).then_some(FIXTURE_SUBJECT),
+                SessionId::NONE,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
+            id
+        };
+        let from = put("ada");
+        let to = put("charles");
+        let ty = relation_type_intern(
+            &wtxn,
+            DeclScope::base("test"),
+            "knows",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            NOW,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        Fixture {
+            _dir: dir,
+            db,
+            ty,
+            from,
+            to,
+        }
+    }
+
+    fn upsert(f: &Fixture, subject: Option<brain_core::SubjectId>, props: &[u8]) -> Phase {
+        Phase::UpsertRelation {
+            id: RelationId::new(),
+            ty: f.ty,
+            subject,
+            session: SessionId::NONE,
+            from: f.from,
+            to: f.to,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
+            confidence: 0.9,
+            evidence_memories: Vec::new(),
+            is_symmetric: false,
+            extractor: ExtractorId::from(0),
+            extracted_at_unix_nanos: NOW,
+            properties_blob: props.to_vec(),
+            valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
+            relation_type_intern_hint: None,
+        }
+    }
+
+    fn stored(f: &Fixture, id: RelationId) -> Relation {
+        let rtxn = f.db.read_txn().unwrap();
+        relation_get(&rtxn, id).unwrap().expect("row stored")
+    }
+
+    #[test]
+    fn a_relation_asserted_by_a_subject_reads_back_with_that_subject() {
+        let f = fixture();
+        let phase = upsert(&f, Some(FIXTURE_SUBJECT), PROPERTIES);
+        let wtxn = f.db.write_txn().unwrap();
+        let ack = apply_upsert_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &phase,
+            &write_for(phase.clone()),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let PhaseAck::UpsertedRelation(id, _) = ack else {
+            panic!("expected UpsertedRelation")
+        };
+
+        let got = stored(&f, id);
+        assert_eq!(got.asserted_by, Some(FIXTURE_SUBJECT));
+    }
+
+    #[test]
+    fn a_relation_with_no_key_source_is_stored_unattributed() {
+        let f = fixture();
+        let phase = upsert(&f, Some(FIXTURE_SUBJECT), &[]);
+        let wtxn = f.db.write_txn().unwrap();
+        let ack = apply_upsert_relation(&wtxn, None, &phase, &write_for(phase.clone())).unwrap();
+        wtxn.commit().unwrap();
+        let PhaseAck::UpsertedRelation(id, _) = ack else {
+            panic!("expected UpsertedRelation")
+        };
+
+        // The edge is written, and the domain value agrees with the row: the
+        // row names no subject, so neither does the relation.
+        assert_eq!(stored(&f, id).asserted_by, None);
+    }
+
+    #[test]
+    fn properties_with_no_contributing_subject_are_still_refused() {
+        let f = fixture();
+        // The phase names a subject but there is no key source to seal under,
+        // so the write is unattributed and carries a property blob.
+        let phase = upsert(&f, Some(FIXTURE_SUBJECT), PROPERTIES);
+        let wtxn = f.db.write_txn().unwrap();
+        let err = apply_upsert_relation(&wtxn, None, &phase, &write_for(phase.clone()))
+            .expect_err("properties with no subject key must be refused");
+        drop(wtxn);
+
+        match err {
+            ApplyError::InvalidRequest(detail) => assert!(
+                detail.contains("need a contributing subject"),
+                "wrong refusal: {detail}"
+            ),
+            other => panic!("expected the properties refusal, got {other:?}"),
+        }
+        let Phase::UpsertRelation { id, .. } = &phase else {
+            unreachable!()
+        };
+        let rtxn = f.db.read_txn().unwrap();
+        assert!(
+            relation_get(&rtxn, *id).unwrap().is_none(),
+            "a refused write stores no row"
+        );
+    }
+
+    #[test]
+    fn superseding_a_relation_that_has_properties_succeeds_and_keeps_the_subject() {
+        let f = fixture();
+        let first = upsert(&f, Some(FIXTURE_SUBJECT), PROPERTIES);
+        let wtxn = f.db.write_txn().unwrap();
+        let PhaseAck::UpsertedRelation(old_id, _) = apply_upsert_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &first,
+            &write_for(first.clone()),
+        )
+        .unwrap() else {
+            panic!("expected UpsertedRelation")
+        };
+        wtxn.commit().unwrap();
+
+        // The handler builds the replacement with `new_root`, which names no
+        // subject; the phase carries it.
+        let mut replacement = Relation::new_root(
+            RelationId::new(),
+            f.ty,
+            f.from,
+            f.to,
+            0.8,
+            vec![],
+            ExtractorId::from(0),
+            NOW + 1,
+            false,
+        );
+        replacement.properties_blob = PROPERTIES.to_vec();
+        let new_id = replacement.id;
+        let phase = Phase::Supersede {
+            target: SupersedeTarget::Relation(old_id),
+            replacement: SupersedeReplacement::Relation(Box::new(replacement)),
+            subject: Some(FIXTURE_SUBJECT),
+            at_unix_nanos: NOW + 2,
+        };
+        let wtxn = f.db.write_txn().unwrap();
+        apply_supersede_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &phase,
+            &write_for(phase.clone()),
+        )
+        .expect("a supersede of a relation with properties must not be refused");
+        wtxn.commit().unwrap();
+
+        assert_eq!(stored(&f, new_id).asserted_by, Some(FIXTURE_SUBJECT));
+        assert_eq!(stored(&f, old_id).asserted_by, Some(FIXTURE_SUBJECT));
+    }
+
+    /// A knowledge-space key can carry a nonzero user id. The row still
+    /// belongs to the tenant, so the write must not be refused for naming that
+    /// user and must not store it.
+    #[test]
+    fn a_knowledge_space_relation_names_no_subject_whoever_wrote_it() {
+        let scope = knowledge_scope();
+        let f = fixture_in(scope);
+        let phase = upsert(&f, Some(FIXTURE_SUBJECT), PROPERTIES);
+        let wtxn = f.db.write_txn().unwrap();
+        let ack = apply_upsert_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &phase,
+            &write_in(scope, phase.clone()),
+        )
+        .expect("a knowledge-space relation must not be refused for the user id");
+        wtxn.commit().unwrap();
+        let PhaseAck::UpsertedRelation(id, _) = ack else {
+            panic!("expected UpsertedRelation")
+        };
+
+        assert_eq!(stored(&f, id).asserted_by, None);
+    }
+
+    #[test]
+    fn superseding_a_knowledge_space_relation_names_no_subject() {
+        let scope = knowledge_scope();
+        let f = fixture_in(scope);
+        let first = upsert(&f, None, PROPERTIES);
+        let wtxn = f.db.write_txn().unwrap();
+        let PhaseAck::UpsertedRelation(old_id, _) = apply_upsert_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &first,
+            &write_in(scope, first.clone()),
+        )
+        .unwrap() else {
+            panic!("expected UpsertedRelation")
+        };
+        wtxn.commit().unwrap();
+
+        let mut replacement = Relation::new_root(
+            RelationId::new(),
+            f.ty,
+            f.from,
+            f.to,
+            0.8,
+            vec![],
+            ExtractorId::from(0),
+            NOW + 1,
+            false,
+        );
+        replacement.properties_blob = PROPERTIES.to_vec();
+        let new_id = replacement.id;
+        let phase = Phase::Supersede {
+            target: SupersedeTarget::Relation(old_id),
+            replacement: SupersedeReplacement::Relation(Box::new(replacement)),
+            subject: Some(FIXTURE_SUBJECT),
+            at_unix_nanos: NOW + 2,
+        };
+        let wtxn = f.db.write_txn().unwrap();
+        apply_supersede_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &phase,
+            &write_in(scope, phase.clone()),
+        )
+        .expect("a knowledge-space supersede must not be refused for the user id");
+        wtxn.commit().unwrap();
+
+        assert_eq!(stored(&f, new_id).asserted_by, None);
     }
 }

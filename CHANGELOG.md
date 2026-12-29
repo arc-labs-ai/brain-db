@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* Add native `MEMORY_GET` (0x002B / 0x00AB) for memory detail and durable pipeline stages, `SESSION_GET` (0x002C / 0x00AC) for session metadata and memory count, and `MEMORY_SIMILAR` (0x002D / 0x00AD) for ranked peers with optional same-speaker matching. `MEMORY_SIMILAR` returns the ranked prefix that fits in the response frame and sets `incomplete` when the scan budget leaves rows unvisited or the frame budget omits ranked peers.
+* Add `SPACE_CREATE.extraction` with `enabled` (default) and `disabled` modes fixed for the lifetime of the space. A replay with a different mode fails with `InvalidField(extraction)`. Writes in disabled spaces project extraction and stages that depend solely on it as `skipped`.
+* Add the `[memory]` settings `forget_grace` (604800 seconds) and `list_visit_budget` (4096 candidates per page).
+
+### Breaking changes
+
+* `MEMORY_LIST` adds literal `q` search, lifecycle and pipeline filters, scoped row filters, tagged totals and `scanned_through` for budget-limited pages. Creation time is the sole sort axis. Remove occurred, last-accessed and salience sort options, plus `text_contains`, `include_tombstoned` and `time_axis`. Rows add speaker, session ordinal, lifecycle, current and initial salience, counts and pipeline status. Remove `access_count`, `last_accessed_at_unix_nanos` and `source_request_id` from rows and `cumulative_count` and `is_final` from list pages.
+* `RECALL` replaces `kind_filter` with `kinds`, adds `speaker`, `entity` and lifecycle `state` filters, and returns a nullable per-hit `matched_question`. `state=forgotten` recalls soft-forgotten memories before their restore deadline.
+* `MEMORY_INSPECT` replaces the `found` response field with a not-found error for unavailable memories. Inspect returns anatomy sections with totals, truncation and pending indicators, accepts record-time and section-limit options, and makes vectors opt-in.
+* `SPACE_STATE` adds statement and restorable forgotten counts and per-kind census facets with explicit exactness.
+
 ## [0.4.3](https://github.com/arc-labs-ai/brain-db/compare/v0.4.2...v0.4.3) (2026-11-20)
 
 

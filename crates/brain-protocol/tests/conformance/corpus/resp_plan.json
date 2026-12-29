@@ -1,14 +1,81 @@
 {
-  "steps": [
-    {
-      "step_index": 0,
-      "memory_id": 33059591799037110662230,
-      "text": "first step",
-      "transition_kind": "Causal",
-      "confidence": 0.8,
-      "estimated_distance_to_goal": 0.5
-    }
-  ],
-  "is_final": true,
-  "plan_status": 0
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 34,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "steps": [
+      {
+        "step_index": 0,
+        "memory_id": 33059591799037110662230,
+        "text": "first step",
+        "transition_kind": "Causal",
+        "confidence": 0.8,
+        "estimated_distance_to_goal": 0.5
+      }
+    ],
+    "is_final": true,
+    "plan_status": 0
+  }
 }

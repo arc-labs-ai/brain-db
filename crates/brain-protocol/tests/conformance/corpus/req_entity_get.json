@@ -1,24 +1,27 @@
 {
-  "entity_id": [
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68
-  ],
-  "act_as": {
-    "namespace": "tenant-acme",
-    "space": "support-bot:user123"
+  "envelope": {},
+  "body": {
+    "entity_id": [
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68
+    ],
+    "act_as": {
+      "namespace": "tenant-acme",
+      "space": "support-bot:user123"
+    }
   }
 }

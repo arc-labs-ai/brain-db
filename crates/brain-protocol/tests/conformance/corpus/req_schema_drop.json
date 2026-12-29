@@ -1,25 +1,10 @@
 {
-  "namespace": "org",
-  "target_kind": 1,
-  "target_name": "mentors",
-  "force": true,
-  "request_id": [
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17
-  ],
-  "scope": 0
+  "envelope": {},
+  "body": {
+    "namespace": "org",
+    "target_kind": 1,
+    "target_name": "mentors",
+    "force": true,
+    "scope": 0
+  }
 }

@@ -7,6 +7,7 @@
 resolver = "2"
 members = [
     "crates/brain-core",
+    "crates/brain-blocking",
     "crates/brain-crypto",
     "crates/brain-protocol",
     "crates/brain-storage",
@@ -16,14 +17,20 @@ members = [
     "crates/brain-rerank",
     "crates/brain-planner",
     "crates/brain-extractors",
+    "crates/brain-extraction-worker",
+    "crates/brain-extraction-convert",
     "crates/brain-plugins",
     "crates/brain-llm",
     "crates/brain-ops",
+    "crates/brain-telemetry",
     "crates/brain-workers",
     "crates/brain-server",
     "crates/brain-http",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/vendor/gliner-rs"]
+
+[patch.crates-io]
+gliner-rs = { path = "crates/vendor/gliner-rs" }
 
 [workspace.package]
 edition = "2021"
@@ -40,7 +47,9 @@ publish = false
 # Centralize dependency versions here. Crates inherit with `dep.workspace = true`.
 [workspace.dependencies]
 # Async / runtime
-glommio = "0.9"
+glommio = { git = "https://github.com/glommio/glommio", rev = "87152827c190d6f12320e617303a0d0c2211184c" }
+backtrace = "0.3"
+perf-event-open = "0.7"
 tokio = { version = "1", features = [
     "net",
     "sync",
@@ -63,13 +72,13 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 ] }
 rustls-pemfile = "2"
 rcgen = "0.13"
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
 ] }
 # Runtime-agnostic mpsc (used at the Tokio↔Glommio shard boundary).
-flume = { version = "0.11", default-features = false, features = [
+flume = { version = "0.12", default-features = false, features = [
     "async",
     "select",
 ] }
@@ -83,7 +92,7 @@ bytes = "1"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1.5", default-features = false }
+hyper = { version = "1.12", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 # WebSocket framing + masking + close-handshake (used in M6).
 tokio-tungstenite = { version = "0.21", default-features = false, features = [
@@ -122,6 +131,7 @@ serde_bytes = "0.11"
 # protocol from the spec alone; rkyv stays for internal on-disk storage.
 ciborium = "0.2"
 serde_json = "1"
+schemars = "1.2.3"
 toml = "0.8"
 # Schema DSL parser — PEG grammar for `schema.brain`.
 pest = "2.7"
@@ -138,22 +148,15 @@ unicode-normalization = "0.1"
 jsonschema = { version = "0.18", default-features = false }
 
 # Storage / indexing
-# Pinned, not a range. redb 4.6.0 fires an internal debug assertion in
-# `page_manager.rs` (`!read_page_ref_counts.contains_key(&page)` during
-# `process_data_freed_pages_after_commit`) on the workload exercised by
-# `brain_metadata::llm_cache::tests::sweep_retains_live_sibling_with_same_hash_different_expiry`.
-# Bisected: that test passes on 4.1.0 and fails on 4.6.0, with no other
-# change. The assertion is in redb's page reference counting, so the
-# failure is about page lifetime accounting rather than anything this
-# workspace does. 4.6.0 measured no faster on the write path, so there is
-# nothing to trade for it. Lift the pin only once that test passes.
-redb = "=4.1.0"
+redb = "5"
+# Per-space stats: one roaring container per (dimension, key, slot >> 16) row.
+roaring = { version = "0.11.4", default-features = false, features = ["std"] }
 hnsw_rs = "0.3"
 # Lexical retrieval. We opt out of the default
 # `stopwords` feature because the retrieval contract binds "no stop-word
 # removal in v1" (preserves exact-ID queries like ACME-1247);
 # `mmap` + `lz4-compression` + `stemmer` are kept.
-tantivy = { version = "0.26", default-features = false, features = [
+tantivy = { version = "0.27", default-features = false, features = [
     "mmap",
     "stemmer",
     "lz4-compression",
@@ -163,10 +166,9 @@ tantivy = { version = "0.26", default-features = false, features = [
 candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
-tokenizers = "0.21"
+tokenizers = "0.23"
 
 # Math / SIMD
-matrixmultiply = "0.3"
 wide = "0.7"
 # Holographic Reduced Representations (brain-planner::vsa) bind/unbind
 # are circular convolutions; we lean on rustfft's well-tuned radix-N
@@ -179,7 +181,7 @@ rayon = "1.12"
 parking_lot = "0.12"
 
 # Caches
-lru = "0.16"
+lru = "0.18.2"
 
 # Small-vector inline storage — used for evidence inline arrays
 # (≤ 8 entries) on Statement.
@@ -195,11 +197,10 @@ aws-lc-rs = { version = "1.18", default-features = false, features = [
 ] }
 zeroize = "1.8"
 crc32c = "0.6"
-uuid = { version = "1.7", features = ["v5", "v7", "serde"] }
+uuid = { version = "1.7", features = ["v4", "v5", "v7", "serde"] }
 
 # Errors
 thiserror = "1"
-anyhow = "1"
 
 # Syscalls (mmap/mremap/munmap/fallocate/msync/madvise — used by brain-storage).
 libc = "0.2"
@@ -251,7 +252,20 @@ opt-level = 3
 debug = 1         # keep symbols for profiling
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# Panics unwind so `brain_core::contain` can end one computation over
+# untrusted input (a composer reply) without ending the process; the server
+# binary's panic hook aborts on every panic outside such a boundary.
+panic = "unwind"
+
+# Local and evaluation images (Dockerfile CARGO_PROFILE=release-local): the
+# release optimisation level and panic strategy, built in parallel — sixteen
+# codegen units per crate, LTO only within each crate — with line tables for
+# backtraces and profiles. Published images and benchmarks use `release`.
+[profile.release-local]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = "line-tables-only"
 
 [profile.bench]
 opt-level = 3

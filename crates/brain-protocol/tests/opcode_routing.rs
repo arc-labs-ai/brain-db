@@ -34,32 +34,6 @@ use brain_protocol::error::ProtocolError;
 /// rather than on the bytes, and the two failures stay distinguishable.
 const EMPTY_MAP: &[u8] = &[0xA0];
 
-/// Opcodes deliberately allocated without a handler yet.
-///
-/// `opcode.rs` marks these "handler implementations pending — wire surface
-/// allocated alongside the canonical admin range", which is a reasonable thing
-/// to do: reserving numbers next to their siblings keeps the range coherent.
-/// A comment cannot be checked, though, so the intent lives here instead.
-///
-/// The list is the point. A *fifth* unrouted opcode is a mistake and fails the
-/// tests below; implementing one of these and forgetting to remove it from the
-/// list also fails, so the list cannot quietly outlive the gap it describes.
-/// Both directions of a pending op are named, since the pair lands together.
-const PENDING: &[(&str, u16)] = &[
-    ("AdminTokenizeReq", 0x006A),
-    ("AdminTokenizeResp", 0x00EA),
-    ("AdminRegisterModelReq", 0x006B),
-    ("AdminRegisterModelResp", 0x00EB),
-    ("AdminAbortMigrationReq", 0x006C),
-    ("AdminAbortMigrationResp", 0x00EC),
-    ("AdminRetireFingerprintReq", 0x006D),
-    ("AdminRetireFingerprintResp", 0x00ED),
-];
-
-fn is_pending(op: Opcode) -> bool {
-    PENDING.iter().any(|(_, v)| *v == op.as_u16())
-}
-
 /// Every opcode the enum accepts, in numeric order.
 fn all_opcodes() -> Vec<Opcode> {
     (0..=u16::MAX)
@@ -90,7 +64,6 @@ fn every_request_opcode_routes_to_a_request_body() {
     let unrouted: Vec<Opcode> = all_opcodes()
         .into_iter()
         .filter(|op| op.is_request())
-        .filter(|op| !is_pending(*op))
         .filter(|op| is_unrouted(&RequestBody::decode(*op, EMPTY_MAP)))
         .collect();
 
@@ -113,7 +86,6 @@ fn every_response_opcode_routes_to_a_response_body() {
     let unrouted: Vec<Opcode> = all_opcodes()
         .into_iter()
         .filter(|op| op.is_response())
-        .filter(|op| !is_pending(*op))
         .filter(|op| is_unrouted(&ResponseBody::decode(*op, EMPTY_MAP)))
         .collect();
 
@@ -142,46 +114,6 @@ fn the_two_directions_do_not_overlap() {
             !(as_req && as_resp),
             "{op:?} ({:#06x}) routes as BOTH a request and a response",
             op.as_u16()
-        );
-    }
-}
-
-#[test]
-fn the_pending_list_does_not_outlive_the_gap() {
-    // An entry that now routes has been implemented, and leaving it listed
-    // means the list stops meaning "not implemented" — which is how a gap
-    // register becomes noise nobody reads.
-    let implemented: Vec<&str> = PENDING
-        .iter()
-        .filter(|(_, value)| {
-            let Ok(op) = Opcode::from_u16(*value) else {
-                return false;
-            };
-            if op.is_request() {
-                !is_unrouted(&RequestBody::decode(op, EMPTY_MAP))
-            } else {
-                !is_unrouted(&ResponseBody::decode(op, EMPTY_MAP))
-            }
-        })
-        .map(|(name, _)| *name)
-        .collect();
-
-    assert!(
-        implemented.is_empty(),
-        "these opcodes now route, so they are no longer pending — delete them \
-         from PENDING:\n  {}",
-        implemented.join("\n  ")
-    );
-}
-
-#[test]
-fn every_pending_entry_names_a_real_opcode() {
-    // A typo'd number would silently excuse an opcode that does not exist,
-    // while leaving the real one unguarded.
-    for (name, value) in PENDING {
-        assert!(
-            Opcode::from_u16(*value).is_ok(),
-            "PENDING lists {name} as {value:#06x}, which is not a declared opcode"
         );
     }
 }

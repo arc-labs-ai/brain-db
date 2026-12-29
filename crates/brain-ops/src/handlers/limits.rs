@@ -1,11 +1,6 @@
-//! Byte-length caps on client-supplied text and blob input, and the one
-//! refusal they all produce.
+//! Shared request limits and field validation for operation handlers.
 //!
-//! Every value here bounds the byte length of a single string or blob a
-//! client can send. Count caps — how many aliases, filter entries or ops one
-//! request may name — are per-op policy and stay with their handler.
-//!
-//! These are write-time bounds, and that is the point. `SCHEMA_GET`,
+//! Limits on stored fields apply at write time. `SCHEMA_GET`,
 //! `STATEMENT_GET`, `RELATION_GET` and `MEMORY_INSPECT` take no limit
 //! argument, so a stored value too large to frame makes that resource
 //! permanently unreadable with nothing the client can pass to recover it.
@@ -15,15 +10,13 @@
 //! Each cap is either derived from a constraint named in its own comment or
 //! labelled policy; there is no third kind.
 
+use brain_core::wire_field_caps::FREE_FORM_TEXT_MAX_BYTES;
+
 use crate::error::OpError;
 
 /// Identifier-ish string cap from the wire spec's universal field-cap table
 /// (§16.9.1): a name a caller types, looks up and indexes on.
 const IDENTIFIER_STRING_MAX_BYTES: usize = 256;
-
-/// Free-form text cap from the wire spec's universal field-cap table (§16.9.1):
-/// prose a human writes for another human to read back.
-const FREE_FORM_TEXT_MAX_BYTES: usize = 4096;
 
 /// Opaque blob cap from the wire spec's universal field-cap table (§16.9.1):
 /// bytes the server stores and returns without interpreting.
@@ -48,11 +41,6 @@ const _: () = assert!(
 /// that can be stored is a name that can be resolved; normalized names are also
 /// redb index keys, which the same cap keeps small.
 pub const ENTITY_NAME_MAX_BYTES: usize = IDENTIFIER_STRING_MAX_BYTES;
-
-/// Maximum bytes in a session title — the spec's identifier-ish cap. A title is
-/// a short label a caller names a session by and reads back on every
-/// `SESSION_LIST` row, which is the field shape that table governs.
-pub const SESSION_TITLE_MAX_BYTES: usize = IDENTIFIER_STRING_MAX_BYTES;
 
 /// Maximum bytes in one audit reason message — the spec's free-form text cap.
 /// A reason is prose an operator writes and another operator reads off a
@@ -87,6 +75,37 @@ pub const CATEGORY_MAX_BYTES: usize = 64;
 /// being a cap on parser and planner work — which is the whole reason this one
 /// exists. Sixteen KiB leaves room for substantial filter expressions.
 pub const QUERY_TEXT_MAX_BYTES: usize = 16 * 1024;
+
+/// Maximum bytes in a memory recall cue — the query-text cap.
+pub const RECALL_CUE_MAX_BYTES: usize = QUERY_TEXT_MAX_BYTES;
+
+/// Maximum bytes in a text goal for planning or reasoning — the query-text cap.
+pub const REASONING_TEXT_MAX_BYTES: usize = QUERY_TEXT_MAX_BYTES;
+
+/// Maximum bytes in an acting space name — the spec's identifier-ish cap.
+pub const SPACE_STRING_MAX_BYTES: usize = IDENTIFIER_STRING_MAX_BYTES;
+
+/// Maximum bytes in a space metadata blob — the spec's opaque-blob cap.
+pub const SPACE_METADATA_MAX_BYTES: usize = OPAQUE_BLOB_MAX_BYTES;
+
+/// Maximum bytes in entity-resolution context — the spec's free-form text cap.
+pub const RESOLUTION_CONTEXT_MAX_BYTES: usize = FREE_FORM_TEXT_MAX_BYTES;
+
+/// Maximum bytes in an entity name prefix filter — the entity name cap.
+pub const NAME_PREFIX_MAX_BYTES: usize = ENTITY_NAME_MAX_BYTES;
+
+/// Maximum bytes in a schema drop target — the qualified-name cap.
+pub const SCHEMA_DROP_TARGET_MAX_BYTES: usize = QNAME_MAX_BYTES;
+
+/// Policy limit on kind filter entries in a memory list request.
+pub const MEMORY_LIST_KINDS_MAX_ENTRIES: usize = 64;
+
+/// Maximum bytes in an ENTITY_TYPE_LIST or EXTRACTOR_LIST cursor.
+///
+/// Policy. A cursor is a name the registry holds: a schema name (at most 64
+/// code points, so 256 bytes) or a `namespace:name` qualified name. One KiB
+/// covers either and bounds the index key a cursor positions at.
+pub const LIST_NAME_CURSOR_MAX_BYTES: usize = 1024;
 
 /// Maximum bytes in one uploaded schema document.
 ///
@@ -145,12 +164,43 @@ pub fn check_byte_len(field: &str, len: usize, max: usize) -> Result<(), OpError
     Ok(())
 }
 
+/// Reject blank text and text containing ASCII control characters.
+pub fn check_printable(field: &str, value: &str) -> Result<(), OpError> {
+    let actual = if value.bytes().any(|byte| byte.is_ascii_control()) {
+        "contains an ASCII control character"
+    } else if value.trim().is_empty() {
+        "blank after trimming"
+    } else {
+        return Ok(());
+    };
+    Err(OpError::InvalidField {
+        field: field.to_owned(),
+        expected: Some("nonblank text without ASCII control characters".to_owned()),
+        actual: Some(actual.to_owned()),
+        reason: format!("{field} {actual}"),
+    })
+}
+
+/// Reject one client-supplied field when its entry count exceeds its cap.
+pub fn check_entry_count(field: &str, count: usize, max: usize) -> Result<(), OpError> {
+    if count > max {
+        return Err(OpError::InvalidField {
+            field: field.to_owned(),
+            expected: Some(format!("at most {max} entries")),
+            actual: Some(format!("{count} entries")),
+            reason: format!("{field} exceeds cap ({count} > {max} entries)"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn check_byte_len_reports_client_actionable_error() {
+        assert!(check_byte_len("title", 4, 4).is_ok());
         let err = check_byte_len("title", 5, 4).expect_err("oversize input must fail");
         let OpError::InvalidField {
             field,
@@ -165,5 +215,37 @@ mod tests {
         assert_eq!(expected.as_deref(), Some("at most 4 bytes"));
         assert_eq!(actual.as_deref(), Some("5 bytes"));
         assert!(reason.contains("title") && reason.contains('5') && reason.contains('4'));
+    }
+
+    #[test]
+    fn check_entry_count_reports_client_actionable_error() {
+        let max = MEMORY_LIST_KINDS_MAX_ENTRIES;
+        assert!(check_entry_count("kinds", max, max).is_ok());
+        let err = check_entry_count("kinds", max + 1, max).expect_err("excess entries must fail");
+        let OpError::InvalidField {
+            field,
+            expected,
+            actual,
+            ..
+        } = err
+        else {
+            panic!("excess entries must report the offending field");
+        };
+        assert_eq!(field, "kinds");
+        assert_eq!(expected.as_deref(), Some("at most 64 entries"));
+        assert_eq!(actual.as_deref(), Some("65 entries"));
+    }
+
+    #[test]
+    fn check_printable_accepts_nonblank_text() {
+        assert!(check_printable("act_as.space", " é ").is_ok());
+    }
+
+    #[test]
+    fn check_printable_refuses_ascii_controls_and_blank_text() {
+        for value in ["room\n", "a\x7fb", "", " \u{2003} "] {
+            let err = check_printable("act_as.space", value).expect_err("invalid text must fail");
+            assert!(matches!(err, OpError::InvalidField { field, .. } if field == "act_as.space"));
+        }
     }
 }

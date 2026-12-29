@@ -1,0 +1,24 @@
+{
+  "envelope": {},
+  "body": {
+    "survivor_statement_id": [
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146
+    ],
+    "reason_message": "the curated claim stands; the extraction was wrong"
+  }
+}

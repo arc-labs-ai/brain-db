@@ -4,9 +4,14 @@
 //! patterns: qname-keyed uniqueness, idempotent intern,
 //! `AlreadyExists` on diverging redefinition.
 
-use brain_core::{ExtractorId, ExtractorKind};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use std::ops::Bound;
 
+use brain_core::{ExtractorId, ExtractorKind};
+use brain_protocol::schema::validator::validate_schema_name;
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, TableHandle, WriteTransaction};
+
+use crate::scope_merge::merge_page;
+use crate::tables::audit::EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE;
 use crate::tables::extractor::{
     ExtractorDefinition, EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE, EXTRACTOR_ID_HIGH_WATER_TABLE,
 };
@@ -21,7 +26,9 @@ pub enum ExtractorOpError {
     Table(#[from] redb::TableError),
 
     #[error("invalid extractor identifier: {reason}")]
-    InvalidIdentifier { reason: &'static str },
+    InvalidIdentifier {
+        reason: std::borrow::Cow<'static, str>,
+    },
 
     #[error(
         "extractor {qname:?} already exists with id {existing_id:?} but kind / definition differ"
@@ -36,6 +43,13 @@ pub enum ExtractorOpError {
 
     #[error("only the system namespace's extractors are upgraded in place, not {0:?}")]
     NotSystemNamespace(String),
+
+    /// Refuses allocating an extractor id in a store that holds extractor or
+    /// extraction-audit rows but no id mark: the mark is written with the
+    /// first id, so its absence there means it was lost, and allocating
+    /// could reissue an id those rows still carry.
+    #[error("the extractor id mark is missing from a store that has issued extractor ids")]
+    IdMarkLost,
 }
 
 // ---------------------------------------------------------------------------
@@ -50,7 +64,7 @@ fn scope_get_rtxn(
 ) -> Result<Option<u32>, ExtractorOpError> {
     let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -69,7 +83,7 @@ fn scope_get_exact_wtxn(
     space: [u8; 16],
 ) -> Result<Option<u32>, ExtractorOpError> {
     let idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-    let got = idx.get(&(qname, space))?.map(|g| g.value());
+    let got = idx.get(&(space, qname))?.map(|g| g.value());
     Ok(got)
 }
 
@@ -78,7 +92,7 @@ fn scope_get_exact_wtxn(
 ///
 /// The row is gone, so the entry naming it must go — and ONLY that entry.
 /// One qname can have SEVERAL rows, one per scope that declared it, so
-/// clearing every `(qname, *)` entry would orphan a sibling scope's row: the
+/// clearing every entry for the qname would orphan a sibling scope's row: the
 /// row would survive with nothing resolving to it, and that scope's
 /// declaration would silently disappear.
 fn scope_remove_entry(
@@ -86,20 +100,9 @@ fn scope_remove_entry(
     qname: &str,
     id: u32,
 ) -> Result<(), ExtractorOpError> {
-    let owned: Vec<[u8; 16]> = {
-        let idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-        let mut out = Vec::new();
-        for entry in idx.range((qname, [0u8; 16])..=(qname, [0xFFu8; 16]))? {
-            let (k, v) = entry?;
-            if v.value() == id {
-                out.push(k.value().1);
-            }
-        }
-        out
-    };
     let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-    for sp in owned {
-        idx.remove(&(qname, sp))?;
+    for entry in idx.extract_if(.., |key, value| key.1 == qname && value == id)? {
+        entry?;
     }
     Ok(())
 }
@@ -108,12 +111,18 @@ fn scope_remove_entry(
 // Writes.
 // ---------------------------------------------------------------------------
 
+fn definition_matches(row: &ExtractorDefinition, kind: ExtractorKind, blob: &[u8]) -> bool {
+    row.kind == kind.as_u8() && row.definition_blob.as_slice() == blob
+}
+
 /// Intern (or look up) an extractor in one space.
 ///
 /// `SPACE_BASE` declares it tenant-wide; any other space declares an
 /// override that only that space resolves. Idempotency is judged against
 /// that one space's row, not an inherited one — otherwise a space could
 /// never adopt its own rule for a name the tenant already defines.
+/// An identical definition retains its id and advances its stored version
+/// when declared at a newer version.
 ///
 /// # Errors
 /// `InvalidIdentifier` for a malformed namespace/name, `AlreadyExists` when
@@ -138,17 +147,25 @@ pub fn extractor_intern(
     // Idempotency probe, this space only.
     let existing_id: Option<u32> = scope_get_exact_wtxn(wtxn, q.as_str(), space)?;
     if let Some(id_raw) = existing_id {
-        let row = {
-            let t = wtxn.open_table(EXTRACTORS_TABLE)?;
-            let guard = t.get(&id_raw)?;
-            guard
-                .map(|g| g.value())
-                .expect("qname index points to a missing row — file is corrupt")
-        };
-        let same = row.kind == kind.as_u8()
-            && row.schema_version == schema_version
-            && row.definition_blob == definition_blob;
-        if same {
+        let mut t = wtxn.open_table(EXTRACTORS_TABLE)?;
+        let row = t
+            .get(&id_raw)?
+            .ok_or_else(|| {
+                redb::StorageError::Corrupted(format!(
+                    "{} key ({space:?}, {q:?}) points to missing {} key {id_raw}",
+                    EXTRACTORS_BY_SCOPE_TABLE.name(),
+                    EXTRACTORS_TABLE.name(),
+                ))
+            })?
+            .value();
+        if definition_matches(&row, kind, &definition_blob) {
+            if row.schema_version < schema_version {
+                let restamped = ExtractorDefinition {
+                    schema_version,
+                    ..row
+                };
+                t.insert(&id_raw, &restamped)?;
+            }
             return Ok(ExtractorId::from(id_raw));
         }
         return Err(ExtractorOpError::AlreadyExists {
@@ -176,26 +193,18 @@ pub fn extractor_intern(
     }
     {
         let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &next_id_raw)?;
+        idx.insert(&(space, q.as_str()), &next_id_raw)?;
     }
     Ok(ExtractorId::from(next_id_raw))
 }
 
 /// Allocate the next `ExtractorId`, advancing the persisted high-water mark.
 ///
-/// An id is never reused. A schema replace removes an extractor's row but not
-/// the audit rows written against it: those still carry the number, so
-/// handing the same number to the next extractor registered would silently
-/// recredit every past extraction to a different extractor. The mark only
-/// rises, so a dropped id is retired for the life of the store.
-///
-/// The mark is a single row because `EXTRACTORS_TABLE` is keyed on the bare
-/// id — one id space serves every namespace and space in the store.
-///
-/// With no mark stored the store predates the table, and the highest live id
-/// is the correct starting point: numbering then continues above the
-/// extractors already on disk instead of restarting at 1 and colliding with
-/// them.
+/// The store-wide mark advances in the same transaction as the registry insert.
+/// The mark only rises, so a dropped extractor's id stays retired for the
+/// life of the store and is never reused. A store with no mark has issued no
+/// extractor id; one with no mark but extractor or audit rows lost its mark
+/// and is refused, because no row count can say which ids were issued.
 fn extractor_next_id(wtxn: &WriteTransaction) -> Result<u32, ExtractorOpError> {
     let stored: Option<u32> = wtxn
         .open_table(EXTRACTOR_ID_HIGH_WATER_TABLE)?
@@ -204,16 +213,14 @@ fn extractor_next_id(wtxn: &WriteTransaction) -> Result<u32, ExtractorOpError> {
     let high_water: u32 = match stored {
         Some(mark) => mark,
         None => {
-            let t = wtxn.open_table(EXTRACTORS_TABLE)?;
-            let mut max: u32 = 0;
-            for entry in t.iter()? {
-                let (k, _) = entry?;
-                let id = k.value();
-                if id > max {
-                    max = id;
-                }
+            let issued = !wtxn.open_table(EXTRACTORS_TABLE)?.is_empty()?
+                || !wtxn
+                    .open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)?
+                    .is_empty()?;
+            if issued {
+                return Err(ExtractorOpError::IdMarkLost);
             }
-            max
+            0
         }
     };
     let next = high_water
@@ -226,11 +233,10 @@ fn extractor_next_id(wtxn: &WriteTransaction) -> Result<u32, ExtractorOpError> {
     Ok(next)
 }
 
-/// Replace a SYSTEM-namespace extractor's stored definition in place when
-/// it differs from `definition_blob` (same id). A no-op when the row is
-/// absent (the normal intern registers it) or already identical. Refuses any
-/// namespace but the reserved system one: user extractors keep the strict
-/// refuse-on-divergence rule of [`extractor_intern`].
+/// Update a SYSTEM-namespace extractor's definition and version in place,
+/// preserving its id. An unregistered name or an exact match is a no-op.
+/// An index entry whose row is missing is refused as storage corruption.
+/// Only the reserved system namespace accepts updates through this function.
 ///
 /// # Errors
 /// [`ExtractorOpError::Storage`]-class failures from redb, or
@@ -254,14 +260,17 @@ pub fn extractor_replace_system_definition(
         return Ok(false);
     };
     let mut t = wtxn.open_table(EXTRACTORS_TABLE)?;
-    let current = t.get(&id_raw)?.map(|g| g.value());
-    let Some(mut row) = current else {
-        return Ok(false);
-    };
-    if row.kind == kind.as_u8()
-        && row.schema_version == schema_version
-        && row.definition_blob == definition_blob
-    {
+    let mut row = t
+        .get(&id_raw)?
+        .ok_or_else(|| {
+            redb::StorageError::Corrupted(format!(
+                "{} key ({SPACE_BASE:?}, {q:?}) points to missing {} key {id_raw}",
+                EXTRACTORS_BY_SCOPE_TABLE.name(),
+                EXTRACTORS_TABLE.name(),
+            ))
+        })?
+        .value();
+    if definition_matches(&row, kind, &definition_blob) && row.schema_version == schema_version {
         return Ok(false);
     }
     row.kind = kind.as_u8();
@@ -326,8 +335,32 @@ pub fn extractor_list(
     Ok(out)
 }
 
-/// Every extractor a caller in `space` resolves, among those declared in one
-/// of `namespaces`.
+/// One page of [`extractor_list_resolved`], in qualified-name order.
+#[derive(Debug, Default)]
+pub struct ExtractorPage {
+    extractors: Vec<ExtractorDefinition>,
+    next: Option<String>,
+    visited: usize,
+}
+
+impl ExtractorPage {
+    /// The listed extractors, and the qualified name to resume after when
+    /// more may follow.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<ExtractorDefinition>, Option<String>) {
+        (self.extractors, self.next)
+    }
+
+    /// Scope-index entries the page read, look-ahead included.
+    #[must_use]
+    pub fn entries_visited(&self) -> usize {
+        self.visited
+    }
+}
+
+/// One page of the extractors a caller in `space` resolves, among those
+/// declared in one of `namespaces`, by qualified name ascending, starting
+/// strictly after the qualified name `after`.
 ///
 /// Two boundaries, and a listing has to respect both:
 ///
@@ -337,9 +370,13 @@ pub fn extractor_list(
 ///   this layer has no opinion about which namespace is the system one.
 /// - **Space.** Declarations resolve narrowest-first, so a space sees its own
 ///   overlays plus the namespace base, and a sibling space's overlay is not
-///   something it resolves. Listing by namespace alone would surface it.
+///   something it resolves.
 ///
-/// Returns definitions sorted by id so a listing is stable across calls.
+/// Reads only the `(space, "<namespace>:")` index ranges of `space`'s chain
+/// for each namespace. The page lists at most `limit` extractors and reads
+/// at most `max_scan` index entries past its first name, plus one
+/// look-ahead per range; it carries the last qualified name it visited
+/// whenever an index entry follows.
 ///
 /// # Errors
 /// [`ExtractorOpError`] on a storage failure.
@@ -347,46 +384,44 @@ pub fn extractor_list_resolved(
     rtxn: &ReadTransaction,
     space: [u8; 16],
     namespaces: &[&str],
-) -> Result<Vec<ExtractorDefinition>, ExtractorOpError> {
-    // Candidate qnames first, from the scope index: the index is one row per
-    // (declaration, scope) and is small, while resolving each candidate needs
-    // the space chain rather than a single lookup.
-    let mut candidates: Vec<String> = Vec::new();
-    {
-        let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-        for entry in idx.iter()? {
-            let (k, _) = entry?;
-            let (qname, _) = k.value();
-            // A qname is `<namespace>:<name>`, so the part before the first
-            // colon is the declaring tenant.
-            let Some((declaring, _)) = qname.split_once(':') else {
-                continue;
-            };
-            if namespaces.contains(&declaring) && !candidates.iter().any(|q| q == qname) {
-                candidates.push(qname.to_string());
-            }
-        }
-    }
-
-    let mut ids: Vec<u32> = Vec::with_capacity(candidates.len());
-    for qname in &candidates {
-        // Narrowest-first: this is what keeps a sibling space's overlay out,
-        // and what lets a space's own override shadow the namespace base.
-        if let Some(id) = scope_get_rtxn(rtxn, qname, space)? {
-            ids.push(id);
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-
+    after: Option<&str>,
+    limit: usize,
+    max_scan: usize,
+) -> Result<ExtractorPage, ExtractorOpError> {
+    let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
     let t = rtxn.open_table(EXTRACTORS_TABLE)?;
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(row) = t.get(&id)? {
-            out.push(row.value());
+    let mut owners: Vec<&str> = namespaces.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    let mut sources = Vec::new();
+    for sp in space_chain(space) {
+        for namespace in &owners {
+            // A qname is `<namespace>:<name>`; `;` is the byte after `:`, so
+            // `[<namespace>:, <namespace>;)` holds exactly this namespace's.
+            let first = format!("{namespace}:");
+            let end = format!("{namespace};");
+            let lower = match after {
+                Some(after) if after >= end.as_str() => continue,
+                Some(after) if after >= first.as_str() => Bound::Excluded((sp, after)),
+                _ => Bound::Included((sp, first.as_str())),
+            };
+            let range = idx.range((lower, Bound::Excluded((sp, end.as_str()))))?;
+            sources.push(
+                range.map(|entry| entry.map(|(key, id)| (key.value().1.to_owned(), id.value()))),
+            );
         }
     }
-    Ok(out)
+    let mut page = ExtractorPage::default();
+    let stop = merge_page(sources, limit, max_scan, |_, id| {
+        let Some(row) = t.get(&id)?.map(|g| g.value()) else {
+            return Ok::<_, ExtractorOpError>(false);
+        };
+        page.extractors.push(row);
+        Ok(true)
+    })?;
+    page.next = stop.next;
+    page.visited = stop.visited;
+    Ok(page)
 }
 
 /// Drop every extractor `scope` declared. Extractors don't track an
@@ -408,11 +443,11 @@ pub fn extractor_drop_declared(
         let idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
         let t = wtxn.open_table(EXTRACTORS_TABLE)?;
         let mut out = Vec::new();
-        for entry in idx.iter()? {
+        for entry in idx.range((space, "")..)? {
             let (k, v) = entry?;
-            let (q, sp) = k.value();
-            if sp != space {
-                continue;
+            let (ksp, q) = k.value();
+            if ksp != space {
+                break;
             }
             let id = v.value();
             let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -441,42 +476,20 @@ pub fn extractor_drop_declared(
 // Helpers.
 // ---------------------------------------------------------------------------
 
-pub const NAMESPACE_MAX_LEN: usize = 32;
-pub const NAME_MAX_LEN: usize = 64;
-
 fn qname(namespace: &str, name: &str) -> String {
     format!("{namespace}:{name}")
 }
 
 fn validate_namespace(s: &str) -> Result<(), ExtractorOpError> {
-    if s.is_empty() {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "namespace must be non-empty",
-        });
-    }
-    if s.len() > NAMESPACE_MAX_LEN {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "namespace exceeds 32-char limit",
-        });
-    }
-    Ok(())
+    brain_core::validate_namespace_name(s).map_err(|err| ExtractorOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 fn validate_name(s: &str) -> Result<(), ExtractorOpError> {
-    if s.is_empty() {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "name must be non-empty",
-        });
-    }
-    // Code points, not bytes — matches the predicate/relation-type name
-    // validators so a multibyte name isn't clipped below the stated char
-    // limit. 64 code points is ≤ 256 bytes, within the wire identifier bound.
-    if s.chars().count() > NAME_MAX_LEN {
-        return Err(ExtractorOpError::InvalidIdentifier {
-            reason: "name exceeds 64-char limit",
-        });
-    }
-    Ok(())
+    validate_schema_name(s).map_err(|err| ExtractorOpError::InvalidIdentifier {
+        reason: err.to_string().into(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -514,6 +527,30 @@ mod tests {
     }
 
     #[test]
+    fn intern_obeys_namespace_name_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        let err = intern_pattern(&wtxn, "Acme", "p1", b"blob").unwrap_err();
+        assert!(matches!(err, ExtractorOpError::InvalidIdentifier { .. }));
+        let id = intern_pattern(&wtxn, "acme-co", "p1", b"blob").unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(id.raw(), 1);
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(
+            extractor_lookup_by_qname(&rtxn, DeclScope::base("Acme"), "p1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            extractor_lookup_by_qname(&rtxn, DeclScope::base("acme-co"), "p1")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn intern_fresh_assigns_id_1() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
@@ -535,12 +572,46 @@ mod tests {
     }
 
     #[test]
+    fn intern_restamps_identical_definition_at_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        let id = intern_pattern(&wtxn, "acme", "p1", b"x").unwrap();
+        let restamped_id = extractor_intern(
+            &wtxn,
+            DeclScope::base("acme"),
+            "p1",
+            ExtractorKind::Pattern,
+            2,
+            b"x".to_vec(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(restamped_id, id);
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let row = extractor_get(&rtxn, id).unwrap().unwrap();
+        assert_eq!(row.schema_version, 2);
+        assert_eq!(row.created_at_unix_nanos, 0);
+    }
+
+    #[test]
     fn intern_rejects_diverging_definition() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let wtxn = db.begin_write().unwrap();
         let id1 = intern_pattern(&wtxn, "acme", "p1", b"x").unwrap();
-        let err = intern_pattern(&wtxn, "acme", "p1", b"different").unwrap_err();
+        let err = extractor_intern(
+            &wtxn,
+            DeclScope::base("acme"),
+            "p1",
+            ExtractorKind::Pattern,
+            2,
+            b"different".to_vec(),
+            1,
+        )
+        .unwrap_err();
         match err {
             ExtractorOpError::AlreadyExists {
                 qname: q,
@@ -552,6 +623,60 @@ mod tests {
             other => panic!("expected AlreadyExists, got {other:?}"),
         }
         wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let row = extractor_get(&rtxn, id1).unwrap().unwrap();
+        assert_eq!(row.schema_version, 1);
+        assert_eq!(row.definition_blob, b"x");
+    }
+
+    #[test]
+    fn schema_replace_restamps_extractor_when_predicate_is_dropped() {
+        use crate::schema::store::{active_schema_ast, schema_upload_with_mode, SourceMode};
+        use brain_protocol::schema::{parse_schema, validate, SchemaItem};
+
+        let narrowed_source = r#"
+            namespace acme
+            define entity_type Person { attributes {} }
+            define extractor person_mentions {
+                kind: pattern
+                target: entity Person
+                patterns [ /\b([A-Z][a-z]+)\b/ ]
+                confidence: 0.7
+            }
+        "#;
+        let original_source = format!(
+            "{narrowed_source}\ndefine predicate prefers {{ kind: Preference object: Value<text> }}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let scope = DeclScope::base("acme");
+        let upload = |source: &str, mode: SourceMode| {
+            let validated = validate(&parse_schema(source).unwrap()).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            let version = schema_upload_with_mode(&wtxn, &validated, SPACE_BASE, 0, mode).unwrap();
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            let extractor = extractor_lookup_by_qname(&rtxn, scope, "person_mentions")
+                .unwrap()
+                .unwrap();
+            assert_eq!(extractor.schema_version, version);
+            (version, extractor.id())
+        };
+        let (version, extractor_id) = upload(&original_source, SourceMode::Merge);
+        assert_eq!(version, 1);
+        assert_eq!(
+            upload(narrowed_source, SourceMode::Replace),
+            (2, extractor_id)
+        );
+
+        let rtxn = db.begin_read().unwrap();
+        let active = active_schema_ast(&rtxn, scope).unwrap().unwrap();
+        assert!(!active
+            .items
+            .iter()
+            .any(|item| matches!(item, SchemaItem::Predicate(_))));
     }
 
     #[test]
@@ -638,11 +763,14 @@ mod tests {
 
     fn names_in(db: &Database, space: [u8; 16], namespaces: &[&str]) -> Vec<String> {
         let rtxn = db.begin_read().unwrap();
-        let mut out: Vec<String> = extractor_list_resolved(&rtxn, space, namespaces)
-            .unwrap()
-            .into_iter()
-            .map(|d| qname(&d.namespace, &d.name))
-            .collect();
+        let mut out: Vec<String> =
+            extractor_list_resolved(&rtxn, space, namespaces, None, usize::MAX, usize::MAX)
+                .unwrap()
+                .into_parts()
+                .0
+                .into_iter()
+                .map(|d| qname(&d.namespace, &d.name))
+                .collect();
         out.sort();
         out
     }
@@ -762,13 +890,135 @@ mod tests {
 
         // One name, and each scope resolves exactly one of them.
         let rtxn = db.begin_read().unwrap();
-        let in_team = extractor_list_resolved(&rtxn, TEAM, &["acme"]).unwrap();
+        let (in_team, _) = extractor_list_resolved(&rtxn, TEAM, &["acme"], None, 10, 10)
+            .unwrap()
+            .into_parts();
         assert_eq!(in_team.len(), 1);
         assert_eq!(in_team[0].extractor_id, overlay.raw());
 
-        let at_base = extractor_list_resolved(&rtxn, SPACE_BASE, &["acme"]).unwrap();
+        let (at_base, _) = extractor_list_resolved(&rtxn, SPACE_BASE, &["acme"], None, 10, 10)
+            .unwrap()
+            .into_parts();
         assert_eq!(at_base.len(), 1);
         assert_eq!(at_base[0].extractor_id, base.raw());
+    }
+
+    /// Every page of `space`'s listing for acme and the built-ins, `limit` at
+    /// a time: the `(qname, id)` rows and each page's length.
+    fn extractor_pages(
+        db: &Database,
+        space: [u8; 16],
+        limit: usize,
+    ) -> (Vec<(String, u32)>, Vec<usize>) {
+        let rtxn = db.begin_read().unwrap();
+        let (mut rows, mut lengths, mut after) = (Vec::new(), Vec::new(), None::<String>);
+        loop {
+            let (page, next) = extractor_list_resolved(
+                &rtxn,
+                space,
+                &["acme", SYSTEM],
+                after.as_deref(),
+                limit,
+                4096,
+            )
+            .unwrap()
+            .into_parts();
+            lengths.push(page.len());
+            rows.extend(
+                page.into_iter()
+                    .map(|d| (qname(&d.namespace, &d.name), d.extractor_id)),
+            );
+            match next {
+                Some(qname) => after = Some(qname),
+                None => return (rows, lengths),
+            }
+        }
+    }
+
+    fn in_team(wtxn: &WriteTransaction, space: [u8; 16], name: &str) -> u32 {
+        extractor_intern(
+            wtxn,
+            DeclScope::space("acme", space),
+            name,
+            ExtractorKind::Pattern,
+            1,
+            name.as_bytes().to_vec(),
+            0,
+        )
+        .unwrap()
+        .raw()
+    }
+
+    #[test]
+    fn extractor_pages_merge_the_chain_across_boundaries_narrowest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        let a_base = intern_pattern(&wtxn, "acme", "a", b"a").unwrap().raw();
+        intern_pattern(&wtxn, "acme", "b", b"b").unwrap();
+        let c = intern_pattern(&wtxn, "acme", "c", b"c").unwrap().raw();
+        let b = in_team(&wtxn, TEAM, "b");
+        let d = in_team(&wtxn, TEAM, "d");
+        in_team(&wtxn, OTHER_TEAM, "e");
+        intern_pattern(&wtxn, "acmex", "f", b"f").unwrap();
+        intern_pattern(&wtxn, "globex", "g", b"g").unwrap();
+        let builtin = intern_pattern(&wtxn, SYSTEM, "h", b"h").unwrap().raw();
+        wtxn.commit().unwrap();
+
+        let expected: Vec<(String, u32)> = [
+            ("acme:a", a_base),
+            ("acme:b", b),
+            ("acme:c", c),
+            ("acme:d", d),
+            ("brain:h", builtin),
+        ]
+        .into_iter()
+        .map(|(name, id)| (name.to_owned(), id))
+        .collect();
+        let (rows, lengths) = extractor_pages(&db, TEAM, 2);
+        assert_eq!(
+            rows, expected,
+            "qname order, each once as its narrowest row; no sibling overlay, no other namespace"
+        );
+        assert_eq!(lengths, [2, 2, 1]);
+        let (whole, lengths) = extractor_pages(&db, TEAM, 5);
+        assert_eq!(
+            (whole, lengths),
+            (expected, vec![5]),
+            "an exact fit carries no cursor"
+        );
+    }
+
+    #[test]
+    fn an_extractor_page_reads_the_same_entries_at_any_registry_size() {
+        for count in [10, 1000] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_db(&dir);
+            let wtxn = db.begin_write().unwrap();
+            for n in 0..count {
+                let name = format!("x{n:05}");
+                intern_pattern(&wtxn, "acme", &name, b"x").unwrap();
+                intern_pattern(&wtxn, "globex", &name, b"x").unwrap();
+            }
+            wtxn.commit().unwrap();
+            let rtxn = db.begin_read().unwrap();
+            let first =
+                extractor_list_resolved(&rtxn, TEAM, &["acme", SYSTEM], None, 3, 4096).unwrap();
+            assert_eq!(
+                first.entries_visited(),
+                4,
+                "{count} extractors per tenant held"
+            );
+            let (_, next) = first.into_parts();
+            let middle =
+                extractor_list_resolved(&rtxn, TEAM, &["acme", SYSTEM], next.as_deref(), 3, 4096)
+                    .unwrap();
+            assert_eq!(
+                middle.entries_visited(),
+                4,
+                "{count} extractors per tenant held"
+            );
+        }
     }
 
     #[test]
@@ -786,6 +1036,57 @@ mod tests {
 
     /// A retired extractor id is never reissued, so audit rows cannot be
     /// recredited to a different extractor.
+    /// A replace narrows to the scope it names. Dropping one space's
+    /// extractors leaves the namespace base's and every sibling space's
+    /// standing, whichever side of the named space their ids fall on.
+    #[test]
+    fn dropping_one_spaces_extractors_leaves_every_other_scope_standing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        for scope in [
+            DeclScope::base("acme"),
+            DeclScope::space("acme", [1u8; 16]),
+            DeclScope::space("acme", TEAM),
+            DeclScope::space("acme", OTHER_TEAM),
+        ] {
+            extractor_intern(
+                &wtxn,
+                scope,
+                "shared",
+                ExtractorKind::Pattern,
+                1,
+                b"blob".to_vec(),
+                0,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            extractor_drop_declared(&wtxn, DeclScope::space("acme", TEAM)).unwrap(),
+            1,
+            "a space replace removed more than the space's own declaration"
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
+        assert!(
+            idx.get(&(TEAM, "acme:shared")).unwrap().is_none(),
+            "the named space's extractor declaration survived its replace"
+        );
+        for (space, label) in [
+            (SPACE_BASE, "the namespace base"),
+            ([1u8; 16], "a space below the named one"),
+            (OTHER_TEAM, "a space above the named one"),
+        ] {
+            assert!(
+                idx.get(&(space, "acme:shared")).unwrap().is_some(),
+                "{label}'s extractor declaration was removed by another space's replace"
+            );
+        }
+    }
+
     #[test]
     fn dropping_an_extractor_retires_its_identifier() {
         let dir = tempfile::tempdir().unwrap();
@@ -865,10 +1166,9 @@ mod tests {
         );
     }
 
-    /// A store with no recorded mark continues numbering above the
-    /// extractors already persisted, so ids cannot clash.
+    /// A store with existing extractors refuses new ids if its high-water mark is missing.
     #[test]
-    fn seeding_extractors_without_a_high_water_mark_continues_above_live_ids() {
+    fn allocating_an_extractor_id_without_a_high_water_mark_refuses_when_rows_exist() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         {
@@ -890,22 +1190,28 @@ mod tests {
                 {
                     let q = qname("acme", name);
                     let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
+                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
                 }
             }
             wtxn.commit().unwrap();
         }
 
-        let next = {
-            let wtxn = db.begin_write().unwrap();
-            let id = intern_pattern(&wtxn, "acme", "gamma", b"blob").unwrap();
-            wtxn.commit().unwrap();
-            id
-        };
-        assert_eq!(
-            next.raw(),
-            13,
-            "a store without a mark must continue above its highest live identifier"
-        );
+        let wtxn = db.begin_write().unwrap();
+        assert!(matches!(
+            intern_pattern(&wtxn, "acme", "gamma", b"blob"),
+            Err(ExtractorOpError::IdMarkLost)
+        ));
+        drop(wtxn);
+
+        let wtxn = db.begin_write().unwrap();
+        assert!(scope_get_exact_wtxn(&wtxn, "acme:gamma", SPACE_BASE)
+            .unwrap()
+            .is_none());
+        assert!(wtxn
+            .open_table(EXTRACTOR_ID_HIGH_WATER_TABLE)
+            .unwrap()
+            .get(&())
+            .unwrap()
+            .is_none());
     }
 }

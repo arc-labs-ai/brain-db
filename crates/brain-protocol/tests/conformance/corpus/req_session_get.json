@@ -1,0 +1,12 @@
+{
+  "envelope": {},
+  "body": {
+    "session_id": 9007199254740993,
+    "act_as": {
+      "namespace": "tenant",
+      "space": "support-bot:user123",
+      "subject": "reader",
+      "grant": 2
+    }
+  }
+}

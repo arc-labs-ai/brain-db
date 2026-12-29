@@ -23,12 +23,11 @@ struct MemoryMetadata {
     text_size: u32,                       // 4 bytes (in `texts` table)
 
     // Temporal
-    created_at: u64,                      // 8 bytes (unix nanoseconds)
+    ingested_at: u64,                     // 8 bytes (Unix nanoseconds at Brain acceptance)
     last_accessed_at: u64,                // 8 bytes
     forgot_at: Option<u64>,               // 8+1 bytes
     tombstoned_at: Option<u64>,           // 8+1 bytes
     consolidated_at: Option<u64>,         // 8+1 bytes (when promoted to Consolidated)
-    occurred_at: Option<u64>,             // 8+1 bytes; client EVENT time, distinct from created_at
 
     // Salience
     salience: f32,                        // 4 bytes (current)
@@ -46,17 +45,17 @@ struct MemoryMetadata {
     edges_in_count: u32,                  // 4 bytes
 
     // Dedup index back-reference
-    content_hash: Option<[u8; 32]>,       // Some(BLAKE3(text)) iff the write deduplicated
+    content_hash: Option<[u8; 32]>,       // keyed dedup digest; Some for every native ENCODE
 
     // Provenance
     encoded_at_lsn: u64,                  // WAL position of the ENCODE that wrote this row; 0 = unknown
 }
 ```
 
-Three fields are worth more than their byte count:
+Timestamp and write tracking fields:
 
-- **`occurred_at`** is the client-supplied **event** time — when the memory's content actually happened — and is deliberately a separate field from `created_at` (the server's write time). Collapsing the two would make "what happened last Tuesday" unanswerable for anything ingested later, and it is `occurred_at` that drives the recency ranking term.
-- **`content_hash`** is `Some` only when the write took the dedup path. It exists so a FORGET or a slot reclamation can evict the matching `fingerprints` row **in the same write transaction as the tombstone**, rather than leaving a dedup entry pointing at a memory that no longer exists. It is `None` on the dedup-off path so that path does not pay 32 bytes per row.
+- **`ingested_at`** is Brain's acceptance time in Unix nanoseconds. Source creation time is carried in the sealed source context. Each assertion can carry its own event or state time.
+- **`content_hash`** is the row's fingerprint index digest — a keyed BLAKE3 under the `(space, subject)` partition's MAC key, never a bare content hash — and is `Some` whenever the ENCODE that wrote the row carried a content hash, which every native ENCODE does. It exists so a FORGET, a RESTORE or a slot reclamation can address the matching `fingerprints` row **in the same write transaction as the tombstone**, rather than leaving a dedup entry pointing at a memory that no longer exists. It is `None` only for a write that carried no content hash.
 - **`encoded_at_lsn`** is the WAL position of the ENCODE that created the row, surfaced to clients as `MemoryResult.lsn`. It is what lets a caller chain `recall → subscribe --from-lsn lsn+1` and follow one memory's downstream events from the moment it was written. `0` means unknown — a deployment with no WAL sink.
 
 Total: ~180 bytes per row. With redb's per-row overhead, ~190 bytes effective.
@@ -72,12 +71,12 @@ For 1M memories: ~150 MB.
 - `space_id` — owning agent (the inner half of the owner scope). Searches typically filter by agent.
 - `session_id` — bucket the memory belongs to (one of an space's sessions).
 
-The `memories` primary table is `MemoryId`-keyed; the `(namespace_id, space_id)` owner scope lives on the row value and is the leading prefix of the per-tenant `memories_by_agent_timeline` index ([`02_table_layout.md`](02_table_layout.md) §4), so a timeline scan for one `(namespace, space)` can never traverse another tenant's rows.
-- `slot_id` and `slot_version` — locate the vector in the arena. Version disambiguates reused slots.
+The `memories` primary table is `MemoryId`-keyed; the `(namespace_id, space_id)` owner scope lives on the row value and is the leading prefix of the per-tenant `memories_by_space_timeline` index ([`02_table_layout.md`](02_table_layout.md) §4), so a timeline scan for one `(namespace, space)` can never traverse another tenant's rows.
+- `slot_id` and `slot_version` — identify the slot and generation encoded in the MemoryId; the sealed vector is a by-ID redb row.
 
 #### 2.2 Kind
 
-One of `Episodic`, `Semantic`, `Consolidated`. Set at creation; can be changed via `UPDATE_KIND` operation.
+One of `Episodic`, `Semantic`, `Consolidated`. Set at creation; extraction may reclassify it from the statements it produced.
 
 #### 2.3 Text size
 
@@ -88,7 +87,7 @@ Cached size of the text (in the `texts` table). Lets Brain quickly answer "how b
 - `created_at` — when the memory was first encoded.
 - `last_accessed_at` — when the memory was last returned in a RECALL response.
 - `forgot_at` — set on FORGET; null otherwise.
-- `tombstoned_at` — set on the same FORGET event; redundant with `forgot_at` in v1, distinguished for future fine-grained handling.
+- `tombstoned_at` — set on the same FORGET event; redundant with `forgot_at`, distinguished for future fine-grained handling.
 - `consolidated_at` — set when an Episodic memory is promoted to Consolidated.
 
 All times are unix nanoseconds; 64-bit handles dates well past year 2200.
@@ -107,13 +106,17 @@ The fingerprint of the model that produced this memory's vector. Used for cross-
 
 #### 2.7 Flags (bit-packed)
 
-| Bit | Meaning |
-|---|---|
-| 0 | Active (1) vs tombstoned (0) |
-| 1 | Hard-forgotten (vector zeroed) |
-| 2 | Pinned (won't be auto-evicted) |
-| 3 | Reserved for staleness flag (set if vector hasn't been re-embedded after model change) |
-| 4-31 | Reserved |
+| Bit | Constant | Meaning |
+|---|---|---|
+| 0 | `ACTIVE` | Active (1) vs tombstoned (0) |
+| 1 | `HARD_FORGOTTEN` | Vector was zeroed by a hard FORGET |
+| 2 | `PINNED` | Inert. See below |
+| 3 | `STALE` | Vector is stale: the model fingerprint changed and the memory has not been re-embedded |
+| 4–31 | `RESERVED_MASK` | Reserved |
+
+Bit 3 is a live flag, not a reservation — `STALE` is defined and set.
+
+Bit 2 is **inert**: `PINNED` is defined and nothing in the engine reads it. It would protect a memory from eviction, and **there is no eviction** — nothing removes a memory for capacity pressure or low salience. Removal is always an explicit FORGET followed by tombstone and, after the grace window, slot retirement. Decay clamps salience at a floor of 0.05 and erases nothing. So the bit is reserved space with a name, and setting it changes no behaviour.
 
 #### 2.8 Edge counts
 
@@ -127,25 +130,35 @@ The fingerprint of the model that produced this memory's vector. Used for cross-
 
 The most common access. O(log N) lookup.
 
-#### 3.2 By agent
+#### 3.2 By space
 
-To list an space's memories: a range scan of `memories` by MemoryId range corresponding to the agent. Since MemoryIds encode their shard in the high bits, this is a tight range.
+A `MemoryId` is **shard**-clustered, not space-clustered: `shard_id` leads, then `slot_id`, then `version`. So within a shard, ids are slot-ordered — roughly creation order — and a space's memories are scattered across that slot space. A key range cannot isolate one space.
 
-Note — looking at the MemoryId layout ([02.02 Memory](../02_data_model/02_memory.md)) — MemoryIds are not strictly space-clustered. The shard_id_runtime is in the high bits, then slot_id, then slot_version. So MemoryIds within a shard are slot-id-ordered (which is roughly creation-time-ordered).
+The auxiliary index this needs **exists**: `memories_by_space_timeline`, keyed on a scope-prefixed composite whose leading field is `(namespace_id, space_id)`. A timeline scan for one `(namespace, space)` is therefore a contiguous range that cannot traverse another tenant's rows.
 
-To list an space's memories, an auxiliary index would be required. Brain does not currently have one in the table layout above; an `(SpaceId, MemoryId) → ()` index table would need to be added. This is an open question.
-
-In v1, listing an space's memories means scanning all memories in the shard and filtering by space_id. For shards with thousands of spaces, this is wasteful. For shards with one or few spaces per shard, it's fine.
+That index is what the single-space exact-scan lane range-scans before resolving each candidate's vector ([09.02](../09_indexing/02_hnsw_operations.md) §24), which is also where the per-space size gate lives.
 
 #### 3.3 By session
 
-`(SpaceId, SessionId, MemoryId) → ()` index would enable this efficiently. Same open question as agent index.
+There is no `(SpaceId, SessionId, MemoryId)` index, and the read paths do not want one.
 
-For v1, `RECALL` with a session filter applies the filter post-search; no metadata-side index is used for it.
+On the vector lane, session is one predicate in the per-candidate admission closure — and a free one, because the closure already reads the full `MemoryMetadata` row for the space, kind and created-at checks, so `session_id` is a field it has in hand. The cost stays bounded by HNSW visits rather than by corpus size ([09.05](../09_indexing/05_filtering.md) §4).
+
+On the lexical lane, session **is** indexed: `memory_text.tantivy/` carries a `session` u64 field as `INDEXED | FAST`, so the front filter narrows to one session as a term filter before any expensive stage runs ([`06_tantivy_layout.md`](06_tantivy_layout.md) §2).
+
+`sessions` and `session_by_scope` serve the session *registry* — `SESSION_LIST` ordered by activity — not memory lookup.
 
 #### 3.4 Range scans by time
 
-UUIDv7's time-ordered prefix means range scans by MemoryId approximate range scans by creation time. "Memories created since X" is a tight range scan starting from a synthetic MemoryId derived from X.
+**A `MemoryId` carries no timestamp**, so there is no synthetic id to derive from a time and no key range that means "since X". The layout is `shard_id` (u16), `slot_id` (u48), `version` (u32), reserved — see [`02_table_layout.md`](02_table_layout.md) §2.
+
+What a keyed scan gives you is slot order within one shard, which approximates creation order because slots come from a monotonic counter. That is enough to iterate a shard oldest-first; it is not enough to seek to a time.
+
+Time-bounded reads go through a field or an index instead:
+
+- `ingested_at` on the row. The vector lane's `created_at_ms` filter compares inclusive millisecond buckets of that stamp.
+- `memories_by_space_timeline`, the per-tenant timeline index, whose key is scope-prefixed and carries the timestamp.
+- `statements_by_event_time` for the statement side.
 
 ### 4. Updates
 
@@ -186,7 +199,7 @@ metadata.forgot_at = Some(now());
 metadata.tombstoned_at = Some(now());
 ```
 
-The row stays for the grace period. After grace, the slot is reclaimed and the row is deleted.
+The soft-forgotten row is eligible for restore until its restore deadline, computed from the forget time and the configured `[memory] forget_grace` (default seven days). Slot reclamation may retire the slot and delete the row at or after that deadline.
 
 ### 6. Reclamation
 
@@ -206,7 +219,7 @@ Most queries filter for active memories (flag bit 0 = 1). Brain either:
 - Adds a filter expression to the query (and pays the cost of reading inactive rows).
 - Maintains a separate index of active memory IDs. Not currently done.
 
-For v1, post-filter is the approach. The cost is minor — most rows are active.
+post-filter is the approach. The cost is minor — most rows are active.
 
 ### 8. Sizing analysis
 
@@ -216,11 +229,9 @@ For 10M memories: ~1.5 GB just for the memory table. redb's overhead adds ~20-30
 
 For comparison, the vector arena at 10M memories is 15 GB. The metadata table is ~10% of arena size.
 
-### 9. Cross-version compatibility
+### 9. Typed row encoding
 
-The row's binary layout is rkyv-encoded, so a row written against a different field set does not decode. Adding a field therefore bumps the one storage format version the file carries (see [`02_table_layout.md`](02_table_layout.md) §6).
-
-There is no migration — not lazily per row, not eagerly on startup. A file stamped with any version other than the current one is refused at open, and a bump means a fresh data directory.
+The row uses typed rkyv encoding. A field layout change requires a [store reset](../00_overview/03_versioning.md#reset-procedure).
 
 ### 10. The "fresh memory" lifecycle
 
@@ -508,12 +519,14 @@ Brain allocates **neither** id.
 - `space_id` is derived: `UUIDv5(namespace, space_string)`, computed at request ingress. The same string always derives the same id, so a client never has to store a handle.
 - `session_id` is the client's own `u64`. There is no allocator, no monotonic counter to exhaust, and no gap-free guarantee to maintain.
 
-### 5. Creation — implicit and explicit
+### 5. Creation
 
-Both rows are created two ways, and both are first-class:
+A space row is created only explicitly, via `SPACE_CREATE`, and must exist before any memory read or write in the space. A read or write in a space never created is refused with `InvalidArgument` (code 64) and the message "space not found"; no write creates a space. `SPACE_CREATE` is idempotent — a create for an existing row returns it with `created = false`.
 
-1. **Implicitly, on first write.** The apply path upserts the space and session rows in the *same* redb write transaction as the memory, stamping `created_at` on first sight and bumping `last_active` and the counts thereafter. Because it is one transaction, the registry cannot drift from the data on a crash: either both landed or neither did. WAL recovery replays the same helper, so a recovered shard rebuilds the registry rather than inheriting a stale one.
-2. **Explicitly**, via `SPACE_CREATE` / `SESSION_CREATE`. Idempotent — a create for an existing row returns it with `created = false`. This is for attaching metadata or a title ahead of the first write, never a precondition for writing.
+A session row is created two ways, and both are first-class:
+
+1. **Implicitly, on first write.** The apply path upserts the session row in the *same* redb write transaction as the memory, stamping `created_at` on first sight and bumping `last_active` and the counts of the session and its space thereafter. Because it is one transaction, the registry cannot drift from the data on a crash: either both landed or neither did. WAL recovery replays the same helper, so a recovered shard rebuilds the registry rather than inheriting a stale one.
+2. **Explicitly**, via `SESSION_CREATE`. Idempotent — a create for an existing row returns it with `created = false`. This is for attaching metadata or a title ahead of the first write, never a precondition for writing.
 
 ### 6. The default session
 
@@ -529,7 +542,7 @@ There is no per-space session cap. `session_id` is the client's `u64`, not a ser
 
 Nothing in these tables is renameable. A space's string is the input its id was derived from — changing it would derive a different space, which is a different space. A session's `title` is display metadata set at create time.
 
-`SESSION_CREATE` carries the optional `title` itself and is `act_as`-aware, so naming a session is tenant-facing, not an operator privilege. The `ADMIN_CREATE_SESSION` / `ADMIN_RENAME_SESSION` opcodes that once held that job are refused on the wire, and nothing renames a session on either plane.
+`SESSION_CREATE` carries the optional `title` and is `act_as`-aware. Sessions cannot be renamed through either interface.
 
 ### 9. Deletion
 
@@ -541,7 +554,7 @@ Nothing in these tables is renameable. A space's string is the input its id was 
 
 So a scope delete reuses the forget machinery rather than re-implementing graph teardown. `SESSION_DELETE` defaults to a soft tombstone (`hard = true` zeroes immediately); `SPACE_DELETE` is GDPR erasure and is always hard. Deleting a scope with no registry row is a lenient success with `existed = false`.
 
-The v1 cascade is synchronous — it tombstones every matching memory in one pass. A very large delete should eventually chunk behind a resumable cursor.
+The cascade is synchronous — it tombstones every matching memory in one pass. A very large delete should eventually chunk behind a resumable cursor.
 
 ### 10. Denormalized counts
 
@@ -556,7 +569,7 @@ let (lo, hi) = session_scope_range_bounds(namespace_id, space_id);
 let sessions = session_by_scope.range(lo..=hi)?.rev();   // newest-first by last_active
 ```
 
-`SPACE_LIST` for one namespace is the analogous forward scan over `spaces`. In v1 it covers only the caller-shard's spaces, which is why the response carries `cross_shard_complete` — a client treats `false` as "this listing is partial", not as an error.
+`SPACE_LIST` for one namespace is the analogous forward scan over `spaces`. it covers only the caller-shard's spaces, which is why the response carries `cross_shard_complete` — a client treats `false` as "this listing is partial", not as an error.
 
 ### 12. Cross-space separation
 
@@ -773,7 +786,6 @@ Currently, Brain enforces idempotency-required for:
 - FORGET
 - LINK
 - UNLINK
-- UPDATE_KIND, UPDATE_SESSION
 - TXN_BEGIN, TXN_COMMIT
 
 For these operations, RequestId is mandatory. The wire protocol's validation checks for it.
@@ -813,7 +825,6 @@ Text is read:
 
 - **In RECALL responses** when the client requests text (an option, not the default).
 - **By the consolidation worker** when summarizing source memories.
-- **By the migration worker** when re-embedding with a new model.
 - **Rarely** for debugging or admin tools.
 
 Most queries don't need text. The default `RECALL` returns memory IDs and metadata, not text. Clients explicitly opt in via a flag.
@@ -840,42 +851,37 @@ Invalid UTF-8 is rejected at validation.
 
 ### 6. Text deduplication
 
-Brain supports **opt-in fingerprint deduplication** at ENCODE time. When the caller passes `EncodeRequest.deduplicate = true`, Brain consults a fingerprint index before allocating a new slot; on a hit, the existing `MemoryId` is returned and no new slot, WAL record, or HNSW node is created.
+Every native ENCODE stores a content fingerprint, and an ENCODE without `allow_duplicates` consults the fingerprint index before allocating a new slot; on a hit, the existing `MemoryId` is returned and no new slot, WAL record, or HNSW node is created. `allow_duplicates = true` skips only that lookup: the write still allocates, and its fingerprint still enters the index.
 
 #### 6.1. Scope
 
-Fingerprint dedup is scoped per `(shard, space_id, session_id)`. The same text encoded by:
+Fingerprint dedup is scoped per `(space, subject)`. The index key is `space_id(16) + subject(16) + digest(32)`, where the all-zero subject is the partition of a memory that names no subject. The same text encoded:
 
-- the same agent in the same session → **dedup hit** (returns existing `MemoryId`).
-- the same agent in a *different* session → **no hit** (different memory, allocated fresh). This preserves the spec's original observation that the same utterance in different episodic sessions is semantically different.
-- a different space → **no hit**. The fingerprint table is partitioned by `space_id` for both privacy (one space's encoded text never matches against another's index) and ownership clarity (each agent owns its own dedup index).
+- in the same space for the same subject, by the same creator → **dedup hit** (returns the existing `MemoryId`).
+- for a different subject, or by a different named creator → **no hit**. Two subjects saying the same thing are two facts, and an unscoped index would make the returned id a cross-subject membership oracle.
+- in a different space → **no hit**. One space's encoded text never matches against another's index.
 
 Cross-shard dedup is not supported. The fingerprint table is per-shard, and routing already hashes the space to a single shard, so all of that space's memories live in one shard's table.
 
 #### 6.2. Hash
 
-The fingerprint is `BLAKE3(canonical_utf8(text))[..32]` — the first 32 bytes of BLAKE3 over the UTF-8 byte representation of the text. Canonicalisation in v1 is a no-op (the bytes go in as-is); future spec revisions may add NFC normalisation if cross-platform consistency becomes a real concern.
+The fingerprint preimage is `BLAKE3(text)` over the UTF-8 bytes as sent, or, when the source context names a creator, a BLAKE3 derive-key hash (context `"brain encode speaker content"`) over the normalized creator's length, the creator and the text. The index stores a keyed BLAKE3 digest of the preimage under a random 256-bit MAC key held per `(space, subject)` and sealed under that subject's data key, so computing a probe needs key material that subject erasure destroys.
 
-#### 6.3. Tombstone semantics
+#### 6.3. Newest memory wins
 
-Dedup only hits **Active** memories. If the matching memory has been tombstoned (soft FORGET, hard FORGET, or worker-reclaimed), the dedup lookup misses and a fresh memory is allocated. Implementations are free to either:
+Every native ENCODE — an `allow_duplicates` write and an ENCODE inside a transaction included — inserts its fingerprint, replacing any entry for the same text and creator. A dedup lookup therefore finds the newest memory written for that text and creator.
 
-(a) check the memory's state on every lookup (simpler), or
-(b) evict the fingerprint entry on every FORGET / reclamation (faster lookup, more write paths to maintain).
+#### 6.4. Tombstone semantics
 
-v1 chooses **(b)** — eviction on FORGET / reclamation — because the read path is the hot path. `do_forget` removes the matching `(space_id, session_id, content_hash)` entry in the same write transaction as the tombstone.
-
-#### 6.4. Default
-
-Dedup is **off by default**. Callers that want it must opt in explicitly. The default-off reflects Brain's primitive: "one ENCODE call → one memory" is the simpler, more predictable model, and avoids silently merging memories whose distinct identity might matter to a downstream cognitive operation.
+Dedup only hits **Active** memories. FORGET and slot reclamation evict the memory's fingerprint entry in the same write transaction as the tombstone, addressing it through the row's `content_hash` digest; an entry that already names another memory is left in place. RESTORE re-inserts the entry. A lookup whose entry names a row that is missing, inactive or of different content is refused (`InvalidDedupEvidence`) rather than answered.
 
 #### 6.5. Storage cost
 
-The fingerprint table adds, per Active memory under dedup, one row of `space_id(16) + session_id(8) + content_hash(32) + memory_id(16) = 72 bytes`. At 1M Active memories per shard with 100% dedup-on, this is ~72 MiB of additional redb storage — comfortably within the spec's metadata-budget envelope.
+The fingerprint table adds one row per Active memory: a 64-byte key (`space_id(16) + subject(16) + digest(32)`) and a 24-byte value (`memory_id(16) + inserted_at(8)`). At 1M Active memories per shard this is ~88 MiB of additional redb storage before per-row overhead.
 
 #### 6.6. Refcount?
 
-Earlier drafts considered a refcount table (so a single stored text could back N memories). v1 rejects that: dedup hit means the *same MemoryId is returned*, not "a new MemoryId backed by shared storage." Two callers asking for dedup get the same `MemoryId`; there's no refcount because there's only ever one row.
+A dedup hit returns the matching stored MemoryId.
 
 #### 6.7. Use cases
 
@@ -885,12 +891,9 @@ Earlier drafts considered a refcount table (so a single stored text could back N
 
 ### 7. Text size limits
 
-The text byte size is configurable:
+**There is no `[memory]` config section and no `max_text_bytes` key.** The top-level config uses `deny_unknown_fields`, so a TOML file naming either is a boot failure, not a default.
 
-```
-[memory]
-max_text_bytes = 1048576    # 1 MB default
-```
+What actually bounds a memory's text is the wire frame: `MAX_PAYLOAD_BYTES` is `(1 << 24) - 1` — 16 MiB less one byte — enforced by the header's 24-bit length field. The ENCODE handler applies no byte cap of its own. (Other client-supplied strings *are* capped per field — entity names and session titles at 256 bytes, audit reasons at 4 KiB, statement values at 64 KiB, query text at 16 KiB, a schema document at 1 MiB — but memory text is not among them.)
 
 Practical limits:
 
@@ -961,22 +964,17 @@ For 10M memories: ~5 GB.
 
 Text typically dominates the metadata store's disk footprint. Operators planning capacity should size for text at the expected average size.
 
-### 14. The "store-text=no" mode
+### 14. There is no "store-text=no" mode
 
-For deployments that don't want text stored in Brain (e.g., text is in another system; Brain just holds vectors):
+**No `store_text` key exists, and there is no `[memory]` section to put one in.**
+Brain always writes a memory's text to `texts`, and the top-level config's
+`deny_unknown_fields` turns an attempt to disable that into a boot failure.
 
-```
-[memory]
-store_text = false
-```
-
-In this mode:
-- The wire protocol's ENCODE still requires text (so Brain can embed it).
-- After embedding, the text is discarded — not written to `texts`.
-- RECALL responses can't return text.
-- Migration can't re-embed (it would need the text); migration is unsupported in this mode.
-
-The mode is a niche optimization. Most deployments store text.
+The mode would not be free if it existed: a hard FORGET zeroes the stored text
+and the plaintext-derived vector precisely because the text is the thing that
+has to be destroyable, re-extraction reads the text, and the statement index
+rebuilds from `subject + predicate + object` text rather than from a stored
+vector. Several paths read `texts` and none of them has a vector-only fallback.
 
 ### 15. Text vs metadata coupling
 

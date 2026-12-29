@@ -1,7 +1,6 @@
 //! OpenTelemetry trace-pipeline self-metrics.
 //!
-//! Two counters the observability spec mandates under "trace not
-//! exported":
+//! Two counters covering "trace not exported":
 //!
 //! - `brain_tracing_spans_dropped_total` — a finished span was discarded
 //!   because the batch export buffer was full.

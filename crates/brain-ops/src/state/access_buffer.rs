@@ -4,19 +4,18 @@
 //! boost worker drains the buffer on its 10 s cycle and applies a
 //! ×1.10 salience bump per id (deduped).
 //!
-//! Dedup-on-record is the chosen semantic: a memory accessed N times
-//! inside the same drain window receives one boost phrases
-//! the work unit as "MemoryIds in the buffer" rather than "accesses";
-//! deduping bounds write amplification and the salience cap at 1.0
-//! makes the difference between 1 and N boosts numerically small.
+//! A memory accessed N times inside one drain window receives exactly
+//! one boost: the work unit is "MemoryIds in the buffer", not
+//! "accesses". That bounds write amplification, and because salience
+//! caps at 1.0 the difference between one and N boosts is small.
 
 use std::collections::HashSet;
 
 use brain_core::MemoryId;
 use parking_lot::Mutex;
 
-/// Default capacity. ~10 K headroom over the boost worker's default
-/// batch_size of 1 000 covers a recall storm.
+/// Default capacity: ten times the boost worker's default batch_size
+/// of 1 000, so a recall storm between drains does not overflow.
 pub const DEFAULT_ACCESS_BUFFER_CAPACITY: usize = 10_000;
 
 pub struct AccessBuffer {

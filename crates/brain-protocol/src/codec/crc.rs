@@ -7,8 +7,8 @@
 //! Two CRCs are computed independently per frame:
 //!
 //! - [`header_crc`] over the header bytes that don't include the
-//!   `header_crc32c` field itself (bytes 0..8 followed by bytes 12..32 of
-//!   a 32-byte header).
+//!   `header_crc32c` field itself (bytes 0..7 followed by bytes 11..31 of
+//!   a 31-byte header).
 //! - [`payload_crc`] over the payload bytes that follow the header.
 //!
 //! Both are stored on the wire as **big-endian** `u32`.
@@ -16,9 +16,9 @@
 /// CRC32C of the header bytes excluding the `header_crc32c` field.
 ///
 /// Per, the CRC is computed over the header's bytes
-/// `0..8` followed by `12..32` — i.e., the entire 32-byte header *minus*
-/// the 4-byte CRC slot at offsets 8..12. Callers must supply the
-/// concatenated 28 bytes; this function does not handle splicing.
+/// `0..7` followed by `11..31` — i.e., the entire 31-byte header *minus*
+/// the 4-byte CRC slot at offsets 7..11. Callers must supply the
+/// concatenated 27 bytes; this function does not handle splicing.
 ///
 /// Returns the raw CRC32C as a host `u32`. Convert with [`u32::to_be_bytes`]
 /// when writing into the header's `header_crc32c` field.
@@ -31,7 +31,7 @@ pub fn header_crc(header_bytes_excl_crc: &[u8]) -> u32 {
 /// CRC32C of a payload.
 ///
 /// Per, computed over all payload bytes (after the
-/// 32-byte header). If the frame has no payload (`payload_len == 0`),
+/// 31-byte header). If the frame has no payload (`payload_len == 0`),
 /// callers MUST store `0` in the header's `payload_crc32c` field rather
 /// than calling this function on an empty slice.
 ///
@@ -76,42 +76,40 @@ mod tests {
     }
 
     /// Sealing a `Header` with [`crate::codec::header::Header::new`] and then
-    /// recomputing the header CRC over bytes `0..8 ++ 12..32` of the
+    /// recomputing the header CRC over bytes `0..7 ++ 11..31` of the
     /// resulting on-wire bytes MUST yield the value stored at offsets
-    /// `8..12`. This pins the.6 "computed minus this field" rule.
+    /// `7..11`. This pins the "computed minus this field" rule.
     #[test]
     fn header_crc_excludes_self() {
         let h = crate::codec::header::Header::new(0x21, 0x0000, 7, 64);
-        let bytes: [u8; 32] = bytemuck::cast(h);
-        let stored = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let mut spliced = [0u8; 28];
-        spliced[..8].copy_from_slice(&bytes[..8]);
-        spliced[8..].copy_from_slice(&bytes[12..32]);
+        let bytes: [u8; crate::HEADER_SIZE] = bytemuck::cast(h);
+        let stored = u32::from_be_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+        let mut spliced = [0u8; 27];
+        spliced[..7].copy_from_slice(&bytes[..7]);
+        spliced[7..].copy_from_slice(&bytes[11..31]);
         assert_eq!(header_crc(&spliced), stored);
     }
 
-    /// Hand-pinned vector for the exact 28-byte input that
-    /// `Header::new(0x10, 0, 0, 0)` produces (i.e. bytes 0..8 ++ 12..32 of
+    /// Hand-pinned vector for the exact 27-byte input that
+    /// `Header::new(0x10, 0, 0, 0)` produces (i.e. bytes 0..7 ++ 11..31 of
     /// a freshly built PING-shaped header). If the layout or constants
     /// change, this test fails — that is the intent.
     #[test]
     fn header_crc_known_vector_for_minimal_header() {
-        let mut input = [0u8; 28];
+        let mut input = [0u8; 27];
         // bytes 0..4 — magic
-        input[0..4].copy_from_slice(b"BRN0");
-        // byte 4 — version = 1
-        input[4] = 1;
+        input[0..4].copy_from_slice(b"BRNF");
         // byte 5 — opcode = 0x10
         input[5] = 0x10;
-        // bytes 6..7 — flags = 0
-        // bytes 8..28 correspond to offsets 12..32 of the header:
+        // byte 6 — flags = 0
+        // bytes 7..27 correspond to offsets 11..31 of the header:
         //   stream_id (4) + payload_len (3) + reserved (1) +
         //   payload_crc32c (4) + reserved (8) — all zero.
 
         // Hand-pinned (computed by the reference `crc32c` crate). If this
         // changes, the wire-format constants changed and call sites must
         // be reviewed.
-        const EXPECTED: u32 = 0x2982_4C64;
+        const EXPECTED: u32 = 0x33D20067;
         assert_eq!(header_crc(&input), EXPECTED);
     }
 }

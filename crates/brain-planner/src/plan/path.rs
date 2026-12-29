@@ -5,22 +5,34 @@
 //! The shape: embed both endpoints, RECALL near each, traverse the
 //! graph between them via bidirectional BFS, score paths, return.
 //!
-//! Ships the **planner-side** shape. The executor is deferred —
-//! bidirectional-BFS edge traversal lands later alongside `LINK` /
-//! `UNLINK`.
+//! This module is the planner-side shape only. The matching executors
+//! are [`execute_path`] and [`execute_path_stream`], which run the
+//! bidirectional BFS.
+//!
+//! [`execute_path`]: crate::executor::execute_path
+//! [`execute_path_stream`]: crate::executor::execute_path_stream
 
 use brain_core::EdgeKind;
 use brain_protocol::envelope::request::{PlanBudget, PlanState, PlanStrategy};
 
-use super::common::RecallSubStep;
+use super::common::{RecallSubStep, SessionScope};
 
 #[derive(Debug, Clone)]
 pub struct PathPlan {
+    /// Membership restricts evidence: committed and pending memories, typed
+    /// statements, and entity name mentions must belong to a listed session.
+    /// Empty admits every session.
+    /// Memory-id seeds are subject to the same scope. Memory relations and
+    /// entity identities carry no session: relations remain traversable and
+    /// identities remain usable; displayed names use scoped mentions. Predicate
+    /// definitions, lookup indexes and contradiction membership records are also
+    /// sessionless structure and remain available under any evidence scope.
+    pub session_scope: SessionScope,
     pub start: PlanState,
     pub goal: PlanState,
     pub budget: PlanBudget,
     pub strategy: PlanStrategy,
-    /// `Some` when `start` is `ByText` / `ByVector`; `None` when
+    /// `Some` when `start` is `ByText`; `None` when
     /// `start = ByMemoryId` (the memory is already addressable, no
     /// need to embed-and-recall).
     pub starting_recall: Option<RecallSubStep>,
@@ -73,10 +85,15 @@ pub struct EvidenceResponseStep {
     pub include_metadata: bool,
 }
 
-/// Default edge kinds for the PLAN traversal names
-/// `[CAUSED, FOLLOWED_BY]`. The wire `PlanRequest` doesn't yet carry
-/// an explicit list; this is what the planner uses.
+/// Default edge kinds for the PLAN traversal: `[CAUSED, FOLLOWED_BY,
+/// CONTINUED_BY]` — cause, timeline succession, and the next memory of a
+/// subject's thread. The wire `PlanRequest` doesn't yet carry an explicit
+/// list; this is what the planner uses.
 #[must_use]
 pub fn default_plan_edge_kinds() -> Vec<EdgeKind> {
-    vec![EdgeKind::Caused, EdgeKind::FollowedBy]
+    vec![
+        EdgeKind::Caused,
+        EdgeKind::FollowedBy,
+        EdgeKind::ContinuedBy,
+    ]
 }

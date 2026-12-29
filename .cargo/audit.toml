@@ -3,13 +3,18 @@
 # dependency upgrade — an exception with no stated reason becomes permanent.
 #
 # ---------------------------------------------------------------------------
+# RUSTSEC-2026-0284 — lockfree 0.5.1
 # RUSTSEC-2026-0291 — owned-alloc 0.2.0
 #
-# Glommio 0.9.0 currently depends on lockfree 0.5.1, which depends on
-# owned-alloc 0.2.0. No fixed release exists. Revisit when Glommio or lockfree
-# removes the dependency.
+# Glommio 0.9.0 (the latest release) declares a dependency on lockfree 0.5.1,
+# which depends on owned-alloc 0.2.0. Neither has a fixed release. Glommio's
+# own source never references `lockfree` (grep of glommio-0.9.0/src is empty)
+# and nothing in this workspace names either crate, so the double-free code
+# is linked but never called. Revisit when Glommio or lockfree removes the
+# dependency.
 #
 [advisories]
 ignore = [
+    "RUSTSEC-2026-0284",
     "RUSTSEC-2026-0291",
 ]

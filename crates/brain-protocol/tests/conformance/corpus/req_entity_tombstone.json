@@ -1,39 +1,24 @@
 {
-  "entity_id": [
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136,
-    136
-  ],
-  "reason": "bad extraction: matched a product name, not a person",
-  "request_id": [
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17
-  ]
+  "envelope": {},
+  "body": {
+    "entity_id": [
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136,
+      136
+    ],
+    "reason": "bad extraction: matched a product name, not a person"
+  }
 }

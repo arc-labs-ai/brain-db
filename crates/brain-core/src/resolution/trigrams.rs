@@ -1,6 +1,6 @@
-//! Trigram extraction + Jaccard similarity — pure functions used by
-//! both the resolver (brain-core) and the redb integration
-//! (brain-metadata::trigram_ops).
+//! Trigram extraction + Jaccard similarity — pure functions, re-exported
+//! and driven by the redb integration in
+//! `brain-metadata::entity::trigram`.
 //!
 //! pg_trgm convention: split a normalized string into whitespace-
 //! separated words, pad each as `"  WORD "` (two leading spaces, one

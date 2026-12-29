@@ -15,6 +15,10 @@ made and what it cost. It defines a single `LlmClient` trait over `LlmRequest` /
 concrete reqwest-based implementations for Anthropic and OpenAI. It carries no
 extraction logic and no prompts — those live in `brain-extractors`.
 
+It also carries the embedding dispatcher a hosted embedder is reached through.
+That edge runs this way — `brain-llm` depending on `brain-embed`, not the
+reverse — so `reqwest` and `tokio` stay out of `brain-embed`.
+
 ## Key modules
 
 - `types` — provider-agnostic `LlmMessage` / `LlmRequest` / `LlmResponse` /
@@ -22,6 +26,15 @@ extraction logic and no prompts — those live in `brain-extractors`.
 - `client` — the `LlmClient` trait and `LlmFuture`.
 - `error` — the `LlmError` taxonomy plus `FailureClass`.
 - `router` — `ModelRouter` + `Provider` (model id → provider routing).
+- `embedding` — `EmbedEndpoint` + `ApiDispatcher` + `OpenAiEmbeddings`: a
+  `brain_embed::Dispatcher` whose model is served by an OpenAI-compatible
+  endpoint at an operator-declared host, on the same runtime completions use.
+  Resolution is `name -> endpoint`; no base URL is compiled in; a credential
+  goes only over `https` or to the loopback, and a redirect is never followed.
+  `probe` measures what only a live call can establish about that endpoint
+  before the dispatcher is built. Local CPU embedding stays Brain's default;
+  this is the option an operator turns on, and switching it on a deployment
+  that already holds data refuses every write.
 - `providers` — concrete `AnthropicClient` and `OpenAIClient` impls, plus
   `providers::sizing`, which sizes the one runtime their HTTP runs on against
   the cores the shard tier left.

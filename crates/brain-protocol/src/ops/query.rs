@@ -21,6 +21,7 @@ use crate::ActAs;
 /// Inclusive-start / inclusive-end window. `None` bounds =
 /// open-ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimeRangeWire {
     pub from_unix_ms: Option<u64>,
     pub to_unix_ms: Option<u64>,
@@ -44,6 +45,7 @@ pub enum RetrieverSelectionWire {
 
 /// Per-query fusion override.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FusionConfigWire {
     /// RRF constant. Applies to non-RRF fusion methods (e.g. relative-score);
     /// for the default RRF path the executor derives an adaptive `k` from the
@@ -60,9 +62,10 @@ pub struct FusionConfigWire {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryRequest {
     pub text: String,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub entity_anchor: Option<WireUuid>,
     /// StatementKind bytes (0=Fact / 1=Preference / 2=Event).
     pub kind_filter: Vec<u8>,
@@ -89,8 +92,6 @@ pub struct QueryRequest {
     pub limit: u32,
     pub retrievers: RetrieverSelectionWire,
     pub fusion_config: Option<FusionConfigWire>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +99,7 @@ pub struct QueryRequest {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryExplainRequest {
     pub query: QueryRequest,
     /// Effective identity this explain runs as, on behalf of the
@@ -115,6 +117,7 @@ pub struct QueryExplainRequest {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryTraceRequest {
     pub query: QueryRequest,
     /// Effective identity this trace runs as, on behalf of the
@@ -135,8 +138,8 @@ mod tests_req {
     where
         T: serde::Serialize + serde::de::DeserializeOwned + Clone,
     {
-        let bytes = crate::codec::cbor::to_cbor_bytes(value);
-        crate::codec::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
+        let bytes = crate::cbor::to_cbor_bytes(value);
+        crate::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
     }
 
     #[test]
@@ -183,8 +186,8 @@ mod tests_resp {
     where
         T: serde::Serialize + serde::de::DeserializeOwned + Clone,
     {
-        let bytes = crate::codec::cbor::to_cbor_bytes(value);
-        crate::codec::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
+        let bytes = crate::cbor::to_cbor_bytes(value);
+        crate::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
     }
 
     #[test]
