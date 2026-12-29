@@ -39,6 +39,7 @@ use brain_core::nodes::assertion_derivation::{CandidateSourceRole, MAX_GROUP_MEM
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{KnownEntities, KnownEntity, RoleIdentity, SourceContext};
 use brain_core::time::Span;
+use serde::de::value::{Error as DeError, StrDeserializer};
 use serde::Deserialize;
 
 use super::deixis::{Reference, Resolution};
@@ -410,14 +411,14 @@ pub fn place_group<'a>(
         if members.len() + 1 == MAX_GROUP_MEMBERS {
             break;
         }
-        let member = match listed.trim() {
-            // protocol-token: compose member keys for agents of the utterance
-            "speaker" => None,
-            "addressee" => declared(Reference::Addressee, context)
+        let key = listed.trim();
+        let member = match member_agent(key) {
+            Some(Reference::Speaker) => None,
+            Some(reference) => declared(reference, context)
                 .ok()
                 .filter(|agent| *agent != speaker)
                 .map(Companion::Agent),
-            key => match context.known.cited(key) {
+            None => match context.known.cited(key) {
                 Some(entity) => (!is_speaker(entity.name())).then_some(Companion::Known(entity)),
                 None => (!key.is_empty() && !is_speaker(key) && (context.names_antecedent)(key))
                     .then_some(Companion::Named(key)),
@@ -432,6 +433,15 @@ pub fn place_group<'a>(
         description: claim.description,
         members,
     })
+}
+
+/// The agent of the utterance a member key lists: the composer lists the
+/// speaker and the addressee by their reference labels, and every other key
+/// is an offered entity key or a name.
+fn member_agent(key: &str) -> Option<Reference> {
+    Reference::deserialize(StrDeserializer::<DeError>::new(key))
+        .ok()
+        .filter(|reference| matches!(reference, Reference::Speaker | Reference::Addressee))
 }
 
 /// Whether two spellings name the same agent, ignoring surrounding
@@ -505,11 +515,10 @@ fn members<'a>(
 ) -> Result<Vec<Member<'a>>, Unplaced> {
     let mut placed = Vec::with_capacity(listed.len());
     for key in listed {
-        let member = match key.trim() {
-            // protocol-token: compose member keys for agents of the utterance
-            "speaker" => Reference::Speaker,
-            "addressee" => Reference::Addressee,
-            key => {
+        let key = key.trim();
+        let member = match member_agent(key) {
+            Some(reference) => reference,
+            None => {
                 let entity = context.known.cited(key).ok_or(Unplaced::NoMembers)?;
                 let member = Member::Known(entity);
                 if !placed.contains(&member) {
