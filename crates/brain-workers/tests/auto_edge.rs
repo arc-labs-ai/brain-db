@@ -254,8 +254,11 @@ fn cycle_writes_link_phase_through_unified_path() {
     });
 }
 
+/// A neighbour stored with an above-unit norm in the query's direction is
+/// linked with the similarity the index reports, which never exceeds one, so
+/// the written weight stays inside the `SimilarTo` range.
 #[test]
-fn cycle_clamps_similarity_above_one_before_writing_link() {
+fn cycle_links_an_above_unit_norm_duplicate_within_the_weight_range() {
     use brain_core::{EdgeKindRef, NodeRef};
     use brain_metadata::tables::edge::{zero_disambiguator, EdgeKey};
 
@@ -265,14 +268,17 @@ fn cycle_clamps_similarity_above_one_before_writing_link() {
         vector[..2].fill(std::f32::consts::FRAC_1_SQRT_2.next_up());
         let source = seed_memory_with_vec(&fix, 1, vector).await;
         let target = seed_memory_with_vec(&fix, 2, vector).await;
+        let similarity = fix
+            .ctx
+            .executor
+            .index
+            .search_active(&vector, 2, Some(64))
+            .into_iter()
+            .find_map(|(id, score)| (id == target).then_some(score))
+            .expect("the index finds the duplicate");
         assert!(
-            fix.ctx
-                .executor
-                .index
-                .search_active(&vector, 2, Some(64))
-                .iter()
-                .any(|&(id, score)| id == target && score > 1.0),
-            "fixture must produce an above-one similarity for the target"
+            (0.999..=1.0).contains(&similarity),
+            "a same-direction neighbour scores at most one: {similarity}"
         );
         fix.sender.try_send((source, vector)).unwrap();
 
@@ -298,7 +304,7 @@ fn cycle_clamps_similarity_above_one_before_writing_link() {
         let table = txn.open_table(EDGES_TABLE).unwrap();
         let edge = table.get(key.as_slice()).unwrap().unwrap().value();
         assert_eq!(edge.origin, edge_origin::AUTO_DERIVED);
-        assert_eq!(edge.weight, 1.0);
+        assert_eq!(edge.weight, similarity);
     });
 }
 

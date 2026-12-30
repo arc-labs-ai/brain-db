@@ -649,7 +649,7 @@ fn a_phase_two_pass_that_cannot_meet_its_deadline_reports_it_rather_than_retryin
         orphan_one(&db)
     };
     // Reopened with NO key source — the state a purged space is in.
-    let db = brain_metadata::test_support::open_fixture_store(
+    let db = brain_metadata::test_support::open_unkeyed_fixture_store(
         &path,
         brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
     );

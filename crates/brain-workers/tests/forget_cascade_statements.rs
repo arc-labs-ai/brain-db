@@ -158,6 +158,11 @@ fn build_fixture() -> Fixture {
         .unwrap()
         .open_for_replay(cache)
         .unwrap();
+    // The space's records publish under the fixture entity keys, the keys
+    // its entities and statements are sealed under.
+    let metadata = metadata.with_entity_keys(Arc::new(
+        brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ));
     let write = metadata.statement_write_txn().unwrap();
     for slot in 1..=3 {
         brain_metadata::test_support::write_memory(&write, scope(), memory(slot)).unwrap();

@@ -7,8 +7,7 @@ use brain_metadata::extraction::queue::ExtractionQueueError;
 use brain_metadata::registry::RegistryError;
 use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
 use brain_metadata::tables::memory::{
-    space_timeline_key, MemoryMetadata, MemoryScopeIndexError, MEMORIES_BY_SPACE_TIMELINE_TABLE,
-    MEMORIES_TABLE,
+    set_timeline_posting, space_timeline_key, MemoryMetadata, MemoryScopeIndexError, MEMORIES_TABLE,
 };
 use brain_metadata::tables::memory_payload::{self, MemoryKeying};
 use brain_planner::executor::writer::WriteRefusal;
@@ -120,13 +119,10 @@ pub fn apply_upsert_memory(
         displaced.is_none()
     };
 
-    // Timeline index. The exact-space link pipeline walks this index in
-    // descending-time order to find each new memory's `FollowedBy`
-    // predecessor.
+    // Timeline index and its ingestion-time count, filed together. The
+    // exact-space link pipeline walks this index in descending-time order to
+    // find each new memory's `FollowedBy` predecessor.
     {
-        let mut timeline_t = wtxn
-            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .map_err(|e| ApplyError::storage("open TIMELINE", &e))?;
         let key = space_timeline_key(
             namespace_id,
             space_id_bytes(write.space_id),
@@ -134,8 +130,7 @@ pub fn apply_upsert_memory(
             session_id.raw(),
             id.to_be_bytes(),
         );
-        timeline_t
-            .insert(key.as_slice(), ())
+        set_timeline_posting(wtxn, &key, true)
             .map_err(|e| ApplyError::storage("TIMELINE insert", &e))?;
     }
     if let Some(said_at) = said_at {
@@ -281,6 +276,7 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, SessionId};
     use brain_embed::VECTOR_DIM;
+    use brain_metadata::tables::memory::MEMORIES_BY_SPACE_TIMELINE_TABLE;
     use brain_metadata::MetadataDb;
     use redb::ReadableTable;
     use tempfile::TempDir;
@@ -525,6 +521,60 @@ mod tests {
         assert_eq!(
             meta.memory_count, 1,
             "the space counts one memory, however many times its record replays"
+        );
+    }
+
+    /// An encoded memory's ingestion-time posting is counted with it, so a
+    /// later forget retires both and the count returns to zero instead of
+    /// finding the index inconsistent.
+    #[test]
+    fn encoded_memory_counts_its_ingestion_posting_and_a_forget_retires_it() {
+        use brain_metadata::space_stats::{IndexCounts, IndexPrefix, TimeIndex};
+        use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+        let (_dir, db) = open_db();
+        let id = MemoryId::pack(0, 1, 0);
+        let space = SpaceId::new();
+        let write = fresh_write_for(space);
+        let scope = brain_metadata::RowScope::new(brain_core::NamespaceId::SYSTEM, space);
+        let ingested = |db: &MetadataDb| {
+            IndexCounts::open(&db.read_txn().unwrap(), scope)
+                .unwrap()
+                .count(IndexPrefix::Time(TimeIndex::Ingested))
+                .unwrap()
+                .postings
+        };
+
+        let wtxn = db.write_txn().unwrap();
+        apply_upsert_memory(
+            &wtxn,
+            &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            &fixture_phase(id),
+            &write,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(ingested(&db), 1, "the encode counts its timeline posting");
+
+        let payload = ForgetPayload {
+            memory_id: id,
+            request_id: brain_core::RequestId::new(),
+            namespace_id: brain_core::NamespaceId::SYSTEM,
+            space_id: space,
+            mode: ForgetMode::Hard,
+            reason: ForgetReason::ClientRequest,
+        };
+        let wtxn = db.write_txn().unwrap();
+        let prior = db
+            .forget_memory_in_txn(&wtxn, 2, 1_700_000_000_001, &payload)
+            .expect("a forget retires the counted timeline posting");
+        assert_eq!(prior, brain_metadata::SpaceMemoryState::Active);
+        wtxn.commit().unwrap();
+        assert_eq!(
+            ingested(&db),
+            0,
+            "the forget retires the count with the posting"
         );
     }
 
