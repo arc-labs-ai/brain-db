@@ -312,11 +312,11 @@ struct SpeakerNameRow {
 
 crate::impl_redb_rkyv_value!(SpeakerNameRow, "brain_metadata::SpeakerNameRow");
 
-/// The sealed term key. One row, [`SINGLETON_ROW`].
+/// The sealed term key. One row, `SINGLETON_ROW`.
 pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
     TableDefinition::new("lexical_key");
 
-/// The key identity required by the postings. One row, [`SINGLETON_ROW`].
+/// The key identity required by the postings. One row, `SINGLETON_ROW`.
 pub const LEXICAL_KEY_ID_TABLE: TableDefinition<'static, u8, [u8; LEXICAL_KEY_ID_LEN]> =
     TableDefinition::new("lexical_key_id");
 

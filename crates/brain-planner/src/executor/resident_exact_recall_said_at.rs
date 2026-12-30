@@ -69,7 +69,7 @@ impl ResidentRecallRead<'_> {
     }
 
     /// Resolve claim time from its selected retained image; its event
-    /// interval is the one its rows carry ([`cited_event_interval`]), so a
+    /// interval is the one its rows carry, so a
     /// witness is judged by the time its row was matched by.
     pub fn required_claim_time(
         &self,

@@ -64,7 +64,7 @@ impl<T> SlotResolution<T> {
 
 /// Each occurrence has its own position and the role the space's stored
 /// claims give it under the cue's relation. Its entity is the entities that
-/// decide the span ([`SubjectBinding`]); the unresolved entities it names are
+/// decide the span; the unresolved entities it names are
 /// kept apart and decide nothing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectOperand {
@@ -752,7 +752,7 @@ impl RecallSlots {
         self.status
     }
 
-    /// Inventory probes the binding charged, of [`INVENTORY_PROBES`].
+    /// Inventory probes the binding charged, of the `INVENTORY_PROBES` budget.
     #[must_use]
     pub fn probes_used(&self) -> usize {
         self.probes
@@ -2045,7 +2045,7 @@ impl Binding<'_, '_> {
 /// exactly one entity. A span keeps the punctuation inside it and drops the
 /// punctuation around it, so `A. Johnson?` names `A. Johnson`. `local` names
 /// entities the inventory does not hold yet; a local name answers first. At
-/// most [`MAX_OPERANDS`] entities, in text order. A text past the cue bounds
+/// most `MAX_OPERANDS` entities, in text order. A text past the cue bounds
 /// names none.
 pub fn text_subjects(
     inventory: &ScopedRecallInventory<'_>,
@@ -2095,7 +2095,7 @@ pub fn text_subjects(
 }
 
 /// Where a cue spells a relation label: the first run of at most
-/// [`MAX_SPAN_TOKENS`] of its words that reads as the label — a schema name,
+/// `MAX_SPAN_TOKENS` of its words that reads as the label — a schema name,
 /// an open predicate's without its sense digest — each word folded and
 /// without the punctuation around it, underscores and hyphens reading as
 /// spaces on both sides, as a cue's relation is looked up. "What class did

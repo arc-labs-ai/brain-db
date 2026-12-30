@@ -108,9 +108,8 @@ pub type TrackedProviderResult = (
     ExtractionOverflow,
 );
 
-/// Object-safe extractor interface. The pattern, classifier and LLM
-/// impls live in the [`crate::pattern`], [`crate::classifier`] and
-/// [`crate::llm`] modules. The registry stores `Arc<dyn Extractor>`.
+/// Object-safe extractor interface, implemented by the pattern tier,
+/// [`crate::classifier`] and [`crate::llm`]. The registry stores `Arc<dyn Extractor>`.
 ///
 /// `run` returns a boxed future to let LLM extractors call out
 /// to HTTP providers without blocking the executor thread. Sync

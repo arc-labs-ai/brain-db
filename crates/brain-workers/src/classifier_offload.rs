@@ -10,8 +10,8 @@
 //!
 //! Grouped detections share lanes: each request queues and takes its own
 //! admission, and the admission that wins a lane classifies its own request
-//! with the queued requests that share its model in one model call
-//! ([`GroupedQueue`]). Every grouped request is answered, at the latest by
+//! with the queued requests that share its model in one model call.
+//! Every grouped request is answered, at the latest by
 //! its own admission.
 
 use std::collections::VecDeque;

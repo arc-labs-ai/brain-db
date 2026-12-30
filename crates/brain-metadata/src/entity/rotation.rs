@@ -2,7 +2,7 @@
 //!
 //! A space's key is also its name-tag MAC key, so rotating it re-keys every
 //! entity name, alias, stated alias, subject name, description key and
-//! open-reference key in the space ([`super::reindex`]). The keystore holds
+//! open-reference key in the space. The keystore holds
 //! the key and this store holds the tags; a rotation keeps the two on one
 //! generation through these guarantees:
 //!

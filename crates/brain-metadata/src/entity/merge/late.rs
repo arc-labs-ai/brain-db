@@ -156,7 +156,7 @@ pub fn confirmed_name_holders(
 
 /// Registers the newly created open entity `entity` under `keys` and counts
 /// the reference open when that registered a key: an entity holding no key
-/// opens nothing [`discard`] could close. `ambiguous_with` are the confirmed entities that
+/// opens nothing that discarding it could close. `ambiguous_with` are the confirmed entities that
 /// already held its key when it was created: each is proposed for review
 /// with it, and the space counts the ambiguity when a proposal is parked.
 ///

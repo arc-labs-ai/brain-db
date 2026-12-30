@@ -2128,7 +2128,7 @@ pub fn subjects_of_relation_bounds(
 // Status flags.
 // ---------------------------------------------------------------------------
 
-/// Bits in [`MentionCitationRow::flags`].
+/// Bits in a [`MentionCitationRow`]'s status flags.
 pub mod mention_flags {
     /// Bit 0: the mention has moved to the archive segment with its
     /// memory's text. Still ciphertext under the same live data key, so

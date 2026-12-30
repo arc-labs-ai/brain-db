@@ -2295,7 +2295,7 @@ impl ExactRecallMetrics {
 
 /// The candidates fusion produced and those weighing removed before the page
 /// limit: under the salience floor, then summaries every source of which ranks
-/// ahead. Each removal list holds at most [`TRACE_SAMPLE`] ids; the counts are
+/// ahead. Each removal list holds at most `TRACE_SAMPLE` ids; the counts are
 /// exact.
 #[derive(Default)]
 pub struct WeighingAccount {

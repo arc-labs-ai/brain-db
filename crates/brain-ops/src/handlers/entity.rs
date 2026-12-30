@@ -152,7 +152,7 @@ fn check_entity_name(field: &str, value: &str) -> Result<(), OpError> {
 /// collapsed), plus the redirect hops walked to reach it. The name comes from
 /// the surviving entity's earliest readable mention; an entity with none is
 /// returned unnamed. The surviving entity's merge proposals answer as
-/// `duplicate_candidates` ([`duplicate_candidates_of`]).
+/// `duplicate_candidates`.
 ///
 /// # Errors
 /// NotFound for an absent id and for an id whose row belongs to another

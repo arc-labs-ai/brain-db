@@ -637,8 +637,8 @@ impl<'a> ScopedRecallInventory<'a> {
 
     /// Resolve the spelling using the already-admitted read: the entities
     /// holding it as a name or confirmed alias, else the one entity a
-    /// binding stated spelling names ([`Self::stated_subject`]), else the one
-    /// entity holding it as a description ([`Self::described_subject`]).
+    /// binding stated spelling names, else the one entity holding it as a
+    /// description.
     pub fn lookup_subjects_on(
         &self,
         read: &ScopedRead<'_>,

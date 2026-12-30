@@ -756,7 +756,7 @@ pub enum Violation {
 
 /// A descriptor limit too low for the shard count to run at all.
 ///
-/// Every shard keeps at least [`MIN_RESIDENT_SPACES`] spaces resident, each
+/// Every shard keeps at least `MIN_RESIDENT_SPACES` spaces resident, each
 /// holding its record store and at least one segment handle. A limit whose
 /// segment-handle share cannot hold that for every shard would run each one
 /// past the process's descriptors, and the first open past the limit fails

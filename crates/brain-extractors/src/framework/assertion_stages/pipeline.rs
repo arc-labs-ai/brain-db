@@ -328,8 +328,8 @@ async fn detect_windows(
 
 /// Composes the memory window by window and grounds the facts. A
 /// composition that files a party or place as an action's object while a
-/// thing its words name fills no role ([`action_roles`]), or that leaves a
-/// pro-form naming nothing ([`super::unresolved`]), is composed once more,
+/// thing its words name fills no role, or that leaves a
+/// pro-form naming nothing, is composed once more,
 /// told which facts have that shape and which roles are unresolved; the
 /// second composition commits when it decodes at least one fact and no fewer
 /// than the first.

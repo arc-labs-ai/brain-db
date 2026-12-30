@@ -707,7 +707,7 @@ pub fn park_reference_proposal(
 /// review-queue proposal ([`proposal_tier::REFERENCE`]) when those words make
 /// one entity a reference to another:
 ///
-/// - `cited` does not hold `entity`'s name ([`spells_own_name`]): the words
+/// - `cited` does not hold `entity`'s name: the words
 ///   refer to it by other words. They are recorded in
 ///   [`REFERENCE_SURFACES_TABLE`], and each live entity whose spelling is the
 ///   words or a run that ends them, and whose name that spelling holds, is proposed

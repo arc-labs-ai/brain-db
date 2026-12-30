@@ -335,10 +335,10 @@ pub const MAX_KNOWN_RANKED: usize = 2 * KnownEntities::MAX;
 /// at most [`KnownEntity::MAX_ALSO_CALLED`] other recorded names; an entity
 /// with no recorded name is not offered.
 ///
-/// A text mentions an entity when a run of at most [`MAX_KNOWN_NAME_WORDS`] of
+/// A text mentions an entity when a run of at most `MAX_KNOWN_NAME_WORDS` of
 /// its words is the entity's name or an alias under the case fold, or when the
 /// entity's name or an alias occurs among its words under the case and number
-/// fold ([`FoldedName`]): "the turtles" mentions the `turtle` thing. Fold
+/// fold: "the turtles" mentions the `turtle` thing. Fold
 /// candidates are the bounded trigram candidates of the texts' distinct
 /// folded words of three or more characters.
 ///

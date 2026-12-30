@@ -113,10 +113,9 @@ impl NamespaceKeyError {
 /// the result to the store it opens. The store is cached until it is released,
 /// and [`NamespaceKeySources::release`] tells the source so.
 ///
-/// Both sources are bound to a `(namespace, space)` in production, and the
-/// space dimension lives in the key id rather than in the handle: [`SpaceKeys`]
-/// takes the scope on every call, and a store serving several of a namespace's
-/// spaces needs an [`EntityKeys`] that spans them.
+/// Both sources answer per `(namespace, space)`: [`SpaceKeys`] and
+/// [`EntityKeySource`] take the scope on every call, so one pair serves every
+/// space of the namespace's store and no two spaces share key material.
 ///
 /// [`KeyRing`]: https://docs.rs/brain-crypto
 pub trait NamespaceKeySources: Send + Sync {

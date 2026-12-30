@@ -10,7 +10,6 @@
 //! - [`STATEMENTS_BY_STATED_BY_TABLE`]      — the stating index: claims each entity stated.
 //! - [`STATEMENTS_BY_OCCURRED_TABLE`]       — occurred-time ranges per space.
 //! - [`STATEMENTS_BY_EVIDENCE_TABLE`]       — reverse: which statements derive from memory M.
-//! - [`STATEMENTS_BY_EVIDENCE_AS_OF_TABLE`] — record-time evidence listing.
 //! - [`STATEMENTS_BY_SESSION_TABLE`]        — session-anchored listing.
 //! - [`STATEMENT_CHAIN_TABLE`]              — supersession-chain traversal.
 //! - [`EVIDENCE_OVERFLOW_TABLE`]            — long evidence lists that don't fit inline.

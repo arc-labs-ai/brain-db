@@ -366,7 +366,7 @@ impl From<redb::CommitError> for ApplyError {
 // dispatch
 // ---------------------------------------------------------------------------
 
-/// Apply one [`Phase`] against the writer's [`WriteTransaction`].
+/// Apply one [`Phase`] against the writer's [`StatementWriteTransaction`].
 ///
 /// `write` is the parent [`Write`] — handed in so apply functions
 /// have access to `space_id`, `started_at_unix_nanos`, and the

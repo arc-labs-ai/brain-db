@@ -573,7 +573,7 @@ fn merge_rows(
 ///
 /// A restored open entity takes the standing its citations support: it
 /// waits again, and is counted open again, only while an active memory
-/// cites it ([`late::after_unmerge`]).
+/// cites it.
 ///
 /// The unmerge is review's verdict that `merged` is not its survivor: it is
 /// recorded ([`super::distinct`]), and automatic resolution never merges
