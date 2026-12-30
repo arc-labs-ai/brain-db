@@ -25,7 +25,7 @@
 set -euo pipefail
 
 SHARD_GROUPS="
-server 5 brain-server
+server 8 brain-server
 rest 3 *
 "
 

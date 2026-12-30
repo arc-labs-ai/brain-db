@@ -11,6 +11,7 @@ use brain_metadata::tables::entity_mention::{
     fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT,
 };
 use brain_metadata::tables::relation::RelationAttribution;
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::{DeclScope, MetadataDb};
 use brain_protocol::{
     EntityMergeRequest, EntityRenameRequest, EntityTombstoneRequest, EntityUnmergeRequest,
@@ -76,7 +77,7 @@ impl Generation {
 
     fn entity(&self, name: &str) -> EntityId {
         let id = EntityId::new();
-        let wtxn = self.db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, T0);
         entity_put_named(
             &wtxn,
             &self.keys,
@@ -88,13 +89,13 @@ impl Generation {
             T0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
     fn relation(&self, from: EntityId, to: EntityId) -> RelationId {
         let id = RelationId::new();
-        let wtxn = self.db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, T0);
         let relation_type = relation_type_intern(
             &wtxn,
             DeclScope::space("facts", self.scope.space_id_bytes),
@@ -127,7 +128,7 @@ impl Generation {
             T0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 

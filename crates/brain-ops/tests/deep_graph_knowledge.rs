@@ -19,10 +19,13 @@ use brain_metadata::entity::ops::{
     entity_put, entity_rename, MentionWrite,
 };
 use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
-use brain_metadata::test_support::{fixture_entity_type, open_fixture_store};
+use brain_metadata::test_support::{fixture_entity_type, open_fixture_store, FixtureGraphWrite};
 use brain_metadata::{MetadataDb, RowScope};
 use brain_ops::handlers::entity::entity_resolve_in;
 use brain_protocol::{EntityResolveRequest, EntityResolveResponse, ResolutionOutcomeWire};
+
+/// The operation time every fixture graph write is published at.
+const T0: u64 = 1_700_000_000_000_000_000;
 
 /// The untyped resolve's hint: any entity type.
 const ANY_TYPE: u32 = 0;
@@ -58,7 +61,7 @@ fn mention(memory: u64, spelling: &str) -> MentionWrite {
 /// of `spellings` recorded as its aliases.
 fn put_entity(db: &MetadataDb, entity_type: EntityTypeId, spellings: &[&str]) -> EntityId {
     let keys = fixture_entity_keys();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     let id = EntityId::new();
     entity_put(
         &wtxn,
@@ -72,7 +75,7 @@ fn put_entity(db: &MetadataDb, entity_type: EntityTypeId, spellings: &[&str]) ->
     for (offset, alias) in spellings[1..].iter().enumerate() {
         entity_mention_record(&wtxn, &keys, id, &mention(2 + offset as u64, alias)).unwrap();
     }
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -227,9 +230,9 @@ mod resolve {
         let renamed = "Grande S\u{e3}o Paulo";
         {
             let keys = fixture_entity_keys();
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope(), T0 + 1);
             entity_rename(&wtxn, &keys, sao_paulo, &mention(9, renamed)).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         // The identity tag moved to the new spelling; the old one is now an

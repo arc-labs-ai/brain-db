@@ -9,12 +9,12 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits::FULL;
 use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::tables::memory::{
-    space_timeline_key, MemoryMetadata, MemorySubject, MEMORIES_BY_SPACE_TIMELINE_TABLE,
-    MEMORIES_TABLE,
+    space_timeline_key, MemoryMetadata, MemorySubject, MemoryVersion,
+    MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
 use brain_metadata::tables::memory_payload::{seal, MemoryKeying, MemoryPayloadClass};
 use brain_metadata::tables::text::TEXTS_TABLE;
-use brain_metadata::{RowScope, SpacePlacements};
+use brain_metadata::{RowScope, SpacePlacements, StatementWriteTransaction};
 use brain_ops::{NativeSpaceRead, OpError, RequestCaller};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
@@ -108,7 +108,8 @@ fn seed_memories(
     let namespace = fixture.namespace();
     let scope = RowScope::new(namespace, space);
     let db = records(fixture, space);
-    let txn = db.begin_write().unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    txn.begin_fixture_graph(scope);
     let keys = fixture_entity_keys();
     let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
     let mut timeline = txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
@@ -147,14 +148,14 @@ fn seed_memories(
             };
             let keying = MemoryKeying::of_row(scope, &row).unwrap();
             let sealed = seal(Some(&keys), &keying, MemoryPayloadClass::Text, bytes).unwrap();
-            memories.insert(id.to_be_bytes(), &row).unwrap();
+            MemoryVersion::write_head(&txn, &mut memories, &row).unwrap();
             timeline.insert(key.as_slice(), ()).unwrap();
             payloads.insert(id.to_be_bytes(), sealed).unwrap();
             id.raw()
         })
         .collect();
     drop((memories, timeline, payloads));
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &keys);
     ids
 }
 

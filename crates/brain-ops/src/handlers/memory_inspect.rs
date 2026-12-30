@@ -1615,13 +1615,14 @@ mod tests {
         )
     }
 
+    use brain_metadata::test_support::FixtureGraphWrite;
+
     use super::*;
 
     #[test]
     fn memories_inspect_derived_sections_unpublished() {
         use brain_core::{MemoryKind, SessionId, TrustTier};
         use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
         use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
         use brain_metadata::{InMemoryEntityKeys, RowScope};
         use brain_storage::SpaceIdentity;
@@ -1649,7 +1650,9 @@ mod tests {
             .unwrap()
             .insert("generation", owner.as_slice())
             .unwrap();
+        txn.commit().unwrap();
         let text = "Cedar maple cedar";
+        let txn = FixtureGraphWrite::begin_bare(&db, &keys, scope, 11);
         let mut first = None;
         for slot in 1..=10 {
             let row = MemoryMetadata::new_active(
@@ -1669,15 +1672,12 @@ mod tests {
             );
             let keying = MemoryKeying::of_row(scope, &row).unwrap();
             put_text_keyed(&txn, Some(&keys), &keying, row.memory_id(), text.as_bytes()).unwrap();
-            txn.open_table(MEMORIES_TABLE)
-                .unwrap()
-                .insert(row.memory_id_bytes, &row)
-                .unwrap();
+            txn.write_memory_head(&row);
             if slot == 1 {
                 first = Some(row);
             }
         }
-        txn.commit().unwrap();
+        txn.publish();
 
         let txn = db.begin_read().unwrap();
         let snapshot = MemoryLifecycleRead::new(
@@ -1729,7 +1729,6 @@ mod tests {
         use brain_core::{MemoryKind, SessionId, TrustTier};
         use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
         use brain_metadata::space_stats::initialize_empty_derived_stats;
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
         use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
         use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
         use brain_metadata::{InMemoryEntityKeys, RowScope};
@@ -1765,7 +1764,9 @@ mod tests {
             )
             .unwrap();
         initialize_empty_derived_stats(&txn, scope, generation).unwrap();
+        txn.commit().unwrap();
         let text = "Cedar maple cedar";
+        let txn = FixtureGraphWrite::begin_bare(&db, &keys, scope, 11);
 
         for slot in 1..=10 {
             let row = MemoryMetadata::new_active(
@@ -1785,12 +1786,9 @@ mod tests {
             );
             let keying = MemoryKeying::of_row(scope, &row).unwrap();
             put_text_keyed(&txn, Some(&keys), &keying, row.memory_id(), text.as_bytes()).unwrap();
-            txn.open_table(MEMORIES_TABLE)
-                .unwrap()
-                .insert(row.memory_id_bytes, &row)
-                .unwrap();
+            txn.write_memory_head(&row);
         }
-        txn.commit().unwrap();
+        txn.publish();
         (db, scope, generation, keys)
     }
 
@@ -1943,15 +1941,17 @@ mod tests {
             txn.commit().unwrap();
 
             let transition_peer = |active, at, lsn| {
-                let txn = db.begin_write().unwrap();
-                {
-                    let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-                    let id = peer.to_be_bytes();
-                    let mut row = memories.get(id).unwrap().unwrap().value();
-                    row.set_flag(flags::ACTIVE, active);
-                    row.tombstoned_at_unix_nanos = (!active).then_some(at);
-                    memories.insert(id, row).unwrap();
-                }
+                let txn = FixtureGraphWrite::begin_bare(&db, &keys, scope, at);
+                let mut row = txn
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .get(peer.to_be_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .value();
+                row.set_flag(flags::ACTIVE, active);
+                row.tombstoned_at_unix_nanos = (!active).then_some(at);
+                txn.write_memory_head(&row);
                 ScopedEdgeWriter::new(&txn, scope, generation)
                     .unwrap()
                     .refresh_memory_link_visibility(peer)
@@ -1981,7 +1981,7 @@ mod tests {
                     retention,
                 )
                 .unwrap();
-                txn.commit().unwrap();
+                txn.publish();
             };
             let inspect = |at, limit| {
                 let txn = db.begin_read().unwrap();
@@ -2071,7 +2071,8 @@ mod tests {
     }
 
     fn assert_as_of_sections(kind: EdgeKind) {
-        use brain_core::{EdgeOrigin, NodeRef};
+        use brain_core::{EdgeOrigin, ExtractorId, NodeRef, Relation, RelationTypeId};
+        use brain_metadata::tables::relation::{metadata_from_relation, RelationAttribution};
         use brain_metadata::{
             append_history, HistoryChange, HistoryEvent, HistoryLinkKey, HistoryLinkState,
             HistoryRelation,
@@ -2116,6 +2117,34 @@ mod tests {
             .to_vec();
         added.extend(relations.map(|relation| event(HistoryChange::RelationAdded(relation.id))));
         append(20, 3, &added);
+        // The memory's relations are published at their recorded times: as
+        // values when added and as tombstones when removed.
+        let publish_relations = |at, tombstoned| {
+            let write = FixtureGraphWrite::begin_bare(&db, &keys, scope, at);
+            for relation in &relations {
+                let id = RelationId::from(relation.id);
+                let mut stored = Relation::new_root(
+                    id,
+                    RelationTypeId(relation.relation_type_id),
+                    EntityId::from_bytes([3; 16]),
+                    EntityId::from_bytes([4; 16]),
+                    0.75,
+                    vec![anchor],
+                    ExtractorId::default(),
+                    20,
+                    false,
+                );
+                stored.polarity = relation.polarity;
+                stored.valid_from_unix_nanos = relation.valid_from;
+                stored.tombstoned = tombstoned;
+                stored.tombstoned_at_unix_nanos = tombstoned.then_some(at);
+                let row =
+                    metadata_from_relation(&stored, scope, &RelationAttribution::Unattributed)
+                        .unwrap();
+                write.write_relation_head(id, &row);
+            }
+            write.publish();
+        };
         let mut removed = links
             .map(|link| {
                 event(HistoryChange::Unlinked {
@@ -2134,6 +2163,8 @@ mod tests {
             .extend(relations.map(|relation| event(HistoryChange::RelationTombstoned(relation))));
         append(30, 4, &removed);
         txn.commit().unwrap();
+        publish_relations(20, false);
+        publish_relations(30, true);
 
         let txn = db.begin_read().unwrap();
         let now = 41;

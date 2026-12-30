@@ -445,17 +445,26 @@ impl StatementWriteTransaction {
     #[cfg(any(test, feature = "test-support"))]
     pub fn commit_fixture_graph(self, scope: RowScope, at: u64, keys: &dyn SubjectDataKeys) {
         GraphVersionEdits::end(&self.txn).expect("end fixture graph edits");
+        let lsn = self.take_fixture_position(scope);
+        self.stage_statement_publication(scope, lsn, 0, at, Some(keys))
+            .expect("publish fixture graph edits");
+        self.commit().expect("commit fixture graph edits");
+    }
+
+    /// Take the WAL position a fixture's record takes, as
+    /// [`Self::next_fixture_position`] answers it, and move the store's next
+    /// LSN past it, as a logged record does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_fixture_position(&self, scope: RowScope) -> Lsn {
         let lsn = self
             .next_fixture_position(scope)
             .expect("fixture WAL position");
-        self.stage_statement_publication(scope, lsn, 0, at, Some(keys))
-            .expect("publish fixture graph edits");
         self.txn
             .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
             .expect("next LSN table")
             .insert(&(), &lsn.raw().saturating_add(1))
             .expect("advance next LSN");
-        self.commit().expect("commit fixture graph edits");
+        lsn
     }
 
     /// The WAL position a fixture's record takes: the first after both the

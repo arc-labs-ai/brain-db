@@ -1,7 +1,5 @@
 use brain_core::MemoryId;
 
-use crate::{Snapshot, VersionWindow};
-
 use crate::tables::{memory::MemoryMetadata, scope::RowScope, statement::StatementMetadata};
 
 use super::resolve::currency_byte;
@@ -17,6 +15,13 @@ pub fn has_no_withdrawal(statement: &StatementMetadata) -> bool {
     statement.tombstoned == 0
         && statement.superseded_by_bytes.is_none()
         && !withdrawn_by_operation(statement.currency)
+}
+
+/// Whether an operation withdrew `statement` without dating the withdrawal
+/// on the record axis. Such a claim holds at no record instant, so no read
+/// admits it as a fact.
+pub fn withdrawn_undated(statement: &StatementMetadata) -> bool {
+    statement.record_invalidated_at_unix_nanos.is_none() && !has_no_withdrawal(statement)
 }
 
 /// The record-axis instant a read sees claims at: the record as it stands,
@@ -89,29 +94,6 @@ fn record_end(statement: &StatementMetadata) -> Option<u64> {
 pub struct StatementEligibility(());
 
 impl StatementEligibility {
-    /// Requires a statement in scope, extracted by the effective record time.
-    /// It must be invalidated strictly after that time, or, without an invalidation
-    /// timestamp, be free of tombstones, supersession, and withdrawal.
-    pub fn at(
-        statement: &StatementMetadata,
-        scope: RowScope,
-        effective_record_time: u64,
-    ) -> Option<Self> {
-        let recorded_until = statement.record_invalidated_at_unix_nanos;
-        if statement.scope() != scope || (recorded_until.is_none() && !has_no_withdrawal(statement))
-        {
-            return None;
-        }
-        let version = VersionWindow::new(
-            statement.extracted_at_unix_nanos,
-            recorded_until,
-            statement.validity_interval(),
-        );
-        Snapshot::recorded_at(effective_record_time)
-            .sees(version)
-            .then_some(Self(()))
-    }
-
     /// Embedding maintenance requires a non-withdrawn statement with exactly one
     /// inline citation in scope and no overflow evidence.
     pub fn for_embedding(

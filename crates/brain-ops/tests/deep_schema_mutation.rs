@@ -55,7 +55,6 @@ use brain_metadata::space_schema::{
     SpaceSchemaInvalid, SpaceSchemaMode, SpaceSchemaModeKind, SpaceSchemaOrigin,
     SpaceSchemaOutcome, SpaceSchemaRefusal, SpaceSchemaRequest,
 };
-use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use brain_metadata::tables::scope::DeclScope;
@@ -73,7 +72,6 @@ use brain_protocol::{
     RelationView, SchemaGetRequest, SchemaGetResponse, StatementListRequest,
     StatementListResponseFrame, StatementView,
 };
-use brain_storage::wal::Lsn;
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
 
 #[allow(dead_code)]
@@ -81,7 +79,7 @@ mod published_space {
     include!("support/published_space.rs");
 }
 
-use published_space::{PublishedSpace, NAMESPACE_NAME};
+use published_space::{PublishedSpace, NAMESPACE_NAME, SUBJECT};
 
 const SPACE: &str = "schema-mutation";
 /// Memories filed before any schema exists; claims cite the first.
@@ -359,7 +357,7 @@ impl Fixture {
         DeclScope::space(NAMESPACE_NAME, self.scope().space_id_bytes)
     }
 
-    /// One strictly increasing sequence serves every LSN and request id.
+    /// One strictly increasing sequence serves every request id.
     fn next(&self) -> u64 {
         let value = self.sequence.get();
         self.sequence.set(value + 1);
@@ -385,11 +383,9 @@ impl Fixture {
     }
 
     fn commit(&self, request: &SpaceSchemaRequest) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
-        commit_space_schema(
-            StatementWriteTransaction::begin(self.db(), None).unwrap(),
-            request,
-            Lsn(self.next()),
-        )
+        let txn = StatementWriteTransaction::begin(self.db(), None).unwrap();
+        let position = txn.next_fixture_position(self.scope()).unwrap();
+        commit_space_schema(txn, request, position)
     }
 
     fn apply(&self, mode: SpaceSchemaMode) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
@@ -398,22 +394,39 @@ impl Fixture {
 
     // -- row writes --------------------------------------------------------
 
+    /// The generation's keys, under which every fixture row is sealed and
+    /// every read opens it.
+    fn keys(&self) -> &brain_metadata::GenerationReadKeys {
+        self.published.read_keys(self.space).as_ref()
+    }
+
+    /// Publish `write`'s graph edits as one WAL member at the next WAL
+    /// position, as the shard's writer publishes a graph member; reads see
+    /// only published versions.
+    fn publish_graph<T>(&self, write: impl FnOnce(&StatementWriteTransaction) -> T) -> T {
+        let txn = StatementWriteTransaction::begin(self.db(), None).unwrap();
+        txn.begin_fixture_graph(self.scope());
+        let written = write(&txn);
+        txn.commit_fixture_graph(self.scope(), T0, self.keys());
+        written
+    }
+
     fn seed_entity(&self, name: &str, entity_type: EntityTypeId) -> EntityId {
         let id = EntityId::new();
         let entity = Entity::new_active(id, entity_type, name.into(), normalize_name(name), 1);
-        let txn = self.db().begin_write().unwrap();
-        entity_put_named(
-            &txn,
-            &fixture_entity_keys(),
-            self.scope(),
-            &entity,
-            Some(FIXTURE_SUBJECT),
-            SessionId::NONE,
-            self.evidence[0],
-            1,
-        )
-        .unwrap();
-        txn.commit().unwrap();
+        self.publish_graph(|txn| {
+            entity_put_named(
+                txn,
+                self.keys(),
+                self.scope(),
+                &entity,
+                Some(brain_core::SubjectId::from_bytes(SUBJECT)),
+                SessionId::NONE,
+                self.evidence[0],
+                1,
+            )
+            .unwrap();
+        });
         id
     }
 
@@ -458,12 +471,9 @@ impl Fixture {
                 .claim_writer()
                 .unwrap(),
         )?;
-        let outcome = commit_space_claim(
-            StatementWriteTransaction::begin(self.db(), None).unwrap(),
-            &claim,
-            Lsn(sequence),
-            self.published.read_keys(self.space).as_ref(),
-        )?;
+        let txn = StatementWriteTransaction::begin(self.db(), None).unwrap();
+        let position = txn.next_fixture_position(self.scope()).unwrap();
+        let outcome = commit_space_claim(txn, &claim, position, self.keys())?;
         Ok(outcome.receipt().stored_statement_id())
     }
 
@@ -476,28 +486,27 @@ impl Fixture {
         let ty = self
             .relation_type_binding(relation_type)
             .expect("the space declares the relation type");
-        let txn = self.db().begin_write().unwrap();
-        let id = brain_metadata::relation::ops::relation_create(
-            &txn,
-            self.scope(),
-            &RelationAttribution::Unattributed,
-            SessionId::NONE,
-            &Relation::new_root(
-                RelationId::new(),
-                RelationTypeId::from(ty),
-                from,
-                to,
-                0.9,
-                vec![],
-                ExtractorId::from(0),
+        self.publish_graph(|txn| {
+            brain_metadata::relation::ops::relation_create(
+                txn,
+                self.scope(),
+                &RelationAttribution::Unattributed,
+                SessionId::NONE,
+                &Relation::new_root(
+                    RelationId::new(),
+                    RelationTypeId::from(ty),
+                    from,
+                    to,
+                    0.9,
+                    vec![],
+                    ExtractorId::from(0),
+                    1,
+                    false,
+                ),
                 1,
-                false,
-            ),
-            1,
-        )
-        .unwrap();
-        txn.commit().unwrap();
-        id
+            )
+            .unwrap()
+        })
     }
 
     /// Mark rows as owned by an assertion set, the only rows a retirement
@@ -679,7 +688,7 @@ impl Fixture {
             &self.db().begin_read().unwrap(),
             self.scope(),
             self.identity,
-            &fixture_entity_keys(),
+            self.keys(),
         )
     }
 

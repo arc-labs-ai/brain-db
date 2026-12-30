@@ -239,7 +239,7 @@ mod read_fallback {
 #[cfg(target_os = "linux")]
 mod query_hedge {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -252,8 +252,12 @@ mod query_hedge {
     };
     use brain_ops::{embed_query_hedged, HedgeOutcome, QueryEmbedHedge};
 
-    /// How long the provider holds each request.
-    const SERVE_TIME: Duration = Duration::from_millis(400);
+    /// The longest the provider holds the first request waiting for the
+    /// hedge to queue, and the longest the test waits for the dropped hedge's
+    /// waiter to leave the window. Reaching either bound fails the test: the
+    /// first through `SlowProvider::hedge_parked`, the second through the
+    /// window's final counts.
+    const SETTLE_BOUND: Duration = Duration::from_secs(30);
 
     fn unit(lane: usize) -> Vec<f32> {
         let mut row = vec![0.0_f32; VECTOR_DIM];
@@ -261,22 +265,35 @@ mod query_hedge {
         row
     }
 
-    /// Answers every request with one unit row after `SERVE_TIME`, timed on
-    /// a thread of its own so the caller's executor is never blocked.
+    /// Answers every request with one unit row from a thread of its own, so
+    /// the caller's executor is never blocked. The first request is held
+    /// until a second caller waits in `window` for the slot it holds;
+    /// `hedge_parked` records that the wait was seen.
     struct SlowProvider {
         requests: AtomicUsize,
+        window: Arc<ProviderLimiter>,
+        hedge_parked: Arc<AtomicBool>,
     }
 
     impl EmbedTransport for SlowProvider {
         fn post<'a>(&'a self, request: EmbedHttpRequest) -> EmbedHttpFuture<'a> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
+            let first = self.requests.fetch_add(1, Ordering::SeqCst) == 0;
             assert_eq!(
                 request.api_key, KEY,
                 "the dispatcher sends the key it was given"
             );
             let (answer, answered) = tokio::sync::oneshot::channel();
+            let window = Arc::clone(&self.window);
+            let hedge_parked = Arc::clone(&self.hedge_parked);
             std::thread::spawn(move || {
-                std::thread::sleep(SERVE_TIME);
+                let started = std::time::Instant::now();
+                while first && started.elapsed() < SETTLE_BOUND {
+                    if window.summary().waiting > 0 {
+                        hedge_parked.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 let body = serde_json::json!({
                     "object": "list",
                     "data": [{"object": "embedding", "index": 0, "embedding": unit(0)}],
@@ -306,6 +323,8 @@ mod query_hedge {
         ));
         let transport = Arc::new(SlowProvider {
             requests: AtomicUsize::new(0),
+            window: Arc::clone(&window),
+            hedge_parked: Arc::new(AtomicBool::new(false)),
         });
         let width = u32::try_from(VECTOR_DIM).expect("the stored width fits a u32");
         let endpoint = EmbedEndpoint::new(
@@ -333,16 +352,28 @@ mod query_hedge {
 
         let (first, later) = {
             let dispatcher = Arc::clone(&dispatcher);
+            let window = Arc::clone(&window);
             brain_ops::test_support::run_in_glommio(move || async move {
-                let hedge = QueryEmbedHedge::from_millis(50).expect("a short hedge");
+                let hedge = QueryEmbedHedge::from_millis(250).expect("a short hedge");
                 let first = embed_query_hedged(&dispatcher, "the cue", hedge).await;
-                glommio::timer::sleep(Duration::from_millis(300)).await;
+                // The dropped hedge leaves the window from the provider
+                // runtime, after its admission task is cancelled.
+                let started = std::time::Instant::now();
+                while (window.summary().waiting, window.in_flight()) != (0, 0)
+                    && started.elapsed() < SETTLE_BOUND
+                {
+                    glommio::timer::sleep(Duration::from_millis(1)).await;
+                }
                 let later =
                     embed_query_hedged(&dispatcher, "the next cue", QueryEmbedHedge::Off).await;
                 ((first.result.is_ok(), first.outcome), later.result.is_ok())
             })
         };
 
+        assert!(
+            transport.hedge_parked.load(Ordering::SeqCst),
+            "the hedge waited in the window for the slot the first request held"
+        );
         assert_eq!(
             first,
             (true, HedgeOutcome::PrimaryWon),

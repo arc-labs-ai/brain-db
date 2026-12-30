@@ -57,12 +57,12 @@ use brain_metadata::recovery::memory::seal_encode_source_context;
 use brain_metadata::schema::predicate::{
     predicate_intern, predicate_intern_open, ObjectConstraint,
 };
-use brain_metadata::statement::{resolve::currency_byte, statement_retract, StatementEligibility};
+use brain_metadata::statement::{resolve::currency_byte, statement_retract, statement_supersede};
 use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::tables::entity_type::{intern_open_class_type, OpenClassName};
 use brain_metadata::{
     entity_mention_record, entity_put, predicate_lookup_by_qname,
-    tables::memory::{flags, MemoryMetadata, MemorySubject, MEMORIES_TABLE},
+    tables::memory::{flags, MemoryMetadata, MemorySubject, MemoryVersion, MEMORIES_TABLE},
     DeclScope, MentionWrite, RowScope, SpacePlacements, StatementWriteTransaction,
 };
 use brain_ops::handlers::limits::RECALL_CUE_MAX_BYTES;
@@ -229,7 +229,7 @@ impl Fixture {
         );
         // Freshly ingested rows start at their initial salience.
         let db = redb::Database::open(self.paths.records()).unwrap();
-        let txn = db.begin_write().unwrap();
+        let txn = self.graph_txn(&db, self.space);
         {
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
             let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
@@ -252,10 +252,34 @@ impl Fixture {
             if let Some(said_at) = brain_metadata::tables::memory::SaidAtKey::of(&row) {
                 said_at.put(&txn).unwrap();
             }
-            memories.insert(id.to_be_bytes(), row).unwrap();
+            MemoryVersion::write_head(&txn, &mut memories, &row).unwrap();
         }
-        txn.commit().unwrap();
+        self.publish(txn, self.space);
         id.raw()
+    }
+
+    /// A records transaction whose graph and memory edits publish together
+    /// as one WAL member of `space` at the next WAL position; reads see only
+    /// published versions.
+    fn graph_txn(&self, db: &redb::Database, space: SpaceId) -> StatementWriteTransaction {
+        let txn = StatementWriteTransaction::begin(db, None).unwrap();
+        txn.begin_fixture_graph(RowScope::new(self.published.namespace(), space));
+        txn
+    }
+
+    /// Publish `txn`'s edits under the generation's keys, recorded at the
+    /// fixture's ingest time.
+    fn publish(&self, txn: StatementWriteTransaction, space: SpaceId) {
+        self.publish_at(txn, space, self.ingested_at);
+    }
+
+    /// Publish `txn`'s edits under the generation's keys, recorded at `at`.
+    fn publish_at(&self, txn: StatementWriteTransaction, space: SpaceId, at: u64) {
+        txn.commit_fixture_graph(
+            RowScope::new(self.published.namespace(), space),
+            at,
+            self.published.read_keys(space).as_ref(),
+        );
     }
 
     fn with_created_at(
@@ -644,7 +668,7 @@ fn memories_recall_neighbour_filters() {
     use brain_metadata::recovery::memory::seal_encode_payloads;
     use brain_metadata::{LexicalIndexing, RowScope, SubjectDataKeys};
     use brain_planner::executor::ProcessLexicalAnalyzer;
-    use brain_storage::wal::{EncodePayload, Lsn, SpaceEncodePayload};
+    use brain_storage::wal::{EncodePayload, SpaceEncodePayload};
 
     run_in_glommio(|| async {
         let embedder = Arc::new(CountingDispatcher::default());
@@ -725,7 +749,7 @@ fn memories_recall_neighbour_filters() {
                 &db,
                 namespace,
                 placement,
-                Lsn(20 + slot),
+                brain_metadata::test_support::next_wal_position(&db, scope),
                 &record,
                 keys,
                 Some(&lexical),
@@ -847,8 +871,6 @@ fn recall_trace_absent_when_not_requested() {
 
 #[test]
 fn recall_trace_populated_when_requested() {
-    use brain_metadata::{tables::memory::MemoryVersion, RecordStamp, VersionWriter};
-
     run_in_glommio(|| async {
         let fix = build_fixture();
         let rows = [
@@ -862,13 +884,8 @@ fn recall_trace_populated_when_requested() {
             &brain_planner::executor::ProcessLexicalAnalyzer,
             fix.published.read_keys(fix.space).as_ref(),
         );
-        let scope = RowScope::new(fix.published.namespace(), fix.space);
-        let mut versions = VersionWriter::open(&txn, scope).unwrap();
-        let memories = txn.open_table(MEMORIES_TABLE).unwrap();
         for (id, text) in rows {
             let id = MemoryId::from_raw(id);
-            let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
-            MemoryVersion::publish(&mut versions, RecordStamp::new(0, 0, 0), &row).unwrap();
             indexer
                 .file(
                     &txn,
@@ -880,8 +897,6 @@ fn recall_trace_populated_when_requested() {
                 )
                 .unwrap();
         }
-        drop(memories);
-        drop(versions);
         txn.commit().unwrap();
         drop(records);
 
@@ -1153,6 +1168,19 @@ impl Corpus {
             1,
             name,
         )
+    }
+
+    /// The record time of the published `source` memory.
+    fn source_recorded_at(db: &redb::Database, source: MemoryId) -> u64 {
+        redb::ReadableDatabase::begin_read(db)
+            .unwrap()
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(source.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value()
+            .ingested_at
     }
 
     fn source(txn: &StatementWriteTransaction, source: MemoryId) -> MemoryMetadata {
@@ -1471,7 +1499,7 @@ fn statement_lane_recall(second_lane: bool) {
             let source = corpus.seed("He enjoyed the outing.", 42);
             let rejected = corpus.seed("She read a book.", 42);
             let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            let txn = corpus.0.graph_txn(&db, corpus.0.space);
             let scope = corpus.scope(space);
             let predicate = Corpus::predicate(&txn, scope, RELATION);
             let other_predicate = Corpus::predicate(&txn, scope, "preference");
@@ -1490,7 +1518,7 @@ fn statement_lane_recall(second_lane: bool) {
                     )
                 })
                 .collect::<Vec<_>>();
-            txn.commit().unwrap();
+            corpus.0.publish(txn, corpus.0.space);
             drop(db);
 
             let lexical = Arc::new(StatementCandidates::new(
@@ -1574,7 +1602,7 @@ fn live_statement_rule_is_shared() {
             let rejected = corpus.seed("She read a book.", 42);
             let scope = corpus.scope(space);
             let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            let txn = corpus.0.graph_txn(&db, corpus.0.space);
             let predicate = Corpus::predicate(&txn, scope, RELATION);
             let entity = corpus.entity(&txn, space, NAME, source);
             let invalid = corpus.fact(&txn, entity, predicate, rejected, "reading");
@@ -1585,23 +1613,36 @@ fn live_statement_rule_is_shared() {
                 let mut evidence = Corpus::source(&txn, rejected);
                 match case {
                     "withdrawn" => row.currency = currency_byte::RETRACTED,
-                    "superseded" => row.superseded_by_bytes = Some(StatementId::new().to_bytes()),
+                    "superseded" => {
+                        row.currency = currency_byte::SUPERSEDED;
+                        row.superseded_by_bytes = Some(StatementId::new().to_bytes());
+                    }
                     "inactive source" => {
                         evidence.set_flag(flags::ACTIVE, false);
-                        txn.open_table(MEMORIES_TABLE)
-                            .unwrap()
-                            .insert(rejected.to_be_bytes(), &evidence)
-                            .unwrap();
+                        MemoryVersion::write_head(
+                            &txn,
+                            &mut txn.open_table(MEMORIES_TABLE).unwrap(),
+                            &evidence,
+                        )
+                        .unwrap();
                     }
                     "foreign scope" => row.space_id_bytes = *SpaceId::new().0.as_bytes(),
                     "tombstoned" => row.tombstoned = 1,
                     _ => unreachable!(),
                 }
-                assert!(!StatementEligibility::at(&row, scope, 10)
-                    .is_some_and(|eligible| eligible.accepts_source(&evidence, rejected, scope)));
+                if case == "foreign scope" {
+                    // A claim never moves to another scope: the store refuses
+                    // the write, so no lane can meet it there.
+                    let refused = rows.put_graph_row(&invalid.to_bytes(), &row).unwrap_err();
+                    assert!(
+                        refused.to_string().contains("spans more than one space"),
+                        "{refused}"
+                    );
+                    continue;
+                }
                 rows.put_graph_row(&invalid.to_bytes(), &row).unwrap();
             }
-            txn.commit().unwrap();
+            corpus.0.publish(txn, corpus.0.space);
             drop(db);
 
             let query = corpus
@@ -1627,7 +1668,7 @@ fn subject_lane_record_time_filters_before_source_dedup() {
         let source = corpus.seed("A quiet day.", 42);
         let space = corpus.0.space;
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let scope = corpus.scope(space);
         let predicate = predicate_intern(
             &txn,
@@ -1644,11 +1685,13 @@ fn subject_lane_record_time_filters_before_source_dedup() {
         let entity = corpus.entity(&txn, space, NAME, source);
         let mut earlier = Corpus::statement(entity, predicate, source, "receiving", 2, None);
         earlier.valid_from_unix_nanos = Some(2);
+        let earlier = corpus.insert(&txn, &earlier, source);
+        corpus.0.publish_at(txn, space, 2);
+        let txn = corpus.0.graph_txn(&db, space);
         let mut later = Corpus::statement(entity, predicate, source, "shipping", 4, None);
         later.valid_from_unix_nanos = Some(4);
-        let earlier = corpus.insert(&txn, &earlier, source);
         let later = corpus.insert(&txn, &later, source);
-        txn.commit().unwrap();
+        corpus.0.publish_at(txn, space, 4);
         drop(db);
 
         for (as_of, fact, expected) in [(None, later, "shipping"), (Some(3), earlier, "receiving")]
@@ -1682,7 +1725,7 @@ fn subject_recall_resolves_names() {
         let wrong_relation = corpus.seed("Cold morning.", 42);
         let passage = corpus.seed(PASSAGE, 42);
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let scope = corpus.scope(space);
         let predicate = Corpus::predicate(&txn, scope, RELATION);
         let preference = Corpus::predicate(&txn, scope, "preference");
@@ -1695,7 +1738,7 @@ fn subject_recall_resolves_names() {
         let fact = corpus.fact(&txn, entity, predicate, source, "kayaking");
         let wrong_subject = corpus.fact(&txn, other_entity, predicate, other, "painting");
         let wrong_predicate = corpus.fact(&txn, entity, preference, wrong_relation, "cycling");
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let query = corpus
@@ -1780,7 +1823,7 @@ fn coined_vocabulary_corpus(coined: usize) -> (Corpus, [EntityId; 2], PredicateI
         corpus.seed("Afternoon rain.", 42),
     ];
     let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let txn = corpus.0.graph_txn(&db, corpus.0.space);
     let people = [
         corpus.entity(&txn, space, NAME, sources[0]),
         corpus.entity(&txn, space, "Blair Frost", sources[1]),
@@ -1807,7 +1850,7 @@ fn coined_vocabulary_corpus(coined: usize) -> (Corpus, [EntityId; 2], PredicateI
     )
     .unwrap();
     corpus.fact(&txn, people[0], sign_up_for, sources[0], "weaving");
-    txn.commit().unwrap();
+    corpus.0.publish(txn, corpus.0.space);
     drop(db);
     (corpus, people, sign_up_for)
 }
@@ -1835,11 +1878,11 @@ fn seeded_binding_corpus() -> (Corpus, EntityId) {
     let space = corpus.0.space;
     let source = corpus.seed(PASSAGE, 42);
     let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let txn = corpus.0.graph_txn(&db, corpus.0.space);
     let subject = corpus.entity(&txn, space, NAME, source);
     let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
     corpus.fact(&txn, subject, predicate, source, "weaving");
-    txn.commit().unwrap();
+    corpus.0.publish(txn, corpus.0.space);
     (corpus, subject)
 }
 
@@ -1971,7 +2014,7 @@ fn a_question_binding_a_coined_predicate_answers_from_its_facts_and_graph() {
         let space = corpus.0.space;
         let source = corpus.seed("Avery North lives in Lisbon.", 42);
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let avery = corpus.entity(&txn, space, NAME, source);
         let live = predicate_intern_open(
             &txn,
@@ -1983,7 +2026,7 @@ fn a_question_binding_a_coined_predicate_answers_from_its_facts_and_graph() {
         )
         .unwrap();
         corpus.fact(&txn, avery, live, source, "Lisbon");
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let bound_live = |frame: &RecallResponseFrame| {
@@ -2019,13 +2062,13 @@ fn activity_corpus() -> (Corpus, [MemoryId; 2], MemoryId) {
     ];
     let passage = corpus.seed(PASSAGE, 42);
     let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let txn = corpus.0.graph_txn(&db, corpus.0.space);
     let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
     let subject = corpus.entity(&txn, space, NAME, targets[0]);
     corpus.mention(&txn, subject, targets[1], NAME);
     corpus.fact(&txn, subject, predicate, targets[0], "kayaking");
     corpus.fact(&txn, subject, predicate, targets[1], "weaving");
-    txn.commit().unwrap();
+    corpus.0.publish(txn, corpus.0.space);
     drop(db);
     (corpus, targets, passage)
 }
@@ -2089,7 +2132,7 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
         let sibling_source = corpus.seed_in(sibling, "A sibling note.", 42);
         let sibling_paths = Fixture::paths_for(published, sibling);
         let db = redb::Database::open(sibling_paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, sibling);
         let sibling_subject = corpus.entity(&txn, sibling, NAME, sibling_source);
         let sibling_predicate = Corpus::predicate(&txn, corpus.scope(sibling), RELATION);
         corpus.fact(
@@ -2099,75 +2142,86 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
             sibling_source,
             "sailing",
         );
-        txn.commit().unwrap();
+        corpus.0.publish(txn, sibling);
         drop(db);
 
+        // The survivor and its claims are recorded before the rejected memory
+        // and its claim: each publication is recorded at its own time.
+        let ingest_nanos = corpus.0.ingested_at;
+        let restate = |txn: &StatementWriteTransaction,
+                       id: MemoryId,
+                       kind: MemoryKind,
+                       salience: f32,
+                       ingested_at: u64,
+                       source_nanos: u64| {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            let original = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+            let row = MemoryMetadata::new_active(
+                id,
+                published.namespace(),
+                space,
+                SessionId::from(original.session_id),
+                original.slot_id,
+                original.slot_version,
+                original
+                    .subject()
+                    .map(|subject| MemorySubject::new(subject).unwrap()),
+                TrustTier::Observed,
+                kind,
+                original.embedding_model_fp,
+                salience,
+                original.text_size,
+                ingested_at,
+            );
+            let row = corpus
+                .0
+                .with_created_at(row, Some(source_instant(source_nanos)));
+            MemoryVersion::write_head(txn, &mut memories, &row).unwrap();
+        };
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, space);
         let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
         let subject = corpus.entity(&txn, space, NAME, survivor);
-        corpus.mention(&txn, subject, rejected, NAME);
-        let ingest_nanos = corpus.0.ingested_at;
-        {
-            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-            for (id, kind, salience, ingested_at, source_nanos) in [
-                (
-                    survivor,
-                    MemoryKind::Episodic,
-                    0.9,
-                    ingest_nanos - 2,
-                    ingest_nanos,
-                ),
-                (
-                    rejected,
-                    MemoryKind::Semantic,
-                    0.1,
-                    ingest_nanos,
-                    ingest_nanos - 3,
-                ),
-            ] {
-                let key = id.to_be_bytes();
-                let original = memories.get(key).unwrap().unwrap().value();
-                let row = MemoryMetadata::new_active(
-                    id,
-                    published.namespace(),
-                    space,
-                    SessionId::from(original.session_id),
-                    original.slot_id,
-                    original.slot_version,
-                    original
-                        .subject()
-                        .map(|subject| MemorySubject::new(subject).unwrap()),
-                    TrustTier::Observed,
-                    kind,
-                    original.embedding_model_fp,
-                    salience,
-                    original.text_size,
-                    ingested_at,
-                );
-                let row = corpus
-                    .0
-                    .with_created_at(row, Some(source_instant(source_nanos)));
-                memories.insert(key, &row).unwrap();
-            }
-        }
+        restate(
+            &txn,
+            survivor,
+            MemoryKind::Episodic,
+            0.9,
+            ingest_nanos - 2,
+            ingest_nanos,
+        );
         corpus.fact(&txn, subject, predicate, survivor, "gardening");
         corpus.fact(&txn, subject, predicate, survivor, "ceramics");
-        for (source, value, recorded_at, event_at) in [
-            (survivor, "hiking", ingest_nanos - 2, ingest_nanos),
-            (rejected, "cycling", ingest_nanos, ingest_nanos - 3),
-        ] {
-            let event = Corpus::statement(
-                subject,
-                predicate,
-                source,
-                value,
-                recorded_at,
-                Some(event_at),
-            );
-            corpus.insert(&txn, &event, source);
-        }
-        txn.commit().unwrap();
+        let hiking = Corpus::statement(
+            subject,
+            predicate,
+            survivor,
+            "hiking",
+            ingest_nanos - 2,
+            Some(ingest_nanos),
+        );
+        corpus.insert(&txn, &hiking, survivor);
+        corpus.0.publish_at(txn, space, ingest_nanos - 2);
+        let txn = corpus.0.graph_txn(&db, space);
+        corpus.mention(&txn, subject, rejected, NAME);
+        restate(
+            &txn,
+            rejected,
+            MemoryKind::Semantic,
+            0.1,
+            ingest_nanos,
+            ingest_nanos - 3,
+        );
+        let cycling = Corpus::statement(
+            subject,
+            predicate,
+            rejected,
+            "cycling",
+            ingest_nanos,
+            Some(ingest_nanos - 3),
+        );
+        corpus.insert(&txn, &cycling, rejected);
+        corpus.0.publish_at(txn, space, ingest_nanos);
         drop(db);
 
         let frame = corpus.recall(request(RELATION, NAME), None).await.unwrap();
@@ -2495,7 +2549,7 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
             }
 
             let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            let txn = corpus.0.graph_txn(&db, corpus.0.space);
             let scope = corpus.scope(space);
             let subject = corpus.entity(&txn, space, NAME, committed);
             let statement = corpus.fact(
@@ -2505,7 +2559,10 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                 rejected,
                 "visiting the planetarium",
             );
-            txn.commit().unwrap();
+            // Recorded when its source was, before the read's record time.
+            corpus
+                .0
+                .publish_at(txn, space, Corpus::source_recorded_at(&db, rejected));
             drop(db);
 
             let index = StatementCandidates::new([statement]);
@@ -2549,10 +2606,22 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
 
             let overlay = MemoryId::pack(namespace.raw(), 1000, 1);
             let tail = brain_index::StatementTail::default();
+            // A claim is read as evidence through the space's sealed claim
+            // images, which only the space's keys open.
+            let keys = published.read_keys(space).clone();
+            let admits_mention = |_: Option<brain_core::SubjectId>, _: SessionId| true;
             let inputs = || {
                 let mut inputs = ExactRecallInputs::new(cue, Some((model, &nearest)), 0.0)
                     .read_at(100)
-                    .with_statement_search(&index, &tail, &[], None);
+                    .with_statement_search(&index, &tail, &[], None)
+                    .with_passage_search(
+                        Some(keys.as_ref() as &dyn brain_metadata::EntityKeys),
+                        &admits_mention,
+                        None,
+                        &[],
+                        None,
+                        false,
+                    );
                 for slot in 1000..1004 {
                     let id = MemoryId::pack(namespace.raw(), slot, 1);
                     let row = MemoryMetadata::new_active(
@@ -2719,7 +2788,7 @@ fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
         .unwrap()
         .expect("the system schema declares brain:holds")
         .id;
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let holder = corpus.entity(&txn, space, NAME, source);
         let ferrets = corpus.entity(&txn, space, "ferrets", source);
         let ferret =
@@ -2734,7 +2803,7 @@ fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
         statement.kind = StatementKind::Fact;
         statement.object = StatementObject::Entity(ferrets);
         let holding = corpus.insert(&txn, &statement, source);
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let query = corpus
@@ -2779,7 +2848,7 @@ fn an_intended_event_claim_is_marked_intended_and_dated() {
         let space = corpus.0.space;
         let source = corpus.seed("He plans the outing.", 42);
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
         let entity = corpus.entity(&txn, space, NAME, source);
         let recorded_at = Corpus::source(&txn, source).ingested_at;
@@ -2794,7 +2863,7 @@ fn an_intended_event_claim_is_marked_intended_and_dated() {
         );
         statement.modality = ClaimModality::Intended;
         let intended = corpus.insert(&txn, &statement, source);
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let query = corpus
@@ -2812,48 +2881,233 @@ fn an_intended_event_claim_is_marked_intended_and_dated() {
     });
 }
 
+/// How a later claim displaced an earlier one in its cell.
+#[derive(Clone, Copy)]
+enum Displacement {
+    /// The later claim, in force from 4, was written into the cell.
+    Written,
+    /// As `Written`, told by the memory that told the earlier claim too.
+    WrittenByEarlier,
+    /// An explicit correction names the earlier claim; the later claim
+    /// takes effect only at `from`.
+    CorrectedFrom(u64),
+}
+
+/// A cell whose claim told by `told_earlier` (in force from 2, recorded at
+/// 2) a later claim told by `source` (recorded at 4) displaced: the corpus
+/// and both memories.
+async fn displaced_cell(displacement: Displacement) -> (Corpus, MemoryId, MemoryId) {
+    let corpus = Corpus::new();
+    let told_earlier = corpus.seed("A quiet day.", 42);
+    let source = corpus.seed("A busy day.", 42);
+    let space = corpus.0.space;
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = corpus.0.graph_txn(&db, corpus.0.space);
+    let scope = corpus.scope(space);
+    let predicate = predicate_intern(
+        &txn,
+        DeclScope::space("facts", scope.space_id_bytes),
+        "assignment",
+        Some(StatementKind::Fact),
+        ObjectConstraint::ANY,
+        1,
+        "",
+        true,
+        1,
+    )
+    .unwrap();
+    let entity = corpus.entity(&txn, space, NAME, told_earlier);
+    corpus.mention(&txn, entity, source, NAME);
+    let mut earlier = Corpus::statement(entity, predicate, told_earlier, "receiving", 2, None);
+    earlier.valid_from_unix_nanos = Some(2);
+    let earlier = corpus.insert(&txn, &earlier, told_earlier);
+    corpus.0.publish_at(txn, space, 2);
+    let txn = corpus.0.graph_txn(&db, space);
+    let mut later = Corpus::statement(entity, predicate, source, "shipping", 4, None);
+    match displacement {
+        Displacement::Written => {
+            later.valid_from_unix_nanos = Some(4);
+            corpus.insert(&txn, &later, source);
+        }
+        Displacement::WrittenByEarlier => {
+            let mut later = Corpus::statement(entity, predicate, told_earlier, "shipping", 4, None);
+            later.valid_from_unix_nanos = Some(4);
+            corpus.insert(&txn, &later, told_earlier);
+        }
+        Displacement::CorrectedFrom(from) => {
+            later.valid_from_unix_nanos = Some(from);
+            statement_supersede(&txn, scope, SessionId::from(42), earlier, &later, 4).unwrap();
+        }
+    }
+    corpus.0.publish_at(txn, space, 4);
+    drop(db);
+    (corpus, told_earlier, source)
+}
+
 #[test]
 fn a_claim_a_later_one_displaced_is_reported_superseded_and_its_successor_current() {
     run_in_glommio(|| async {
-        let corpus = Corpus::new();
-        let source = corpus.seed("A quiet day.", 42);
-        let space = corpus.0.space;
-        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
-        let scope = corpus.scope(space);
-        let predicate = predicate_intern(
+        let ask = |as_of: Option<u64>| RecallRequest {
+            as_of_record_time_unix_nanos: as_of,
+            ..request("assignment", NAME)
+        };
+
+        // The successor is in force today: it answers, current, and the
+        // claim it displaced holds at no instant a present read sees, so
+        // that claim brings its memory to no lane. That memory still
+        // mentions the cell's holder, but a mention is no evidence of the
+        // relation the cue asks, so it is not recalled. As of a record time
+        // before the successor was recorded, the earlier claim was current.
+        let (corpus, told_earlier, source) = displaced_cell(Displacement::Written).await;
+        let frame = corpus.recall(ask(None), None).await.unwrap();
+        assert_eq!(
+            hit_claim(&frame, source, "shipping").currency,
+            ClaimCurrencyWire::Current
+        );
+        assert!(frame
+            .memories
+            .iter()
+            .all(|hit| hit.memory_id != told_earlier.raw()));
+        let frame = corpus.recall(ask(Some(3)), None).await.unwrap();
+        let claim = hit_claim(&frame, told_earlier, "receiving");
+        assert_eq!(claim.currency, ClaimCurrencyWire::Current);
+        assert_eq!(claim.relation.label, "assignment");
+
+        // A correction that takes effect only later: the displaced claim
+        // still holds today, answers, and is reported superseded.
+        let later = u64::MAX / 2;
+        let (corpus, told_earlier, _) = displaced_cell(Displacement::CorrectedFrom(later)).await;
+        let frame = corpus.recall(ask(None), None).await.unwrap();
+        let claim = hit_claim(&frame, told_earlier, "receiving");
+        assert_eq!(claim.currency, ClaimCurrencyWire::Superseded);
+        assert_eq!(claim.relation.label, "assignment");
+    });
+}
+
+/// What became of a claim whose occurred time lies inside a recall's window.
+#[derive(Clone, Copy, Debug)]
+enum OccurredClaim {
+    Live,
+    /// Superseded by an explicit correction recorded later.
+    Superseded,
+    /// Marked superseded with no record-time end.
+    WithdrawnUndated,
+}
+
+const OCCURRED_DAY: i64 = 1_700_000_000_000_000_000;
+const DAY_NANOS: i64 = 86_400_000_000_000;
+
+/// Two tellings the cue ranks alike; the lower-ranked one cites a claim
+/// that occurred on [`OCCURRED_DAY`], left as `fate` says. Returns whether
+/// that telling leads a recall windowed on the day, as of `as_of` (an
+/// offset from when the tellings were recorded).
+async fn occurred_claim_leads(fate: OccurredClaim, as_of: Option<u64>) -> bool {
+    const TELLINGS: [&str; 2] = [
+        "Okoro serviced pump station P7 intake.",
+        "Okoro serviced pump station P7 outlet.",
+    ];
+    let cue = "Okoro pump station P7";
+    let ask = |window: bool, as_of: Option<u64>| RecallRequest {
+        time_window: window.then_some(brain_protocol::ops::memory::RecallTimeWindowWire {
+            from_unix_nanos: Some(OCCURRED_DAY),
+            until_unix_nanos: Some(OCCURRED_DAY + DAY_NANOS),
+            reference_unix_nanos: None,
+        }),
+        as_of_record_time_unix_nanos: as_of,
+        ..request(cue, "")
+    };
+    let order = |frame: &RecallResponseFrame| -> Vec<u128> {
+        frame.memories.iter().map(|hit| hit.memory_id).collect()
+    };
+    let seed = |corpus: &Corpus| TELLINGS.map(|text| corpus.seed(text, 42));
+
+    // The cue's own order, from the same tellings with no claim.
+    let probe = Corpus::new();
+    let probed = seed(&probe);
+    let unwindowed = order(&probe.recall(ask(false, None), None).await.unwrap());
+    assert_eq!(unwindowed.len(), 2, "the cue ranks both tellings");
+    let lower_at = probed
+        .iter()
+        .position(|telling| telling.raw() == unwindowed[1])
+        .unwrap();
+
+    let corpus = Corpus::new();
+    let space = corpus.0.space;
+    let lower = seed(&corpus)[lower_at];
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let recorded = Corpus::source_recorded_at(&db, lower);
+    let txn = corpus.0.graph_txn(&db, space);
+    let scope = corpus.scope(space);
+    let predicate = Corpus::predicate(&txn, scope, RELATION);
+    let entity = corpus.entity(&txn, space, NAME, lower);
+    let mut serviced = Corpus::statement(entity, predicate, lower, "intake", recorded, None);
+    serviced.occurred =
+        brain_core::OccurredTime::new(OCCURRED_DAY, Some(OCCURRED_DAY + DAY_NANOS), false);
+    let claim = corpus.insert(&txn, &serviced, lower);
+    if let OccurredClaim::WithdrawnUndated = fate {
+        let mut rows = txn.open_statement_rows_mut().unwrap();
+        let mut row = rows.get(claim.to_bytes()).unwrap().unwrap().value();
+        row.currency = currency_byte::SUPERSEDED;
+        row.superseded_by_bytes = Some(StatementId::new().to_bytes());
+        rows.put_graph_row(&claim.to_bytes(), &row).unwrap();
+    }
+    corpus.0.publish_at(txn, space, recorded + 1);
+    if let OccurredClaim::Superseded = fate {
+        let txn = corpus.0.graph_txn(&db, space);
+        let correction = Corpus::statement(entity, predicate, lower, "outlet", recorded + 3, None);
+        statement_supersede(
             &txn,
-            DeclScope::space("facts", scope.space_id_bytes),
-            "assignment",
-            Some(StatementKind::Fact),
-            ObjectConstraint::ANY,
-            1,
-            "",
-            true,
-            1,
+            scope,
+            SessionId::from(42),
+            claim,
+            &correction,
+            recorded + 3,
         )
         .unwrap();
-        let entity = corpus.entity(&txn, space, NAME, source);
-        let mut earlier = Corpus::statement(entity, predicate, source, "receiving", 2, None);
-        earlier.valid_from_unix_nanos = Some(2);
-        let mut later = Corpus::statement(entity, predicate, source, "shipping", 4, None);
-        later.valid_from_unix_nanos = Some(4);
-        corpus.insert(&txn, &earlier, source);
-        corpus.insert(&txn, &later, source);
-        txn.commit().unwrap();
-        drop(db);
+        corpus.0.publish_at(txn, space, recorded + 3);
+    }
+    drop(db);
 
-        for (as_of, value, currency) in [
-            (None, "shipping", ClaimCurrencyWire::Current),
-            (Some(3), "receiving", ClaimCurrencyWire::Superseded),
-        ] {
-            let mut req = request("assignment", NAME);
-            req.as_of_record_time_unix_nanos = as_of;
-            let frame = corpus.recall(req, None).await.unwrap();
-            let claim = hit_claim(&frame, source, value);
-            assert_eq!(claim.currency, currency, "{value}");
-            assert_eq!(claim.relation.label, "assignment");
-        }
+    let as_of = as_of.map(|offset| recorded + offset);
+    let windowed = order(&corpus.recall(ask(true, as_of), None).await.unwrap());
+    assert!(
+        windowed.contains(&lower.raw()),
+        "{fate:?}: the window removes nothing"
+    );
+    windowed[0] == lower.raw()
+}
+
+#[test]
+fn only_a_claim_the_read_admits_promotes_its_memory_into_the_window() {
+    run_in_glommio(|| async {
+        assert!(occurred_claim_leads(OccurredClaim::Live, None).await);
+        assert!(!occurred_claim_leads(OccurredClaim::Superseded, None).await);
+        assert!(!occurred_claim_leads(OccurredClaim::WithdrawnUndated, None).await);
+        // As of a record time before the correction, the claim was live.
+        assert!(occurred_claim_leads(OccurredClaim::Superseded, Some(2)).await);
+    });
+}
+
+#[test]
+fn a_memory_citing_a_displaced_claim_and_its_successor_is_recalled_through_the_live_one() {
+    run_in_glommio(|| async {
+        // One memory told both values; the displaced claim stops being a
+        // route to it, the live claim still is.
+        let (corpus, told_both, _) = displaced_cell(Displacement::WrittenByEarlier).await;
+        let frame = corpus
+            .recall(request("assignment", NAME), None)
+            .await
+            .unwrap();
+        let claim = hit_claim(&frame, told_both, "shipping");
+        assert_eq!(claim.currency, ClaimCurrencyWire::Current);
+        let hit = frame
+            .memories
+            .iter()
+            .find(|hit| hit.memory_id == told_both.raw())
+            .unwrap();
+        assert!(hit
+            .contributing_retrievers
+            .contains(&RetrieverNameWire::Statement));
     });
 }
 
@@ -2865,14 +3119,14 @@ async fn interests(corpus: &Corpus, count: usize) -> Vec<MemoryId> {
         .map(|index| corpus.seed(&format!("He enjoyed topic {index}."), 42))
         .collect();
     let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let txn = corpus.0.graph_txn(&db, corpus.0.space);
     let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
     let entity = corpus.entity(&txn, space, NAME, sources[0]);
     for (index, source) in sources.iter().enumerate() {
         corpus.mention(&txn, entity, *source, NAME);
         corpus.fact(&txn, entity, predicate, *source, &format!("topic {index}"));
     }
-    txn.commit().unwrap();
+    corpus.0.publish(txn, corpus.0.space);
     sources
 }
 

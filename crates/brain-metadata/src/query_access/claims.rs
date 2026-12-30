@@ -206,6 +206,9 @@ impl ScopedRead<'_> {
             Err(error) => return Err(error.into()),
         };
         let row = version.row();
+        if !inspect && crate::statement::withdrawn_undated(row) {
+            return Ok(CursorItem::Refused(Invisible));
+        }
         let subject = subject_from_bytes(row.subject_entity_bytes, row.subject_kind).ok_or(
             crate::VersionStoreError::Corrupt("invalid statement subject"),
         )?;

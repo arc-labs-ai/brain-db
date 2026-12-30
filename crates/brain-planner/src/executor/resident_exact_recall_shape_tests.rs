@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use brain_core::{
     ClaimModality, EntityId, MemoryId, PredicateId, StatementId, StatementKind, StatementObject,
 };
@@ -145,6 +147,11 @@ fn page(shaped: &ShapedPage) -> Vec<MemoryId> {
         .collect()
 }
 
+/// A recall with no said-at window.
+fn no_window() -> HashSet<MemoryId> {
+    HashSet::new()
+}
+
 /// The page the caller receives at `top_k`: the cap keeps the first.
 fn capped(shaped: &ShapedPage, top_k: usize) -> Vec<MemoryId> {
     page(shaped).into_iter().take(top_k).collect()
@@ -166,7 +173,14 @@ fn a_cue_whose_entity_holds_one_matching_claim_returns_only_that_claims_evidence
         // conversation; the answer's memories are below every candidate.
         let lane: Vec<MemoryId> = (1..13).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
 
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(shaped.account().basis(), ShapeBasis::Evidence);
@@ -198,7 +212,14 @@ fn a_cue_about_a_set_returns_every_member_above_the_floor_and_nothing_below_it()
 
         let lane: Vec<MemoryId> = (6..30).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
 
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         let members: Vec<MemoryId> = (0..6).map(|slot| memory(holder, slot)).collect();
@@ -230,7 +251,14 @@ fn a_cue_about_an_entity_holding_nothing_on_the_topic_returns_an_empty_page() {
 
         let lane: Vec<MemoryId> = (0..12).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
 
         assert_eq!(shaped.account().shape(), RecallShape::None);
         for top_k in TOP_KS {
@@ -242,7 +270,7 @@ fn a_cue_about_an_entity_holding_nothing_on_the_topic_returns_an_empty_page() {
 #[test]
 fn a_cue_binding_nothing_and_matching_nothing_returns_an_empty_page() {
     for lane in [ordinary_lane(&[]), Vec::new()] {
-        let shaped = shape(lane, None, &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(lane, None, &[], BoundAnswer::Open, DEFAULT_K, &no_window());
         assert_eq!(shaped.account().shape(), RecallShape::None);
         assert!(page(&shaped).is_empty());
         assert_eq!(shaped.account().member_groups(), 0);
@@ -262,7 +290,14 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
             item.fused_score -= 0.02;
             item
         }));
-        let shaped = shape(ranks.clone(), None, &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            ranks.clone(),
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), relevant);
         assert_eq!(shaped.account().lane_admitted(), 3);
@@ -271,7 +306,7 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
         // so no spread: weighing setting one above them separates none.
         ranks[1].fused_score = 0.035;
         ranks[2].fused_score = 0.034;
-        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &no_window());
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), relevant);
 
@@ -290,7 +325,7 @@ fn a_cue_binding_nothing_with_clearly_relevant_memories_returns_only_those() {
                 item
             })
             .collect();
-        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &no_window());
         assert_eq!(shaped.account().lane_admitted(), 10);
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [answers[0]]);
@@ -306,7 +341,7 @@ fn a_lane_without_a_measurable_spread_returns_every_candidate() {
             lane_item(held[1], 0.089),
             lane_item(held[2], 0.050),
         ];
-        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &no_window());
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), held);
         assert_eq!(shaped.account().lane_admitted(), 3);
@@ -329,13 +364,27 @@ fn an_unseparated_entitys_claim_is_admitted_only_when_its_memory_stands_out_in_t
         assert_eq!(membership.admitted().count(), 3);
 
         let quiet = with_members(ordinary_lane(&[memory(holder, 1)]), &membership);
-        let shaped = shape(quiet, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            quiet,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(shaped.account().shape(), RecallShape::None);
 
         let mut loud = vec![lane_item(memory(holder, 0), 0.09)];
         loud.extend(ordinary_lane(&[memory(holder, 1)]));
         let loud = with_members(loud, &membership);
-        let shaped = shape(loud, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            loud,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [memory(holder, 0)]);
         assert_eq!(shaped.account().member_groups(), 1);
@@ -370,6 +419,7 @@ fn top_k_never_increases_the_page() {
                 &[],
                 BoundAnswer::Open,
                 DEFAULT_K,
+                &no_window(),
             ));
         }
     }
@@ -406,6 +456,7 @@ fn combined_facts_are_multi_and_a_lookup_is_single_only_on_a_bound_fact() {
             &[],
             BoundAnswer::Combined,
             DEFAULT_K,
+            &no_window(),
         );
         assert_eq!(set.account().shape(), RecallShape::Multi);
         assert_eq!(set.account().basis(), ShapeBasis::Intent);
@@ -413,7 +464,14 @@ fn combined_facts_are_multi_and_a_lookup_is_single_only_on_a_bound_fact() {
 
         // A lookup whose claim holds the entity under the relation the cue
         // binds.
-        let lookup = shape(ranks(&bound), Some(&bound), &[], SINGLE, DEFAULT_K);
+        let lookup = shape(
+            ranks(&bound),
+            Some(&bound),
+            &[],
+            SINGLE,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(lookup.account().shape(), RecallShape::Single);
         assert_eq!(lookup.account().basis(), ShapeBasis::Intent);
         assert_eq!(page(&lookup), [memory(holder, 0)]);
@@ -425,11 +483,19 @@ fn combined_facts_are_multi_and_a_lookup_is_single_only_on_a_bound_fact() {
             &[],
             BoundAnswer::Open,
             DEFAULT_K,
+            &no_window(),
         );
         assert_eq!(open.account().basis(), ShapeBasis::Evidence);
 
         // No relation bound: the evidence decides, never the cardinality.
-        let unproved = shape(ranks(&unbound), Some(&unbound), &[], SINGLE, DEFAULT_K);
+        let unproved = shape(
+            ranks(&unbound),
+            Some(&unbound),
+            &[],
+            SINGLE,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(unproved.account().basis(), ShapeBasis::Evidence);
         assert_eq!(page(&unproved), [memory(holder, 0)]);
 
@@ -440,6 +506,7 @@ fn combined_facts_are_multi_and_a_lookup_is_single_only_on_a_bound_fact() {
             &[],
             BoundAnswer::Lookup { answered: true },
             DEFAULT_K,
+            &no_window(),
         );
         assert_eq!(proved.account().shape(), RecallShape::Single);
         assert_eq!(proved.account().basis(), ShapeBasis::Intent);
@@ -474,6 +541,7 @@ fn a_cue_binding_an_entity_and_relation_with_one_matching_claim_returns_only_tha
             &[],
             SINGLE,
             DEFAULT_K,
+            &no_window(),
         );
 
         assert_eq!(shaped.account().shape(), RecallShape::Single);
@@ -503,7 +571,7 @@ fn a_single_answer_cue_binding_no_relation_returns_the_competing_evidence_with_t
             item.fused_score -= 0.02;
             item
         }));
-        let shaped = shape(ranks, None, &[], SINGLE, DEFAULT_K);
+        let shaped = shape(ranks, None, &[], SINGLE, DEFAULT_K, &no_window());
 
         assert_eq!(shaped.account().basis(), ShapeBasis::Evidence);
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
@@ -527,7 +595,14 @@ fn the_shape_account_carries_the_shape_counts_floor_and_cut() {
         let membership = judged(holder, claims);
         let lane: Vec<MemoryId> = (6..18).map(|slot| memory(holder, slot)).collect();
         let ranks = with_members(ordinary_lane(&lane), &membership);
-        let shaped = shape(ranks, Some(&membership), &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
 
         let mut account = shaped.account().clone();
         assert_eq!(account.shape().as_str(), "multi");
@@ -556,13 +631,27 @@ fn an_admitted_memory_brings_the_earlier_claims_of_its_cell_right_behind_it() {
         ranks.extend(ordinary_lane(&[earlier]));
         let history = [(current, earlier)];
 
-        let shaped = shape(ranks.clone(), None, &history, BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            ranks.clone(),
+            None,
+            &history,
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [current, earlier]);
 
         // History of a memory the shape does not admit stays off the page.
         let unrelated = [(background(5), earlier)];
-        let shaped = shape(ranks, None, &unrelated, BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            ranks,
+            None,
+            &unrelated,
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(page(&shaped), [current]);
     }
 }
@@ -593,7 +682,14 @@ fn candidates_a_lane_scores_alike_are_not_separated_by_their_place_in_the_tie() 
                 })
                 .collect()
         };
-        let shaped = shape(lane(&|_| 1.0), None, &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            lane(&|_| 1.0),
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(page(&shaped), tied);
         for top_k in TOP_KS {
@@ -603,7 +699,14 @@ fn candidates_a_lane_scores_alike_are_not_separated_by_their_place_in_the_tie() 
         // Weighing that sets the first far above the rest, which it spreads,
         // still answers singly.
         let weighed = |at: usize| if at == 0 { 3.0 } else { 1.0 - at as f64 * 0.02 };
-        let shaped = shape(lane(&weighed), None, &[], BoundAnswer::Open, DEFAULT_K);
+        let shaped = shape(
+            lane(&weighed),
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(page(&shaped), [tied[0]]);
     }
@@ -656,7 +759,14 @@ fn an_answer_combining_facts_gathers_every_operands_evidence_even_when_one_memor
         let events = [memory(first, 0), memory(second, 0)];
 
         // Read as a lookup, one bound claim would answer it alone.
-        let lookup = shape(ranks.clone(), Some(&membership), &[], SINGLE, DEFAULT_K);
+        let lookup = shape(
+            ranks.clone(),
+            Some(&membership),
+            &[],
+            SINGLE,
+            DEFAULT_K,
+            &no_window(),
+        );
         assert_eq!(lookup.account().shape(), RecallShape::Single);
         assert_eq!(page(&lookup).len(), 1);
 
@@ -666,6 +776,7 @@ fn an_answer_combining_facts_gathers_every_operands_evidence_even_when_one_memor
             &[],
             BoundAnswer::Combined,
             DEFAULT_K,
+            &no_window(),
         );
         assert_eq!(combined.account().shape(), RecallShape::Multi);
         assert_eq!(combined.account().basis(), ShapeBasis::Intent);
@@ -704,11 +815,191 @@ fn a_count_as_of_a_time_returns_every_member_up_to_it() {
             &[],
             BoundAnswer::Combined,
             DEFAULT_K,
+            &no_window(),
         );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         let held = page(&shaped);
         for slot in 0..3 {
             assert!(held.contains(&memory(holder, slot)), "{slot} in {held:?}");
+        }
+    }
+}
+
+#[test]
+fn a_memory_said_in_the_window_leads_the_page_ahead_of_one_a_lane_set_apart() {
+    for holder in [SERVICE, FIRM] {
+        // Two candidates: the lane sets the first apart and cannot judge
+        // the second; both are admitted.
+        let (apart, said) = (memory(holder, 1), memory(holder, 2));
+        let ranks = vec![lane_item(apart, 0.090), lane_item(said, 0.080)];
+        let unwindowed = shape(
+            ranks.clone(),
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
+        assert_eq!(page(&unwindowed), [apart, said]);
+
+        let window = HashSet::from([said]);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &window);
+        assert_eq!(shaped.account(), unwindowed.account());
+        assert_eq!(page(&shaped), [said, apart]);
+        assert_eq!(shaped.admitted(), unwindowed.admitted());
+        assert_eq!(
+            capped(&shaped, 1),
+            [said],
+            "the cap keeps the window's memory"
+        );
+    }
+}
+
+#[test]
+fn a_window_never_changes_a_single_answer_or_admits_a_memory() {
+    for holder in [SERVICE, FIRM] {
+        let answers: Vec<MemoryId> = (1..=10).map(|slot| memory(holder, slot)).collect();
+        let ranks: Vec<FusedItem> = answers
+            .iter()
+            .enumerate()
+            .map(|(at, &memory)| {
+                let mut item = lane_item(memory, 0.080);
+                item.fused_score = if at == 0 {
+                    0.090
+                } else {
+                    0.040 - at as f64 * 0.001
+                };
+                item
+            })
+            .collect();
+        // One answer stands out: single, whether the window names another
+        // admitted candidate, the answer itself, or a memory never ranked.
+        for window in [
+            no_window(),
+            HashSet::from([answers[5]]),
+            HashSet::from([answers[0], answers[5]]),
+            HashSet::from([background(7)]),
+        ] {
+            let shaped = shape(
+                ranks.clone(),
+                None,
+                &[],
+                BoundAnswer::Open,
+                DEFAULT_K,
+                &window,
+            );
+            assert_eq!(shaped.account().shape(), RecallShape::Single, "{window:?}");
+            assert_eq!(page(&shaped), [answers[0]], "{window:?}");
+            assert_eq!(shaped.account().admitted(), 1);
+        }
+    }
+
+    // A ranked memory no lane admitted stays off the page, window or not.
+    let (current, below) = (memory(PATIENT, 1), background(3));
+    let mut ranks = vec![lane_item(current, 0.09)];
+    ranks.extend(ordinary_lane(&[]));
+    let window = HashSet::from([below]);
+    let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &window);
+    assert_eq!(page(&shaped), [current]);
+    let shaped = shape(
+        ordinary_lane(&[]),
+        None,
+        &[],
+        BoundAnswer::Open,
+        DEFAULT_K,
+        &window,
+    );
+    assert_eq!(shaped.account().shape(), RecallShape::None);
+    assert!(page(&shaped).is_empty());
+}
+
+#[test]
+fn a_member_said_in_the_window_leads_the_page_and_the_set_is_unchanged() {
+    for (holder, topical, other) in [(FIRM, FILED, HIRED), (STORE, RECALLED, STOCKED)] {
+        let topics = [0.70, 0.71, 0.72, 0.71, 0.72, 0.70];
+        let mut claims: Vec<HeldClaim> = topics
+            .iter()
+            .enumerate()
+            .map(|(slot, &topic)| claim(holder, slot as u8, topical, topic))
+            .collect();
+        claims.extend(off_topic(holder, other, 6));
+        claims.extend(off_topic(holder, other, 18));
+        let membership = judged(holder, claims);
+        let lane: Vec<MemoryId> = (6..30).map(|slot| memory(holder, slot)).collect();
+        let ranks = with_members(ordinary_lane(&lane), &membership);
+        let unwindowed = shape(
+            ranks.clone(),
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
+
+        // The least topical member was said in the window; an off-topic
+        // memory the shape left out was too.
+        let window = HashSet::from([memory(holder, 0), memory(holder, 6)]);
+        let shaped = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &window,
+        );
+        assert_eq!(shaped.account(), unwindowed.account());
+        let mut expected = vec![memory(holder, 0)];
+        expected.extend(
+            page(&unwindowed)
+                .into_iter()
+                .filter(|m| *m != memory(holder, 0)),
+        );
+        assert_eq!(page(&shaped), expected);
+        assert_eq!(
+            membership.listings(|claim| shaped.lists(claim))[0]
+                .members()
+                .len(),
+            6,
+            "the window reorders the set, never changes it"
+        );
+    }
+}
+
+#[test]
+fn a_window_naming_the_second_of_two_standouts_never_drops_the_first() {
+    for holder in [SERVICE, FIRM] {
+        let (first, second) = (memory(holder, 1), memory(holder, 2));
+        let mut ranks = vec![lane_item(first, 0.090), lane_item(second, 0.085)];
+        ranks.extend((0..8).map(|at| {
+            let mut item = lane_item(background(at), 0.039);
+            item.fused_score = 0.039 - f64::from(at) * 0.001;
+            item
+        }));
+        let unwindowed = shape(
+            ranks.clone(),
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
+        assert_eq!(page(&unwindowed)[0], first);
+
+        let window = HashSet::from([second]);
+        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &window);
+        assert_eq!(shaped.account(), unwindowed.account());
+        let held = page(&shaped);
+        assert!(held.contains(&first), "the standout stays on the page");
+        let mut sorted = held.clone();
+        sorted.sort_unstable();
+        let mut expected = page(&unwindowed);
+        expected.sort_unstable();
+        assert_eq!(
+            sorted, expected,
+            "the window keeps the bounded page's members"
+        );
+        if held.contains(&second) {
+            assert_eq!(held[..2], [second, first]);
         }
     }
 }

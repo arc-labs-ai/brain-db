@@ -665,41 +665,51 @@ fn checked_answer_wire_omits_unrequested_answer_and_refuses_nonfinal_publication
 
 #[test]
 fn checked_answer_wire_enforces_row_source_and_disposition_bounds() {
-    let row = |id| {
-        serde_json::json!({
-            "value": {"kind": "boolean", "value": true},
-            "sources": [id],
+    use ciborium::{cbor, Value};
+
+    let row = |id: usize| {
+        cbor!({
+            "value" => {"kind" => "boolean", "value" => true},
+            "sources" => [id],
         })
+        .unwrap()
     };
-    let too_many_rows = serde_json::json!({
-        "status": "list",
-        "rows": vec![row(1); MAX_CHECKED_ROWS + 1],
-    });
-    let too_many_sources = serde_json::json!({
-        "status": "count",
-        "count": 1,
-        "sources": vec![1; MAX_CHECKED_SOURCES + 1],
-    });
-    let disjoint_sources = serde_json::json!({
-        "status": "list",
-        "rows": [
-            {"value": {"kind": "boolean", "value": true}, "sources": (1..=MAX_CHECKED_SOURCES).collect::<Vec<_>>()},
-            row(MAX_CHECKED_SOURCES + 1),
-        ],
-    });
-    for invalid in [
-        too_many_rows,
-        too_many_sources,
-        disjoint_sources,
-        serde_json::json!({"status": "list", "rows": []}),
-        serde_json::json!({"status": "incomplete", "reason": "row_budget", "row": row(1)}),
-        serde_json::json!({"status": "count", "count": 1}),
+    let rows = vec![row(1); MAX_CHECKED_ROWS + 1];
+    let sources = vec![1; MAX_CHECKED_SOURCES + 1];
+    let all_sources: Vec<usize> = (1..=MAX_CHECKED_SOURCES).collect();
+    let first_row = row(1);
+    let disjoint_row = row(MAX_CHECKED_SOURCES + 1);
+    let invalids: [Value; 6] = [
+        cbor!({"status" => "list", "rows" => rows}).unwrap(),
+        cbor!({"status" => "count", "count" => 1, "sources" => sources}).unwrap(),
+        cbor!({
+            "status" => "list",
+            "rows" => [
+                {"value" => {"kind" => "boolean", "value" => true}, "sources" => all_sources},
+                disjoint_row,
+            ],
+        })
+        .unwrap(),
+        cbor!({"status" => "list", "rows" => []}).unwrap(),
+        cbor!({"status" => "incomplete", "reason" => "row_budget", "row" => first_row.clone()})
+            .unwrap(),
+        cbor!({"status" => "count", "count" => 1}).unwrap(),
+    ];
+    for valid in [
+        cbor!({"status" => "list", "rows" => [first_row.clone()]}).unwrap(),
+        cbor!({"status" => "count", "count" => 1, "sources" => [1]}).unwrap(),
     ] {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&valid, &mut bytes).unwrap();
+        ciborium::from_reader::<CheckedAnswerWire, _>(bytes.as_slice())
+            .unwrap_or_else(|err| panic!("{valid:?}: {err}"));
+    }
+    for invalid in invalids {
         let mut bytes = Vec::new();
         ciborium::into_writer(&invalid, &mut bytes).unwrap();
         assert!(
             ciborium::from_reader::<CheckedAnswerWire, _>(bytes.as_slice()).is_err(),
-            "{invalid}"
+            "{invalid:?}"
         );
     }
 }

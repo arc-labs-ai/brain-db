@@ -56,7 +56,12 @@
 //!    question about the earlier value is answered by. `none` holds nothing.
 //!    No other candidate
 //!    ever fills the page: a walk answer or an answered-question head is on
-//!    the page only when it is admitted itself.
+//!    the page only when it is admitted itself. With a said-at window, the
+//!    page's memories said inside it, or evidencing a claim that occurred
+//!    inside it, then come before its other memories, each part keeping its
+//!    order; each memory's cell history still follows it. This ordering
+//!    comes after the shape and the bound and changes neither them nor the
+//!    admitted set: it never adds, removes or admits a memory.
 //! 3. **Cap.** The caller's page size then keeps the first memories of the
 //!    bounded page; it never adds one. Coverage selection applies it.
 //!
@@ -292,8 +297,9 @@ struct Group {
 
 /// Shapes and bounds `ranks`, the recall's weighted candidates in weighted
 /// order fused with smoothing `rrf_k`, from `membership`, the
-/// `(holder, earlier)` cell `history` weighing placed, and what the plan
-/// bound.
+/// `(holder, earlier)` cell `history` weighing placed, what the plan
+/// bound; the memories `in_window` of the recall's said-at window (empty
+/// without one) then lead the bounded page.
 #[must_use]
 pub fn shape(
     ranks: Vec<FusedItem>,
@@ -301,6 +307,7 @@ pub fn shape(
     history: &[(MemoryId, MemoryId)],
     bound: BoundAnswer,
     rrf_k: u32,
+    in_window: &HashSet<MemoryId>,
 ) -> ShapedPage {
     let tie_ranks = tie_ranks(&ranks);
     let lane: Vec<(MemoryId, f32)> = ranks
@@ -411,6 +418,10 @@ pub fn shape(
         .filter(|memory| held.contains(memory) && seen.insert(*memory))
         .collect();
 
+    let (mut memories, outside): (Vec<MemoryId>, Vec<MemoryId>) = memories
+        .into_iter()
+        .partition(|memory| in_window.contains(memory));
+    memories.extend(outside);
     let memories = with_history(memories, history);
     let mut items: HashMap<RankedItemId, FusedItem> =
         ranks.into_iter().map(|item| (item.id, item)).collect();

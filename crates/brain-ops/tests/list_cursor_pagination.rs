@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use brain_metadata::StatementWriteTransaction;
+use redb::ReadableTable;
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use brain_core::{
@@ -18,6 +19,7 @@ use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::tables::entity_mention::{
     fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
 };
+use brain_metadata::tables::memory::{MemoryVersion, MEMORIES_TABLE};
 use brain_metadata::tables::relation::RelationAttribution;
 use brain_metadata::tables::scope::DeclScope;
 use brain_metadata::{RowScope, SpacePlacements};
@@ -128,12 +130,24 @@ fn seed_entity(txn: &redb::WriteTransaction, scope: RowScope, id: u32, name: &st
     id.to_bytes()
 }
 
-/// The resident memory every seeded claim cites. A claim is listed only
-/// while it cites a live source.
+/// A transaction whose graph edits publish as one WAL member at the next WAL
+/// position when it commits with `commit_fixture_graph`; reads see only
+/// published versions.
+fn begin_graph(db: &redb::Database, scope: RowScope) -> StatementWriteTransaction {
+    let txn = StatementWriteTransaction::begin(db, None).unwrap();
+    txn.begin_fixture_graph(scope);
+    txn
+}
+
+/// The resident memory every seeded claim cites, published with the
+/// transaction. A claim is listed only while it cites a live source.
 fn seed_source(txn: &StatementWriteTransaction, scope: RowScope) -> MemoryId {
     let source = MemoryId::pack(scope.namespace_id, 900, 1);
     brain_metadata::test_support::write_memory(txn, scope, source).unwrap();
     brain_metadata::test_support::write_memory_text(txn, source, "evidence");
+    let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+    let row = memories.get(source.to_be_bytes()).unwrap().unwrap().value();
+    MemoryVersion::write_head(txn, &mut memories, &row).unwrap();
     source
 }
 
@@ -387,7 +401,7 @@ fn entity_list_pages_cover_every_row_once() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = db.begin_write().unwrap();
+    let txn = begin_graph(&db, scope);
 
     let mut expected = BTreeSet::new();
     for i in 0..N {
@@ -395,7 +409,7 @@ fn entity_list_pages_cover_every_row_once() {
         expected.insert(id);
     }
 
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
     drop(db);
 
     let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
@@ -438,7 +452,7 @@ fn statement_list_pages_cover_every_row_once() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
+    let txn = begin_graph(&db, scope);
 
     let subject = seed_entity(&txn, scope, 1000, "Subject");
     let source = seed_source(&txn, scope);
@@ -457,7 +471,7 @@ fn statement_list_pages_cover_every_row_once() {
         expected.insert(id);
     }
 
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
     drop(db);
 
     let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
@@ -497,7 +511,7 @@ fn statement_list_pages_past_one_thousand() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
+    let txn = begin_graph(&db, scope);
 
     let subject = seed_entity(&txn, scope, 1_000_000, "BigSubject");
     let source = seed_source(&txn, scope);
@@ -517,7 +531,7 @@ fn statement_list_pages_past_one_thousand() {
     assert_eq!(expected.len(), BIG as usize, "creates must be distinct");
 
     let page_limit: u32 = 250;
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
     drop(db);
 
     let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
@@ -547,7 +561,7 @@ fn relation_list_from_pages_past_one_thousand() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = db.begin_write().unwrap();
+    let txn = begin_graph(&db, scope);
 
     let from = seed_entity(&txn, scope, 1_000_000, "BigFrom");
     const BIG: u32 = 1050;
@@ -560,7 +574,7 @@ fn relation_list_from_pages_past_one_thousand() {
     assert_eq!(expected.len(), BIG as usize, "creates must be distinct");
 
     let page_limit: u32 = 250;
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
     drop(db);
 
     let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
@@ -587,7 +601,7 @@ fn relation_list_from_pages_cover_every_row_once() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = db.begin_write().unwrap();
+    let txn = begin_graph(&db, scope);
 
     let from = seed_entity(&txn, scope, 1000, "From");
     let mut expected = BTreeSet::new();
@@ -597,7 +611,7 @@ fn relation_list_from_pages_cover_every_row_once() {
         expected.insert(id);
     }
 
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
     drop(db);
 
     let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
@@ -634,7 +648,7 @@ fn relation_list_to_pages_cover_every_row_once() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = db.begin_write().unwrap();
+    let txn = begin_graph(&db, scope);
 
     let to = seed_entity(&txn, scope, 1000, "To");
     let mut expected = BTreeSet::new();
@@ -644,7 +658,7 @@ fn relation_list_to_pages_cover_every_row_once() {
         expected.insert(id);
     }
 
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
     drop(db);
 
     let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();

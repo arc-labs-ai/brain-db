@@ -584,8 +584,8 @@ mod projection_contract {
         StatementValue, SubjectRef, TrustTier, WriterChannel,
     };
     use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
-    use brain_metadata::tables::memory::{MemoryVersion, MEMORIES_TABLE};
-    use brain_metadata::{DeclScope, MentionWrite, RecordStamp, RowScope, VersionWriter};
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::{DeclScope, MentionWrite, RowScope, VersionRead, VersionRow};
     use brain_ops::error::ErrorCode;
     use brain_ops::handlers::recall::{project_required_evidence, EventRecall, ResidentRecall};
     use brain_planner::executor::{QueryDeadline, RecallReadPolicy, RequiredCoverage};
@@ -733,13 +733,6 @@ mod projection_contract {
                             memories.get(source.to_be_bytes()).unwrap().unwrap().value()
                         })
                     };
-                    {
-                        let mut versions = VersionWriter::open(txn, scope).unwrap();
-                        for row in &source_rows {
-                            MemoryVersion::publish(&mut versions, RecordStamp::new(1, 1, 0), row)
-                                .unwrap();
-                        }
-                    }
                     brain_metadata::test_support::fixture_entity_types(
                         txn,
                         scope.namespace().raw(),
@@ -790,15 +783,24 @@ mod projection_contract {
                     }))
                 })
                 .unwrap();
-            txn.stage_statement_publication(
-                scope,
-                brain_storage::wal::Lsn(2),
-                0,
-                2,
-                Some(keys.as_ref()),
-            )
-            .unwrap();
+            let position = txn.next_fixture_position(scope).unwrap();
+            txn.stage_statement_publication(scope, position, 0, 2, Some(keys.as_ref()))
+                .unwrap();
             txn.commit().unwrap();
+            // Each source's evidence is the version its seeding published.
+            let source_stamps = {
+                let read = db.read_txn().unwrap();
+                let versions = VersionRead::open(&read, scope, None).unwrap();
+                sources.map(|source| {
+                    versions
+                        .image(VersionRow::Memory(source))
+                        .unwrap()
+                        .expect("a seeded source is published")
+                        .header()
+                        .id()
+                        .recorded_from()
+                })
+            };
             drop(db);
 
             let resident = published.read(space);
@@ -900,11 +902,8 @@ mod projection_contract {
             .unwrap();
             quoted.sort_by_key(|(id, _, _)| *id);
             let mut expected = claims.map(|(_, source, text)| {
-                (
-                    source.to_be_bytes(),
-                    RecordStamp::new(1, 1, 0),
-                    text.to_owned(),
-                )
+                let at = sources.iter().position(|&seeded| seeded == source).unwrap();
+                (source.to_be_bytes(), source_stamps[at], text.to_owned())
             });
             expected.sort_by_key(|(id, _, _)| *id);
             assert_eq!(quoted, expected);

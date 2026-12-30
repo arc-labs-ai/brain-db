@@ -4055,6 +4055,7 @@ impl ResidentSpaceUse {
                         pipeline.fusion.candidates() as usize,
                         trace.as_mut(),
                     );
+                    let mut in_window = HashSet::new();
                     if let Some(window) = inputs.said_at_window {
                         let scope = RowScope::new(self.records.namespace, self.identity().space());
                         let overlay = inputs.overlay.as_ref();
@@ -4070,13 +4071,27 @@ impl ResidentSpaceUse {
                                 Ok(read.ranked_memory(id)?.and_then(|row| row.said_at_unix_nanos()))
                             },
                         )?;
-                        said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &inside);
                         let occurred = said_at::occurred_in_window::<QueryExecutionError>(
                             window,
                             (read.snapshot.txn, scope),
                             &ranks,
+                            |statement, memory| {
+                                let Some(recall) = admitted else { return Ok(None) };
+                                let mut budget = recall.cursor_budget(0, usize::MAX);
+                                let item = recall
+                                    .scoped()
+                                    .claim(IndexKey::Source(memory), statement, None, &mut budget)
+                                    .map_err(ResidentSpaceRecordsError::from)?;
+                                Ok(match item {
+                                    CursorItem::Claim(claim) => claim
+                                        .row()
+                                        .occurred()
+                                        .map(|occurred| occurred.start_unix_nanos()),
+                                    _ => None,
+                                })
+                            },
                         )?;
-                        said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &occurred);
+                        in_window = said_at::vote_window(&mut ranks, pipeline.rrf_k, inside, occurred);
                     }
                     if slots.time().resolved().and_then(|time| time.event_from_unix_nanos).is_some() {
                         let mut eventless = HashSet::new();
@@ -4342,7 +4357,14 @@ impl ResidentSpaceUse {
                         })
                         .take(COVERAGE_POOL)
                         .collect();
-                    let shaped = shape::shape(ranks, membership.as_ref(), &history, bound, pipeline.rrf_k);
+                    let shaped = shape::shape(
+                        ranks,
+                        membership.as_ref(),
+                        &history,
+                        bound,
+                        pipeline.rrf_k,
+                        &in_window,
+                    );
                     if let Some(membership) = &membership {
                         members = membership.listings(|claim| shaped.lists(claim));
                     }

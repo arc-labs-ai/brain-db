@@ -7,7 +7,6 @@
 use brain_core::time::CivilDateTime;
 use brain_core::EntityTypeId;
 use brain_metadata::entity::merge::{merge_entity, MergeActor};
-use brain_metadata::MetadataDb;
 use brain_protocol::ops::memory::{SetMemberWire, SetView};
 
 use super::*;
@@ -74,7 +73,7 @@ fn tournaments(corpus: &Corpus) -> Tournaments {
         .collect();
     let rival_source = corpus.seed(&format!("{RIVAL} won the Valley Cup."), 200);
     let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let txn = corpus.0.graph_txn(&db, corpus.0.space);
     let won = Corpus::predicate(&txn, corpus.scope(space), WON);
     let tournament = class(corpus, &txn, "tournament");
     let holder = corpus.entity(&txn, space, HOLDER, sources[0]);
@@ -97,7 +96,7 @@ fn tournaments(corpus: &Corpus) -> Tournaments {
     let valley = corpus.entity(&txn, space, "Valley Cup", rival_source);
     tag(corpus, &txn, valley, tournament);
     win(corpus, &txn, (rival, won), valley, rival_source, FIRST_DAY);
-    txn.commit().unwrap();
+    corpus.0.publish(txn, corpus.0.space);
     Tournaments {
         holder,
         sources,
@@ -266,13 +265,13 @@ fn a_set_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingeste
             })
             .collect();
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         {
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
             for (index, source) in sources.iter().enumerate().take(undated) {
                 let row = memories.get(source.to_be_bytes()).unwrap().unwrap().value();
                 let row = corpus.0.with_created_at(row, Some(said_at(index)));
-                memories.insert(source.to_be_bytes(), &row).unwrap();
+                MemoryVersion::write_head(&txn, &mut memories, &row).unwrap();
             }
         }
         let won = Corpus::predicate(&txn, corpus.scope(space), WON);
@@ -297,7 +296,7 @@ fn a_set_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingeste
             statement.object = StatementObject::Entity(entity);
             corpus.insert(&txn, &statement, *source);
         }
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let frame = corpus.recall(how_many_won(2), None).await.unwrap();
@@ -364,7 +363,7 @@ fn a_holders_superseded_value_is_listed_as_superseded_beside_its_current_success
         let earlier_source = corpus.seed("Avery North works in receiving.", 1);
         let later_source = corpus.seed("Avery North moved to shipping.", 2);
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let assignment = predicate_intern(
             &txn,
             DeclScope::space("facts", corpus.scope(space).space_id_bytes),
@@ -386,7 +385,7 @@ fn a_holders_superseded_value_is_listed_as_superseded_beside_its_current_success
         later.valid_from_unix_nanos = Some(4);
         corpus.insert(&txn, &earlier, earlier_source);
         corpus.insert(&txn, &later, later_source);
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let frame = corpus
@@ -424,8 +423,8 @@ fn championships(merged: bool) -> (Corpus, Tournaments) {
     let told = tournaments(&corpus);
     let space = corpus.0.space;
     let source = corpus.seed("The Harbor Opens are championships too.", 300);
-    let db = MetadataDb::open(corpus.0.paths.records()).unwrap();
-    let txn = db.statement_write_txn().unwrap();
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = corpus.0.graph_txn(&db, space);
     let championship = class(&corpus, &txn, "championship");
     for (index, survivor) in told.tournaments[..2].iter().enumerate() {
         let alias = corpus.entity(&txn, space, &format!("Harbor Championship {index}"), source);
@@ -445,7 +444,7 @@ fn championships(merged: bool) -> (Corpus, Tournaments) {
             .unwrap();
         }
     }
-    txn.commit().unwrap();
+    corpus.0.publish(txn, space);
     drop(db);
     (corpus, told)
 }
@@ -503,7 +502,7 @@ fn a_holder_with_hundreds_of_values_gets_every_one_with_an_exact_total_and_an_un
             .map(|index| corpus.seed(&format!("He listed interests, part {index}."), 42))
             .collect();
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
         let holder = corpus.entity(&txn, space, NAME, sources[0]);
         for (index, source) in sources.iter().enumerate() {
@@ -512,7 +511,7 @@ fn a_holder_with_hundreds_of_values_gets_every_one_with_an_exact_total_and_an_un
                 corpus.fact(&txn, holder, predicate, *source, &format!("topic {member}"));
             }
         }
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let max_results = 3;
@@ -562,7 +561,7 @@ fn a_holder_with_several_values_gets_a_set_and_a_holder_with_one_gets_none_in_an
             .collect();
         let single = corpus.seed("Herr Braun wurde Ibuprofen verschrieben.", 8);
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
-        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let txn = corpus.0.graph_txn(&db, corpus.0.space);
         let prescribed = Corpus::predicate(&txn, corpus.scope(space), "verschrieben");
         let weber = corpus.entity(&txn, space, "Frau Weber", sources[0]);
         for (drug, source) in drugs.iter().zip(&sources) {
@@ -572,7 +571,7 @@ fn a_holder_with_several_values_gets_a_set_and_a_holder_with_one_gets_none_in_an
         let braun = corpus.entity(&txn, space, "Herr Braun", single);
         corpus.mention(&txn, braun, single, "Herr Braun");
         corpus.fact(&txn, braun, prescribed, single, "Ibuprofen");
-        txn.commit().unwrap();
+        corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
         let frame = corpus

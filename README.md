@@ -623,13 +623,15 @@ jobs run in parallel:
   `rest`: every other crate).
 - **Test (group k/n)** — each job downloads only its group's archive and runs
   one nextest hash partition of it with `--profile ci`: no retries, and
-  brain-server's tests one at a time, since each boots a shard.
+  brain-server's tests one at a time, since each boots a shard. `server` runs
+  as 8 partitions and `rest` as 3, each job within its 30-minute timeout.
 - **Build & test** — the required check; it passes only when every job above
   passed.
 
 [`.github/scripts/test-shards.sh`](.github/scripts/test-shards.sh) holds the
-group table. `check` fails unless every lib, bin and test target of every
-workspace member is in exactly one group; `check-archives` fails unless every
+group table and each group's partition count. `check` fails unless every lib,
+bin and test target of every workspace member is in exactly one group and each
+group's partitions 1..n are each a test job; `check-archives` fails unless every
 built test binary is in exactly one archive. A new crate joins `rest`.
 Separate jobs run Miri over `brain-storage`'s unsafe byte-logic units and
 `cargo audit`. `fuzz/` holds cargo-fuzz targets.

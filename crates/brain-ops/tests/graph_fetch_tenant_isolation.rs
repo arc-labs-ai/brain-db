@@ -144,6 +144,26 @@ fn seed_statement(
     .unwrap()
 }
 
+/// A transaction whose graph edits in `scope` publish as one WAL member at
+/// the next WAL position: reads see only published versions.
+fn graph_write(db: &redb::Database, scope: RowScope) -> StatementWriteTransaction {
+    let txn = StatementWriteTransaction::begin(db, None).unwrap();
+    txn.begin_fixture_graph(scope);
+    txn
+}
+
+/// Publish `write`'s edits in `scope` as one graph member.
+fn publish<T>(
+    db: &redb::Database,
+    scope: RowScope,
+    write: impl FnOnce(&StatementWriteTransaction) -> T,
+) -> T {
+    let txn = graph_write(db, scope);
+    let written = write(&txn);
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
+    written
+}
+
 fn read(
     fixture: &PublishedSpace,
     space: SpaceId,
@@ -228,17 +248,19 @@ fn graph_fetch_edge_expansion_excludes_foreign_tenant() {
     let beta = EntityId::from_bytes([3; 16]);
     {
         let db = records(&fixture, space);
-        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
-        published_space::register_row_scope(&txn, foreign);
         let keys = fixture_entity_keys();
+        let foreign_relation = publish(&db, foreign, |txn| {
+            published_space::register_row_scope(txn, foreign);
+            seed_entity(txn, &keys, foreign, beta, "BetaSecret Confidential");
+            let foreign_friend = EntityId::from_bytes([4; 16]);
+            seed_entity(txn, &keys, foreign, foreign_friend, "Beta Friend");
+            seed_relation(txn, foreign, foreign_friend, beta)
+        });
+        let txn = graph_write(&db, own);
         seed_entity(&txn, &keys, own, alpha, "Alpha Public");
         seed_entity(&txn, &keys, own, friend, "Alpha Friend");
         seed_statement(&txn, own, alpha, "lead");
         seed_relation(&txn, own, alpha, friend);
-        seed_entity(&txn, &keys, foreign, beta, "BetaSecret Confidential");
-        let foreign_friend = EntityId::from_bytes([4; 16]);
-        seed_entity(&txn, &keys, foreign, foreign_friend, "Beta Friend");
-        let foreign_relation = seed_relation(&txn, foreign, foreign_friend, beta);
         let relation_type = brain_metadata::relation::types::relation_type_intern(
             &txn,
             brain_metadata::tables::scope::DeclScope::base(published_space::NAMESPACE_NAME),
@@ -265,7 +287,7 @@ fn graph_fetch_edge_expansion_excludes_foreign_tenant() {
             &client_edge_data(0.9, 0, 1),
         )
         .unwrap();
-        txn.commit().unwrap();
+        txn.commit_fixture_graph(own, 1, &keys);
     }
 
     let page = fetch(&fixture, space);
@@ -295,16 +317,18 @@ fn graph_fetch_forged_zero_scope_cursor_rejected_and_no_leak() {
     let foreign = RowScope::from_bytes(own.namespace_id + 1, own.space_id_bytes);
     {
         let db = records(&fixture, space);
-        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
-        published_space::register_row_scope(&txn, foreign);
         let keys = fixture_entity_keys();
         let alpha = EntityId::from_bytes([1; 16]);
         let beta = EntityId::from_bytes([2; 16]);
-        seed_entity(&txn, &keys, own, alpha, "Alpha Public");
-        seed_statement(&txn, own, alpha, "lead");
-        seed_entity(&txn, &keys, foreign, beta, "BetaSecret");
-        seed_statement(&txn, foreign, beta, "BetaSecret Confidential Salary");
-        txn.commit().unwrap();
+        publish(&db, own, |txn| {
+            seed_entity(txn, &keys, own, alpha, "Alpha Public");
+            seed_statement(txn, own, alpha, "lead");
+        });
+        publish(&db, foreign, |txn| {
+            published_space::register_row_scope(txn, foreign);
+            seed_entity(txn, &keys, foreign, beta, "BetaSecret");
+            seed_statement(txn, foreign, beta, "BetaSecret Confidential Salary");
+        });
     }
 
     let page = fetch(&fixture, space);

@@ -4,7 +4,9 @@
 //! one more reciprocal-rank vote, at its place among the in-window memories in
 //! the fused order. A memory said outside the window, or whose source names no
 //! time, keeps its score: the window raises, it never removes. With no window
-//! the fused order is untouched.
+//! the fused order is untouched. The memories that earned a vote are also
+//! the window's memories the recall's shape orders first among what it
+//! admits.
 //!
 //! Which fused memories were said inside the window is read from the space's
 //! said-at index, one range scan per span bounded by the number of fused
@@ -13,15 +15,17 @@
 //! row instead.
 //!
 //! A statement's occurred time votes the same way: every fused memory that
-//! evidences a readable statement whose occurred time starts inside the
-//! window gets one more vote, read from the space's occurred index. It is a
+//! evidences a claim the recall's read admits — the one claim eligibility
+//! every recall lane reads through, at the read's record view — whose
+//! occurred time starts inside the window gets one more vote; the space's
+//! occurred index names the candidates. It is a
 //! different time from the said-at — when what was said happened — and a
 //! memory may earn both votes.
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
-use brain_core::MemoryId;
+use brain_core::{MemoryId, StatementId};
 use brain_index::RankedItemId;
 use brain_metadata::query_access::{
     CandidateRefusal, CursorItem, IndexKey, ReadBudget, ScopedReadError,
@@ -221,8 +225,13 @@ pub fn said_in_window<E: From<ResidentSpaceRecordsError>>(
     Ok(inside)
 }
 
-/// The fused memories evidencing a readable statement of `scope` whose
-/// occurred time starts inside `window`.
+/// The fused memories evidencing a claim whose occurred time starts inside
+/// `window`.
+///
+/// The space's occurred index and statement rows only name candidates: each
+/// `(claim, memory)` pair counts when `admit` returns the occurred start of
+/// the claim as the recall's read admits it citing that memory, at the
+/// read's record view; `None` when the read does not admit it.
 ///
 /// Each span is one occurred-index range scan bounded by the number of fused
 /// memories. When a span names more statements than that, the window is
@@ -232,6 +241,7 @@ pub fn occurred_in_window<E: From<ResidentSpaceRecordsError>>(
     window: &SaidAtWindow,
     (txn, scope): (&ReadTransaction, RowScope),
     ranks: &[FusedItem],
+    mut admit: impl FnMut(StatementId, MemoryId) -> Result<Option<i64>, E>,
 ) -> Result<HashSet<MemoryId>, E> {
     let fused: HashSet<MemoryId> = ranks
         .iter()
@@ -249,18 +259,21 @@ pub fn occurred_in_window<E: From<ResidentSpaceRecordsError>>(
         let scan = statements_occurred_between(txn, scope, span.from(), span.until(), budget)
             .map_err(|error| E::from(occurred_error(error)))?;
         if !scan.complete() {
-            return occurred_by_memory(window, (txn, scope), &rows, fused);
+            return occurred_by_memory(window, (txn, scope), fused, admit);
         }
         for (id, _) in scan.statements() {
             let Some(row) = rows.get(id.to_bytes()).map_err(storage_error)? else {
                 continue;
             };
             let row = row.value();
-            if row.scope() != scope || !row.is_readable() {
+            if row.scope() != scope {
                 continue;
             }
             for memory in evidence_memories(txn, &row)? {
-                if fused.contains(&memory) {
+                if fused.contains(&memory)
+                    && !inside.contains(&memory)
+                    && admit(*id, memory)?.is_some_and(|at| window.contains(at))
+                {
                     inside.insert(memory);
                 }
             }
@@ -269,13 +282,13 @@ pub fn occurred_in_window<E: From<ResidentSpaceRecordsError>>(
     Ok(inside)
 }
 
-/// Each fused memory whose own readable statements hold one occurred inside
-/// `window`.
+/// Each fused memory one of whose own claims, as `admit` admits it,
+/// occurred inside `window`.
 fn occurred_by_memory<E: From<ResidentSpaceRecordsError>>(
     window: &SaidAtWindow,
     (txn, scope): (&ReadTransaction, RowScope),
-    rows: &impl ReadableTable<[u8; 16], StatementMetadata>,
     fused: HashSet<MemoryId>,
+    mut admit: impl FnMut(StatementId, MemoryId) -> Result<Option<i64>, E>,
 ) -> Result<HashSet<MemoryId>, E> {
     let by_evidence = txn
         .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
@@ -295,15 +308,8 @@ fn occurred_by_memory<E: From<ResidentSpaceRecordsError>>(
             .map_err(storage_error)?
         {
             let (key, _) = entry.map_err(storage_error)?;
-            let Some(row) = rows.get(key.value().3).map_err(storage_error)? else {
-                continue;
-            };
-            let row = row.value();
-            if row.is_readable()
-                && row
-                    .occurred()
-                    .is_some_and(|occurred| window.contains(occurred.start_unix_nanos()))
-            {
+            let statement = StatementId::from_bytes(key.value().3);
+            if admit(statement, memory)?.is_some_and(|at| window.contains(at)) {
                 inside.insert(memory);
                 break;
             }
@@ -338,6 +344,23 @@ fn evidence_memories<E: From<ResidentSpaceRecordsError>>(
             .map(|bytes| MemoryId::from_be_bytes(*bytes))
             .collect()
     }))
+}
+
+/// The window's votes in `ranks` (smoothing `k`): one for each memory
+/// `said` inside the window and one for each memory evidencing a claim that
+/// `occurred` inside it. Returns the window's memories, those holding either
+/// vote.
+pub fn vote_window(
+    ranks: &mut [FusedItem],
+    k: u32,
+    said: HashSet<MemoryId>,
+    occurred: HashSet<MemoryId>,
+) -> HashSet<MemoryId> {
+    raise_said_in_window(ranks, k, &said);
+    raise_said_in_window(ranks, k, &occurred);
+    let mut window = said;
+    window.extend(occurred);
+    window
 }
 
 /// Give each memory of `inside` one reciprocal-rank vote `1 / (k + r)`, `r`

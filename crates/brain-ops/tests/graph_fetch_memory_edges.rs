@@ -31,7 +31,7 @@ use published_space::PublishedSpace;
 use brain_metadata::tables::edge::{
     link, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{MemoryMetadata, MemoryVersion, MEMORIES_TABLE};
 use brain_protocol::{GraphEdge, GraphFetchRequest, GraphFetchResponseFrame};
 use std::collections::BTreeSet;
 
@@ -169,6 +169,9 @@ fn build_fixture() -> PublishedSpace {
     let db = records(&fixture, space);
     let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
     let scope = RowScope::new(fixture.namespace(), space);
+    // One graph member published at the next WAL position: reads see only
+    // published versions.
+    txn.begin_fixture_graph(scope);
     let keys = fixture_entity_keys();
     let alpha = EntityId::from_bytes([1; 16]);
     let beta = EntityId::from_bytes([2; 16]);
@@ -200,9 +203,7 @@ fn build_fixture() -> PublishedSpace {
             text.len() as u32,
             1,
         );
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .insert(id.to_be_bytes(), &row)
+        MemoryVersion::write_head(&txn, &mut txn.open_table(MEMORIES_TABLE).unwrap(), &row)
             .unwrap();
         brain_metadata::tables::memory::memory_scope_index_put(
             &txn,
@@ -240,7 +241,7 @@ fn build_fixture() -> PublishedSpace {
             NodeRef::Memory(mem(&fixture, to)),
         );
     }
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &keys);
     fixture
 }
 
