@@ -46,7 +46,7 @@ use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::tables::vector_pointer::{
     SealedUnder, VectorPointer, MEMORY_VECTOR_POINTERS_TABLE,
 };
-use brain_metadata::{ArtifactReader, FrameCrypto, RowScope, SubjectDataKeys};
+use brain_metadata::{ArtifactReader, FrameCrypto, RowScope};
 use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
 use brain_storage::frames::writer::FrameKey;
 use futures_lite::future::block_on;
@@ -165,12 +165,12 @@ impl SpaceLane {
     }
 }
 
-fn committed_question_revision<'keys>(
+fn committed_question_revision(
     id: MemoryId,
     rtxn: &redb::ReadTransaction,
     memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
-    keys: Option<&'keys dyn SubjectDataKeys>,
-    readers: &mut HashMap<RowScope, Option<ArtifactReader<'keys>>>,
+    store: &brain_metadata::MetadataDb,
+    readers: &mut HashMap<RowScope, Option<ArtifactReader<'static>>>,
 ) -> Option<u64> {
     // A question with no readable committed revision is never a candidate.
     let Ok(Some(row)) = memories.get(id.to_be_bytes()) else {
@@ -178,9 +178,9 @@ fn committed_question_revision<'keys>(
     };
     let row = row.value();
     let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
-    let reader = readers
-        .entry(scope)
-        .or_insert_with(|| ArtifactReader::open(rtxn, keys, scope).ok());
+    let reader = readers.entry(scope).or_insert_with(|| {
+        ArtifactReader::open_for_space(rtxn, store.subject_keys(scope), scope).ok()
+    });
     reader.as_ref()?.questions_revision(id).ok().flatten()
 }
 
@@ -583,14 +583,14 @@ impl BrainSemanticRetriever {
         let mut frame_report = ScanReport::default();
         if !pointers.is_empty() {
             let vector_started = std::time::Instant::now();
-            if let Some(keys) = store.subject_keys() {
+            if let Some(keys) = store.subject_keys(scope) {
                 let paths = self
                     .stores
                     .namespace_paths(namespace_id.into())
                     .map_err(|e| SemanticError::Internal(format!("frame namespace paths: {e}")))?
                     .space(scope.space());
                 let reader =
-                    FrameReader::new(&paths, FrameCrypto::new(scope, keys), "memory_embedding");
+                    FrameReader::new(&paths, FrameCrypto::new(scope, &*keys), "memory_embedding");
                 let timer = FrameScoreTimer::start();
                 #[cfg(test)]
                 BEFORE_EXACT_FRAME_SCAN.with(|hook| {
@@ -774,7 +774,7 @@ impl BrainSemanticRetriever {
         let raw = hype
             .read()
             .search_with_ef(vector, config.top_k, Some(config.ef_search), |id| {
-                committed_question_revision(id, rtxn, memories, store.subject_keys(), &mut readers)
+                committed_question_revision(id, rtxn, memories, store, &mut readers)
             })
             .unwrap_or_default();
         let probe_nanos = probe_started
@@ -1034,7 +1034,7 @@ impl SemanticRetriever for BrainSemanticRetriever {
                     Some((rtxn, memories))
                 });
                 let (rtxn, memories) = snapshot.as_ref()?;
-                committed_question_revision(id, rtxn, memories, store.subject_keys(), &mut readers)
+                committed_question_revision(id, rtxn, memories, store, &mut readers)
             })
             .unwrap_or_default()
             .into_iter()

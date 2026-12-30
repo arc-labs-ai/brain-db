@@ -23,7 +23,10 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_protocol::SchemaScope;
-use brain_protocol::{EncodeRequest, EntityCreateRequest, EntityGetRequest, SpaceCreateRequest};
+use brain_protocol::{
+    EncodeRequest, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
+    ResolutionOutcomeWire, SpaceCreateRequest,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -232,6 +235,27 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         other => panic!("entity get failed: 0x{op:04x} {other:?}"),
     }
 
+    // The name finds the entity: its tag is keyed by the space's own key.
+    let (op, resp) = round_trip(
+        &mut client,
+        9,
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: "Priya Raman".into(),
+            resolution_context: String::new(),
+            entity_type_hint: PERSON_TYPE_ID,
+            allow_create: false,
+            act_as: None,
+        }),
+    )
+    .await;
+    match resp {
+        ResponseBody::EntityResolve(r) if op == Opcode::EntityResolveResp.as_u16() => {
+            assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved, "{r:?}");
+            assert_eq!(r.resolved_entity, entity_id);
+        }
+        other => panic!("entity resolve failed: 0x{op:04x} {other:?}"),
+    }
+
     let (op, resp) = round_trip(
         &mut client,
         7,
@@ -252,8 +276,8 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         "a memory write on real key material must land: {resp:?}"
     );
 
-    // The shard catalog identifies the namespace directories containing entity
-    // custody and exact-generation custody.
+    // The shard catalog identifies the namespace directories containing
+    // exact-generation custody.
     let shard_root = data_dir.path().join("0");
     let namespaces: Vec<_> = brain_storage::load_catalog(&shard_root)
         .expect("the shard catalog names every namespace directory")
@@ -267,13 +291,13 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
     );
     for ns in &namespaces {
         assert!(
-            ns.entity_keystore().is_file(),
-            "every namespace whose key material was resolved has its entity key tree inside \
-             its own directory, because that scope's key is minted when it is resolved: {}",
+            !ns.registry_spaces_keystore().exists(),
+            "resolving a namespace mints no key: every key belongs to one space, and this \
+             space's keys are its generation's custody: {}",
             ns.root().display()
         );
         assert!(
-            ns.entity_keystore().starts_with(ns.root()),
+            ns.spaces_keystore().starts_with(ns.root()),
             "and it is reachable from that one directory and nowhere else"
         );
     }

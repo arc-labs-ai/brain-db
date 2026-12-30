@@ -261,8 +261,8 @@ fn make_entity(metadata: &MetadataDb, name: &str) -> EntityId {
     brain_metadata::test_support::fixture_entity_types(&wtxn, test_scope().namespace_id);
     entity_put(
         &wtxn,
-        metadata
-            .entity_keys()
+        &*metadata
+            .entity_keys(test_scope())
             .expect("the fixture attaches key sources"),
         test_scope(),
         id,

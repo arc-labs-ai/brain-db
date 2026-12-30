@@ -53,7 +53,10 @@ use crate::system_schema::{seed_system_schema, SystemSchemaError};
 use crate::tables::checkpoint::max_durable_lsn;
 #[cfg(test)]
 use crate::tables::checkpoint::CHECKPOINTS_TABLE;
-use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
+use crate::tables::entity_mention::{
+    EntityKeySource, EntityKeys, EveryScopeEntityKeys, MentionKeyError, SpaceEntityKeys,
+};
+use crate::tables::scope::RowScope;
 use crate::HistoryRetention;
 
 impl Default for HistoryRetention {
@@ -128,9 +131,9 @@ pub struct MetadataDb {
     checkpoint_durability: Arc<CheckpointDurability>,
     commit_mode: CommitMode,
 
-    /// The key source the entity graph reads: the MAC key its name tags
-    /// are computed under, and the per-subject data keys its mentions
-    /// are sealed under.
+    /// The key source the entity graph reads, one key tree per space: the
+    /// MAC key a space's name tags are computed under, and the per-subject
+    /// data keys its mentions are sealed under.
     ///
     /// Injected rather than derived, and `None` until it is. Key
     /// material never lives in the space directory, so an open cannot
@@ -138,7 +141,7 @@ pub struct MetadataDb {
     /// only an index key for as long as every write in the space
     /// computes the same one. An entity operation that needs a name
     /// while this is `None` refuses rather than guessing.
-    entity_keys: Option<Arc<dyn EntityKeys + Send + Sync>>,
+    entity_keys: Option<Arc<dyn EntityKeySource>>,
 
     /// The space-key half of the key tree: what mints a space's key when
     /// the space comes into being and destroys it first on a purge.
@@ -746,45 +749,68 @@ impl MetadataDb {
         self.history_retention
     }
 
-    /// Attach the entity graph's key source. Called once, by whoever
-    /// activated the space and therefore holds its keys.
+    /// Attach one key tree that answers for every space of this store.
+    ///
+    /// **A test fixture's route.** Production stores attach a per-space
+    /// source with [`Self::with_entity_key_source`].
     #[must_use]
-    pub fn with_entity_keys(mut self, keys: Arc<dyn EntityKeys + Send + Sync>) -> Self {
-        self.entity_keys = Some(keys);
+    pub fn with_entity_keys(self, keys: Arc<dyn EntityKeys + Send + Sync>) -> Self {
+        self.with_entity_key_source(Arc::new(EveryScopeEntityKeys::new(keys)))
+    }
+
+    /// Attach one key tree that answers for every space, in place.
+    pub fn set_entity_keys(&mut self, keys: Arc<dyn EntityKeys + Send + Sync>) {
+        self.set_entity_key_source(Arc::new(EveryScopeEntityKeys::new(keys)));
+    }
+
+    /// Attach the source of each space's entity keys. Called once, by
+    /// whoever opened the store and therefore holds its keys.
+    #[must_use]
+    pub fn with_entity_key_source(mut self, source: Arc<dyn EntityKeySource>) -> Self {
+        self.entity_keys = Some(source);
         self
     }
 
-    /// Attach the entity graph's key source in place.
-    pub fn set_entity_keys(&mut self, keys: Arc<dyn EntityKeys + Send + Sync>) {
-        self.entity_keys = Some(keys);
+    /// Attach the source of each space's entity keys, in place.
+    pub fn set_entity_key_source(&mut self, source: Arc<dyn EntityKeySource>) {
+        self.entity_keys = Some(source);
     }
 
-    /// The entity graph's key source.
+    /// The source of every space's entity keys, or `None` when none is
+    /// attached.
+    #[must_use]
+    pub fn entity_key_source(&self) -> Option<&Arc<dyn EntityKeySource>> {
+        self.entity_keys.as_ref()
+    }
+
+    /// The entity keys of the space `scope` names.
     ///
     /// # Errors
     /// [`MentionKeyError::NoSpaceKey`] when no key source has been
-    /// attached: without one no tag is computable and no mention is
-    /// readable, which is the same state a purged space is in.
-    pub fn entity_keys(&self) -> Result<&(dyn EntityKeys + Send + Sync), EntityOpError> {
+    /// attached, or the space has no live key: without one no tag is
+    /// computable and no mention is readable, which is the state a purged
+    /// space is in.
+    pub fn entity_keys(&self, scope: RowScope) -> Result<SpaceEntityKeys, EntityOpError> {
         self.entity_keys
             .as_deref()
-            .ok_or(EntityOpError::Key(MentionKeyError::NoSpaceKey))
+            .ok_or(EntityOpError::Key(MentionKeyError::NoSpaceKey))?
+            .space_keys(scope)
+            .map_err(EntityOpError::Key)
     }
 
-    /// The keys this store's sealed payloads open under, or `None` when no
-    /// key source has been attached.
+    /// The keys the sealed payloads of the space `scope` names open under,
+    /// or `None` when no key source is attached or the space has no live
+    /// key.
     ///
-    /// Every per-memory payload class is sealed, so `None` means this store
+    /// Every per-memory payload class is sealed, so `None` means this space
     /// writes none and reads none — which is the state to be in rather than
     /// one to discover later. A payload refuses under `None` exactly as it
     /// refuses under a destroyed key, which is the coarseness **I5** asks
     /// for, so handing this straight to a payload reader is not a fail-open:
     /// it moves the refusal from the table open to the payload.
     #[must_use]
-    pub fn subject_keys(&self) -> Option<&dyn crate::SubjectDataKeys> {
-        self.entity_keys
-            .as_deref()
-            .map(|k| k as &dyn crate::SubjectDataKeys)
+    pub fn subject_keys(&self, scope: RowScope) -> Option<SpaceEntityKeys> {
+        self.entity_keys.as_deref()?.space_keys(scope).ok()
     }
 
     /// Attach the key source space provisioning mints from. Called once,

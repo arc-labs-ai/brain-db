@@ -2530,7 +2530,7 @@ fn deliver(message: WalAppendMessage, owner: &SpaceOperations, lsn: Lsn) {
     WalReplyDisposition::for_records(&message.records).complete(
         &owner.watermark,
         message.reply,
-        Ok(vec![lsn]),
+        Ok(vec![brain_storage::wal::DurableLsn::fixture(lsn)]),
     );
 }
 
@@ -5151,6 +5151,7 @@ mod disk_ivf_recall;
 mod entity_filtered_recall;
 mod fact_memory_documents;
 mod isolation;
+mod key_rotation;
 mod lexical_publisher;
 mod maintenance_on_unavailable_storage;
 mod memory_ann_build;

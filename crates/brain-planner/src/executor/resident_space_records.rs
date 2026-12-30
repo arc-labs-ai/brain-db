@@ -101,13 +101,13 @@ use brain_metadata::{
     tables::next_lsn::NEXT_LSN_TABLE,
     tables::slot_version::{version_for_next_occupant, SlotVersionError},
     tables::space::SpaceMetadata,
-    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, BuildStep, ContentHitRequest,
-    EntityKeys, ExtractionQueueError, GenerationKeyError, GenerationReadKeys, LexicalAnalyzer,
-    LexicalIndexing, LexicalPostingsError, MemberCommit, MemoryPayloadError, MetadataDb,
-    MetadataDbError, PostingsReader, PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError,
-    SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationCorruption,
-    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpaceEncodeReplay,
-    SpacePlacement, SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt,
+    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactBundle, ArtifactReader, BuildStep,
+    ContentHitRequest, EntityKeys, ExtractionQueueError, GenerationKeyError, GenerationReadKeys,
+    LexicalAnalyzer, LexicalIndexing, LexicalPostingsError, MemberCommit, MemoryPayloadError,
+    MetadataDb, MetadataDbError, PostingsReader, PublishedSpaceRecords, RowScope, SpaceClaim,
+    SpaceClaimError, SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied,
+    SpaceDerivationCorruption, SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError,
+    SpaceEncodeReplay, SpacePlacement, SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt,
     SpaceTxnReceiptError, SubjectDataKeys, SubjectId, SubjectKeyState, TermSummary,
     TermSummaryBuild, TermSummaryError, TextReader,
 };
@@ -302,21 +302,21 @@ impl From<SpaceRegistrationError> for ResidentSpaceRecordsError {
     }
 }
 
-pub struct ResidentMemoryInspection<A> {
+pub struct ResidentMemoryInspection {
     text: String,
     vector: Option<[f32; VECTOR_DIM]>,
-    artifact: Option<A>,
+    artifact: Option<ArtifactBundle>,
     outgoing: MemoryEdgePage,
     incoming: MemoryEdgePage,
 }
 
-impl<A> ResidentMemoryInspection<A> {
+impl ResidentMemoryInspection {
     pub fn into_parts(
         self,
     ) -> (
         String,
         Option<[f32; VECTOR_DIM]>,
-        Option<A>,
+        Option<ArtifactBundle>,
         MemoryEdgePage,
         MemoryEdgePage,
     ) {
@@ -2617,13 +2617,12 @@ impl ResidentSpaceUse {
     }
 
     /// Use the row's stored subject to acquire its key inside the same snapshot.
-    pub fn inspect_memory<K: SubjectDataKeys, A>(
+    pub fn inspect_memory<K: SubjectDataKeys>(
         &self,
         id: MemoryId,
         edge_limit: NonZeroUsize,
         keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-        parse_artifact: impl FnOnce(&[u8]) -> Option<A>,
-    ) -> Result<Option<ResidentMemoryInspection<A>>, ResidentSpaceRecordsError> {
+    ) -> Result<Option<ResidentMemoryInspection>, ResidentSpaceRecordsError> {
         if id.namespace() != self.records.namespace {
             return Ok(None);
         }
@@ -2635,9 +2634,7 @@ impl ResidentSpaceUse {
         let keys = keys(row.subject())?;
         let (text, vector) = self.payloads(&txn, &row, &keys)?;
         let scope = RowScope::new(self.records.namespace, self.identity().space());
-        let artifact = ArtifactReader::open(&txn, Some(&keys), scope)?
-            .get(id)?
-            .and_then(|bytes| parse_artifact(bytes.as_slice()));
+        let artifact = ArtifactReader::open(&txn, Some(&keys), scope)?.bundle(id)?;
         let outgoing = list_memory_edges_from(&txn, id, None, edge_limit.get())?;
         let incoming = list_memory_edges_to(&txn, id, None, edge_limit.get())?;
         self.check_edge_owners(&table, &outgoing)?;
@@ -3142,15 +3139,13 @@ impl ResidentSpaceRead {
         self.resident.memory_content_get(id, keys)
     }
 
-    pub fn inspect_memory<K: SubjectDataKeys, A>(
+    pub fn inspect_memory<K: SubjectDataKeys>(
         &self,
         id: MemoryId,
         edge_limit: NonZeroUsize,
         keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-        parse_artifact: impl FnOnce(&[u8]) -> Option<A>,
-    ) -> Result<Option<ResidentMemoryInspection<A>>, ResidentSpaceRecordsError> {
-        self.resident
-            .inspect_memory(id, edge_limit, keys, parse_artifact)
+    ) -> Result<Option<ResidentMemoryInspection>, ResidentSpaceRecordsError> {
+        self.resident.inspect_memory(id, edge_limit, keys)
     }
 
     pub fn memory_edge_exists(

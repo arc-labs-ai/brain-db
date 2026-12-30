@@ -62,7 +62,6 @@ use brain_metadata::tables::memory::{
 use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_metadata::tables::vector_pointer::{PlacementReader, SealedUnder};
 use brain_metadata::{memory_vector_pointer_get, AidsCache, MetadataDb, RowScope, AIDS_CACHE_FILE};
-use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_storage::arena::file::ArenaFile;
 use brain_storage::layout::SpacePaths;
 use brain_storage::recovery::{
@@ -366,11 +365,15 @@ fn row(db: &MetadataDb, id: MemoryId) -> Option<MemoryMetadata> {
 fn open_text(db: &MetadataDb, id: MemoryId) -> Option<Vec<u8>> {
     let rtxn = db.read_txn().expect("read txn");
     let row = row(db, id)?;
-    brain_metadata::TextReader::open(&rtxn, db.subject_keys(), scope())
-        .expect("text reader")
-        .get_of_row(&row)
-        .expect("a present text must open, or the key is gone and that is a different answer")
-        .map(|b| b.to_vec())
+    brain_metadata::TextReader::open(
+        &rtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        scope(),
+    )
+    .expect("text reader")
+    .get_of_row(&row)
+    .expect("a present text must open, or the key is gone and that is a different answer")
+    .map(|b| b.to_vec())
 }
 
 fn open_vector(db: &MetadataDb, id: MemoryId) -> Option<Vec<f32>> {
@@ -382,14 +385,17 @@ fn open_vector(db: &MetadataDb, id: MemoryId) -> Option<Vec<f32>> {
         .map(|v| v.to_vec())
 }
 
-fn open_bundle(db: &MetadataDb, id: MemoryId) -> Option<EncodeStageArtifact> {
+fn open_bundle(db: &MetadataDb, id: MemoryId) -> Option<brain_metadata::ArtifactBundle> {
     let rtxn = db.read_txn().expect("read txn");
     let row = row(db, id)?;
-    let bytes = brain_metadata::ArtifactReader::open(&rtxn, db.subject_keys(), scope())
-        .expect("artifact reader")
-        .get_of_row(&row)
-        .expect("a present bundle must open")?;
-    Some(serde_json::from_slice(&bytes).expect("the bundle is JSON"))
+    brain_metadata::ArtifactReader::open(
+        &rtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        scope(),
+    )
+    .expect("artifact reader")
+    .bundle_of_row(&row)
+    .expect("a present bundle must open")
 }
 
 /// Replay one ENCODE, then hand back the fixture and the id. The store handle
@@ -434,7 +440,10 @@ fn a_replayed_memorys_row_is_readable_after_replay_and_after_a_clean_restart() {
         "the subject the RECORD named, not whatever identity is connected now",
     );
     let source = after_replay
-        .open_source_context(db.subject_keys(), FIXTURE_TEXT)
+        .open_source_context(
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+            FIXTURE_TEXT,
+        )
         .expect("the replayed source context opens under the memory key")
         .expect("replay preserves the source context");
     assert_eq!(source.created_at(), Some(&source_created_at()));
@@ -751,9 +760,13 @@ fn a_record_whose_subjects_key_is_gone_rebuilds_its_row_and_refuses_its_payload(
     );
 
     let rtxn = db.read_txn().expect("read txn");
-    let text = brain_metadata::TextReader::open(&rtxn, db.subject_keys(), scope())
-        .expect("text reader")
-        .get_of_row(&row);
+    let text = brain_metadata::TextReader::open(
+        &rtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        scope(),
+    )
+    .expect("text reader")
+    .get_of_row(&row);
     assert_eq!(
         text.err(),
         Some(brain_metadata::MemoryPayloadError::NoSubjectKey),
@@ -770,10 +783,14 @@ fn a_record_whose_subjects_key_is_gone_rebuilds_its_row_and_refuses_its_payload(
     );
 
     assert!(
-        !brain_metadata::ArtifactReader::open(&rtxn, db.subject_keys(), scope())
-            .expect("artifact reader")
-            .present(id)
-            .expect("presence is a predicate, not an open"),
+        !brain_metadata::ArtifactReader::open(
+            &rtxn,
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+            scope()
+        )
+        .expect("artifact reader")
+        .present(id)
+        .expect("presence is a predicate, not an open"),
         "the BUNDLE is the one class replay produces rather than copies, so a \
          replay whose subject key is gone seals none — left out with one \
          warning, which is what lets the boot complete",
@@ -924,7 +941,7 @@ fn a_replayed_memorys_bundle_is_readable_after_restart() {
 
     let db = env.open();
     let bundle = open_bundle(&db, id).expect("replay seals a write-artifact bundle");
-    let stage = bundle.record.as_ref().expect("the record stage is rebuilt");
+    let stage = bundle.record().expect("the record stage is rebuilt");
     assert_eq!(stage.memory_id, u128::from_be_bytes(id.to_be_bytes()));
     assert_eq!(stage.created_at, Some((&source_created_at()).into()));
     assert_eq!(stage.text_len as usize, FIXTURE_TEXT.len());
@@ -938,7 +955,7 @@ fn a_replayed_memorys_bundle_is_readable_after_restart() {
     let reopened = env.open();
     let after = open_bundle(&reopened, id).expect("the bundle survives a clean restart");
     assert_eq!(
-        after.record.map(|r| r.lsn),
+        after.record().map(|r| r.lsn),
         Some(stage.lsn),
         "a clean restart opens the same bundle replay sealed",
     );
@@ -965,12 +982,12 @@ fn a_replayed_bundle_deliberately_carries_no_terms_or_graph() {
     let bundle = open_bundle(&db, id).expect("bundle");
 
     assert!(
-        bundle.keyword_fields.is_empty(),
+        bundle.keyword_fields().is_empty(),
         "recovery cannot run the analyzer brain-index owns, so the analyzed \
          term list is left out rather than guessed",
     );
     assert!(
-        bundle.graph.is_none(),
+        bundle.graph().is_none(),
         "the extracted graph is an async stage's output; replay re-enqueues \
          the memory for extraction instead of inventing it",
     );
@@ -1053,8 +1070,6 @@ fn a_replayed_statement_is_readable_after_replay_and_after_a_clean_restart() {
     use brain_metadata::recovery::phase_bodies::{
         encode_entity_create, EntityCreateBody, MentionBody,
     };
-    use brain_metadata::tables::entity::EntityMetadata;
-    use brain_metadata::tables::entity_mention::NameTagKey;
 
     let env = Restart::new();
     // A statement names three things it does not own, and its SUBJECT is one
@@ -1064,17 +1079,11 @@ fn a_replayed_statement_is_readable_after_replay_and_after_a_clean_restart() {
     // path produces, since the extractor creates the entity before the claim
     // about it.
     let subject_entity = brain_core::EntityId::new();
-    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
-    let tag = NameTagKey::name_tag(&keys, brain_core::EntityTypeId::from(1), "priya patel")
-        .expect("the fixture holds a tag key");
-    let entity_body = encode_entity_create(&EntityCreateBody {
-        row: EntityMetadata::new_identity(
-            subject_entity,
-            scope(),
-            brain_core::EntityTypeId::from(1),
-            tag,
-        ),
-        mention: MentionBody {
+    let entity_body = encode_entity_create(&EntityCreateBody::new(
+        subject_entity,
+        scope(),
+        brain_core::EntityTypeId::from(1),
+        MentionBody {
             subject: fixture_subject(),
             session_id: SessionId::NONE.raw(),
             memory_id: memory_id(1).to_be_bytes(),
@@ -1082,7 +1091,7 @@ fn a_replayed_statement_is_readable_after_replay_and_after_a_clean_restart() {
             spelling: "Priya Patel".into(),
             attributes_blob: Vec::new(),
         },
-    });
+    ));
     let statement = brain_core::Statement::new_root(
         brain_core::StatementId::new(),
         brain_core::StatementKind::Fact,
@@ -1172,19 +1181,16 @@ fn a_replayed_entitys_mention_is_readable_after_restart_when_the_store_holds_a_n
     use brain_metadata::recovery::phase_bodies::{
         encode_entity_create, EntityCreateBody, MentionBody,
     };
-    use brain_metadata::tables::entity::EntityMetadata;
-    use brain_metadata::tables::entity_mention::NameTagKey;
     use brain_storage::wal::kinds::WalRecordKind;
     use brain_storage::wal::payload::PhaseBodyRecord;
 
     let env = Restart::new();
     let entity = brain_core::EntityId::new();
-    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
-    let tag = NameTagKey::name_tag(&keys, brain_core::EntityTypeId::from(1), "priya patel")
-        .expect("the fixture holds a tag key");
-    let body = encode_entity_create(&EntityCreateBody {
-        row: EntityMetadata::new_identity(entity, scope(), brain_core::EntityTypeId::from(1), tag),
-        mention: MentionBody {
+    let body = encode_entity_create(&EntityCreateBody::new(
+        entity,
+        scope(),
+        brain_core::EntityTypeId::from(1),
+        MentionBody {
             subject: fixture_subject(),
             session_id: SessionId::NONE.raw(),
             memory_id: memory_id(1).to_be_bytes(),
@@ -1192,7 +1198,7 @@ fn a_replayed_entitys_mention_is_readable_after_restart_when_the_store_holds_a_n
             spelling: "Priya Patel".into(),
             attributes_blob: Vec::new(),
         },
-    });
+    ));
     env.write_wal(vec![record(
         WalPayload::PhaseBody(PhaseBodyRecord {
             kind: WalRecordKind::EntityCreate,
@@ -1208,9 +1214,13 @@ fn a_replayed_entitys_mention_is_readable_after_restart_when_the_store_holds_a_n
 
     let name_of = |db: &MetadataDb| -> Option<String> {
         let rtxn = db.read_txn().expect("read txn");
-        brain_metadata::entity_rendered_name(&rtxn, db.entity_keys().expect("keys"), entity)
-            .expect("rendered name")
-            .map(|rendered| rendered.canonical_name)
+        brain_metadata::entity_rendered_name(
+            &rtxn,
+            &*db.entity_keys(scope()).expect("keys"),
+            entity,
+        )
+        .expect("rendered name")
+        .map(|rendered| rendered.canonical_name)
     };
 
     let db = env.open();
@@ -1243,19 +1253,16 @@ fn a_replayed_entity_phase_rebuilds_its_mention() {
     use brain_metadata::recovery::phase_bodies::{
         encode_entity_create, EntityCreateBody, MentionBody,
     };
-    use brain_metadata::tables::entity::EntityMetadata;
-    use brain_metadata::tables::entity_mention::NameTagKey;
     use brain_storage::wal::kinds::WalRecordKind;
     use brain_storage::wal::payload::PhaseBodyRecord;
 
     let env = Restart::new();
     let entity = brain_core::EntityId::new();
-    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
-    let tag =
-        NameTagKey::name_tag(&keys, brain_core::EntityTypeId::from(1), "priya patel").expect("tag");
-    let body = encode_entity_create(&EntityCreateBody {
-        row: EntityMetadata::new_identity(entity, scope(), brain_core::EntityTypeId::from(1), tag),
-        mention: MentionBody {
+    let body = encode_entity_create(&EntityCreateBody::new(
+        entity,
+        scope(),
+        brain_core::EntityTypeId::from(1),
+        MentionBody {
             subject: fixture_subject(),
             session_id: SessionId::NONE.raw(),
             memory_id: memory_id(1).to_be_bytes(),
@@ -1263,7 +1270,7 @@ fn a_replayed_entity_phase_rebuilds_its_mention() {
             spelling: "Priya Patel".into(),
             attributes_blob: Vec::new(),
         },
-    });
+    ));
     env.write_wal(vec![
         // An ENCODE first, so the assertion can separate "nothing replayed"
         // from "the entity half refused": the memory's own payloads land.
@@ -1297,7 +1304,7 @@ fn a_replayed_entity_phase_rebuilds_its_mention() {
 
     // And so does the entity half, which is the part that changed.
     assert!(
-        db.entity_keys().is_ok(),
+        db.entity_keys(scope()).is_ok(),
         "the store replay is handed is the namespace's own, so it carries that \
          namespace's name-tag key — the handle no shard-store shim could",
     );
@@ -1561,7 +1568,7 @@ fn a_replayed_memorys_lexical_terms_are_deliberately_not_reconstructed_but_their
 
     let bundle = open_bundle(&db, id).expect("bundle");
     assert!(
-        bundle.keyword_fields.is_empty(),
+        bundle.keyword_fields().is_empty(),
         "replay runs no analyzer, so no term list is rebuilt into the row store",
     );
     assert_eq!(
@@ -1703,7 +1710,7 @@ fn a_replayed_memorys_dedup_fingerprint_is_readable_after_restart() {
         let rtxn = db.read_txn().expect("read txn");
         let mac = brain_metadata::tables::fingerprint::dedup_mac(
             &rtxn,
-            db.subject_keys(),
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
             NAMESPACE,
             SpaceId::from(SPACE),
             subject,

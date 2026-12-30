@@ -594,6 +594,7 @@ fn a_first_name_bound_by_part_of_a_full_name_counts_as_non_exact_and_the_full_na
     );
     let words = crate::space_derivation::conflict_keys::word_keys(
         &keys(),
+        crate::TagGeneration::FIRST,
         crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
         "Margaret Okonkwo",
     )
@@ -919,6 +920,7 @@ fn a_name_merged_into_a_removed_entity_waits_for_the_memories_before_it() {
     );
     let tag = crate::entity::ops::name_tag_of(
         &keys(),
+        crate::TagGeneration::FIRST,
         crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
         "Rufo",
     )
@@ -960,6 +962,7 @@ fn a_name_bound_exactly_reads_its_entries_without_waiting() {
     assert!(!trace.order_sensitive(), "an exact name binds in any order");
     let tag = crate::entity::ops::name_tag_of(
         &keys(),
+        crate::TagGeneration::FIRST,
         crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
         "Metformin",
     )

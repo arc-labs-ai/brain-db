@@ -532,7 +532,12 @@ mod tests {
         .unwrap();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            db.subject_keys(),
+            db.subject_keys(brain_metadata::RowScope::new(
+                NamespaceId::SYSTEM,
+                SpaceId::default(),
+            ))
+            .as_deref()
+            .map(|keys| keys as _),
             id,
             b"hello world",
         )

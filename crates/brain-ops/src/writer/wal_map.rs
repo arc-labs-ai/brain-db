@@ -49,7 +49,6 @@ use brain_metadata::recovery::phase_bodies::{
     SchemaUpdateBody, SpaceCreateBody, SpaceDeleteBody, StatementCreateBody,
     StatementSupersedeBody, StatementTombstoneBody,
 };
-use brain_metadata::tables::entity::EntityMetadata;
 use brain_metadata::tables::entity_mention::AttributeIntent;
 use brain_metadata::tables::memory_source::{seal_encode_source, MemorySourceError};
 use brain_metadata::tables::statement::{metadata_from_statement, EvidenceEntryRow};
@@ -286,7 +285,7 @@ pub fn phase_to_wal_payload(
             }))
         }
 
-        _ => non_relation_phase_to_wal_payload(phase, write, keys),
+        _ => non_relation_phase_to_wal_payload(phase, write),
     })
 }
 
@@ -487,16 +486,7 @@ fn encode_memory_body(
     )
 }
 
-/// `keys` computes the name tag an entity-create body carries — a keyed
-/// digest of `(type, normalised name)` under the space key. It is `Some`
-/// whenever a phase of this write answered [`Phase::needs_entity_keys`], and
-/// the writer refuses such a write before reaching here if the space has no
-/// key source, so a `None` against an entity-create phase cannot occur.
-fn non_relation_phase_to_wal_payload(
-    phase: &Phase,
-    write: &Write,
-    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
-) -> Option<WalPayload> {
+fn non_relation_phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> {
     // The WAL body carries the fully-stamped metadata row so recovery
     // re-persists it byte-identically; the row's `(namespace, space)`
     // scope therefore must be stamped here from the same `Write` the
@@ -587,23 +577,20 @@ fn non_relation_phase_to_wal_payload(
         // Opaque-body phases — durability rides on the redb commit; wire
         // replay flows through the post-commit typed-graph-event burst.
         // No standalone WAL body today.
-        // Entity create rides the PhaseBody envelope: the body is the
-        // full entity row, replayed via `entity_put` (the same helper the
-        // live apply path calls). Built through `entity_from_upsert_phase`
-        // so the WAL row matches what apply persists.
+        // Entity create rides the PhaseBody envelope, replayed via
+        // `entity_put` (the same helper the live apply path calls). The body
+        // carries the entity's id, scope and type AND the mention that
+        // created it, because the identity row holds no name. It carries no
+        // name tag: the apply and the replay each compute it under the tag
+        // generation their own transaction holds.
         Phase::UpsertEntity { ty, .. } => {
-            // The body carries the identity row AND the mention that created
-            // it, because the row holds no name: a replay that carried only
-            // the row could rebuild the id and the tag but could never
-            // re-seal the spelling.
             let (id, mention) = mention_from_upsert_phase(phase)?;
-            let tag =
-                brain_metadata::entity::ops::name_tag_of(keys?, *ty, &mention.payload.spelling)
-                    .ok()?;
-            let body = encode_entity_create(&EntityCreateBody {
-                row: EntityMetadata::new_identity(id, scope, *ty, tag),
-                mention: mention_body(&mention),
-            });
+            let body = encode_entity_create(&EntityCreateBody::new(
+                id,
+                scope,
+                *ty,
+                mention_body(&mention),
+            ));
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::EntityCreate,
                 write.space_id,
@@ -1291,8 +1278,9 @@ mod tests {
 
     #[test]
     fn upsert_entity_maps_to_graph_entity_create() {
+        let id = EntityId::new();
         let phase = Phase::UpsertEntity {
-            id: EntityId::new(),
+            id,
             ty: EntityTypeId::from(1),
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::NONE,
@@ -1308,7 +1296,31 @@ mod tests {
             panic!("expected PhaseBody payload")
         };
         assert_eq!(rec.kind, WalRecordKind::EntityCreate);
-        assert!(!rec.body.is_empty());
+        let body = brain_metadata::recovery::phase_bodies::decode_entity_create(&rec.body).unwrap();
+        assert_eq!(body.entity_id(), id);
+        assert_eq!(body.entity_type(), EntityTypeId::from(1));
+        assert_eq!(body.scope(), RowScope::new(w.namespace, w.space_id));
+        assert_eq!(body.mention.spelling, "Priya Patel");
+    }
+
+    #[test]
+    fn an_entity_create_record_carries_no_tag_and_maps_without_a_tag_key() {
+        // The apply and the replay each compute the tag under the tag
+        // generation of their own transaction, so the record needs no key.
+        let phase = Phase::UpsertEntity {
+            id: EntityId::new(),
+            ty: EntityTypeId::from(1),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            session: SessionId::NONE,
+            canonical: "Priya Patel".into(),
+            attributes: EntityAttributes::default(),
+            created_at_unix_nanos: 1_700_000_000_000,
+        };
+        let w = write_for(phase.clone());
+        assert_eq!(
+            phase_to_wal_payload(&phase, &w, None).unwrap(),
+            phase_to_wal_payload(&phase, &w, Some(&test_keys())).unwrap(),
+        );
     }
 
     #[test]

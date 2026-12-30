@@ -331,6 +331,7 @@ mod tests {
             started_at_unix_nanos: 0,
             phases: Vec::new(),
             request_hash: None,
+            deadline: None,
         }
     }
 

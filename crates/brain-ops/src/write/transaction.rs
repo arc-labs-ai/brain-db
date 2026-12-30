@@ -62,6 +62,10 @@ pub struct Write {
     /// disables conflict detection — workers / internal writes that
     /// can't conflict by construction skip the hash. Wire ops set it.
     pub request_hash: Option<[u8; 32]>,
+    /// When the caller stops waiting. A write whose deadline has passed by
+    /// the time its space's publication turn comes is refused unlogged.
+    /// `None` waits for the turn however long it takes.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Write {
@@ -77,6 +81,7 @@ impl Write {
             started_at_unix_nanos: 0,
             phases: vec![phase],
             request_hash: None,
+            deadline: None,
         }
     }
 
@@ -92,6 +97,7 @@ impl Write {
             started_at_unix_nanos: 0,
             phases,
             request_hash: None,
+            deadline: None,
         }
     }
 
@@ -125,6 +131,13 @@ impl Write {
     #[must_use]
     pub fn with_request_hash(mut self, hash: [u8; 32]) -> Self {
         self.request_hash = Some(hash);
+        self
+    }
+
+    /// Stamp the caller's deadline; chainable from the builder.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 

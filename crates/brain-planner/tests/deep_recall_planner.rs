@@ -1057,7 +1057,7 @@ mod frame_cache_budget {
                 .iter()
                 .map(|(row, vector)| (row.memory_id(), vector))
                 .collect();
-            sink.append(&txn, scope(), db.subject_keys().unwrap(), &batch)
+            sink.append(&txn, scope(), &*db.subject_keys(scope()).unwrap(), &batch)
                 .unwrap();
             out.push(frame);
         }
@@ -1076,7 +1076,8 @@ mod frame_cache_budget {
         let mut handles = SegmentHandles::new(paths(&fixture.db), scope().space(), 4, 1 << 20);
         let mut scan = handles.scan();
         let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope(), budget);
-        let keys = fixture.db.subject_keys().unwrap();
+        let keys = fixture.db.subject_keys(scope()).unwrap();
+        let keys = &*keys;
         let mut steps = Vec::new();
         for &(frame, row) in order {
             let (metadata, vector) = &fixture.frames[frame][row];

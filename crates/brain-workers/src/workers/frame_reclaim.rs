@@ -450,7 +450,7 @@ impl FrameReclaimWorker {
         // hands it back with the batch for publication and retirement.
         let (staged, previous, was_appended, pass) = self
             .run_job(move || {
-                let keys = staging_store.subject_keys().ok_or_else(|| {
+                let keys = staging_store.subject_keys(scope).ok_or_else(|| {
                     WorkerError::Internal("frame reclaim requires payload keys".into())
                 })?;
                 let (progress, was_appended) = match previous.as_ref() {
@@ -471,7 +471,7 @@ impl FrameReclaimWorker {
                     &staging_store,
                     scope,
                     &staging_paths,
-                    keys,
+                    &*keys,
                     ceiling,
                     progress,
                 )
@@ -819,7 +819,7 @@ mod tests {
                 &fx.tenant,
                 scope,
                 &namespace_paths.space(space),
-                fx.tenant.subject_keys().unwrap(),
+                &*fx.tenant.subject_keys(scope).unwrap(),
                 1,
                 None,
             )
@@ -1094,7 +1094,9 @@ mod tests {
             &segment,
             &brain_metadata::FrameCrypto::new(
                 brain_metadata::RowScope::new(namespace, space),
-                store.subject_keys().unwrap(),
+                &*store
+                    .subject_keys(brain_metadata::RowScope::new(namespace, space))
+                    .unwrap(),
             ),
             FrameKey {
                 space,

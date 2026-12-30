@@ -1806,10 +1806,9 @@ impl LlmExtractor {
                 .as_ref()
                 .zip(ctx.llm_cache)
                 .and_then(|(cache, scope)| {
-                    scope
-                        .keying
-                        .get(&mem.id)
-                        .map(|keying| (cache, keying, scope.keys))
+                    let keying = scope.keying.get(&mem.id)?;
+                    let keys = scope.keys.space_keys(keying.scope()).ok()?;
+                    Some((cache, keying, keys))
                 });
             let cache_request = LlmCacheRequest {
                 extractor_id: extractor_id_raw,
@@ -1818,8 +1817,8 @@ impl LlmExtractor {
             };
 
             // ----- 1. Cache lookup ---------------------------------------------
-            if let Some((cache, keying, keys)) = cache_entry {
-                let read = cache_get(cache, keys, keying, &cache_request);
+            if let Some((cache, keying, keys)) = &cache_entry {
+                let read = cache_get(cache, &**keys, keying, &cache_request);
                 if let Some(reason) = read.miss_reason() {
                     tracing::debug!(
                         target: "brain_extractors::llm",
@@ -2112,12 +2111,12 @@ impl LlmExtractor {
             };
 
             // ----- 5. Cache write ----------------------------------------------
-            if let Some((cache, keying, keys)) = cache_entry {
+            if let Some((cache, keying, keys)) = &cache_entry {
                 let blob = parsed.to_string().into_bytes();
                 let token_count = total_tokens.try_into().unwrap_or(u32::MAX);
                 if let Err(e) = cache_put(
                     cache,
-                    keys,
+                    &**keys,
                     keying,
                     &cache_request,
                     &blob,

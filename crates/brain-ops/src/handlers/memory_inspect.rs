@@ -293,6 +293,14 @@ impl<'a> MemoryLifecycleRead<'a> {
         }
     }
 
+    /// The tag generation this read's snapshot keys the space under.
+    fn tag_generation(&self) -> Result<brain_metadata::TagGeneration, OpError> {
+        use brain_metadata::entity::rotation::TagSnapshot as _;
+        self.txn
+            .tag_generation(self.scope)
+            .map_err(lifecycle_storage)
+    }
+
     fn require_visible(&self, memory: MemoryId) -> Result<(), OpError> {
         visible_memory_in(
             self.txn, self.scope, memory, self.now, self.grace, self.keys,
@@ -1057,7 +1065,8 @@ impl<'a> MemoryLifecycleRead<'a> {
         let memory = MemoryId::from_raw(request.memory_id);
         let limit = lifecycle_limit(request.limit)?;
         self.require_visible(memory)?;
-        let cursor = LifecycleCursor::new(self.keys, self.scope, memory, None)?;
+        let cursor =
+            LifecycleCursor::new(self.keys, self.tag_generation()?, self.scope, memory, None)?;
         let after = cursor.decode::<20>(&request.cursor)?.map(|bytes| {
             let (at, rest) = bytes.split_at(8);
             let (lsn, ordinal) = rest.split_at(8);
@@ -1104,7 +1113,13 @@ impl<'a> MemoryLifecycleRead<'a> {
             .into_iter()
             .filter(|group| selected.is_none_or(|one| one == *group))
         {
-            let cursor = LifecycleCursor::new(self.keys, self.scope, memory, Some(group))?;
+            let cursor = LifecycleCursor::new(
+                self.keys,
+                self.tag_generation()?,
+                self.scope,
+                memory,
+                Some(group),
+            )?;
             let after = cursor.decode::<36>(&request.cursor)?.map(|bytes| {
                 let (strength, rest) = bytes.split_at(4);
                 let (peer, via) = rest.split_at(16);
@@ -1450,17 +1465,25 @@ fn lifecycle_limit(limit: u32) -> Result<NonZeroUsize, OpError> {
 }
 
 /// The operation, related group, owner and scope are part of the integrity tag.
+///
+/// The tag is keyed under the space key, in the tag generation of the
+/// snapshot that issued the cursor. A cursor issued before a space-key
+/// rotation is applied fails integrity afterwards and is refused as invalid,
+/// never followed from a position it no longer proves: the caller restarts
+/// the listing from its first page.
 struct LifecycleCursor(blake3::Hasher);
 
 impl LifecycleCursor {
     fn new(
         keys: &dyn brain_metadata::NameTagKey,
+        generation: brain_metadata::TagGeneration,
         scope: brain_metadata::RowScope,
         memory: MemoryId,
         group: Option<RelatedGroup>,
     ) -> Result<Self, OpError> {
         let key = keys
             .name_tag(
+                generation,
                 brain_core::EntityTypeId::from(0),
                 "brain:memory-lifecycle-cursor",
             )

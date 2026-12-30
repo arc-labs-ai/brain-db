@@ -1298,7 +1298,7 @@ mod session_scope_tests {
         let id = EntityId::new();
         entity_put(
             &wtxn,
-            store.entity_keys().unwrap(),
+            &*store.entity_keys(f.ctx.caller_scope()).unwrap(),
             f.ctx.caller_scope(),
             id,
             EntityType::PERSON_ID,
@@ -1488,7 +1488,7 @@ mod session_scope_tests {
         let resolve = |sessions| {
             analogical::resolve_statement_triple_with_sessions(
                 &rtxn,
-                store.entity_keys().unwrap(),
+                &*store.entity_keys(f.ctx.caller_scope()).unwrap(),
                 f.ctx.caller_scope(),
                 f.ids[0],
                 Some(&SessionScope(sessions)),
@@ -1522,7 +1522,8 @@ mod session_scope_tests {
             let p = plan(&f, Some(vec![7]));
             let store = f.ctx.tenant_store().unwrap();
             let rtxn = store.read_txn().unwrap();
-            let keys = store.entity_keys().unwrap();
+            let keys = store.entity_keys(f.ctx.caller_scope()).unwrap();
+            let keys = &*keys;
             let obs = analogical::resolve_statement_triple_with_sessions(
                 &rtxn,
                 keys,
@@ -1567,7 +1568,7 @@ mod session_scope_tests {
         let wtxn = store.write_txn().unwrap();
         brain_metadata::entity::ops::entity_mention_record(
             &wtxn,
-            store.entity_keys().unwrap(),
+            &*store.entity_keys(f.ctx.caller_scope()).unwrap(),
             entity,
             &MentionWrite::named(
                 brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
@@ -1580,7 +1581,8 @@ mod session_scope_tests {
         .unwrap();
         wtxn.commit().unwrap();
         let rtxn = store.read_txn().unwrap();
-        let keys = store.entity_keys().unwrap();
+        let keys = store.entity_keys(f.ctx.caller_scope()).unwrap();
+        let keys = &*keys;
         assert!(
             brain_metadata::entity::ops::entity_identity_get(&rtxn, entity)
                 .unwrap()

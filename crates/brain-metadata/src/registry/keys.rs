@@ -324,7 +324,8 @@ mod tests {
         // space string is back-filled and empty on a space a session
         // create brought into being, so a key id derived from it would
         // move and orphan every payload written before the back-fill.
-        let (ns, space) = keystore_names(RowScope::from_bytes(7, [0xAB; 16]));
+        let scope = RowScope::from_bytes(7, [0xAB; 16]);
+        let (ns, space) = keystore_names(scope);
         assert_eq!(ns, "7");
         assert_eq!(space, "ab".repeat(16));
 
@@ -342,10 +343,10 @@ mod tests {
     /// A real keystore handle on `(ns, space)`, plus its log signer.
     fn keystore_keys(
         dir: &tempfile::TempDir,
-        namespace: &str,
-        space: &str,
+        scope: RowScope,
     ) -> KeystoreSpaceKeys<std::sync::Arc<brain_crypto::MemoryReplica>> {
         let signer = brain_crypto::LogSigner::generate().unwrap();
+        let (_, space) = keystore_names(scope);
         let ks = brain_crypto::Keystore::open(
             &dir.path().join(format!("keystore-{space}")),
             std::sync::Arc::new(brain_crypto::MemoryReplica::new()),
@@ -354,7 +355,7 @@ mod tests {
         .unwrap();
         let ring =
             brain_crypto::KeyRing::new(1, brain_crypto::generate_kek().unwrap().as_ref()).unwrap();
-        let entity_keys = std::sync::Arc::new(KeystoreEntityKeys::new(ks, ring, namespace, space));
+        let entity_keys = std::sync::Arc::new(KeystoreEntityKeys::for_space(ks, ring, scope));
         KeystoreSpaceKeys::new(entity_keys, signer)
     }
 
@@ -364,8 +365,9 @@ mod tests {
         // and a purged space's key is tombstoned so nothing re-mints it
         // and resurrects a directory's worth of readable payload.
         let dir = tempfile::tempdir().unwrap();
-        let (ns, space) = keystore_names(RowScope::from_bytes(7, [0xAB; 16]));
-        let keys = keystore_keys(&dir, &ns, &space);
+        let scope = RowScope::from_bytes(7, [0xAB; 16]);
+        let (ns, space) = keystore_names(scope);
+        let keys = keystore_keys(&dir, scope);
 
         assert!(!keys.holds_space_key(&ns, &space));
         assert!(keys.mint_space_key(&ns, &space).unwrap(), "first mint");
@@ -392,8 +394,9 @@ mod tests {
     #[test]
     fn retirement_distinguishes_never_minted_live_and_destroyed_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let (ns, space) = keystore_names(RowScope::from_bytes(7, [0xAB; 16]));
-        let keys = keystore_keys(&dir, &ns, &space);
+        let scope = RowScope::from_bytes(7, [0xAB; 16]);
+        let (ns, space) = keystore_names(scope);
+        let keys = keystore_keys(&dir, scope);
 
         assert!(!keys.space_key_retired(&ns, &space).unwrap());
         assert!(!keys.holds_space_key(&ns, &space));
@@ -426,9 +429,10 @@ mod tests {
         // it would put that key in the wrong place and leave the space
         // that asked for it with none.
         let dir = tempfile::tempdir().unwrap();
-        let (ns, space) = keystore_names(RowScope::from_bytes(7, [0xAB; 16]));
+        let scope = RowScope::from_bytes(7, [0xAB; 16]);
+        let (ns, space) = keystore_names(scope);
         let (_, other) = keystore_names(RowScope::from_bytes(7, [0xCD; 16]));
-        let keys = keystore_keys(&dir, &ns, &space);
+        let keys = keystore_keys(&dir, scope);
 
         assert!(matches!(
             keys.mint_space_key(&ns, &other),

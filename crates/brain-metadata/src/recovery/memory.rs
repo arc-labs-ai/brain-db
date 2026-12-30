@@ -1692,6 +1692,29 @@ enum EncodeTarget<'a> {
     ),
 }
 
+/// The keys a replayed encode's payloads open under: its space's own, from
+/// the store, or the ones the generation's owner holds.
+enum EncodeKeys<'a> {
+    Store(crate::SpaceEntityKeys),
+    #[cfg(target_os = "linux")]
+    Held(&'a dyn SubjectDataKeys),
+    #[cfg(not(target_os = "linux"))]
+    #[allow(dead_code)]
+    Held(std::marker::PhantomData<&'a ()>),
+}
+
+impl EncodeKeys<'_> {
+    fn get(&self) -> &dyn SubjectDataKeys {
+        match self {
+            Self::Store(keys) => &**keys,
+            #[cfg(target_os = "linux")]
+            Self::Held(keys) => *keys,
+            #[cfg(not(target_os = "linux"))]
+            Self::Held(_) => unreachable!("held keys exist only for a published generation"),
+        }
+    }
+}
+
 impl<'a> EncodeTarget<'a> {
     fn requires_live_keys(self) -> bool {
         match self {
@@ -1701,11 +1724,11 @@ impl<'a> EncodeTarget<'a> {
         }
     }
 
-    fn payload_keys(self, db: &'a MetadataDb) -> Option<&'a dyn SubjectDataKeys> {
+    fn payload_keys(self, db: &'a MetadataDb, scope: RowScope) -> Option<EncodeKeys<'a>> {
         match self {
-            Self::Shard(_) => db.subject_keys(),
+            Self::Shard(_) => db.subject_keys(scope).map(EncodeKeys::Store),
             #[cfg(target_os = "linux")]
-            Self::Published(_, keys, _) => Some(keys),
+            Self::Published(_, keys, _) => Some(EncodeKeys::Held(keys)),
         }
     }
 
@@ -1932,12 +1955,14 @@ impl PublishedSpaceRecords {
         lsn: Lsn,
         record: &SpaceEncodePayload,
     ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
-        let keys = db.subject_keys().ok_or_else(|| {
-            MetadataSinkError::ScopeMismatch(
-                "scoped ENCODE requires an attached payload key source".into(),
-            )
-        })?;
-        self.commit_space_encode_with_keys(db, namespace, active, lsn, record, keys)
+        let keys = db
+            .subject_keys(RowScope::new(namespace, record.identity().space()))
+            .ok_or_else(|| {
+                MetadataSinkError::ScopeMismatch(
+                    "scoped ENCODE requires an attached payload key source".into(),
+                )
+            })?;
+        self.commit_space_encode_with_keys(db, namespace, active, lsn, record, &*keys)
     }
 
     /// Commit using keys held by the admitted operation owner. Lexical
@@ -2570,12 +2595,13 @@ impl PublishedSpaceRecords {
                     }
                     Ok(())
                 })?;
+                let store_keys = db.subject_keys(scope);
                 txn.stage_statement_publication(
                     scope,
                     lsn,
                     ordinal,
                     transaction.committed_at_unix_nanos(),
-                    keys.or_else(|| db.subject_keys()),
+                    keys.or(store_keys.as_deref().map(|keys| keys as _)),
                 )
                 .map_err(transient)?;
             }
@@ -3030,7 +3056,11 @@ impl MetadataDb {
         //
         // Replay rebuilds the row without a fingerprint entry when the
         // ENCODE has no content hash or its partition MAC key was destroyed.
-        let payload_keys = target.payload_keys(self);
+        let held_keys = target.payload_keys(
+            self,
+            RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
+        );
+        let payload_keys = held_keys.as_ref().map(EncodeKeys::get);
         let row_subject = mem.subject();
         let fingerprint = match EncodeFingerprint::select(p) {
             EncodeFingerprint::Disabled => None,
@@ -3399,8 +3429,12 @@ impl MetadataDb {
             &p.sealed_vector,
             RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
         )?;
+        let held_keys = target.payload_keys(
+            self,
+            RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
+        );
         let plaintext = match crate::tables::memory_payload::open(
-            target.payload_keys(self),
+            held_keys.as_ref().map(EncodeKeys::get),
             keying,
             MemoryPayloadClass::Vector,
             &stored,

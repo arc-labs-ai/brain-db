@@ -1,5 +1,5 @@
 //! `POST /v1/admin/namespaces/{namespace}/custody/re-anchor` accepts
-//! `{"replica": "spaces"|"registry-spaces"|"entity", "attest_head": <u64>}`.
+//! `{"replica": "spaces"|"registry-spaces", "attest_head": <u64>}`.
 //! The operator attests the keystore's recorded head. The new log starts with
 //! a signed attestation record, and the 200 response says "attested, not proven".
 //! The response also reports `quarantine` (`lifted` | `held` | `none`) and
@@ -125,9 +125,7 @@ pub async fn reanchor_with(
         ));
     };
     let Some(replica) = CustodyReplica::parse(&replica) else {
-        return Ok(invalid_body(
-            "replica must be spaces, registry-spaces, or entity",
-        ));
+        return Ok(invalid_body("replica must be spaces or registry-spaces"));
     };
     let Some(driver) = driver else {
         return Ok(problem_with(

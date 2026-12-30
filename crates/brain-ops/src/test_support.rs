@@ -57,9 +57,10 @@ pub fn publish_graph_fixture<T>(
     apply: impl FnOnce(&brain_metadata::StatementWriteTransaction) -> T,
 ) -> T {
     let fixture = brain_metadata::tables::entity_mention::fixture_entity_keys();
-    let keys: &dyn brain_metadata::SubjectDataKeys = match db.entity_keys() {
-        Ok(keys) => keys,
-        Err(_) => &fixture,
+    let held = db.entity_keys(scope).ok();
+    let keys: &dyn brain_metadata::SubjectDataKeys = match held.as_deref() {
+        Some(keys) => keys,
+        None => &fixture,
     };
     let txn = db.statement_write_txn().expect("fixture graph transaction");
     let result = txn

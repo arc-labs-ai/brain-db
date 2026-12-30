@@ -292,13 +292,17 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                 glommio::spawn_local(async move {
                     while let Ok(append) = drain.recv_async().await {
                         let disposition = WalReplyDisposition::for_records(&append.records);
-                        let result = wal
+                        let enqueued = wal
                             .borrow()
                             .as_ref()
                             .unwrap()
-                            .append_many(append.records)
-                            .await
-                            .map_err(Into::into);
+                            .enqueue_many(append.records)
+                            .await;
+                        let result = match enqueued {
+                            Ok(enqueued) => enqueued.durable().await,
+                            Err(error) => Err(error),
+                        }
+                        .map_err(Into::into);
                         disposition.complete(&watermark, append.reply, result);
                     }
                 })
@@ -697,13 +701,17 @@ fn a_receipt_whose_caller_stops_waiting_is_still_applied_and_lets_the_checkpoint
                 glommio::spawn_local(async move {
                     while let Ok(append) = drain.recv_async().await {
                         let disposition = WalReplyDisposition::for_records(&append.records);
-                        let result = wal
+                        let enqueued = wal
                             .borrow()
                             .as_ref()
                             .unwrap()
-                            .append_many(append.records)
-                            .await
-                            .map_err(Into::into);
+                            .enqueue_many(append.records)
+                            .await;
+                        let result = match enqueued {
+                            Ok(enqueued) => enqueued.durable().await,
+                            Err(error) => Err(error),
+                        }
+                        .map_err(Into::into);
                         disposition.complete(&watermark, append.reply, result);
                     }
                 })
@@ -1211,7 +1219,11 @@ fn a_read_never_sees_a_write_before_its_log_record_is_durable() {
                 for record in append.records {
                     lsns.push(wal.append(record).await.unwrap());
                 }
-                disposition.complete(&watermark, append.reply, Ok(lsns));
+                disposition.complete(
+                    &watermark,
+                    append.reply,
+                    Ok(lsns.into_iter().map(brain_storage::wal::DurableLsn::fixture).collect()),
+                );
                 assert_eq!(pending.await.unwrap().memory_id(), memory);
                 assert!(matches!(read().await, Ok(ResponseBody::MemoryGet(row)) if row.memory.memory_id == memory.raw()));
 

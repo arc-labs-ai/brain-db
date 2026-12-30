@@ -1480,7 +1480,7 @@ mod tests {
             WalReplyDisposition::for_records(&message.records).complete(
                 &owner.watermark,
                 message.reply,
-                Ok(vec![lsn]),
+                Ok(vec![brain_storage::wal::DurableLsn::fixture(lsn)]),
             );
         }
 

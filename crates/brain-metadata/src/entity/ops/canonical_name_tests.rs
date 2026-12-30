@@ -119,7 +119,7 @@ proptest! {
         let txn = db.write_txn().unwrap();
         let id = EntityId::new();
         let missing = EntityId::new();
-        let tag = name_tag_of(&keys, EntityType::PERSON_ID, &spellings[0].text).unwrap();
+        let tag = name_tag_of(&keys, crate::TagGeneration::FIRST, EntityType::PERSON_ID, &spellings[0].text).unwrap();
         let identity = EntityMetadata::new_identity(id, test_scope(), EntityType::PERSON_ID, tag);
         txn.open_table(ENTITIES_TABLE)
             .unwrap()
@@ -150,7 +150,8 @@ proptest! {
 fn canonical_name_read_visits_one_citation_per_spelling_when_its_first_live_citation_is_stated() {
     let dir = TempDir::new().unwrap();
     let db = fresh_db(&dir);
-    let keys = db.entity_keys().unwrap();
+    let keys = db.entity_keys(test_scope()).unwrap();
+    let keys = &*keys;
     let txn = db.write_txn().unwrap();
     let id = EntityId::new();
     let name = "A. Patel";

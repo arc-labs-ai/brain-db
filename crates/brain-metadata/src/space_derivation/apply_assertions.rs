@@ -37,6 +37,7 @@ use crate::entity::ops::{
     put_kind_qualified_entity, put_open_entity_ordered, put_speaker_group_ordered, EntityOpError,
     MentionOrder, MentionWrite,
 };
+use crate::entity::rotation::TagSnapshot;
 use crate::open_reference::OpenReferenceKey;
 use crate::relation::ops::relation_create_ordered;
 use crate::relation::types::relation_type_intern_or_get;
@@ -95,6 +96,7 @@ pub fn apply_prepared_assertion_set(
         times,
     } = predecessor;
     let scope = derivation.scope();
+    let generation = txn.tag_generation(scope).map_err(EntityOpError::from)?;
     let memory = set.rows.key().memory_id();
     let source_bytes = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
     let text = source_str(&source_bytes)?;
@@ -208,7 +210,9 @@ pub fn apply_prepared_assertion_set(
     // rows are written.
     let arrivals = std::cell::RefCell::new(Vec::<OpenReferenceKey>::new());
     let name_arrival = |spelling: &str| -> Result<(), SpaceDerivationError> {
-        if let Some(key) = OpenReferenceKey::name(keys, spelling).map_err(EntityOpError::from)? {
+        if let Some(key) =
+            OpenReferenceKey::name(keys, generation, spelling).map_err(EntityOpError::from)?
+        {
             arrivals.borrow_mut().push(key);
         }
         Ok(())
@@ -303,7 +307,7 @@ pub fn apply_prepared_assertion_set(
                         Some(opening) => {
                             let key = match &opening.key {
                                 OpenKeyWords::Name(name) => {
-                                    let key = OpenReferenceKey::name(keys, name)
+                                    let key = OpenReferenceKey::name(keys, generation, name)
                                         .map_err(EntityOpError::from)?
                                         .ok_or(EntityOpError::MentionIndexCorrupt)?;
                                     keep_words(
@@ -352,6 +356,7 @@ pub fn apply_prepared_assertion_set(
                                 if let Some(description) = &group.description {
                                     if let Some(key) = OpenReferenceKey::anchored_description(
                                         keys,
+                                        generation,
                                         description,
                                         Some(group.speaker),
                                     )
@@ -522,7 +527,7 @@ pub fn apply_prepared_assertion_set(
             }
             continue;
         }
-        let Some(tag) = description_tag(keys, &described.description, described.anchor)
+        let Some(tag) = description_tag(keys, generation, &described.description, described.anchor)
             .map_err(SpaceDerivationError::Seal)?
         else {
             continue;

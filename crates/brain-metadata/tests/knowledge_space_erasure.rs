@@ -23,6 +23,7 @@
 //! - the erasure sweep does not enumerate a knowledge-space mention, and
 //!   cannot be pointed at one by naming the knowledge-base subject.
 
+use brain_metadata::test_support::FixtureGraphWrite;
 use redb::ReadableTable;
 use std::sync::Arc;
 
@@ -47,7 +48,6 @@ use brain_metadata::{
     RowScope, SubjectId,
 };
 
-const NS: &str = "acme";
 const OWN_SPACE: &str = "prod";
 const KNOWLEDGE: &str = "knowledge";
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -110,11 +110,10 @@ impl Deployment {
     /// A key source for `space` with its space key, its **space-level
     /// payload key** and a data key for each of `subjects`.
     fn keyed(&self, space: &str, subjects: &[SubjectId]) -> Arc<Keys> {
-        let keys = Arc::new(KeystoreEntityKeys::new(
+        let keys = Arc::new(KeystoreEntityKeys::for_space(
             self.open_keystore(space).unwrap(),
             KeyRing::new(1, &self.kek).unwrap(),
-            NS,
-            space,
+            labelled(space),
         ));
         keys.mint_space_key().unwrap();
         keys.mint_space_payload_key().unwrap();
@@ -138,7 +137,7 @@ fn store(keys: &Arc<Keys>) -> (tempfile::TempDir, MetadataDb) {
 
 /// Create or resolve one entity by name in `scope`, with one mention.
 fn name_it(db: &MetadataDb, keys: &Arc<Keys>, scope: RowScope, mention: &MentionWrite) -> EntityId {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope, NOW);
     let id = entity_resolve_or_create(
         &wtxn,
         keys.as_ref(),
@@ -148,7 +147,7 @@ fn name_it(db: &MetadataDb, keys: &Arc<Keys>, scope: RowScope, mention: &Mention
         mention,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -414,7 +413,7 @@ fn two_spaces() -> TwoSpaces {
             "Acme Corp",
         ),
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&db, knowledge_scope(), NOW);
     let knowledge_relation = relation_create(
         &wtxn,
         knowledge_scope(),
@@ -426,7 +425,7 @@ fn two_spaces() -> TwoSpaces {
         NOW,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 
     // Alice's own space: the same shapes, under her own key.
     let o_from = name_it(
@@ -453,7 +452,7 @@ fn two_spaces() -> TwoSpaces {
             "Acme Corp",
         ),
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&db, own_scope(), NOW);
     let own_relation = relation_create(
         &wtxn,
         own_scope(),
@@ -466,7 +465,7 @@ fn two_spaces() -> TwoSpaces {
         NOW,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 
     TwoSpaces {
         _dir: dir,
@@ -747,4 +746,13 @@ fn a_space_sealed_payload_is_not_presentable_as_a_subjects_own() {
         format!("{out_of_place:?}").contains("TenantOutsideKnowledgeSpace"),
         "{out_of_place:?}"
     );
+}
+
+/// The space a test names by `label`, distinct for every label.
+fn labelled(label: &str) -> brain_metadata::RowScope {
+    let mut id = [0u8; 16];
+    for (slot, byte) in id.iter_mut().zip(label.bytes()) {
+        *slot = byte;
+    }
+    brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), id)
 }

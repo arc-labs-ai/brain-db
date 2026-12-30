@@ -237,6 +237,14 @@ enum ShardRequest {
         namespace: brain_storage::NamespaceUuid,
         reply_tx: Sender<Result<quarantine::LiftOutcome, ShardError>>,
     },
+    /// Rotate the root key of one space's generation through the space's
+    /// lane: the rotation is logged, synced and applied at its WAL position.
+    RotateSpaceKey {
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        deadline: std::time::Instant,
+        reply_tx: oneshot::Sender<Result<space_operations::KeyRotation, OpError>>,
+    },
     /// Snapshot the HNSW index counts. Used by the admin `/metrics`
     /// path to emit `brain_hnsw_*` families.
     HnswSnapshot {
@@ -2683,6 +2691,39 @@ impl ShardHandle {
         reply_rx.recv().map_err(|_| ShardError::ShardDisconnected)?
     }
 
+    /// Rotate the root key of the generation `(namespace, space)` names on
+    /// this shard, behind every write the space's lane already holds: the
+    /// next root generation is staged, its record is logged and synced
+    /// through this shard's WAL, and the generation's name tags are re-keyed
+    /// at that position before the generation activates. Every other space
+    /// keeps its key.
+    ///
+    /// # Errors
+    /// The lane's refusal or fault — space write backpressure when the lane
+    /// cannot reach the rotation before `deadline` — and
+    /// [`DispatchError::ShardDisconnected`] when the shard is gone.
+    pub async fn rotate_space_key(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        deadline: std::time::Instant,
+    ) -> Result<space_operations::KeyRotation, DispatchError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(ShardRequest::RotateSpaceKey {
+                namespace,
+                space,
+                deadline,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| DispatchError::ShardDisconnected)?;
+        reply_rx
+            .await
+            .map_err(|_| DispatchError::ShardDisconnected)?
+            .map_err(DispatchError::Op)
+    }
+
     /// Send a native request and its authenticated effective caller to the shard.
     pub async fn dispatch_op(
         &self,
@@ -3716,7 +3757,6 @@ impl Shard {
                 rebuild::TenantStores::visit(&stores, &mut |_, store| {
                     // A store without its keys answers every surface `None`:
                     // the rows are still listed, their words are not.
-                    let keys = store.entity_keys().ok();
                     let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
                     let table = rtxn
                         .open_table(ENTITY_RESOLUTION_AUDIT_TABLE)
@@ -3738,8 +3778,10 @@ impl Shard {
                             brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes);
                         // An unopenable surface — the subject erased — is
                         // `None`, the same answer as a row that has none.
-                        let candidate_name = keys
-                            .and_then(|k| row.open_candidate(k, scope).ok().flatten())
+                        let candidate_name = store
+                            .entity_keys(scope)
+                            .ok()
+                            .and_then(|k| row.open_candidate(&*k, scope).ok().flatten())
                             .map(|name| name.to_string());
                         ordered.push(ResolutionAuditView {
                             audit: row,
@@ -4988,6 +5030,25 @@ impl RecoverySinks for ShardRecoverySinks {
             .apply_subject_erase(&self.stores, lsn, record)
     }
 
+    fn apply_space_key_rotation(
+        &self,
+        lsn: brain_storage::wal::DurableLsn,
+        record: &brain_storage::wal::payload::SpaceKeyRotationPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_key_rotation(&self.stores, lsn, record)
+    }
+
     fn namespace_sink(
         &self,
         namespace: brain_core::NamespaceId,
@@ -5372,6 +5433,7 @@ impl WalReplyDisposition {
                     | WalRecordKind::SpaceEntityVectors
                     | WalRecordKind::SpaceRetire
                     | WalRecordKind::SpaceSubjectErase
+                    | WalRecordKind::SpaceKeyRotation
                     | WalRecordKind::SpaceConsolidation
                     | WalRecordKind::OperationReceipt
             ) {
@@ -5384,13 +5446,13 @@ impl WalReplyDisposition {
     fn complete(
         self,
         watermark: &RedbCommittedWatermark,
-        reply: flume::Sender<Result<Vec<Lsn>, WalSinkError>>,
-        outcome: Result<Vec<Lsn>, WalSinkError>,
+        reply: flume::Sender<Result<Vec<brain_storage::wal::DurableLsn>, WalSinkError>>,
+        outcome: Result<Vec<brain_storage::wal::DurableLsn>, WalSinkError>,
     ) {
         if self != Self::OutsideMetadata {
             if let Ok(lsns) = &outcome {
                 if let Some((first, last)) = lsns.first().zip(lsns.last()) {
-                    let (first, last) = (first.raw(), last.raw());
+                    let (first, last) = (first.lsn().raw(), last.lsn().raw());
                     watermark.reserve(first, last);
                     if reply.send(outcome).is_err() && self == Self::MayAbandon {
                         watermark.abandon(first, last);
@@ -5407,7 +5469,7 @@ impl WalReplyDisposition {
 struct EnqueuedBatch {
     enqueued: Result<brain_storage::wal::Enqueued, WalSinkError>,
     disposition: WalReplyDisposition,
-    reply: flume::Sender<Result<Vec<Lsn>, WalSinkError>>,
+    reply: flume::Sender<Result<Vec<brain_storage::wal::DurableLsn>, WalSinkError>>,
 }
 
 impl EnqueuedBatch {
@@ -7956,6 +8018,31 @@ async fn shard_main_loop(
                     debug!("RebuildIndex reply dropped (caller gone)");
                 }
             }
+            ShardRequest::RotateSpaceKey {
+                namespace,
+                space,
+                deadline,
+                reply_tx,
+            } => {
+                let space_operations = shard.space_operations.clone();
+                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
+                    let distrusting = space_operations.clone();
+                    let work = async move {
+                        space_operations
+                            .rotate_space_key(namespace, space, deadline)
+                            .await
+                    };
+                    dispatch_reply(
+                        reply_tx,
+                        false,
+                        "RotateSpaceKey",
+                        contain_space_request("RotateSpaceKey", work, move || {
+                            distrusting.distrust_after_panic(space)
+                        }),
+                    )
+                })
+                .await;
+            }
             ShardRequest::LiftQuarantine {
                 namespace,
                 reply_tx,
@@ -9086,6 +9173,7 @@ mod tests {
             WalRecordKind::SpaceEntityVectors,
             WalRecordKind::SpaceRetire,
             WalRecordKind::SpaceSubjectErase,
+            WalRecordKind::SpaceKeyRotation,
             WalRecordKind::SpaceConsolidation,
             WalRecordKind::OperationReceipt,
         ] {
@@ -9095,13 +9183,20 @@ mod tests {
             WalReplyDisposition::for_records(&[wal_reply_record(kind, 0)]).complete(
                 &watermark,
                 reply,
-                Ok(vec![Lsn(11)]),
+                Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(11))]),
             );
 
             let (reply, receiver) = flume::bounded(1);
             WalReplyDisposition::for_records(&[wal_reply_record(WalRecordKind::Encode, 0)])
-                .complete(&watermark, reply, Ok(vec![Lsn(12)]));
-            assert_eq!(receiver.try_recv().unwrap().unwrap(), [Lsn(12)]);
+                .complete(
+                    &watermark,
+                    reply,
+                    Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(12))]),
+                );
+            assert_eq!(
+                receiver.try_recv().unwrap().unwrap(),
+                [brain_storage::wal::DurableLsn::fixture(Lsn(12))]
+            );
             watermark.commit(12, 12);
             assert_eq!(watermark.load(), 10, "{kind:?} must survive lost reply");
             watermark.commit(11, 11);
@@ -9125,7 +9220,7 @@ mod tests {
             WalReplyDisposition::for_records(&[wal_reply_record(kind, 0)]).complete(
                 &watermark,
                 reply,
-                Ok(vec![Lsn(11)]),
+                Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(11))]),
             );
             watermark.reserve(12, 12);
             watermark.commit(12, 12);
@@ -11967,7 +12062,7 @@ mod tests {
                 _namespace: &brain_storage::NamespacePaths,
             ) -> Result<NamespaceKeys, NamespaceKeyError> {
                 Ok(NamespaceKeys {
-                    entity: self.0.clone(),
+                    entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(self.0.clone())),
                     space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
                 })
             }
@@ -12050,7 +12145,10 @@ mod tests {
         }
         write.commit().unwrap();
         assert!(keys.destroy_subject(FIXTURE_SUBJECT));
-        assert!(metadata.subject_keys().unwrap().holds_space_payload_key());
+        assert!(metadata
+            .subject_keys(brain_metadata::RowScope::new(namespace, SpaceId::default()))
+            .unwrap()
+            .holds_space_payload_key());
 
         let source = RedbRebuildSource::<VECTOR_DIM>::new(
             fixture.stores.clone(),
@@ -13080,7 +13178,16 @@ mod tests {
             let fixture = ReplayFixture::new();
             let namespace = fixture.intern("acme");
             let store = fixture.stores.get(namespace).unwrap();
-            let p = replay_vector_encode(namespace, subject, store.subject_keys().unwrap());
+            let p = replay_vector_encode(
+                namespace,
+                subject,
+                &*store
+                    .subject_keys(brain_metadata::RowScope::new(
+                        namespace,
+                        brain_core::SpaceId::from([3; 16]),
+                    ))
+                    .unwrap(),
+            );
             let payload = WalPayload::Encode(p.clone());
             fixture.write_wal(vec![WalRecord::from_typed(Lsn(0), 0, 1, 0, &payload)]);
 
@@ -13103,10 +13210,9 @@ mod tests {
                 },
             );
             let segment = VectorSegment::open(&paths, p.space_id, pointer.segment).unwrap();
-            let crypto = FrameCrypto::new(
-                brain_metadata::RowScope::new(namespace, p.space_id),
-                store.subject_keys().unwrap(),
-            );
+            let scope = brain_metadata::RowScope::new(namespace, p.space_id);
+            let keys = store.subject_keys(scope).unwrap();
+            let crypto = FrameCrypto::new(scope, &*keys);
             let body = open_frame(
                 &segment,
                 &crypto,
@@ -13172,7 +13278,9 @@ mod tests {
                 _namespace: &brain_storage::NamespacePaths,
             ) -> Result<NamespaceKeys, NamespaceKeyError> {
                 Ok(NamespaceKeys {
-                    entity: self.entity.clone(),
+                    entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(
+                        self.entity.clone(),
+                    )),
                     space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
                 })
             }
@@ -13244,10 +13352,12 @@ mod tests {
         );
 
         let txn = tenant.read_txn().expect("tenant read transaction");
+        let scope = brain_metadata::RowScope::new(namespace, brain_core::SpaceId::default());
+        let keys = tenant.subject_keys(scope);
         let text = brain_metadata::tables::memory_payload::TextReader::open(
             &txn,
-            tenant.subject_keys(),
-            brain_metadata::RowScope::new(namespace, brain_core::SpaceId::default()),
+            keys.as_deref().map(|keys| keys as _),
+            scope,
         )
         .expect("open the tenant's sealed text table");
         assert_eq!(

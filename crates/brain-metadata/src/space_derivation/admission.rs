@@ -22,18 +22,20 @@ use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, Prepared
 use crate::entity::descriptions::{description_holder, DescriptionHolder};
 use crate::entity::duplicates::live_survivor;
 use crate::entity::merge::{confirmed_name_holders, NameHolders};
+use crate::entity::ops::EntityOpError;
 use crate::entity::ops::{
     described_tag, entity_identity_get_inside_wtxn, kind_qualified_tag, name_tag_of,
     normalize_name, resolve_assertion_entity, resolve_assertion_spelling, speaker_group_tag,
     AssertionEntityEvidence, AssertionEntityResolution, NamedBy, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::partial_names::{entity_named_in_part, PartialName};
+use crate::entity::rotation::TagSnapshot;
 use crate::entity::stated_aliases::{stated_holder, StatedHolder};
 use crate::open_reference::OpenReferenceKey;
 use crate::schema::declared::{ActiveVocabulary, PredicateMatch};
 use crate::sets::HoldsPredicate;
 use crate::tables::entity::{EntityRole, EntityStanding, ENTITY_BY_NAME_TAG_TABLE};
-use crate::tables::entity_mention::{EntityKeys, NameTag, SubjectId};
+use crate::tables::entity_mention::{EntityKeys, NameTag, SubjectId, TagGeneration};
 use crate::StatementWriteTransaction;
 use redb::ReadableTable;
 
@@ -99,6 +101,9 @@ type StagedFolds = HashMap<(EntityTypeId, EntityKind, FoldedName), EntityId>;
 struct OwnerAdmission<'a> {
     txn: &'a StatementWriteTransaction,
     keys: &'a dyn EntityKeys,
+    /// The tag generation `txn` keys the space under; every tag this
+    /// admission computes is computed under it.
+    generation: TagGeneration,
     input: &'a AdmissionInput<'a>,
     vocabulary: &'a ActiveVocabulary,
     source_types: &'a dyn Fn(CandidateSourceRole) -> Option<EntityTypeId>,
@@ -322,17 +327,21 @@ impl AdmissionResolver for OwnerAdmission<'_> {
                 ),
             },
             ReferentKey::Description(description) => {
-                let tag =
-                    match OpenReferenceKey::anchored_description(self.keys, description, anchor) {
-                        Ok(Some(key)) => key.tag(),
-                        Ok(None) => return None,
-                        Err(error) => {
-                            self.error.set(Some(SpaceDerivationError::from(
-                                crate::entity::ops::EntityOpError::from(error),
-                            )));
-                            return None;
-                        }
-                    };
+                let tag = match OpenReferenceKey::anchored_description(
+                    self.keys,
+                    self.generation,
+                    description,
+                    anchor,
+                ) {
+                    Ok(Some(key)) => key.tag(),
+                    Ok(None) => return None,
+                    Err(error) => {
+                        self.error.set(Some(SpaceDerivationError::from(
+                            crate::entity::ops::EntityOpError::from(error),
+                        )));
+                        return None;
+                    }
+                };
                 match description_holder(self.txn, self.input.scope(), tag) {
                     Ok(DescriptionHolder::One(id)) => {
                         return self
@@ -415,7 +424,7 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         if words.len() > MAX_SLOT_SPAN_BYTES {
             return None;
         }
-        let tag = match speaker_group_tag(self.keys, speaker, description) {
+        let tag = match speaker_group_tag(self.keys, self.generation, speaker, description) {
             Ok(tag) => tag,
             Err(error) => {
                 self.error.set(Some(error.into()));
@@ -502,10 +511,16 @@ impl OwnerAdmission<'_> {
         ambiguous_with: Vec<EntityId>,
     ) -> Option<EntityId> {
         let tag = match &key {
-            OpenKeyWords::Name(name) => name_tag_of(self.keys, OPEN_ASSERTION_ENTITY_TYPE, name),
-            OpenKeyWords::Description { words, anchor } => {
-                described_tag(self.keys, OPEN_ASSERTION_ENTITY_TYPE, words, *anchor)
+            OpenKeyWords::Name(name) => {
+                name_tag_of(self.keys, self.generation, OPEN_ASSERTION_ENTITY_TYPE, name)
             }
+            OpenKeyWords::Description { words, anchor } => described_tag(
+                self.keys,
+                self.generation,
+                OPEN_ASSERTION_ENTITY_TYPE,
+                words,
+                *anchor,
+            ),
         };
         let tag = match tag {
             Ok(tag) => tag,
@@ -646,7 +661,7 @@ impl OwnerAdmission<'_> {
     /// reads. `None` for a store fault, which is kept for the admission to
     /// return.
     fn name_holders(&self, name: &str) -> Option<Vec<EntityId>> {
-        let key = match OpenReferenceKey::name(self.keys, name) {
+        let key = match OpenReferenceKey::name(self.keys, self.generation, name) {
             Ok(Some(key)) => key,
             Ok(None) => return Some(Vec::new()),
             Err(error) => {
@@ -729,20 +744,21 @@ impl OwnerAdmission<'_> {
         for entity_type in std::iter::once(OPEN_ASSERTION_ENTITY_TYPE)
             .chain(self.vocabulary.declared_entity_types())
         {
-            let staged: Vec<EntityId> = match name_tag_of(self.keys, entity_type, spelling) {
-                Ok(tag) => {
-                    read.extend(spelling_keys(entity_type, tag));
-                    self.names
-                        .borrow()
-                        .get(&(entity_type, tag))
-                        .map(|staged| staged.iter().map(|&(_, id)| id).collect())
-                        .unwrap_or_default()
-                }
-                Err(error) => {
-                    self.error.set(Some(error.into()));
-                    return None;
-                }
-            };
+            let staged: Vec<EntityId> =
+                match name_tag_of(self.keys, self.generation, entity_type, spelling) {
+                    Ok(tag) => {
+                        read.extend(spelling_keys(entity_type, tag));
+                        self.names
+                            .borrow()
+                            .get(&(entity_type, tag))
+                            .map(|staged| staged.iter().map(|&(_, id)| id).collect())
+                            .unwrap_or_default()
+                    }
+                    Err(error) => {
+                        self.error.set(Some(error.into()));
+                        return None;
+                    }
+                };
             let committed = match resolve_assertion_spelling(
                 self.txn,
                 self.keys,
@@ -888,7 +904,13 @@ impl OwnerAdmission<'_> {
     fn declared_actor(&self, spelling: &str, kind: Option<EntityKind>) -> Option<EntityId> {
         let qualified = match &kind {
             Some(kind) => {
-                match kind_qualified_tag(self.keys, OPEN_ASSERTION_ENTITY_TYPE, spelling, kind) {
+                match kind_qualified_tag(
+                    self.keys,
+                    self.generation,
+                    OPEN_ASSERTION_ENTITY_TYPE,
+                    spelling,
+                    kind,
+                ) {
                     Ok(tag) => Some(tag),
                     Err(error) => {
                         self.error.set(Some(error.into()));
@@ -912,8 +934,13 @@ impl OwnerAdmission<'_> {
             KnownName::One((id, _)) => {
                 match (qualified, self.holds_other_kind(id, kind.as_ref())) {
                     (Some(tag), true) => {
-                        let read = name_tag_of(self.keys, OPEN_ASSERTION_ENTITY_TYPE, spelling)
-                            .map(|plain| spelling_keys(OPEN_ASSERTION_ENTITY_TYPE, plain));
+                        let read = name_tag_of(
+                            self.keys,
+                            self.generation,
+                            OPEN_ASSERTION_ENTITY_TYPE,
+                            spelling,
+                        )
+                        .map(|plain| spelling_keys(OPEN_ASSERTION_ENTITY_TYPE, plain));
                         match read {
                             Ok(read) => self.note(
                                 IdentityPath::KindQualified,
@@ -1050,7 +1077,7 @@ impl OwnerAdmission<'_> {
         spelling: &str,
         folded: &FoldedName,
     ) -> Result<Option<EntityId>, SpaceDerivationError> {
-        let read = fold_key(self.keys, entity_type, folded)?;
+        let read = fold_key(self.keys, self.generation, entity_type, folded)?;
         let staged = self
             .folds
             .borrow()
@@ -1136,12 +1163,18 @@ impl OwnerAdmission<'_> {
                     TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
                         AssertionEntityResolution::Existing(
                             into,
-                            NamedBy::Alias(name_tag_of(self.keys, entity_type, spelling)?),
+                            NamedBy::Alias(name_tag_of(
+                                self.keys,
+                                self.generation,
+                                entity_type,
+                                spelling,
+                            )?),
                         )
                     }
                     TagHolder::Merged { .. } | TagHolder::Deleted => {
                         AssertionEntityResolution::Unresolved(Some(name_tag_of(
                             self.keys,
+                            self.generation,
                             entity_type,
                             spelling,
                         )?))
@@ -1306,7 +1339,7 @@ impl OwnerAdmission<'_> {
                     return None;
                 }
                 let words = match &kind {
-                    Some(_) => match word_keys(self.keys, entity_type, spelling) {
+                    Some(_) => match word_keys(self.keys, self.generation, entity_type, spelling) {
                         Ok(words) => words,
                         Err(error) => {
                             self.error.set(Some(error.into()));
@@ -1468,6 +1501,7 @@ impl SpaceDerivation {
         let mut resolver = OwnerAdmission {
             txn,
             keys,
+            generation: txn.tag_generation(scope).map_err(EntityOpError::from)?,
             input: &input,
             vocabulary,
             source_types,
@@ -1784,9 +1818,10 @@ impl SpaceDerivation {
             rows.source_revision(),
         )?
         .filter(|ticket| ticket.target() == rows.schema_generation_id());
+        let generation = resolver.generation;
         let trace = resolver.trace.into_inner();
         let paths = trace.paths();
-        let prepared = prepare_set(rows, effects, ticket)?.with_resolution_trace(trace);
+        let prepared = prepare_set(rows, effects, ticket, generation)?.with_resolution_trace(trace);
         record_identity_paths(key.memory_id(), paths);
         Ok(prepared)
     }

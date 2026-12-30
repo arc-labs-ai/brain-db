@@ -1272,7 +1272,7 @@ pub fn merge_graph_from_committed(
     metadata: &MetadataDb,
     memory_id: MemoryId,
 ) -> Result<usize, ArtifactError> {
-    let (graph, unresolved) = {
+    let (graph, unresolved, keys) = {
         let rtxn = metadata
             .read_txn()
             .map_err(|source| ArtifactError::Transaction {
@@ -1285,12 +1285,13 @@ pub fn merge_graph_from_committed(
             return Ok(0);
         };
         let keys = metadata
-            .entity_keys()
+            .entity_keys(scope)
             .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
         let enr =
-            crate::graph_enrichment::fetch_enrichment_for(&[memory_id], scope, None, &rtxn, keys)
+            crate::graph_enrichment::fetch_enrichment_for(&[memory_id], scope, None, &rtxn, &*keys)
                 .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
-        enrichment_to_graph_counted(enr.into_iter().next())
+        let (graph, unresolved) = enrichment_to_graph_counted(enr.into_iter().next());
+        (graph, unresolved, keys)
     };
 
     let wtxn = metadata
@@ -1299,20 +1300,15 @@ pub fn merge_graph_from_committed(
             context: "graph merge write_txn",
             source,
         })?;
-    merge_memory_artifact(
-        &wtxn,
-        metadata.subject_keys(),
-        memory_id.to_be_bytes(),
-        |bundle| {
-            let existing = bundle.graph.take().unwrap_or_default();
-            bundle.graph = Some(replace_owned_edges(
-                existing,
-                &EXTRACTOR_EDGE_KINDS,
-                graph.nodes,
-                graph.edges,
-            ));
-        },
-    )?;
+    merge_memory_artifact(&wtxn, Some(&*keys), memory_id.to_be_bytes(), |bundle| {
+        let existing = bundle.graph.take().unwrap_or_default();
+        bundle.graph = Some(replace_owned_edges(
+            existing,
+            &EXTRACTOR_EDGE_KINDS,
+            graph.nodes,
+            graph.edges,
+        ));
+    })?;
     wtxn.commit().map_err(|source| ArtifactError::Commit {
         context: "graph merge commit",
         source,
@@ -1353,7 +1349,7 @@ pub fn merge_edge_links(
         return Ok(());
     }
 
-    let (nodes, edges) = {
+    let (nodes, edges, keys) = {
         let rtxn = metadata
             .read_txn()
             .map_err(|source| ArtifactError::Transaction {
@@ -1368,8 +1364,10 @@ pub fn merge_edge_links(
         let Some(scope) = memory_scope(&rtxn, memory_id)? else {
             return Ok(());
         };
-        let texts = brain_metadata::TextReader::open(&rtxn, metadata.subject_keys(), scope)
-            .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+        let keys = metadata.subject_keys(scope);
+        let texts =
+            brain_metadata::TextReader::open(&rtxn, keys.as_deref().map(|keys| keys as _), scope)
+                .map_err(|e| ArtifactError::Payload(e.to_string()))?;
 
         let mut seen: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
         let mut nodes = Vec::new();
@@ -1407,7 +1405,8 @@ pub fn merge_edge_links(
                 event_at_unix_nanos: None,
             })
             .collect();
-        (nodes, edges)
+        drop(texts);
+        (nodes, edges, keys)
     };
 
     let wtxn = metadata
@@ -1418,7 +1417,7 @@ pub fn merge_edge_links(
         })?;
     merge_memory_artifact(
         &wtxn,
-        metadata.subject_keys(),
+        keys.as_deref().map(|keys| keys as _),
         memory_id.to_be_bytes(),
         |bundle| {
             let existing = bundle.graph.take().unwrap_or_default();
@@ -1509,8 +1508,9 @@ pub fn read_memory_artifact(
             context: "artifact read_txn",
             source,
         })?;
-    let artifacts = brain_metadata::ArtifactReader::open(&rtxn, metadata.subject_keys(), scope)
-        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    let artifacts =
+        brain_metadata::ArtifactReader::open_for_space(&rtxn, metadata.subject_keys(scope), scope)
+            .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     artifacts
         .outputs(memory_id)
         .map_err(|e| ArtifactError::Payload(e.to_string()))
@@ -1541,7 +1541,8 @@ pub fn artifact_holds_extractor_graph(metadata: &MetadataDb, memory_id: MemoryId
     let Ok(Some(scope)) = memory_scope(&rtxn, memory_id) else {
         return false;
     };
-    let Ok(reader) = brain_metadata::ArtifactReader::open(&rtxn, metadata.subject_keys(), scope)
+    let Ok(reader) =
+        brain_metadata::ArtifactReader::open_for_space(&rtxn, metadata.subject_keys(scope), scope)
     else {
         return false;
     };
@@ -1904,14 +1905,12 @@ mod tests {
 
     fn read_bundle(db: &MetadataDb, id: [u8; 16]) -> Option<EncodeStageArtifact> {
         let rtxn = db.read_txn().unwrap();
-        brain_metadata::ArtifactReader::open(
-            &rtxn,
-            db.subject_keys(),
-            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]),
-        )
-        .unwrap()
-        .outputs(MemoryId::from_be_bytes(id))
-        .unwrap()
+        let scope =
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]);
+        brain_metadata::ArtifactReader::open_for_space(&rtxn, db.subject_keys(scope), scope)
+            .unwrap()
+            .outputs(MemoryId::from_be_bytes(id))
+            .unwrap()
     }
 
     /// A destroyed subject key refuses an artifact merge and retains its seal.

@@ -3,9 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::layout::{
-    AIDS_CACHE_FILE, ENTITY_HNSW_FILE, ENTITY_KEYSTORE_FILE, KEYSTORE_DIR, LLM_CACHE_DB_FILE,
-    METADATA_DB_FILE, REGISTRY_SPACES_KEYSTORE_FILE, SPACES_KEYSTORE_FILE, SPACE_DERIVED_DIR,
-    STATEMENT_HNSW_FILE,
+    AIDS_CACHE_FILE, ENTITY_HNSW_FILE, KEYSTORE_DIR, LLM_CACHE_DB_FILE, METADATA_DB_FILE,
+    REGISTRY_SPACES_KEYSTORE_FILE, SPACES_KEYSTORE_FILE, SPACE_DERIVED_DIR, STATEMENT_HNSW_FILE,
 };
 
 /// Why a path is in a snapshot or out of it.
@@ -66,7 +65,6 @@ pub fn classify(relative: &Path) -> Membership {
     if relative.components().any(|component| {
         matches!(component, Component::Normal(name)
             if name == KEYSTORE_DIR
-                || name == ENTITY_KEYSTORE_FILE
                 || name == SPACES_KEYSTORE_FILE
                 || name == REGISTRY_SPACES_KEYSTORE_FILE)
     }) {
@@ -218,7 +216,6 @@ mod tests {
         for path in [
             namespace.spaces_keystore(),
             namespace.registry_spaces_keystore(),
-            namespace.entity_keystore(),
             namespace.keystore_dir().join("future.keys"),
         ] {
             let path = relative(&namespace, path);
@@ -231,7 +228,7 @@ mod tests {
         let nested = space_paths()
             .derived()
             .join(KEYSTORE_DIR)
-            .join(ENTITY_KEYSTORE_FILE);
+            .join(SPACES_KEYSTORE_FILE);
         assert_eq!(classify(&nested), Membership::ExcludedKeyMaterial);
     }
 

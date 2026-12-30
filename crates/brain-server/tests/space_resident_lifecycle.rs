@@ -768,12 +768,13 @@ fn generation_payload_keys(
     )
     .unwrap();
     let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
-    let scope = GenerationKeyScope::new(published.paths.identity()).unwrap();
-    let keys = KeystoreEntityKeys::new(
+    let keys = KeystoreEntityKeys::for_space(
         store,
         ring,
-        scope.names().namespace(),
-        scope.names().space(),
+        RowScope::new(
+            NamespaceId::from(LOCAL_NAMESPACE),
+            published.paths.identity().space(),
+        ),
     );
     keys.mint_space_key().unwrap();
     if space_payload {

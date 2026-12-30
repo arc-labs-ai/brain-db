@@ -527,9 +527,10 @@ impl OpenedSpace {
         let memories = txn.open_table(MEMORIES_TABLE).unwrap();
         let memory_count = memories.len().unwrap();
         let row = memories.get(MEMORY.to_be_bytes()).unwrap().unwrap().value();
+        let keys = self.db.subject_keys(RowScope::new(LOCAL, identity.space()));
         let text = TextReader::open(
             &txn,
-            self.db.subject_keys(),
+            keys.as_deref().map(|keys| keys as _),
             RowScope::new(LOCAL, identity.space()),
         )
         .unwrap()
@@ -542,7 +543,7 @@ impl OpenedSpace {
             &txn,
             LOCAL,
             &row,
-            self.db.subject_keys().unwrap(),
+            &*keys.clone().unwrap(),
         )
         .unwrap()
         .unwrap();
@@ -767,7 +768,14 @@ fn bind_hit(
             opened.placement,
             request,
             schema,
-            opened.db.subject_keys(),
+            opened
+                .db
+                .subject_keys(RowScope::new(
+                    LOCAL,
+                    opened.placement.intent().identity().space(),
+                ))
+                .as_deref()
+                .map(|keys| keys as _),
         )
         .map(|hit| hit.map(|hit| *hit.receipt()))
 }

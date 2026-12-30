@@ -280,7 +280,9 @@ mod tests {
             writer.redb_committed_watermark().reserve(2, 2);
             writer.redb_committed_watermark().commit(2, 2);
             assert_eq!(writer.redb_committed_watermark().load(), 0);
-            msg.reply.send(Ok(vec![Lsn(1)])).unwrap();
+            msg.reply
+                .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(1))]))
+                .unwrap();
         };
         timeout(WAIT, barrier).await.expect("WAL barrier");
         assert!(poll_once(&mut reclaim).await.is_none());
@@ -434,7 +436,10 @@ mod tests {
         writer.redb_committed_watermark().reserve(1, 1);
         drop(future);
         assert!(exists(&db, id));
-        assert!(msg.reply.send(Ok(vec![Lsn(1)])).is_err());
+        assert!(msg
+            .reply
+            .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(1))]))
+            .is_err());
         assert!(writer
             .reserve_memory_lifecycle(std::iter::once(id))
             .is_err());
@@ -474,7 +479,9 @@ mod tests {
         assert!(poll_once(&mut reclaim).await.is_none());
         let msg = timeout(WAIT, drain.recv_async()).await.unwrap().unwrap();
         writer.redb_committed_watermark().reserve(1, 1);
-        msg.reply.send(Ok(vec![Lsn(1)])).unwrap();
+        msg.reply
+            .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(1))]))
+            .unwrap();
         assert!(poll_once(&mut reclaim).await.is_none());
         // Metadata commit signals worker progress (brain-metadata/src/recovery/reclaim.rs:101).
         timeout(WAIT, async {
@@ -522,7 +529,9 @@ mod tests {
         let barrier = async {
             let msg = drain.recv_async().await.unwrap();
             writer.redb_committed_watermark().reserve(1, 1);
-            msg.reply.send(Ok(vec![Lsn(1)])).unwrap();
+            msg.reply
+                .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(1))]))
+                .unwrap();
             WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap()
         };
         let (result, payload) = timeout(

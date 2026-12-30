@@ -26,6 +26,7 @@ use brain_metadata::schema::store::{schema_upload, SchemaStoreError};
 use brain_metadata::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
 use brain_metadata::tables::relation_type::{RelationTypeDefinition, RELATION_TYPES_TABLE};
 use brain_metadata::tables::scope::SPACE_BASE;
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::RelationAttribution;
 use brain_metadata::{relation_create, DeclScope, MetadataDb, RelationOpError, RowScope};
 use brain_metadata::{relation_get, statement_get, PredicateQnames, RelationTypeQnames};
@@ -76,7 +77,7 @@ fn make_entity_in(db: &MetadataDb, at: RowScope, name: &str) -> EntityId {
         normalize_name(name),
         T0,
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, at, T0);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -88,7 +89,7 @@ fn make_entity_in(db: &MetadataDb, at: RowScope, name: &str) -> EntityId {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -144,7 +145,7 @@ fn add_edge(
         T0,
         false,
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     let out = relation_create(
         &wtxn,
         scope(),
@@ -154,7 +155,7 @@ fn add_edge(
         T0,
     );
     if out.is_ok() {
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
     out
 }
@@ -208,10 +209,10 @@ fn write_fact(
         1,
     );
     s.valid_from_unix_nanos = Some(T0);
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     let id = brain_metadata::statement::statement_create(&wtxn, scope(), SessionId::NONE, &s, T0)
         .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 

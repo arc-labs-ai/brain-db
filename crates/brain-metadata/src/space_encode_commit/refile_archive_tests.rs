@@ -48,10 +48,19 @@ fn a_soft_forgotten_memory_stays_unsearchable_through_a_refile_and_restores_unde
     };
     let live_tokens = tokens();
 
-    let refile = LexicalIndexing::new(&UpperWords, fixture.db.subject_keys().unwrap())
-        .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
-        .unwrap()
-        .expect("a corpus filed under another analyzer is refiled");
+    let refile = LexicalIndexing::new(
+        &UpperWords,
+        &*fixture
+            .db
+            .subject_keys(crate::RowScope::new(
+                NAMESPACE,
+                fixture.pin.identity().space(),
+            ))
+            .unwrap(),
+    )
+    .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
+    .unwrap()
+    .expect("a corpus filed under another analyzer is refiled");
     assert_eq!(refile.documents(), 2, "the live memory and the archive");
     assert_eq!(
         fixture.memories_for("ALPHA"),

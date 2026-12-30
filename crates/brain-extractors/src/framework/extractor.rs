@@ -351,11 +351,9 @@ pub struct LlmCacheContext<'a> {
     /// cached: an entry no subject's erasure could reach is one the engine
     /// declines to create.
     pub keying: &'a HashMap<MemoryId, brain_metadata::LlmCacheKeying>,
-    /// The key source of the store those rows live in.
-    ///
-    /// `Send + Sync` because the context is shared across the futures the
-    /// tiers run on.
-    pub keys: &'a (dyn brain_metadata::SubjectDataKeys + Send + Sync),
+    /// The key source of the store those rows live in, which hands each
+    /// memory's space its own keys.
+    pub keys: &'a dyn brain_metadata::EntityKeySource,
 }
 
 impl ExtractionContext<'_> {

@@ -940,13 +940,25 @@ mod entity_name_pages {
             self.0.read().payload_ring(ring, names, binding, subject)
         }
 
+        fn root_generation(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+        ) -> Result<u32, KeystoreError> {
+            self.0.read().root_generation(ring, names, binding)
+        }
+
         fn name_tag_mac_key(
             &self,
             ring: &KeyRing,
             names: &GenerationKeyNames,
             binding: GenerationBindingId,
+            generation: u32,
         ) -> Result<NameTagMacKey, KeystoreError> {
-            self.0.read().name_tag_mac_key(ring, names, binding)
+            self.0
+                .read()
+                .name_tag_mac_key(ring, names, binding, generation)
         }
     }
 

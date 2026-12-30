@@ -95,22 +95,26 @@ use brain_storage::wal::{
     payload::{
         ForgetMode, SpaceClaimPayload, SpaceDerivationBody, SpaceDerivationOrigin,
         SpaceDerivationPayload, SpaceEditPayload, SpaceEncodePayload, SpaceEntityVectorsPayload,
-        SpaceLinkPayload, SpaceRetirePayload, SpaceSchemaPayload, SpaceSubjectErasePayload,
-        SpaceTransactionOperationPayload, SpaceTransactionPayload, SpaceUsagePayload,
+        SpaceKeyRotationPayload, SpaceLinkPayload, SpaceRetirePayload, SpaceSchemaPayload,
+        SpaceSubjectErasePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload,
+        SpaceUsagePayload,
     },
-    record::Lsn,
+    record::{DurableLsn, Lsn},
     WalReader, WalRecord, WalRecordKind,
 };
 use brain_storage::{NamespaceCatalog, NamespaceUuid, ShardPaths, SpaceIdentity};
 use redb::ReadableTable;
 use tracing::{debug, info, warn};
 
+use brain_metadata::entity::rotation::{RotationApplied, RotationStore, SpaceKeyRotationError};
+
 use super::keys::KeystoreKeySources;
 use super::quarantine::HeldRecords;
 use super::space_operations::{
-    edit_of_record, edit_record_header, usage_batch_of_record, CustodyCache, CustodyError,
-    CustodyOpenError, EditRecordError, EditRecordHeader, ErasedGeneration, NamespaceCustody,
-    PayloadKeys, SlotKey, SubjectEraseError, SubjectErasure,
+    edit_of_record, edit_record_header, logged_rotation, usage_batch_of_record, CustodyCache,
+    CustodyError, CustodyOpenError, EditRecordError, EditRecordHeader, ErasedGeneration,
+    GenerationKeyCustody, NamespaceCustody, PayloadKeys, SlotKey, SubjectEraseError,
+    SubjectErasure,
 };
 use super::space_retire::GenerationRetirement;
 use super::{ShardError, ShardRecoverySinks};
@@ -1103,6 +1107,66 @@ impl SpaceRecovery {
         Ok(())
     }
 
+    /// Replays one `SpaceKeyRotation` record into the generation that owns
+    /// it: the generation's name tags are re-keyed under the staged root
+    /// generation and published at the record's position, then the staged
+    /// generation activates. A rerun finds the tags on the record's rotation
+    /// and only finishes the activation; a record whose rotation is no longer
+    /// staged and that the tags never reached changes nothing. A record of a
+    /// retired generation is skipped. A record inside a pending repair's range
+    /// is refused, and a namespace whose custody does not open stops replay.
+    pub fn apply_key_rotation(
+        &self,
+        stores: &NamespaceStores,
+        lsn: DurableLsn,
+        record: &SpaceKeyRotationPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let Some(mut owner) = self.ensure_owner(
+            stores,
+            record.identity(),
+            record.local_namespace(),
+            lsn.lsn(),
+        )?
+        else {
+            return Ok(());
+        };
+        if owner.verify_through.is_some() {
+            return Err(scope("WAL rotates a key inside a pending space repair"));
+        }
+        owner.ensure_read_keys().map_err(unavailable)?;
+        let logged = logged_rotation(owner.namespace, record, lsn)
+            .map_err(|invalid| MetadataSinkError::Corruption(invalid.to_string()))?;
+        let Some(keys) = owner.entity_keys.as_ref() else {
+            return Err(scope("generation entity keys are not open"));
+        };
+        let custody = GenerationKeyCustody::new(&owner.custody, keys);
+        match logged.apply(&*owner, &custody) {
+            Ok(applied) => {
+                debug!(
+                    wal_lsn = lsn.lsn().raw(),
+                    generation = %record.identity().generation(),
+                    to_generation = record.target_generation(),
+                    outcome = rotation_outcome(&applied),
+                    "space replay applied a key rotation"
+                );
+                Ok(())
+            }
+            Err(SpaceKeyRotationError::Refused { source, .. }) => {
+                warn!(
+                    wal_lsn = lsn.lsn().raw(),
+                    generation = %record.identity().generation(),
+                    refusal = %source,
+                    "replayed space key rotation refused; the space keeps its key"
+                );
+                Ok(())
+            }
+            Err(inconsistent @ SpaceKeyRotationError::Inconsistent { .. }) => {
+                Err(MetadataSinkError::Corruption(inconsistent.to_string()))
+            }
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
     fn verify_one_range(
         &self,
         stores: &NamespaceStores,
@@ -1418,6 +1482,34 @@ impl SpaceRecovery {
         Ok(Some(RefMut::map(generations, |generations| {
             generations.admit(key, owner)
         })))
+    }
+}
+
+/// Every rotation write is proven to still own the generation's placement.
+impl RotationStore for ReplayGeneration {
+    fn write_txn(
+        &self,
+    ) -> Result<brain_metadata::StatementWriteTransaction, SpaceKeyRotationError> {
+        let refused =
+            |error: &dyn std::fmt::Display| SpaceKeyRotationError::Store(error.to_string());
+        let txn = self
+            .db
+            .statement_write_txn()
+            .map_err(|error| refused(&error))?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)
+            .map_err(|error| refused(&error))?;
+        Ok(txn)
+    }
+}
+
+/// A replayed rotation's outcome as a log field.
+fn rotation_outcome(applied: &RotationApplied) -> &'static str {
+    match applied {
+        RotationApplied::Rotated { .. } => "rotated",
+        RotationApplied::AlreadyApplied(_) => "already_applied",
+        RotationApplied::Void => "void",
+        RotationApplied::SpaceKeyDestroyed => "space_key_destroyed",
     }
 }
 
@@ -9041,6 +9133,7 @@ define predicate met {
 
         let entry = EmbedRequest::new(
             &keys,
+            brain_metadata::TagGeneration::FIRST,
             EntityId::from_bytes(INTERLEAVED_ENTITY),
             INTERLEAVED_SPELLING.into(),
             None,
@@ -9831,6 +9924,156 @@ define predicate met {
             assert_eq!(placement(&stores, &fixture, identity), None);
             assert!(!generation_root(&fixture, identity).exists());
             assert_eq!(root_state(&fixture, identity), "destroyed");
+        }
+    }
+
+    mod key_rotation {
+        use brain_crypto::StagedRotation;
+        use brain_metadata::GenerationKeyError;
+
+        use super::*;
+
+        const TARGET: u8 = 3;
+        const TEXT: &str = "alpha beta gamma";
+        const ROTATED_AT: u64 = 1_700_000_000_000_000_000;
+
+        fn custody(fixture: &Fixture) -> NamespaceCustody {
+            CustodyCache::new(Some(fixture.custody.clone()))
+                .existing(fixture.namespace, &fixture.paths)
+                .unwrap()
+        }
+
+        /// Stage the next root generation of `identity` and answer the
+        /// record that logs it.
+        fn staged_record(fixture: &Fixture, identity: SpaceIdentity) -> SpaceKeyRotationPayload {
+            let staged = custody(fixture)
+                .write(|keystore, ring| {
+                    GenerationRootKeys::new(identity, keystore, ring)?.stage_rotation()
+                })
+                .unwrap();
+            SpaceKeyRotationPayload::new(
+                identity,
+                fixture.namespace,
+                *staged.rotation.as_bytes(),
+                staged.to_generation,
+                ROTATED_AT,
+            )
+            .unwrap()
+        }
+
+        /// The root generation of `identity` and its staged rotation.
+        fn root_of(
+            fixture: &Fixture,
+            identity: SpaceIdentity,
+            binding: GenerationBindingId,
+        ) -> (u32, Option<StagedRotation>) {
+            custody(fixture)
+                .write(|keystore, ring| {
+                    let root = GenerationRootKeys::new(identity, keystore, ring)?;
+                    Ok((root.root_generation(binding)?, root.staged_rotation()))
+                })
+                .unwrap()
+        }
+
+        fn recovery(fixture: &Fixture) -> SpaceRecovery {
+            SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap()
+        }
+
+        /// A rotation whose record synced before a crash, and whose apply
+        /// never ran, applies and activates at boot; the subject's sealed
+        /// memory still opens.
+        #[test]
+        fn a_rotation_logged_before_a_crash_applies_and_activates_at_boot() {
+            let fixture = Fixture::new();
+            let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let (_, sibling_binding, sibling) = fixture.subject_payload(TARGET + 1, TEXT, true);
+            let record = staged_record(&fixture, identity);
+            fixture.write_wal(vec![encode.wal_record(), record.wal_record()]);
+
+            let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+                .unwrap_or_else(|error| panic!("rotation replay refused the boot: {error}"));
+            drop(handle);
+            joiner.join().unwrap();
+
+            assert_eq!(root_of(&fixture, identity, binding), (2, None));
+            assert_eq!(
+                root_of(&fixture, sibling, sibling_binding),
+                (1, None),
+                "the sibling space keeps its key"
+            );
+            assert!(fixture.space_ring_present(identity, binding));
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, TARGET);
+            let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let txn = db.read_txn().unwrap();
+            let watermark = txn
+                .open_table(brain_metadata::tables::next_lsn::NEXT_LSN_TABLE)
+                .unwrap()
+                .get(())
+                .unwrap()
+                .map(|next| next.value() - 1);
+            assert_eq!(watermark, Some(2), "the rotation published at its position");
+        }
+
+        /// Replaying a rotation record a second time changes nothing.
+        #[test]
+        fn a_replayed_rotation_record_applies_once() {
+            let fixture = Fixture::new();
+            let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = staged_record(&fixture, identity);
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+            recovery.apply(&stores, Lsn(1), &encode).unwrap();
+            recovery
+                .apply_key_rotation(&stores, DurableLsn::fixture(Lsn(2)), &record)
+                .unwrap();
+            recovery
+                .apply_key_rotation(&stores, DurableLsn::fixture(Lsn(2)), &record)
+                .unwrap();
+            recovery.finish(&stores).unwrap();
+            assert_eq!(root_of(&fixture, identity, binding), (2, None));
+        }
+
+        /// A rotation record of a space whose root a purge destroyed is void:
+        /// replay skips it and boot goes on.
+        #[test]
+        fn a_rotation_record_of_a_purged_space_is_void_at_replay() {
+            let fixture = Fixture::new();
+            let (_, _, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = staged_record(&fixture, identity);
+            let cache = CustodyCache::new(Some(fixture.custody.clone()));
+            let signer = cache.sources().unwrap().signer().unwrap();
+            let names = GenerationKeyScope::new(identity).unwrap();
+            custody(&fixture)
+                .write(|keystore, _ring| {
+                    keystore
+                        .destroy_root(&signer, names.names(), 1)
+                        .map_err(GenerationKeyError::Custody)
+                })
+                .unwrap();
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+
+            recovery
+                .apply_key_rotation(&stores, DurableLsn::fixture(Lsn(1)), &record)
+                .unwrap();
+            assert_eq!(recovery.retired_skipped.get(), 1);
+        }
+
+        /// A rotation record whose namespace custody does not open stops
+        /// replay: the shard does not serve over keys it cannot settle.
+        #[test]
+        fn a_rotation_record_without_its_custody_stops_replay() {
+            let fixture = Fixture::new();
+            let (_, _, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = staged_record(&fixture, identity);
+            std::fs::remove_file(fixture.paths.spaces_keystore()).unwrap();
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+
+            let refused =
+                recovery.apply_key_rotation(&stores, DurableLsn::fixture(Lsn(1)), &record);
+            assert!(refused.is_err(), "{refused:?}");
         }
     }
 

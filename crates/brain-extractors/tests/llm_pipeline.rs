@@ -191,8 +191,9 @@ fn cache_scope_with(
     .expect("a memory naming a subject keys a cache entry");
     let keying: &'static HashMap<MemoryId, LlmCacheKeying> =
         Box::leak(Box::new(HashMap::from([(mem.id, keying)])));
-    let keys: &'static brain_metadata::tables::entity_mention::InMemoryEntityKeys =
-        Box::leak(Box::new(keys));
+    let keys: &'static brain_metadata::EveryScopeEntityKeys = Box::leak(Box::new(
+        brain_metadata::EveryScopeEntityKeys::new(Arc::new(keys)),
+    ));
     Box::leak(Box::new(LlmCacheContext { keying, keys }))
 }
 
@@ -570,7 +571,7 @@ fn a_memory_with_no_cache_keying_is_never_cached() {
     let mem = memory("Alice met Bob");
 
     let keying: HashMap<MemoryId, LlmCacheKeying> = HashMap::new();
-    let keys = fixture_entity_keys();
+    let keys = brain_metadata::EveryScopeEntityKeys::new(Arc::new(fixture_entity_keys()));
     let scope = LlmCacheContext {
         keying: &keying,
         keys: &keys,

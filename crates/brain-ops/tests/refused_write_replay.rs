@@ -216,7 +216,7 @@ impl GroupedRecords {
         let namespace = NamespaceId::from(OWNER_NAMESPACE);
         match self
             .db
-            .subject_keys()
+            .subject_keys(RowScope::from_bytes(OWNER_NAMESPACE, SPACE))
             .filter(|_| !group.operations().is_empty())
         {
             Some(keys) => self.owner.commit_space_transaction_with_keys(
@@ -225,7 +225,7 @@ impl GroupedRecords {
                 self.placement,
                 lsn,
                 group,
-                keys,
+                &*keys,
             )?,
             None => self.owner.commit_space_transaction_without_keys(
                 &self.db,
@@ -344,8 +344,9 @@ fn encode_member(
     use brain_metadata::recovery::memory::seal_encode_payloads;
     use brain_storage::wal::payload::{EncodePayload, SpaceEncodePayload};
 
+    let keys = db.subject_keys(RowScope::from_bytes(OWNER_NAMESPACE, SPACE));
     let sealed = seal_encode_payloads(
-        db.subject_keys(),
+        keys.as_deref().map(|keys| keys as _),
         RowScope::from_bytes(OWNER_NAMESPACE, SPACE),
         id,
         None,

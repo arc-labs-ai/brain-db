@@ -989,7 +989,12 @@ mod tests {
         assert_eq!(
             crate::TextReader::open(
                 &rtxn,
-                db.subject_keys(),
+                db.subject_keys(crate::tables::scope::RowScope::from_bytes(
+                    row.namespace_id,
+                    row.space_id_bytes
+                ))
+                .as_deref()
+                .map(|keys| keys as _),
                 crate::tables::scope::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
             )
             .unwrap()
@@ -2069,15 +2074,95 @@ mod tests {
         assert_ne!(m.flags & flags::HARD_FORGOTTEN, 0);
     }
 
-    /// Seed artifact sections for the hard-forget cleanup proof.
-    fn seed_artifact(db: &MetadataDb, id: MemoryId) {
+    /// Seed every artifact section, the graph holding nodes and edges, and
+    /// return the bundle the memory's sections now read back as.
+    fn seed_artifact(db: &MetadataDb, id: MemoryId) -> crate::ArtifactBundle {
         use crate::tables::memory_payload as payload;
+        let bundle = crate::ArtifactBundle::of_outputs(
+            brain_protocol::envelope::response::EncodeStageArtifact {
+                graph: Some(crate::test_support::graph_with_nodes_and_edges()),
+                ..Default::default()
+            },
+        )
+        .with_questions(crate::QuestionsSection::Present {
+            revision: Some(1),
+            questions: Vec::new(),
+        });
         let wtxn = db.write_txn().unwrap();
         let keying = payload::keying_of_row_in_write(&wtxn, id).unwrap();
-        let keys = db.subject_keys();
-        payload::put_artifacts_keyed(&wtxn, keys, &keying, id, br#"{"questions_revision":1}"#)
-            .unwrap();
+        let keys = db.subject_keys(keying.scope());
+        let keys = keys
+            .as_deref()
+            .map(|keys| keys as &dyn crate::SubjectDataKeys);
+        payload::put_artifacts_keyed(&wtxn, keys, &keying, id, bundle.clone()).unwrap();
         wtxn.commit().unwrap();
+        bundle
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_artifact(db: &MetadataDb, id: MemoryId) -> Option<crate::ArtifactBundle> {
+        let rtxn = db.read_txn().unwrap();
+        let (namespace, space) = scope_of(1);
+        crate::ArtifactReader::open(
+            &rtxn,
+            db.subject_keys(crate::RowScope::new(namespace, space))
+                .as_deref()
+                .map(|keys| keys as _),
+            crate::RowScope::new(namespace, space),
+        )
+        .unwrap()
+        .bundle(id)
+        .unwrap()
+    }
+
+    /// A soft-forgotten memory's artifacts survive the forget and the restore
+    /// replayed after it: its graph, node ids and edge endpoints included,
+    /// reads back equal to what was written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restored_memorys_graph_artifact_reads_back_equal() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, pin, active) = open_lifecycle_records(dir.path());
+        let replay = |lsn, at, member| {
+            let group = lifecycle_group(&pin, lsn, at, member);
+            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
+                .unwrap();
+        };
+        let enc = sample_encode(1, 1);
+        let id = enc.memory_id;
+        lifecycle_encode(&db, &pin, active, 1, TS, enc);
+        let written = seed_artifact(&db, id);
+        assert_eq!(read_artifact(&db, id).as_ref(), Some(&written));
+
+        replay(
+            2,
+            TS + 1,
+            SpaceTransactionOperation::forget(
+                forget_payload(id, 2, ForgetMode::Soft, 1),
+                [2; 32],
+                TS + 1,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_artifact(&db, id).as_ref(),
+            Some(&written),
+            "a soft forget keeps the memory's artifacts until grace"
+        );
+        replay(
+            3,
+            TS + 2,
+            SpaceTransactionOperation::restore(restore_payload(id, 3, 1), [3; 32], TS + 2).unwrap(),
+        );
+        let restored = read_artifact(&db, id).expect("the restored memory keeps its artifacts");
+        assert_eq!(restored, written);
+        assert_eq!(
+            restored.graph(),
+            Some(&crate::test_support::graph_with_nodes_and_edges()),
+            "every node and edge, ids included, comes back equal"
+        );
     }
 
     /// Soft FORGET replay must converge on the live-apply end state:

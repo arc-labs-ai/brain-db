@@ -1309,7 +1309,10 @@ mod tests {
                             let message = drain.recv_async().await.unwrap();
                             assert_eq!(message.records.len(), 1);
                             assert_eq!(message.records[0].kind, WalRecordKind::SpaceTransaction);
-                            message.reply.send(Ok(vec![Lsn(lsn)])).unwrap();
+                            message
+                                .reply
+                                .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(lsn))]))
+                                .unwrap();
                         }
                     };
 

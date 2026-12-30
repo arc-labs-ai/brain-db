@@ -627,7 +627,9 @@ impl OpError {
                 }
                 ExecError::StoreAdmission(_)
                 | ExecError::WriterFailed(
-                    WriterError::PendingIndexFull { .. } | WriterError::StoreAdmission(_),
+                    WriterError::PendingIndexFull { .. }
+                    | WriterError::StoreAdmission(_)
+                    | WriterError::PublicationTurnDeadline,
                 ) => ErrorCode::Overloaded,
                 ExecError::WriterFailed(
                     WriterError::Internal(_)
@@ -720,6 +722,7 @@ fn writer_server_detail(error: &WriterError) -> Option<String> {
         WriterError::IdempotencyLookup(source) => Some(source.to_string()),
         WriterError::MetadataReopenRequired(source) => Some(source.to_string()),
         WriterError::NotFound { .. }
+        | WriterError::PublicationTurnDeadline
         | WriterError::Conflict(_)
         | WriterError::Refused(_)
         | WriterError::InvalidRequest(_)

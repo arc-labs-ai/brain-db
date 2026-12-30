@@ -29,6 +29,7 @@ use brain_core::{EntityId, MemoryId};
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ops::{described_name, normalize_name, EntityOpError};
+use super::rotation::TagSnapshot;
 use super::subject_names::subject_name_tag_normalized;
 use crate::open_reference::{OpenReferenceKey, ReferenceKeyKind};
 use crate::tables::entity::{
@@ -36,7 +37,7 @@ use crate::tables::entity::{
     ENTITY_KEY_WORDS_TABLE,
 };
 use crate::tables::entity_mention::{
-    EntityKeys, MentionKeyError, MentionSeal, NameTag, NameTagKey, RowAad, SubjectId,
+    EntityKeys, MentionKeyError, MentionSeal, NameTag, NameTagKey, RowAad, SubjectId, TagGeneration,
 };
 use crate::tables::scope::RowScope;
 
@@ -101,6 +102,7 @@ pub fn identity_preimage(
 /// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed.
 pub fn description_tag(
     keys: &(impl NameTagKey + ?Sized),
+    generation: TagGeneration,
     text: &str,
     anchor: Option<EntityId>,
 ) -> Result<Option<NameTag>, MentionKeyError> {
@@ -109,8 +111,10 @@ pub fn description_tag(
         return Ok(None);
     }
     match anchor {
-        None => subject_name_tag_normalized(keys, &folded),
-        Some(anchor) => subject_name_tag_normalized(keys, &anchored_preimage(&folded, anchor)),
+        None => subject_name_tag_normalized(keys, generation, &folded),
+        Some(anchor) => {
+            subject_name_tag_normalized(keys, generation, &anchored_preimage(&folded, anchor))
+        }
     }
 }
 
@@ -294,7 +298,8 @@ fn move_words(
         }
         Err(error) => return Err(error),
     };
-    let Some(now) = description_tag(keys, &text, moved.anchor())? else {
+    let Some(now) = description_tag(keys, wtxn.tag_generation(scope)?, &text, moved.anchor())?
+    else {
         note_anchor(wtxn, scope, row.anchor(), holder)?;
         return Ok(MovedWords::Kept);
     };
@@ -478,6 +483,7 @@ pub fn rekey_space_key_words(
         }
         stored
     };
+    let generation = wtxn.tag_generation(scope)?;
     let mut identities = KeptIdentities::new();
     for (entity, usage, old, row) in stored {
         let words = match open_words(keys, scope, &row) {
@@ -489,7 +495,7 @@ pub fn rekey_space_key_words(
         };
         let new = match usage {
             KeyWordsUse::NameKey => {
-                let tag = subject_name_tag_normalized(keys, &normalize_name(&words))?
+                let tag = subject_name_tag_normalized(keys, generation, &normalize_name(&words))?
                     .ok_or(EntityOpError::MentionIndexCorrupt)?;
                 let (was, now) = (
                     OpenReferenceKey::of_tag(ReferenceKeyKind::Name, old),
@@ -502,7 +508,7 @@ pub fn rekey_space_key_words(
                 tag
             }
             KeyWordsUse::DescriptionKey => {
-                let tag = description_tag(keys, &words, row.anchor())?
+                let tag = description_tag(keys, generation, &words, row.anchor())?
                     .ok_or(EntityOpError::MentionIndexCorrupt)?;
                 let (was, now) = (
                     OpenReferenceKey::of_tag(ReferenceKeyKind::Description, old),
@@ -511,7 +517,7 @@ pub fn rekey_space_key_words(
                 if held_descriptions.contains(&(old, entity)) {
                     let unanchored = match row.anchor() {
                         None => tag,
-                        Some(_) => description_tag(keys, &words, None)?
+                        Some(_) => description_tag(keys, generation, &words, None)?
                             .ok_or(EntityOpError::MentionIndexCorrupt)?,
                     };
                     super::descriptions::hold_description(wtxn, scope, entity, now, unanchored)?;
@@ -525,8 +531,11 @@ pub fn rekey_space_key_words(
             KeyWordsUse::Identity => {
                 let shape = row.shape().ok_or(EntityOpError::MentionIndexCorrupt)?;
                 let preimage = identity_preimage(shape, &words, row.anchor())?;
-                let tag =
-                    keys.name_tag(crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE, &preimage)?;
+                let tag = keys.name_tag(
+                    generation,
+                    crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
+                    &preimage,
+                )?;
                 identities.insert(entity, preimage);
                 tag
             }

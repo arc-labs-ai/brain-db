@@ -390,8 +390,9 @@ mod llm_cache {
         .unwrap();
         let keying: &'static HashMap<MemoryId, LlmCacheKeying> =
             Box::leak(Box::new(HashMap::from([(mem.id, keying)])));
-        let keys: &'static brain_metadata::tables::entity_mention::InMemoryEntityKeys =
-            Box::leak(Box::new(fixture_entity_keys()));
+        let keys: &'static brain_metadata::EveryScopeEntityKeys = Box::leak(Box::new(
+            brain_metadata::EveryScopeEntityKeys::new(Arc::new(fixture_entity_keys())),
+        ));
         Box::leak(Box::new(LlmCacheContext { keying, keys }))
     }
 
@@ -412,10 +413,12 @@ mod llm_cache {
         };
         let mut db = cache.lock();
         let wtxn = db.write_txn().unwrap();
+        let keying = &scope.keying[&mem.id];
+        let keys = brain_metadata::EntityKeySource::space_keys(scope.keys, keying.scope()).unwrap();
         llm_cache_put(
             &wtxn,
-            Some(scope.keys),
-            &scope.keying[&mem.id],
+            Some(&*keys),
+            keying,
             &request,
             blob,
             1,

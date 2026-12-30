@@ -927,7 +927,7 @@ mod tests {
             WalReplyDisposition::for_records(&message.records).complete(
                 &self.owner.watermark,
                 message.reply,
-                Ok(vec![Lsn(lsn)]),
+                Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(lsn))]),
             );
         }
 
@@ -995,7 +995,10 @@ mod tests {
                             WalReplyDisposition::for_records(&message.records).complete(
                                 &self.owner.watermark,
                                 message.reply,
-                                Ok(lsns),
+                                Ok(lsns
+                                    .into_iter()
+                                    .map(brain_storage::wal::DurableLsn::fixture)
+                                    .collect()),
                             );
                         }
                     }

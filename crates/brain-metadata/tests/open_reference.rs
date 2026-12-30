@@ -13,7 +13,7 @@ use brain_metadata::open_reference::{
 use brain_metadata::tables::open_reference::{
     OPEN_REFERENCE_KEYS_BY_ENTITY_TABLE, OPEN_REFERENCE_KEYS_TABLE,
 };
-use brain_metadata::{InMemoryEntityKeys, MetadataDb, RowScope};
+use brain_metadata::{InMemoryEntityKeys, MetadataDb, RowScope, TagGeneration};
 use redb::ReadableTable;
 
 const CLINIC: RowScope = RowScope {
@@ -48,13 +48,13 @@ fn entity(n: u32) -> EntityId {
 }
 
 fn name(keys: &InMemoryEntityKeys, text: &str) -> OpenReferenceKey {
-    OpenReferenceKey::name(keys, text)
+    OpenReferenceKey::name(keys, TagGeneration::FIRST, text)
         .unwrap()
         .expect("name key")
 }
 
 fn description(keys: &InMemoryEntityKeys, text: &str) -> OpenReferenceKey {
-    OpenReferenceKey::description(keys, text)
+    OpenReferenceKey::description(keys, TagGeneration::FIRST, text)
         .unwrap()
         .expect("description key")
 }

@@ -368,9 +368,16 @@ impl Fixture {
         // unattributed payload onto a subject-named row is a refusal, not a
         // fallback — which is exactly the property that stops the
         // unattributed class from becoming a way to read a sealed row.
+        let scope =
+            brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, memory_id)
+                .unwrap()
+                .scope();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            self.metadata.subject_keys(),
+            self.metadata
+                .subject_keys(scope)
+                .as_deref()
+                .map(|keys| keys as _),
             memory_id,
             text.as_bytes(),
         )
@@ -383,8 +390,8 @@ impl Fixture {
     /// Every live entity as `(id, canonical_name, has_stored_vector)`.
     fn live_entities(&self) -> Vec<(EntityId, String, bool)> {
         let rtxn = self.metadata.read_txn().unwrap();
-        let keys = self.metadata.entity_keys().expect("entity keys");
-        brain_metadata::entity::ops::entity_iter_all_live_with_vectors(&rtxn, keys)
+        let keys = self.metadata.entity_key_source().expect("entity keys");
+        brain_metadata::entity::ops::entity_iter_all_live_with_vectors(&rtxn, keys.as_ref())
             .unwrap()
             .into_iter()
             .map(|(id, name, vector)| (id, name, vector.is_some()))
@@ -399,7 +406,6 @@ impl Fixture {
     /// its sealed surface opened through the store's keys — the only way a
     /// surface can be read back.
     fn resolution_audit_rows(&self) -> Vec<AuditRow> {
-        let keys = self.metadata.entity_keys().unwrap();
         let rtxn = self.metadata.read_txn().unwrap();
         let t = rtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
         t.iter()
@@ -409,8 +415,9 @@ impl Fixture {
                 let (namespace_id, space_id_bytes, _) = k.value();
                 let row = v.value();
                 let scope = brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes);
+                let keys = self.metadata.entity_keys(scope).unwrap();
                 let candidate_name = row
-                    .open_candidate(keys, scope)
+                    .open_candidate(&*keys, scope)
                     .expect("the writing subject's key is live")
                     .map(|name| name.to_string());
                 AuditRow {

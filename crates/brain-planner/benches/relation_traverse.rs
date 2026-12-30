@@ -101,7 +101,7 @@ fn build_entity_fixture() -> EntityFixture {
             let name = format!("e_{i}");
             entity_put(
                 &wtxn,
-                db.entity_keys().expect("fixture keys"),
+                &*db.entity_keys(__ts()).expect("fixture keys"),
                 __ts(),
                 id,
                 EntityType::PERSON_ID,

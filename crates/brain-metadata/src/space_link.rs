@@ -2015,7 +2015,9 @@ mod tests {
         let encode = |slot, text| {
             let id = mem(slot);
             let sealed = seal_encode_payloads(
-                db.subject_keys(),
+                db.subject_keys(RowScope::new(NAMESPACE, space))
+                    .as_deref()
+                    .map(|keys| keys as _),
                 RowScope::new(NAMESPACE, space),
                 id,
                 None,
@@ -2070,7 +2072,8 @@ mod tests {
             active,
             Lsn(1),
             &encoded,
-            db.subject_keys().unwrap(),
+            &*db.subject_keys(RowScope::new(NAMESPACE, active.intent().identity().space()))
+                .unwrap(),
         )
         .unwrap();
 

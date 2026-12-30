@@ -24,19 +24,21 @@ use brain_core::{
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{SemanticRetriever, SharedHnsw, SpaceVectorSource};
 use brain_metadata::db::{StoreAdmission, StoreLifecycle, StoreObserver};
-use brain_metadata::{EntityKeys, MetadataDb, MetadataDbError, SpaceKeys};
+use brain_metadata::{EntityKeySource, MetadataDb, MetadataDbError, SpaceKeys};
 
 use super::writer::WriterHandle;
 
-/// The two key sources one namespace's rows are written under.
+/// The key sources one namespace's rows are written under.
 ///
-/// Resolved together because they are one key tree: the space key a
-/// [`SpaceKeys`] mints is the key a [`EntityKeys`] derives its name-tag MAC
-/// from and wraps its subject data keys under. A store holding one without the
-/// other could provision a space it cannot then write an entity into.
+/// Resolved together because they are one key tree per space: the space key
+/// a [`SpaceKeys`] mints is the key the [`EntityKeySource`] hands that space
+/// its name-tag MAC from and wraps its subject data keys under. A store
+/// holding one without the other could provision a space it cannot then write
+/// an entity into.
 pub struct NamespaceKeys {
-    /// What the entity graph computes name tags with and seals mentions under.
-    pub entity: Arc<dyn EntityKeys + Send + Sync>,
+    /// What each space's entity graph computes name tags with and seals
+    /// mentions under.
+    pub entity: Arc<dyn EntityKeySource>,
     /// What space provisioning mints from and a purge destroys first.
     pub space: Arc<dyn SpaceKeys + Send + Sync>,
 }
@@ -302,7 +304,9 @@ impl NamespaceKeySources for FixtureKeySources {
         _namespace: &brain_storage::NamespacePaths,
     ) -> Result<NamespaceKeys, NamespaceKeyError> {
         Ok(NamespaceKeys {
-            entity: Arc::new(brain_metadata::tables::entity_mention::MintingFixtureKeys::new()),
+            entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(Arc::new(
+                brain_metadata::tables::entity_mention::MintingFixtureKeys::new(),
+            ))),
             space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
         })
     }
@@ -1156,7 +1160,7 @@ impl NamespaceStores {
             }
         };
         if let Some(keys) = keys {
-            db.set_entity_keys(keys.entity);
+            db.set_entity_key_source(keys.entity);
             db.set_space_keys(keys.space);
         }
         Ok(OpenNamespaceStore {
@@ -1983,7 +1987,12 @@ mod namespace_stores_tests {
         let store = stores.get(ids[0]).expect("open acme");
 
         assert!(
-            store.entity_keys().is_ok(),
+            store
+                .entity_keys(brain_metadata::RowScope::new(
+                    ids[0],
+                    brain_core::SpaceId::default()
+                ))
+                .is_ok(),
             "no entity key source: every name tag and every mention seal refuses"
         );
         assert!(
@@ -2007,7 +2016,12 @@ mod namespace_stores_tests {
         let store = stores.get(ids[0]).expect("open acme");
 
         assert!(
-            store.entity_keys().is_err(),
+            store
+                .entity_keys(brain_metadata::RowScope::new(
+                    ids[0],
+                    brain_core::SpaceId::default()
+                ))
+                .is_err(),
             "a keyless store must refuse to compute a tag, not compute a wrong one"
         );
         assert!(
@@ -2141,7 +2155,12 @@ mod namespace_stores_tests {
         let stores = stores.with_key_sources(Arc::new(Unavailable));
         let store = stores.get(ids[0]).expect("the store still opens");
 
-        assert!(store.entity_keys().is_err());
+        assert!(store
+            .entity_keys(brain_metadata::RowScope::new(
+                ids[0],
+                brain_core::SpaceId::default()
+            ))
+            .is_err());
         assert!(store.space_keys().mint_space_key("1", "default").is_err());
     }
 

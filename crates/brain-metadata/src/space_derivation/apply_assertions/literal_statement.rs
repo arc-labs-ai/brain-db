@@ -15,11 +15,13 @@ use redb::ReadableTable;
 
 use crate::assertion_ports::OwnerRefusal;
 use crate::entity::merge::MERGE_REROUTE_MAX_STATEMENTS;
+use crate::entity::ops::EntityOpError;
+use crate::entity::rotation::TagSnapshot;
 use crate::entity::subject_names::subject_name_tag;
 use crate::statement::{
     cell_index_resubject, cell_resettle, statement_create_resolved, StatementOpError,
 };
-use crate::tables::entity_mention::EntityKeys;
+use crate::tables::entity_mention::{EntityKeys, TagGeneration};
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
@@ -67,9 +69,12 @@ pub struct Filed {
 /// None for words that fold to nothing.
 fn literal_id(
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     words: &str,
 ) -> Result<Option<LiteralId>, SpaceDerivationError> {
-    let Some(tag) = subject_name_tag(keys, words).map_err(SpaceDerivationError::Seal)? else {
+    let Some(tag) =
+        subject_name_tag(keys, generation, words).map_err(SpaceDerivationError::Seal)?
+    else {
         return Ok(None);
     };
     // The subject column of every statement index is 16 bytes: the id is the
@@ -100,7 +105,13 @@ pub fn file(
         AssertionPolarity::Negative => Polarity::Denied,
     };
     let subject = SubjectRef::Literal(
-        literal_id(keys, effect.subject.words())?.ok_or(OwnerRefusal::EffectsMismatch)?,
+        literal_id(
+            keys,
+            txn.tag_generation(filing.scope)
+                .map_err(EntityOpError::from)?,
+            effect.subject.words(),
+        )?
+        .ok_or(OwnerRefusal::EffectsMismatch)?,
     );
     let mut statement = Statement::new_root(
         filing.id,
@@ -189,7 +200,8 @@ pub fn promote(
     words: &str,
     at: u64,
 ) -> Result<Vec<StatementId>, SpaceDerivationError> {
-    let Some(literal) = literal_id(keys, words)?.map(LiteralId::to_bytes) else {
+    let generation = txn.tag_generation(scope).map_err(EntityOpError::from)?;
+    let Some(literal) = literal_id(keys, generation, words)?.map(LiteralId::to_bytes) else {
         return Ok(Vec::new());
     };
     let (ns, space) = (scope.namespace_id, scope.space_id_bytes);

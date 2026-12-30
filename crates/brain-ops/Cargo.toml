@@ -64,6 +64,10 @@ glommio = { workspace = true }
 futures-lite = { workspace = true }
 
 [dev-dependencies]
+# Integration tests open fixture stores through `brain_metadata::test_support`.
+brain-metadata = { path = "../brain-metadata", features = ["test-support"] }
+# Fixture WAL sinks answer the WAL's durability receipts.
+brain-storage = { path = "../brain-storage", features = ["test-support"] }
 criterion.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

@@ -51,6 +51,7 @@ compile_error!(
 pub mod arena;
 mod atomic_file;
 pub mod block_image;
+mod durable_lsn;
 pub mod frames;
 pub mod layout;
 pub mod namespace_catalog;

@@ -32,7 +32,7 @@ use brain_storage::SpaceIdentity;
 
 use super::super::custody::{CustodyCache, NamespaceCustody};
 use super::super::errors::{custody_refusal, selection_failure, unavailable};
-use super::super::SpaceOperations;
+use super::super::{settle_opened_generation, SpaceOperations};
 use super::residency::RegistryBounds;
 use super::slot::{PublishedRead, ReadySlot, SlotRead};
 use super::write_lane::JobClass;
@@ -241,6 +241,7 @@ pub fn open_slot(
     }
     recover_settlement_claims(&records, placement)?;
     drop(control);
+    settle_opened_generation(&custody, &records, placement, binding)?;
     let keys = custody
         .read_keys(opened_identity, binding, store.read_keys())
         .map_err(|error| custody_refusal(custody.refusal(error)))?;

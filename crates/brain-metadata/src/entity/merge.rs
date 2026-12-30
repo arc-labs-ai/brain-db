@@ -3335,6 +3335,7 @@ mod tests {
 
         let keys = keys();
         let scope = test_scope();
+        let merged_at = crate::test_support::next_wal_position(&db, scope);
         let merge = db.statement_write_txn().unwrap();
         merge
             .with_graph_versions(scope, EntityMergeOpError::from, |txn| {
@@ -3352,7 +3353,7 @@ mod tests {
             })
             .unwrap();
         merge
-            .stage_statement_publication(scope, Lsn(2), 0, LATER, Some(&keys))
+            .stage_statement_publication(scope, merged_at, 0, LATER, Some(&keys))
             .unwrap();
         merge.commit().unwrap();
 
@@ -3365,8 +3366,14 @@ mod tests {
                     unmerge_entity(txn, merged.id, MergeActor::Space([2; 16]), undone_at)
                 })
                 .unwrap();
-            wtxn.stage_statement_publication(scope, Lsn(3), 0, undone_at, Some(&keys))
-                .unwrap();
+            wtxn.stage_statement_publication(
+                scope,
+                Lsn(merged_at.raw() + 1),
+                0,
+                undone_at,
+                Some(&keys),
+            )
+            .unwrap();
             assert_eq!(restored, survivor.id);
             wtxn.commit().unwrap();
         }

@@ -4902,12 +4902,11 @@ fn load_memory_text(
         return Ok(None);
     };
     let row = row.value();
-    let texts = brain_metadata::TextReader::open(
-        &rtxn,
-        store.subject_keys(),
-        brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
-    )
-    .map_err(|e| format!("open texts: {e}"))?;
+    let scope = brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let keys = store.subject_keys(scope);
+    let texts =
+        brain_metadata::TextReader::open(&rtxn, keys.as_deref().map(|keys| keys as _), scope)
+            .map_err(|e| format!("open texts: {e}"))?;
     Ok(texts
         .get_string_of_row(&row)
         .map_err(|e| format!("text unreadable: {e}"))?
@@ -5445,7 +5444,16 @@ fn load_row_facts_in_store(
                         RowFacts {
                             ingested_at: IngestedAt::from_commit_clock(row.ingested_at),
                             source: row
-                                .open_source_context(store.subject_keys(), text)
+                                .open_source_context(
+                                    store
+                                        .subject_keys(brain_metadata::RowScope::from_bytes(
+                                            row.namespace_id,
+                                            row.space_id_bytes,
+                                        ))
+                                        .as_deref()
+                                        .map(|keys| keys as _),
+                                    text,
+                                )
                                 .ok()
                                 .flatten(),
                             namespace_id: row.namespace_id,
@@ -5845,9 +5853,9 @@ async fn drain_batch_in_store(
         .iter()
         .filter_map(|(id, facts)| facts.cache_keying.map(|keying| (*id, keying)))
         .collect();
-    let llm_cache = store.entity_keys().ok().map(|keys| LlmCacheContext {
+    let llm_cache = store.entity_key_source().map(|keys| LlmCacheContext {
         keying: &cache_keying,
-        keys: keys as &(dyn brain_metadata::SubjectDataKeys + Send + Sync),
+        keys: keys.as_ref(),
     });
     let classifier_budget =
         ClassifyBudget::new(Instant::now() + deadline.remaining(), ctx.shutdown.clone());
@@ -7854,8 +7862,15 @@ fn run_apply_body(
             |error| ApplyError::storage("enroll fixture graph writes", &error),
             |wtxn| apply_body(apply, wtxn, disambiguation),
         )?;
-        wtxn.stage_statement_publication(scope, lsn, 0, apply.now, apply.store.subject_keys())
-            .map_err(|error| ApplyError::storage("publish fixture graph writes", &error))?;
+        let keys = apply.store.subject_keys(scope);
+        wtxn.stage_statement_publication(
+            scope,
+            lsn,
+            0,
+            apply.now,
+            keys.as_deref().map(|keys| keys as _),
+        )
+        .map_err(|error| ApplyError::storage("publish fixture graph writes", &error))?;
         return Ok((wtxn, body));
     }
     let body = apply_body(apply, &wtxn, disambiguation)?;
@@ -7982,9 +7997,10 @@ fn apply_body(
             staged_entity_vectors: staged,
         });
     }
-    let entity_keys = store
-        .entity_keys()
+    let held_entity_keys = store
+        .entity_keys(source_scope)
         .map_err(|e| ApplyError::storage_opaque("entity keys", e))?;
+    let entity_keys = &*held_entity_keys;
     let mention = brain_extractors::resolver::MentionContext {
         keys: entity_keys,
         subject: mention_subject,
@@ -11207,7 +11223,10 @@ mod tests {
         )
         .unwrap();
         let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
-            metadata.subject_keys(),
+            metadata
+                .subject_keys(scope)
+                .as_deref()
+                .map(|keys| keys as _),
             scope,
             memory_id,
             Some(
@@ -11228,7 +11247,10 @@ mod tests {
         }
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            metadata.subject_keys(),
+            metadata
+                .subject_keys(scope)
+                .as_deref()
+                .map(|keys| keys as _),
             memory_id,
             text.as_bytes(),
         )
@@ -11291,9 +11313,12 @@ mod tests {
 
     fn set_cited_text(store: &MetadataStore, id: MemoryId, text: &str) {
         let wtxn = store.write_txn().unwrap();
+        let scope = brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
+            .unwrap()
+            .scope();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            store.subject_keys(),
+            store.subject_keys(scope).as_deref().map(|keys| keys as _),
             id,
             text.as_bytes(),
         )

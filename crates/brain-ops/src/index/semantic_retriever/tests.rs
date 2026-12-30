@@ -415,10 +415,9 @@ fn frame_memory_rows(
     use brain_storage::frames::writer::FrameKey;
 
     let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
-    let crypto = FrameCrypto::new(
-        RowScope::from_bytes(ns(), space.into()),
-        metadata.subject_keys().unwrap(),
-    );
+    let scope = RowScope::from_bytes(ns(), space.into());
+    let keys = metadata.subject_keys(scope).unwrap();
+    let crypto = FrameCrypto::new(scope, &*keys);
     let mut appender = FrameAppender::open(paths, space, "memory_embedding").unwrap();
     let rtxn = metadata.read_txn().unwrap();
     let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -1027,10 +1026,9 @@ fn relocate_test_vector(
         .value();
     let sequence = old.segment + 1000;
     let mut segment = VectorSegment::create_exclusive(paths, space, sequence).unwrap();
-    let crypto = FrameCrypto::new(
-        RowScope::from_bytes(ns(), space.into()),
-        metadata.subject_keys().unwrap(),
-    );
+    let scope = RowScope::from_bytes(ns(), space.into());
+    let keys = metadata.subject_keys(scope).unwrap();
+    let crypto = FrameCrypto::new(scope, &*keys);
     let body = brain_storage::frames::encode_body(&[(id.raw(), vector)]).unwrap();
     let (nonce, sealed) = crypto
         .seal(
@@ -1091,7 +1089,8 @@ fn recall_survives_two_same_space_reclaim_relocations() {
     ) {
         let scope = RowScope::from_bytes(ns(), space.into());
         let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
-        let keys = metadata.subject_keys().unwrap();
+        let keys = metadata.subject_keys(scope).unwrap();
+        let keys = &*keys;
         let old = brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), live)
             .unwrap()
             .unwrap();
@@ -1278,12 +1277,12 @@ fn fresh_pointer_to_an_absent_segment_is_typed_corruption_and_recall_fails() {
         space,
         subject: row.subject(),
     };
+    let held_keys = metadata
+        .subject_keys(RowScope::from_bytes(ns(), space.into()))
+        .unwrap();
     let reader = super::FrameReader::new(
         &paths,
-        FrameCrypto::new(
-            RowScope::from_bytes(ns(), space.into()),
-            metadata.subject_keys().unwrap(),
-        ),
+        FrameCrypto::new(RowScope::from_bytes(ns(), space.into()), &*held_keys),
         "memory_embedding",
     );
     let mut refreshes = 0;
@@ -1337,12 +1336,12 @@ fn present_segments_need_no_pointer_refresh_or_retry() {
         .unwrap()
         .value();
     let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
+    let held_keys = metadata
+        .subject_keys(RowScope::from_bytes(ns(), space.into()))
+        .unwrap();
     let reader = super::FrameReader::new(
         &paths,
-        FrameCrypto::new(
-            RowScope::from_bytes(ns(), space.into()),
-            metadata.subject_keys().unwrap(),
-        ),
+        FrameCrypto::new(RowScope::from_bytes(ns(), space.into()), &*held_keys),
         "memory_embedding",
     );
     let (hits, report) = super::rescore_with_pointer_refresh(
@@ -1403,9 +1402,10 @@ fn memory_frame_reader_and_scan_agree_on_relocation_and_fresh_absence() {
         space,
         subject: row.subject(),
     };
+    let held_keys = metadata.subject_keys(scope).unwrap();
     let reader = super::FrameReader::new(
         &paths,
-        FrameCrypto::new(scope, metadata.subject_keys().unwrap()),
+        FrameCrypto::new(scope, &*held_keys),
         "memory_embedding",
     );
     let live = super::ExactScanLiveness(std::collections::HashSet::from([id.raw()]));
@@ -1567,7 +1567,7 @@ fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
             _: &brain_storage::NamespacePaths,
         ) -> Result<NamespaceKeys, NamespaceKeyError> {
             Ok(NamespaceKeys {
-                entity: self.0.clone(),
+                entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(self.0.clone())),
                 space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
             })
         }
@@ -1662,7 +1662,7 @@ fn an_erased_subjects_vector_is_refused_by_id() {
             _: &brain_storage::NamespacePaths,
         ) -> Result<NamespaceKeys, NamespaceKeyError> {
             Ok(NamespaceKeys {
-                entity: self.0.clone(),
+                entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(self.0.clone())),
                 space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
             })
         }
@@ -2364,7 +2364,10 @@ fn shard_graph_hits_are_unioned_with_current_hype_hits_for_a_named_space() {
     };
     put_artifact_questions(
         &wtxn,
-        metadata.subject_keys(),
+        metadata
+            .subject_keys(RowScope::from_bytes(ns(), space.into()))
+            .as_deref()
+            .map(|keys| keys as _),
         &keying,
         Lsn(REV),
         vec![ArtifactQuestion {
@@ -2427,7 +2430,10 @@ fn memories_semantic_candidate_provenance() {
     let revision = 2;
     put_artifact_questions(
         &wtxn,
-        metadata.subject_keys(),
+        metadata
+            .subject_keys(RowScope::from_bytes(ns(), space.into()))
+            .as_deref()
+            .map(|keys| keys as _),
         &keying,
         Lsn(revision),
         vec![

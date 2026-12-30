@@ -38,6 +38,7 @@ use crate::entity::ops::{
     entity_canonical_name_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
     entity_resolve_or_create, name_tag_of, normalize_name, EntityOpError, MentionWrite,
 };
+use crate::entity::rotation::TagSnapshot;
 use crate::entity::types::declared_entity_type_lookup;
 use crate::extraction::queue::{
     detection_catch_up_pending_in_txn, extraction_queue_remove, mark_detection_catch_up,
@@ -81,7 +82,7 @@ use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{ENTITIES_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE};
 use crate::tables::entity_mention::{
     AttributeIntent, EntityKeys, MentionKeyError, MentionPayload, MentionSeal, NameTag, RowAad,
-    SubjectDataKeys, SubjectId,
+    SubjectDataKeys, SubjectId, TagGeneration,
 };
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -1673,14 +1674,13 @@ impl SpaceDerivation {
             };
             decode_receipt(stored.value(), identity, key)?
         };
-        let digest = sealed_body_digest(
-            identity,
-            namespace,
-            origin,
-            subject,
-            entry.stamp(),
-            &plain,
+        let generation = txn
+            .tag_generation(RowScope::new(namespace, identity.space()))
+            .map_err(EntityOpError::from)?;
+        let digest = keyed_digest(
+            &body_preimage(identity, namespace, origin, subject, entry.stamp(), &plain),
             keys,
+            generation,
         )?;
         if receipt.lsn != lsn || receipt.namespace != namespace || receipt.body_digest != digest {
             return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
@@ -2612,7 +2612,8 @@ fn apply_space_derivation_member(
         return Err(SpaceDerivationError::MissingLsn);
     }
     let scope = derivation.scope();
-    let digest = body_digest(derivation, keys)?;
+    let generation = txn.tag_generation(scope).map_err(EntityOpError::from)?;
+    let digest = body_digest(derivation, keys, generation)?;
     let mut receipt = SpaceDerivationReceipt {
         identity: derivation.identity,
         namespace: derivation.namespace,
@@ -3598,7 +3599,12 @@ fn tag_holder(
         txn,
         scope,
         entity_type,
-        name_tag_of(keys, entity_type, spelling)?,
+        name_tag_of(
+            keys,
+            txn.tag_generation(scope).map_err(EntityOpError::from)?,
+            entity_type,
+            spelling,
+        )?,
     )
 }
 
@@ -3988,32 +3994,37 @@ fn body_aad(identity: SpaceIdentity, origin: DerivationOrigin) -> RowAad {
     RowAad::new(identity.namespace().to_string(), row, BODY_PURPOSE)
 }
 
-/// A digest of the whole record keyed by the generation's name-tag key, so it
-/// confirms no guessed content to a reader without that key.
+/// A digest of the whole record keyed by the space's name-tag key in tag
+/// generation `generation`, so it confirms no guessed content to a reader
+/// without that key.
 fn body_digest(
     derivation: &SpaceDerivation,
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
 ) -> Result<[u8; 32], SpaceDerivationError> {
-    sealed_body_digest(
-        derivation.identity,
-        derivation.namespace,
-        derivation.origin,
-        derivation.subject,
-        derivation.stamp,
-        &encode_body(derivation.session, &derivation.body)?,
+    keyed_digest(
+        &body_preimage(
+            derivation.identity,
+            derivation.namespace,
+            derivation.origin,
+            derivation.subject,
+            derivation.stamp,
+            &encode_body(derivation.session, &derivation.body)?,
+        ),
         keys,
+        generation,
     )
 }
 
-fn sealed_body_digest(
+/// The record's digest preimage: everything a receipt vouches for.
+fn body_preimage(
     identity: SpaceIdentity,
     namespace: NamespaceId,
     origin: DerivationOrigin,
     subject: Option<SubjectId>,
     stamp: DerivationStamp,
     body: &[u8],
-    keys: &dyn EntityKeys,
-) -> Result<[u8; 32], SpaceDerivationError> {
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DIGEST_DOMAIN);
     hasher.update(identity.namespace().as_bytes());
@@ -4036,7 +4047,17 @@ fn sealed_body_digest(
     hasher.update(body);
     let mut preimage = String::from("space-derivation:");
     push_hex(&mut preimage, hasher.finalize().as_bytes());
-    keys.name_tag(DIGEST_TAG_TYPE, &preimage)
+    preimage
+}
+
+/// `preimage` keyed by the space's name-tag key in tag generation
+/// `generation`.
+fn keyed_digest(
+    preimage: &str,
+    keys: &dyn EntityKeys,
+    generation: TagGeneration,
+) -> Result<[u8; 32], SpaceDerivationError> {
+    keys.name_tag(generation, DIGEST_TAG_TYPE, preimage)
         .map_err(SpaceDerivationError::Seal)
 }
 

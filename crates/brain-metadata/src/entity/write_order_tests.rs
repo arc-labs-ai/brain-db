@@ -54,7 +54,8 @@ fn order(origin: u64, ordinal: u32) -> MentionOrder {
 /// created and adds its kind and spelling; the memory's other spellings rank
 /// after its name. Each derivation is recorded at its own commit time.
 fn commit(db: &MetadataDb, id: EntityId, name: &str, c: &Contribution, committed_at: u64) {
-    let keys = db.entity_keys().unwrap();
+    let keys = db.entity_keys(scope()).unwrap();
+    let keys = &*keys;
     let wtxn = db.write_txn().unwrap();
     let mention = |spelling: &str| {
         MentionWrite::named(
@@ -114,7 +115,7 @@ fn state(db: &MetadataDb, id: EntityId) -> EntityState {
         .map(|e| (e.kind.clone(), e.memories, e.first_origin))
         .collect();
     evidence.sort();
-    let name = entity_rendered_name(&rtxn, db.entity_keys().unwrap(), id)
+    let name = entity_rendered_name(&rtxn, &*db.entity_keys(scope()).unwrap(), id)
         .unwrap()
         .unwrap();
     (

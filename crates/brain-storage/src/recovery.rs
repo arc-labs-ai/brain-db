@@ -300,6 +300,19 @@ pub trait RecoverySinks {
         ))
     }
 
+    /// Rotate one space generation's root key through its exact owner: re-key the generation's
+    /// name tags under the staged root generation at the record's position, then activate it.
+    /// Every step repeats as a no-op.
+    fn apply_space_key_rotation(
+        &self,
+        _lsn: crate::durable_lsn::DurableLsn,
+        _record: &crate::wal::payload::SpaceKeyRotationPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space key rotation recovery owner is unavailable".into(),
+        ))
+    }
+
     /// Commit one batch of derived memory links through its exact generation owner.
     fn apply_space_link(
         &self,
@@ -738,6 +751,13 @@ pub enum RecoveryError {
         lsn: u64,
         #[source]
         source: crate::wal::payload::SpaceSubjectErasePayloadError,
+    },
+
+    #[error("space key rotation decode error at LSN {lsn}: {source}")]
+    SpaceKeyRotationDecode {
+        lsn: u64,
+        #[source]
+        source: crate::wal::payload::SpaceKeyRotationPayloadError,
     },
 
     #[error("space index record of kind 0x{kind:02X} at LSN {lsn} has an invalid WAL envelope")]
@@ -1379,9 +1399,8 @@ fn replay_exact_space(
     settle(sinks, record, applied, held).map(Some)
 }
 
-/// Applies a space edit, schema, usage, consolidation, retirement or subject erasure record through
-/// its exact generation owner,
-/// and returns `None` for any other kind. A record inside a TxnBegin envelope, a flagged record
+/// Applies a space edit, schema, usage, consolidation, retirement, subject erasure or key rotation
+/// record through its exact generation owner, and returns `None` for any other kind. A record inside a TxnBegin envelope, a flagged record
 /// and a frame whose space differs from its payload are refused before any sink is called.
 fn replay_space_request(
     sinks: &dyn RecoverySinks,
@@ -1408,6 +1427,11 @@ fn replay_space_request(
         WalRecordKind::SpaceSubjectErase => {
             sinks.apply_space_subject_erase(record.lsn, &exact_space_subject_erase(record, in_txn)?)
         }
+        WalRecordKind::SpaceKeyRotation => sinks.apply_space_key_rotation(
+            // A record read back from the log is durable where it lies.
+            crate::durable_lsn::durable(record.lsn),
+            &exact_space_key_rotation(record, in_txn)?,
+        ),
         _ => return Ok(None),
     };
     settle(sinks, record, applied, held).map(Some)
@@ -1467,6 +1491,25 @@ fn exact_space_subject_erase(
             RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind }
         }
         source => RecoveryError::SpaceSubjectEraseDecode { lsn, source },
+    })
+}
+
+fn exact_space_key_rotation(
+    record: &WalRecord,
+    in_txn: bool,
+) -> Result<crate::wal::payload::SpaceKeyRotationPayload, RecoveryError> {
+    use crate::wal::payload::{SpaceKeyRotationPayload, SpaceKeyRotationPayloadError as E};
+
+    let lsn = record.lsn.raw();
+    let kind = record.kind.as_u8();
+    if in_txn || record.flags != 0 {
+        return Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind });
+    }
+    SpaceKeyRotationPayload::from_wal_record(record).map_err(|source| match source {
+        E::WrongKind(_) | E::Flags(_) | E::SpaceMismatch => {
+            RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind }
+        }
+        source => RecoveryError::SpaceKeyRotationDecode { lsn, source },
     })
 }
 

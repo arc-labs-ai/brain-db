@@ -705,7 +705,11 @@ fn scoped_access_paths_agree_on_snapshot_visibility() {
 
     let entity_type = EntityType::PERSON_ID;
     let tag = keys
-        .name_tag(entity_type, &crate::entity::ops::normalize_name("Neria"))
+        .name_tag(
+            crate::TagGeneration::FIRST,
+            entity_type,
+            &crate::entity::ops::normalize_name("Neria"),
+        )
         .unwrap();
     let binding = IndexKey::Binding(EntityBinding::Name(entity_type, tag));
     let mut grant = CursorBudget::new(16, 128, None);

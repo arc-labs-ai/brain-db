@@ -22,7 +22,9 @@ pub fn map_writer_err(err: WriterError) -> OpError {
         WriterError::Refused(refusal) => OpError::Refused(refusal),
         WriterError::NotFound { what, detail } => OpError::NotFound { what, detail },
         WriterError::InvalidRequest(msg) => OpError::InvalidRequest(msg),
-        err @ WriterError::PendingIndexFull { .. } => OpError::Overloaded(err.to_string()),
+        err @ (WriterError::PendingIndexFull { .. } | WriterError::PublicationTurnDeadline) => {
+            OpError::Overloaded(err.to_string())
+        }
         WriterError::Internal(msg) => OpError::Internal(msg),
         WriterError::StorageFaulted { detail } => OpError::ShardStorageFaulted { detail },
         err @ (WriterError::StoreAdmission(_)

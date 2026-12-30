@@ -46,6 +46,7 @@
 //! Each case opens a fresh redb tempfile and batches its inserts into one
 //! write txn, so case counts stay modest.
 
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::DeclScope;
 use brain_metadata::RelationAttribution;
 use std::collections::BTreeSet;
@@ -93,7 +94,7 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 
 fn put_entity(db: &MetadataDb, scope: RowScope, name: &str) -> EntityId {
     let id = EntityId::new();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope, T0);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -111,7 +112,7 @@ fn put_entity(db: &MetadataDb, scope: RowScope, name: &str) -> EntityId {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -143,10 +144,11 @@ fn intern_fact_pred(db: &MetadataDb, name: &str) -> PredicateId {
 /// citation lies within. A claim is listed only while it cites a live source.
 fn seed_source(db: &MetadataDb, scope: RowScope) -> MemoryId {
     let source = MemoryId::pack(scope.namespace_id, u64::from(scope.space_id_bytes[0]), 1);
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope, T0);
     brain_metadata::test_support::write_memory(&wtxn, scope, source).unwrap();
     brain_metadata::test_support::write_memory_text(&wtxn, source, "evidence");
-    wtxn.commit().unwrap();
+    wtxn.track_memory(source);
+    wtxn.publish();
     source
 }
 
@@ -383,7 +385,7 @@ proptest! {
         // objects → all current, none superseded).
         let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
             for (i, (pi, conf)) in rows.iter().enumerate() {
                 let s = fact(source, subject, preds[*pi], &format!("o{i}"), *conf);
                 let id = create(&wtxn, scope, &s);
@@ -395,7 +397,7 @@ proptest! {
                     expected.insert(id.to_bytes());
                 }
             }
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let filter = StatementListFilter {
@@ -438,7 +440,7 @@ proptest! {
 
         let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
             for (i, conf) in confs.iter().enumerate() {
                 // Distinct subject per row so every Fact stays current.
                 let subj = {
@@ -471,7 +473,7 @@ proptest! {
                 let n = fact(source, subj, noise, &format!("n{i}"), *conf);
                 create(&wtxn, scope, &n);
             }
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let filter = StatementListFilter {
@@ -528,12 +530,12 @@ proptest! {
         // n cumulative Facts, all current.
         let mut created: Vec<StatementId> = Vec::with_capacity(n);
         {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
             for i in 0..n {
                 let s = fact(source, subject, pred, &format!("o{i}"), 0.9);
                 created.push(create(&wtxn, scope, &s));
             }
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let filter = StatementListFilter {
@@ -567,7 +569,7 @@ proptest! {
         match mutation {
             MidMutation::Supersede => {
                 let replacement = fact(source, subject, pred, "REPLACEMENT", 0.9);
-                let wtxn = db.statement_write_txn().unwrap();
+                let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
                 let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
                 let spans = wtxn
                     .authored_citations(scope, &replacement, Some(&keys))
@@ -582,14 +584,14 @@ proptest! {
                 )
                 .unwrap();
                 wtxn.attach_authored_citations(scope, rid, &spans).unwrap();
-                wtxn.commit().unwrap();
+                wtxn.publish();
                 // Victim stays as history (current_only=false); replacement joins.
                 expected.insert(rid.to_bytes());
             }
             MidMutation::Tombstone => {
-                let wtxn = db.statement_write_txn().unwrap();
+                let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
                 statement_tombstone(&wtxn, victim, TombstoneReason::UserRequest, T0).unwrap();
-                wtxn.commit().unwrap();
+                wtxn.publish();
                 // Tombstoned + uncollected → excluded (include_tombstoned=false).
                 expected.remove(&victim.to_bytes());
             }
@@ -651,7 +653,7 @@ proptest! {
         let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
         let anchor;
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
             let a = EntityId::new();
             entity_put_named(
                 &wtxn,
@@ -691,7 +693,7 @@ proptest! {
                 let id = relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::NONE, &r, T0).unwrap();
                 expected.insert(id.to_bytes());
             }
-            wtxn.commit().unwrap();
+            wtxn.publish();
             anchor = a;
         }
 
@@ -733,7 +735,7 @@ proptest! {
         let mut created: Vec<RelationId> = Vec::with_capacity(n);
         let anchor;
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
             let a = EntityId::new();
             entity_put_named(
                 &wtxn,
@@ -770,7 +772,7 @@ proptest! {
                 );
                 created.push(relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::NONE, &r, T0).unwrap());
             }
-            wtxn.commit().unwrap();
+            wtxn.publish();
             anchor = a;
         }
 
@@ -795,9 +797,9 @@ proptest! {
             .find(|id| !collected.contains(&id.to_bytes()))
             .expect("an uncollected edge exists");
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
             relation_tombstone(&wtxn, victim, T0).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let mut expected: BTreeSet<[u8; 16]> = created.iter().map(|id| id.to_bytes()).collect();
@@ -862,11 +864,13 @@ proptest! {
         let mut a_ids: Vec<StatementId> = Vec::with_capacity(na);
         let mut b_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, sa, T0);
             for i in 0..na {
                 let s = fact(source_a, subj_a, pred, &format!("a{i}"), 0.9);
                 a_ids.push(create(&wtxn, sa, &s));
             }
+            wtxn.publish();
+            let wtxn = FixtureGraphWrite::begin(&db, sb, T0);
             for i in 0..nb {
                 let s = fact(source_b, subj_b, pred, &format!("b{i}"), 0.9);
                 b_ids.insert(
@@ -874,7 +878,7 @@ proptest! {
                         .to_bytes(),
                 );
             }
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let filter = StatementListFilter {
@@ -942,13 +946,13 @@ fn deterministic_walk_reaches_past_the_old_1000_ceiling() {
     let total = 1050usize; // strictly past the former 1000-row window.
     let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
     {
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
         for i in 0..total {
             let s = fact(source, subject, pred, &format!("o{i}"), 0.9);
             let id = create(&wtxn, scope, &s);
             expected.insert(id.to_bytes());
         }
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     let filter = StatementListFilter {

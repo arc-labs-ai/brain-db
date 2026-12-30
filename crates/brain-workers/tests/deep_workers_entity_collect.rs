@@ -470,7 +470,7 @@ mod phase2_deadline {
             orphan_in(&db, SPACE, 7, &["Priya Patel"]);
         }
         let db = open(&path);
-        assert!(db.entity_keys().is_err());
+        assert!(db.entity_key_source().is_none());
         (dir, db)
     }
 

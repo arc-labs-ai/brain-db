@@ -54,13 +54,11 @@ pub use keystore::{
     generate_data_key, reanchor_destruction_log, replay_destructions, Collected, CustodyKind,
     Destroyed, DestructionEvidence, GenerationRootProof, KeyId, KeyPersistenceError, Keystore,
     KeystoreError, PurgeIncomplete, PurgeReleased, Purged, Reanchored, RefuseCollection, Replayed,
-    Rotated, SpaceStorageReleased, Tombstone, DATA_KEY_LEN,
+    Rotated, RotationCompletion, RotationId, RotationTagKeys, SpaceStorageReleased, StagedRotation,
+    Tombstone, DATA_KEY_LEN,
 };
 pub use sealed::{
     fingerprint, generate_kek, Binding, CryptoError, KekId, KeyRing, SealedSecret, KEK_LEN,
 };
-pub use space_key::{
-    NameTagMacKey, NoEntityTags, RefuseReindex, ReindexRefused, SpaceKey, TagReindex,
-    NAME_TAG_MAC_KEY_LEN, SPACE_KEY_LEN,
-};
+pub use space_key::{NameTagMacKey, SpaceKey, NAME_TAG_MAC_KEY_LEN, SPACE_KEY_LEN};
 pub use write_once::{Confirmation, FileReplica, MemoryReplica, ReplicaError, WriteOnceReplica};

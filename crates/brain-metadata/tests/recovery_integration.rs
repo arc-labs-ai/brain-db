@@ -41,7 +41,6 @@ use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MemoryPayload;
 use brain_metadata::MetadataDb;
-use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_storage::arena::file::ArenaFile;
 use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::payload::{
@@ -567,9 +566,17 @@ fn scenario_encode_replay_restores_derived_state() {
         let mem = mem.value();
         assert_eq!(mem.ingested_at, T_CREATED);
         assert_eq!(
-            mem.open_source_context(meta.subject_keys(), REPLAY_TEXT)
-                .unwrap()
-                .as_ref(),
+            mem.open_source_context(
+                meta.subject_keys(brain_metadata::RowScope::from_bytes(
+                    mem.namespace_id,
+                    mem.space_id_bytes
+                ))
+                .as_deref()
+                .map(|keys| keys as _),
+                REPLAY_TEXT
+            )
+            .unwrap()
+            .as_ref(),
             Some(&source)
         );
         let timeline_key = space_timeline_key(
@@ -609,9 +616,11 @@ fn scenario_encode_replay_restores_derived_state() {
                 MemoryPayload::Space(_)
             ));
         }
-        let artifact_json = open_bundle(&rtxn, &meta, id).expect("recovered artifact");
-        let artifact: EncodeStageArtifact = serde_json::from_slice(&artifact_json).unwrap();
-        let record = artifact.record.expect("recovered artifact record");
+        let artifact = open_bundle(&rtxn, &meta, id).expect("recovered artifact");
+        let record = artifact
+            .record()
+            .cloned()
+            .expect("recovered artifact record");
         // The bundle states the PLAINTEXT length and the PLAINTEXT dimension,
         // and the record carries both as scalars beside the ciphertext for
         // exactly this reason: replay cannot measure a payload it cannot open.
@@ -642,7 +651,7 @@ fn scenario_encode_replay_restores_derived_state() {
             stored_vector,
             vector_bytes,
             timeline_key,
-            artifact_json,
+            artifact,
         )
     };
 
@@ -685,13 +694,13 @@ fn scenario_encode_replay_restores_derived_state() {
             .expect("a text row after replay")
             .value();
         let stored_vector = brain_metadata::memory_vector_pointer_get(&rtxn, id).unwrap();
-        let artifact_json = open_bundle(&rtxn, &meta, id).expect("artifact after replay");
+        let artifact = open_bundle(&rtxn, &meta, id).expect("artifact after replay");
         (
             stored_text,
             stored_vector,
             vector_bytes,
             timeline_key,
-            artifact_json,
+            artifact,
         )
     };
     assert_eq!(second_state, first_state);
@@ -1636,7 +1645,6 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
 fn scenario_i_entity_create_phase_body_replays() {
     use brain_metadata::entity::ops::entity_get;
     use brain_metadata::recovery::phase_bodies::encode_entity_create;
-    use brain_metadata::tables::entity::EntityMetadata;
     use brain_storage::wal::kinds::WalRecordKind;
     use brain_storage::wal::payload::PhaseBodyRecord;
 
@@ -1647,27 +1655,25 @@ fn scenario_i_entity_create_phase_body_replays() {
     let scope =
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
     let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
-    let tag = brain_metadata::tables::entity_mention::NameTagKey::name_tag(
-        &keys,
-        brain_core::EntityTypeId::from(1),
-        "priya patel",
-    )
-    .expect("fixture keys hold a tag key");
-    // The identity row plus the mention that created it. The row carries
-    // no name — a replay that lost the mention would rebuild the id and
-    // the tag and never recover the spelling — and a non-empty attribute
-    // blob rides the mention for the same reason.
-    let body = encode_entity_create(&brain_metadata::recovery::phase_bodies::EntityCreateBody {
-        row: EntityMetadata::new_identity(entity_id, scope, brain_core::EntityTypeId::from(1), tag),
-        mention: brain_metadata::recovery::phase_bodies::MentionBody {
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
-            session_id: brain_core::SessionId::NONE.raw(),
-            memory_id: brain_core::MemoryId::from_raw(1).to_be_bytes(),
-            recorded_at_unix_nanos: T0,
-            spelling: "Priya Patel".into(),
-            attributes_blob: vec![1, 2, 3, 4],
-        },
-    });
+    // The entity plus the mention that created it. The body carries no
+    // name — a replay that lost the mention would rebuild the id and the
+    // tag and never recover the spelling — and a non-empty attribute blob
+    // rides the mention for the same reason.
+    let body = encode_entity_create(
+        &brain_metadata::recovery::phase_bodies::EntityCreateBody::new(
+            entity_id,
+            scope,
+            brain_core::EntityTypeId::from(1),
+            brain_metadata::recovery::phase_bodies::MentionBody {
+                subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
+                session_id: brain_core::SessionId::NONE.raw(),
+                memory_id: brain_core::MemoryId::from_raw(1).to_be_bytes(),
+                recorded_at_unix_nanos: T0,
+                spelling: "Priya Patel".into(),
+                attributes_blob: vec![1, 2, 3, 4],
+            },
+        ),
+    );
 
     // Isolation check: the framing layer must hand recovery byte-identical
     // body bytes. A mismatch here localizes the bug to encode/decode framing
@@ -1941,11 +1947,17 @@ fn open_text(
     id: brain_core::MemoryId,
 ) -> Option<Vec<u8>> {
     let row = memory_row(rtxn, id)?;
-    brain_metadata::TextReader::open(rtxn, meta.subject_keys(), row_scope(&row))
-        .unwrap()
-        .get_of_row(&row)
-        .unwrap()
-        .map(|b| b.to_vec())
+    brain_metadata::TextReader::open(
+        rtxn,
+        meta.subject_keys(row_scope(&row))
+            .as_deref()
+            .map(|keys| keys as _),
+        row_scope(&row),
+    )
+    .unwrap()
+    .get_of_row(&row)
+    .unwrap()
+    .map(|b| b.to_vec())
 }
 
 /// One memory's sealed embedding, opened the same way.
@@ -1966,13 +1978,18 @@ fn open_bundle(
     rtxn: &redb::ReadTransaction,
     meta: &MetadataDb,
     id: brain_core::MemoryId,
-) -> Option<Vec<u8>> {
+) -> Option<brain_metadata::ArtifactBundle> {
     let row = memory_row(rtxn, id)?;
-    brain_metadata::ArtifactReader::open(rtxn, meta.subject_keys(), row_scope(&row))
-        .unwrap()
-        .get_of_row(&row)
-        .unwrap()
-        .map(|b| b.to_vec())
+    brain_metadata::ArtifactReader::open(
+        rtxn,
+        meta.subject_keys(row_scope(&row))
+            .as_deref()
+            .map(|keys| keys as _),
+        row_scope(&row),
+    )
+    .unwrap()
+    .bundle_of_row(&row)
+    .unwrap()
 }
 
 fn memory_row(

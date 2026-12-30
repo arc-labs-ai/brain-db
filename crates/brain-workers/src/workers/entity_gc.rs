@@ -83,7 +83,7 @@ impl EntityGcWorker {
             // retiring a row tears down the tags its spellings imply. Both
             // need the space's key source, so a space without one is swept
             // by nobody rather than swept blind.
-            let Ok(keys) = metadata.entity_keys() else {
+            let Some(source) = metadata.entity_key_source() else {
                 continue;
             };
             // Phase 1 — collect eligible candidates under a read txn.
@@ -91,7 +91,7 @@ impl EntityGcWorker {
                 let rtxn = metadata
                     .read_txn()
                     .map_err(|e| WorkerError::Internal(format!("entity gc rtxn: {e}")))?;
-                let live = entity_iter_live_for_gc(&rtxn, keys)
+                let live = entity_iter_live_for_gc(&rtxn, source.as_ref())
                     .map_err(|e| WorkerError::Internal(format!("entity gc scan: {e}")))?;
                 let mut out = Vec::new();
                 for (id, scope, created_at) in live {
@@ -131,6 +131,10 @@ impl EntityGcWorker {
                 .map_err(|e| WorkerError::Internal(format!("entity gc recheck rtxn: {e}")))?;
             let mut tombstoned = 0usize;
             for (id, scope) in candidates {
+                let keys = metadata
+                    .entity_keys(scope)
+                    .map_err(|e| WorkerError::Internal(format!("entity gc keys: {e}")))?;
+                let keys = &*keys;
                 let Some(entity) = entity_get(&recheck, keys, id)
                     .map_err(|e| WorkerError::Internal(format!("entity gc recheck get: {e}")))?
                 else {

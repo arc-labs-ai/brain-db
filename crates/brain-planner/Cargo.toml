@@ -36,6 +36,8 @@ redb = { workspace = true }
 rustfft = { workspace = true }
 
 [dev-dependencies]
+# Resident-record tests seal artifacts holding the shared fixture graph.
+brain-metadata = { path = "../brain-metadata", features = ["test-support"] }
 uuid.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["macros", "rt"] }

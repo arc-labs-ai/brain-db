@@ -1973,7 +1973,9 @@ mod tests {
             .value();
         crate::TextReader::open(
             &rtxn,
-            db.subject_keys(),
+            db.subject_keys(RowScope::from_bytes(row.namespace_id, row.space_id_bytes))
+                .as_deref()
+                .map(|keys| keys as _),
             RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
         )
         .expect("text reader")
@@ -2012,7 +2014,12 @@ mod tests {
         // purge destroys, and the reason this fixture is the right shape for
         // a purge test.
         let sealed = crate::recovery::memory::seal_encode_payloads(
-            db.subject_keys(),
+            db.subject_keys(crate::tables::scope::RowScope::new(
+                NamespaceId::from(namespace_id),
+                space,
+            ))
+            .as_deref()
+            .map(|keys| keys as _),
             crate::tables::scope::RowScope::new(NamespaceId::from(namespace_id), space),
             id,
             None,
@@ -2145,14 +2152,23 @@ mod tests {
                 use crate::tables::memory_payload as payload;
                 let keying = payload::keying_of_row_in_write(&wtxn, MemoryId::from_be_bytes(bytes))
                     .expect("keying");
-                let keys = db.subject_keys();
+                let keys = db.subject_keys(scope);
+                let keys = keys
+                    .as_deref()
+                    .map(|keys| keys as &dyn crate::SubjectDataKeys);
                 let id = MemoryId::from_be_bytes(bytes);
                 payload::put_text_keyed(&wtxn, keys, &keying, id, text.as_bytes())
                     .expect("text row");
                 crate::memory_frames::append_memory_frame(db, &wtxn, id, &[0.0; VECTOR_DIM])
                     .expect("vector row");
-                payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}")
-                    .expect("artifact row");
+                payload::put_artifacts_keyed(
+                    &wtxn,
+                    keys,
+                    &keying,
+                    id,
+                    payload::ArtifactBundle::default(),
+                )
+                .expect("artifact row");
                 crate::tables::memory_source::put_memory_source(
                     &wtxn,
                     keys,
@@ -3337,10 +3353,13 @@ mod tests {
         for &id in &memories {
             put_artifacts(
                 &wtxn,
-                db.subject_keys(),
+                db.subject_keys(scope).as_deref().map(|keys| keys as _),
                 scope,
                 id,
-                br#"{"questions_revision":1}"#,
+                crate::ArtifactBundle::default().with_questions(crate::QuestionsSection::Present {
+                    revision: Some(1),
+                    questions: Vec::new(),
+                }),
             )
             .unwrap();
         }
@@ -3873,10 +3892,13 @@ mod tests {
             crate::entity::ops::MentionOrder::Arrival,
         )
         .expect("stated spelling"));
-        let description =
-            crate::open_reference::OpenReferenceKey::description(&keys, "codebreaker")
-                .expect("description key")
-                .expect("description words");
+        let description = crate::open_reference::OpenReferenceKey::description(
+            &keys,
+            crate::TagGeneration::FIRST,
+            "codebreaker",
+        )
+        .expect("description key")
+        .expect("description words");
         assert!(crate::entity::descriptions::hold_description(
             wtxn,
             scope,
@@ -3900,9 +3922,13 @@ mod tests {
         )
         .expect("anchored description")
         .expect("description words");
-        let open = crate::open_reference::OpenReferenceKey::name(&keys, "the analyst")
-            .expect("name key")
-            .expect("name words");
+        let open = crate::open_reference::OpenReferenceKey::name(
+            &keys,
+            crate::TagGeneration::FIRST,
+            "the analyst",
+        )
+        .expect("name key")
+        .expect("name words");
         crate::open_reference::register(wtxn, scope, named, &[open]).expect("open reference");
         crate::open_reference::await_review(wtxn, scope, named, described).expect("ambiguity");
         crate::entity::distinct::judge_distinct(wtxn, scope, named, described)

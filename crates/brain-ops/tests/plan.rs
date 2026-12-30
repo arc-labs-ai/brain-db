@@ -157,7 +157,13 @@ fn seed_fixture(
             .unwrap();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &txn,
-            tenant.subject_keys(),
+            tenant
+                .subject_keys(brain_metadata::RowScope::new(
+                    published.namespace(),
+                    space_id,
+                ))
+                .as_deref()
+                .map(|keys| keys as _),
             id,
             text.as_bytes(),
         )

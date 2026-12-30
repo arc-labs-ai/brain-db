@@ -293,7 +293,7 @@ pub struct StatementWriteTransaction {
     changed_statements: Option<StatementTouches>,
     #[cfg(target_os = "linux")]
     generation_terms: Option<Box<GenerationTermAdvance>>,
-    entity_keys: Option<Arc<dyn crate::tables::entity_mention::EntityKeys + Send + Sync>>,
+    entity_keys: Option<Arc<dyn crate::tables::entity_mention::EntityKeySource>>,
 }
 
 impl StatementWriteTransaction {
@@ -334,32 +334,34 @@ impl StatementWriteTransaction {
     }
 
     /// This transaction able to compute and open the entity graph's keyed
-    /// tags under `keys`.
+    /// tags under the keys `source` hands each space.
     #[must_use]
     pub fn with_entity_keys(
         mut self,
-        keys: Option<Arc<dyn crate::tables::entity_mention::EntityKeys + Send + Sync>>,
+        source: Option<Arc<dyn crate::tables::entity_mention::EntityKeySource>>,
     ) -> Self {
-        self.entity_keys = keys;
+        self.entity_keys = source;
         self
     }
 
-    /// The entity graph's key source of the store this transaction writes.
+    /// The entity keys of the space `scope` names, in the store this
+    /// transaction writes.
     ///
     /// # Errors
     /// [`crate::entity::ops::EntityOpError::Key`] when the store has no key
-    /// source attached.
+    /// source attached or the space has no live key.
     pub fn entity_keys(
         &self,
-    ) -> Result<
-        &(dyn crate::tables::entity_mention::EntityKeys + Send + Sync),
-        crate::entity::ops::EntityOpError,
-    > {
+        scope: RowScope,
+    ) -> Result<crate::tables::entity_mention::SpaceEntityKeys, crate::entity::ops::EntityOpError>
+    {
         self.entity_keys
             .as_deref()
             .ok_or(crate::entity::ops::EntityOpError::Key(
                 crate::tables::entity_mention::MentionKeyError::NoSpaceKey,
-            ))
+            ))?
+            .space_keys(scope)
+            .map_err(crate::entity::ops::EntityOpError::Key)
     }
 
     /// Deliver the identities of touched statements when this transaction commits.
@@ -430,22 +432,46 @@ impl StatementWriteTransaction {
         result.inspect_err(|_| self.failed.set(true))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn begin_fixture_graph(&self, scope: RowScope) {
         GraphVersionEdits::begin(&self.txn, scope).expect("begin fixture graph edits");
         self.graph_enrolled.set(true);
         self.purpose.set(WritePurpose::StatementVersion);
     }
 
-    #[cfg(test)]
+    /// Publish a fixture's graph edits as one WAL member at the next
+    /// position a logged record would take, and move the store's next LSN
+    /// past it, as a replayed graph member does.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn commit_fixture_graph(self, scope: RowScope, at: u64, keys: &dyn SubjectDataKeys) {
         GraphVersionEdits::end(&self.txn).expect("end fixture graph edits");
-        let (lsn, ordinal) = frontier_stamp(self.stored_record_frontier(scope).unwrap())
-            .map_or((0, 0), RecordStamp::wal_order);
-        let ordinal = ordinal.checked_add(1).expect("fixture publication ordinal");
-        self.stage_statement_publication(scope, Lsn(lsn), ordinal, at, Some(keys))
+        let lsn = self
+            .next_fixture_position(scope)
+            .expect("fixture WAL position");
+        self.stage_statement_publication(scope, lsn, 0, at, Some(keys))
             .expect("publish fixture graph edits");
+        self.txn
+            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .expect("next LSN table")
+            .insert(&(), &lsn.raw().saturating_add(1))
+            .expect("advance next LSN");
         self.commit().expect("commit fixture graph edits");
+    }
+
+    /// The WAL position a fixture's record takes: the first after both the
+    /// store's next-LSN watermark and the space's committed frontier,
+    /// including a frame that settled empty.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn next_fixture_position(&self, scope: RowScope) -> Result<Lsn, StorageError> {
+        let after_frontier = frontier_stamp(self.stored_record_frontier(scope)?)
+            .map_or(0, |stamp| stamp.wal_order().0.saturating_add(1));
+        let next = self
+            .txn
+            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .map_err(storage_error)?
+            .get(&())?
+            .map_or(0, |value| value.value());
+        Ok(Lsn(next.max(after_frontier).max(1)))
     }
 
     fn pending_graph_versions(&self) -> Result<bool, StorageError> {
@@ -516,7 +542,8 @@ impl StatementWriteTransaction {
         Ok(())
     }
 
-    /// Remove both publication and clock-only progress for an erased scope.
+    /// Remove an erased scope's record progress: its publication and
+    /// clock-only progress, and the tag generation its key rotations reached.
     pub fn purge_record_frontier(
         txn: &WriteTransaction,
         scope: RowScope,
@@ -524,6 +551,7 @@ impl StatementWriteTransaction {
         txn.open_table(RECORD_PUBLICATIONS)
             .map_err(storage_error)?
             .remove(space_key(scope.namespace_id, scope.space_id_bytes))?;
+        crate::entity::rotation::purge_tag_generation(txn, scope).map_err(storage_error)?;
         Ok(())
     }
 

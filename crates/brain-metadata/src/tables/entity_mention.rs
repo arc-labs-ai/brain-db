@@ -222,6 +222,14 @@ pub enum MentionKeyError {
     /// that never had a key.
     #[error("no destruction record for this subject's data key")]
     SubjectDestructionUnrecorded,
+
+    /// The key source holds no name-tag key for the generation the
+    /// snapshot's index is keyed under: a snapshot older than the
+    /// generation the key source still serves, or a key source that never
+    /// rotates asked for a generation past its first. A refusal, never a
+    /// tag under another generation's key.
+    #[error("no name-tag key for tag generation {generation}")]
+    TagGenerationUnavailable { generation: u32 },
 }
 
 impl From<CryptoError> for MentionKeyError {
@@ -247,22 +255,67 @@ impl From<CryptoError> for MentionKeyError {
 /// with no key computes no tag: a missing space key is a refusal, never
 /// a default.
 ///
-/// Rotating the space key invalidates every stored tag, so a rotation
-/// reindexes the tags from the mentions
-/// ([`crate::entity::reindex::EntityTagReindex`]) or is refused.
+/// Rotating the space key re-keys every stored tag under the next
+/// generation in one logged operation ([`crate::entity::rotation`]). A tag
+/// is computed under the [`TagGeneration`] the snapshot it reads or writes
+/// records, so a lookup and the index it probes always agree on the key.
 pub trait NameTagKey {
-    /// The tag of `(entity_type, normalized_name)`. The caller
-    /// normalises first: two spellings that normalise alike produce one
-    /// tag and are therefore one entity.
+    /// The tag of `(entity_type, normalized_name)` under `generation` of
+    /// the space's name-tag key. The caller normalises first: two spellings
+    /// that normalise alike produce one tag and are therefore one entity.
     ///
     /// # Errors
     /// [`MentionKeyError::NoSpaceKey`] once the key is gone — after a
-    /// space or namespace purge no tag is computable at all.
+    /// space or namespace purge no tag is computable at all;
+    /// [`MentionKeyError::TagGenerationUnavailable`] for a generation this
+    /// source does not serve.
     fn name_tag(
         &self,
+        generation: TagGeneration,
         entity_type: EntityTypeId,
         normalized_name: &str,
     ) -> Result<NameTag, MentionKeyError>;
+}
+
+/// The generation of a space's name-tag key its stored tags are keyed
+/// under, as one snapshot of the store records it.
+///
+/// A space starts on [`TagGeneration::FIRST`]; each applied key rotation
+/// moves it to the generation the rotation activates. Read it from the
+/// snapshot a tag is computed for ([`crate::entity::rotation::TagSnapshot`]),
+/// never from the key source: the key source's active generation and a
+/// snapshot's index can differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TagGeneration(u32);
+
+impl TagGeneration {
+    /// The generation a space's key is minted on.
+    pub const FIRST: Self = Self(1);
+
+    /// The generation the keystore numbers `generation`.
+    #[must_use]
+    pub const fn from_keystore(generation: u32) -> Self {
+        Self(generation)
+    }
+
+    /// The keystore's number for this generation.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Refuses every generation but the first: what a key source that never
+    /// rotates answers.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::TagGenerationUnavailable`] past the first.
+    pub fn require_first(self) -> Result<(), MentionKeyError> {
+        if self == Self::FIRST {
+            Ok(())
+        } else {
+            Err(MentionKeyError::TagGenerationUnavailable { generation: self.0 })
+        }
+    }
 }
 
 /// What a key source can say about one subject's data key.
@@ -543,6 +596,53 @@ pub trait EntityKeys: NameTagKey + SubjectDataKeys {}
 
 impl<T: NameTagKey + SubjectDataKeys> EntityKeys for T {}
 
+/// One space's entity keys, shared by every caller of that space.
+pub type SpaceEntityKeys = std::sync::Arc<dyn EntityKeys + Send + Sync>;
+
+/// Where a store's entity keys come from: one key tree per
+/// `(namespace, space)`.
+///
+/// A name tag, a subject data key and a space payload key all hang under
+/// their space's key, so every entity operation asks for the keys of the
+/// one space it touches, and no two spaces share a tag key or a data key.
+pub trait EntityKeySource: Send + Sync {
+    /// The entity keys of the space `scope` names.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSpaceKey`] when the space has no live key: it
+    /// was never provisioned or its key was destroyed by a purge.
+    fn space_keys(&self, scope: RowScope) -> Result<SpaceEntityKeys, MentionKeyError>;
+}
+
+/// One key tree answering for every space of a store.
+///
+/// **A test fixture, not a key source.** Every space it serves shares one
+/// tag key and one set of subject data keys, so nothing on it proves that
+/// two spaces are keyed apart. Production stores are keyed by a source
+/// that hands each space its own tree.
+pub struct EveryScopeEntityKeys(SpaceEntityKeys);
+
+impl EveryScopeEntityKeys {
+    /// Serve `keys` for every space.
+    #[must_use]
+    pub fn new(keys: SpaceEntityKeys) -> Self {
+        Self(keys)
+    }
+}
+
+impl std::fmt::Debug for EveryScopeEntityKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EveryScopeEntityKeys")
+            .finish_non_exhaustive()
+    }
+}
+
+impl EntityKeySource for EveryScopeEntityKeys {
+    fn space_keys(&self, _scope: RowScope) -> Result<SpaceEntityKeys, MentionKeyError> {
+        Ok(std::sync::Arc::clone(&self.0))
+    }
+}
+
 /// An in-process [`EntityKeys`] holding its key material in memory.
 ///
 /// **A test fixture, not a key source.** The production key source is
@@ -693,12 +793,15 @@ impl InMemoryEntityKeys {
     }
 }
 
+/// One generation only: an in-memory key never rotates.
 impl NameTagKey for InMemoryEntityKeys {
     fn name_tag(
         &self,
+        generation: TagGeneration,
         entity_type: EntityTypeId,
         normalized_name: &str,
     ) -> Result<NameTag, MentionKeyError> {
+        generation.require_first()?;
         let key = self.tag_key.as_ref().ok_or(MentionKeyError::NoSpaceKey)?;
         Ok(name_tag_with(key, entity_type, normalized_name))
     }
@@ -865,13 +968,15 @@ impl MintingFixtureKeys {
 impl NameTagKey for MintingFixtureKeys {
     fn name_tag(
         &self,
+        generation: TagGeneration,
         entity_type: EntityTypeId,
         normalized_name: &str,
     ) -> Result<NameTag, MentionKeyError> {
-        self.inner
-            .read()
-            .expect("fixture key lock")
-            .name_tag(entity_type, normalized_name)
+        self.inner.read().expect("fixture key lock").name_tag(
+            generation,
+            entity_type,
+            normalized_name,
+        )
     }
 }
 
@@ -3376,10 +3481,28 @@ mod tests {
         // exist: it is computable by every writer in the space, so two
         // subjects spelling a name the same way land on one key.
         let k = ring();
-        let a = k.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
-        let b = k.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
+        let a = k
+            .name_tag(
+                crate::TagGeneration::FIRST,
+                EntityTypeId::from(1),
+                "acme corp",
+            )
+            .unwrap();
+        let b = k
+            .name_tag(
+                crate::TagGeneration::FIRST,
+                EntityTypeId::from(1),
+                "acme corp",
+            )
+            .unwrap();
         assert_eq!(a, b);
-        let other_type = k.name_tag(EntityTypeId::from(2), "acme corp").unwrap();
+        let other_type = k
+            .name_tag(
+                crate::TagGeneration::FIRST,
+                EntityTypeId::from(2),
+                "acme corp",
+            )
+            .unwrap();
         assert_ne!(a, other_type);
     }
 
@@ -3389,17 +3512,29 @@ mod tests {
         // index key crosses a space boundary; and once the space key is
         // destroyed no tag is computable at all.
         let a = InMemoryEntityKeys::new([1u8; KEY_LEN])
-            .name_tag(EntityTypeId::from(1), "acme corp")
+            .name_tag(
+                crate::TagGeneration::FIRST,
+                EntityTypeId::from(1),
+                "acme corp",
+            )
             .unwrap();
         let b = InMemoryEntityKeys::new([2u8; KEY_LEN])
-            .name_tag(EntityTypeId::from(1), "acme corp")
+            .name_tag(
+                crate::TagGeneration::FIRST,
+                EntityTypeId::from(1),
+                "acme corp",
+            )
             .unwrap();
         assert_ne!(a, b);
 
         let mut k = ring();
         k.destroy_space();
         assert_eq!(
-            k.name_tag(EntityTypeId::from(1), "acme corp"),
+            k.name_tag(
+                crate::TagGeneration::FIRST,
+                EntityTypeId::from(1),
+                "acme corp"
+            ),
             Err(MentionKeyError::NoSpaceKey)
         );
     }
@@ -3410,8 +3545,12 @@ mod tests {
         // prefix a type-boundary shift could produce one tag for two
         // different entities.
         let k = ring();
-        let a = k.name_tag(EntityTypeId::from(1), "ab").unwrap();
-        let b = k.name_tag(EntityTypeId::from(1), "a").unwrap();
+        let a = k
+            .name_tag(crate::TagGeneration::FIRST, EntityTypeId::from(1), "ab")
+            .unwrap();
+        let b = k
+            .name_tag(crate::TagGeneration::FIRST, EntityTypeId::from(1), "a")
+            .unwrap();
         assert_ne!(a, b);
     }
 

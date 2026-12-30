@@ -51,32 +51,22 @@
 //! deployment.)
 //!
 //! - `spaces.keystore` — format-2 custody for exact space generations.
-//! - `registry-spaces.keystore` — format-1 keys for the namespace registry.
-//! - `entity.keystore` — the entity graph's key tree, under the reserved
-//!   scope [`ENTITY_KEY_SCOPE`].
+//! - `registry-spaces.keystore` — one key per `(namespace, space)`: the root
+//!   of that space's entity key tree.
 //!
-//! [`brain_metadata::EntityKeys`] carries no space: `name_tag` takes a type
-//! and a name, and `seal_mention` takes a subject and an opaque binding. One
-//! `MetadataDb` holds every space in its namespace and exposes exactly one
-//! key source, so the handle it is given can be bound to one keystore scope
-//! and one only. This build binds it to the namespace rather than to an
-//! arbitrary one of its spaces.
+//! **Every space is its own entity key tree.** The space key the registry
+//! mints when a space is created is the key its name-tag MAC derives from and
+//! its subject data keys wrap under, so:
 //!
-//! **What that costs, said rather than hidden.** §9a's key tree puts the
-//! name-tag MAC key under the *space* key, so that a space purge makes every
-//! tag in that space incomputable and every mention in it unreadable at once.
-//! Here the entity material sits one scope coarser, so a single space's purge
-//! does not reach it — only a namespace-level destruction does, and §9a says
-//! a namespace-level purge has no implementation. A second consequence: the
-//! entity graph no longer depends on a space having a key at all, so an
-//! entity write lands in a space whose key was never minted.
+//! - an entity write in a space that holds no key is refused, never keyed
+//!   under some other space's material;
+//! - a space purge destroys that key first, after which no tag of the space is
+//!   computable and no mention, memory payload or subject key in it opens —
+//!   while every other space of the namespace is untouched.
 //!
-//! The repair is one accessor in `brain-metadata`: `MetadataDb` exposing its
-//! entity key source **per `RowScope`** rather than one for the store, with
-//! `NameTagKey::name_tag` and `SubjectDataKeys::holds_subject` taking the
-//! scope (`MentionAad` already carries it, but privately). The routing on this
-//! side is already a map of per-`(namespace, space)` handles; it is one
-//! signature away from being per space.
+//! A space's handle is built when it is asked for and opens nothing: no key is
+//! unwrapped until a tag is computed or a payload sealed, so opening a
+//! namespace costs one keystore open however many spaces it holds.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -91,9 +81,9 @@ use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::registry::keys::{SpaceKeyError, SpaceKeys};
 use brain_metadata::tables::entity_mention::{
     MentionKeyError, NameTag, NameTagKey, RowAad, SubjectDataKeys, SubjectId, SubjectKeyState,
-    SUBJECT_DIGEST_LEN,
+    TagGeneration, SUBJECT_DIGEST_LEN,
 };
-use brain_metadata::EntityKeys;
+use brain_metadata::{EntityKeySource, RowScope, SpaceEntityKeys};
 use brain_planner::executor::context::{NamespaceKeyError, NamespaceKeySources, NamespaceKeys};
 use brain_storage::{NamespacePaths, NamespaceUuid};
 use parking_lot::{Mutex, RwLock};
@@ -101,40 +91,27 @@ use zeroize::Zeroizing;
 
 use crate::erasure_access::DestructionSigner;
 
-/// The keystore scope the entity graph's key tree lives under, inside a
-/// namespace's own keystore.
-///
-/// Deliberately not a 32-character hex string, which is how
-/// [`brain_metadata::registry::keys::keystore_names`] renders a real space:
-/// no space id can ever collide with it, so the entity tree and the space
-/// keys cannot be confused for one another even though the key ids are
-/// derived from the same two strings.
-pub const ENTITY_KEY_SCOPE: &str = "entity-graph";
-
 /// Replica subdirectory for exact-generation destruction records.
 const SPACES_REPLICA_DIR: &str = "spaces";
-/// Replica subdirectory for namespace registry space-key destruction records.
+/// Replica subdirectory for the per-space key destruction records.
 const REGISTRY_SPACES_REPLICA_DIR: &str = "registry-spaces";
-/// Replica subdirectory for one namespace's entity-key destruction log.
-const ENTITY_REPLICA_DIR: &str = "entity";
 
-/// One of a namespace's three destruction-log replicas, named by its subdirectory.
+/// One of a namespace's two destruction-log replicas, named by its subdirectory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CustodyReplica {
     Spaces,
     RegistrySpaces,
-    Entity,
 }
 
 impl CustodyReplica {
-    /// All three destruction-log replicas in a namespace.
-    pub const ALL: [Self; 3] = [Self::Spaces, Self::RegistrySpaces, Self::Entity];
+    /// Both destruction-log replicas in a namespace.
+    pub const ALL: [Self; 2] = [Self::Spaces, Self::RegistrySpaces];
 
     /// The key tree kind of the keystore this replica anchors.
     pub fn kind(self) -> brain_crypto::CustodyKind {
         match self {
             Self::Spaces => brain_crypto::CustodyKind::Generation,
-            Self::RegistrySpaces | Self::Entity => brain_crypto::CustodyKind::Namespace,
+            Self::RegistrySpaces => brain_crypto::CustodyKind::Namespace,
         }
     }
 
@@ -143,7 +120,6 @@ impl CustodyReplica {
         match self {
             Self::Spaces => SPACES_REPLICA_DIR,
             Self::RegistrySpaces => REGISTRY_SPACES_REPLICA_DIR,
-            Self::Entity => ENTITY_REPLICA_DIR,
         }
     }
 
@@ -159,7 +135,6 @@ impl CustodyReplica {
         match self {
             Self::Spaces => namespace.spaces_keystore(),
             Self::RegistrySpaces => namespace.registry_spaces_keystore(),
-            Self::Entity => namespace.entity_keystore(),
         }
     }
 }
@@ -294,12 +269,6 @@ pub enum NamespaceKeystoreError {
 
     #[error("keystore.signing_key: {0}")]
     SigningKey(#[from] LogError),
-
-    /// The entity tree's own scope key could not be minted. Nothing in the
-    /// namespace's entity graph works before it exists, so a store is better
-    /// left keyless — and refusing — than keyed to a scope with no key.
-    #[error("keystore.entity_scope_unmintable: {0}")]
-    EntityScope(#[source] KeystoreError),
 }
 
 /// How the deployment's key-encryption key is obtained.
@@ -380,16 +349,23 @@ impl NamespaceGenerationCustody {
     }
 }
 
-/// One namespace's two key sources, kept so a second resolution hands back
-/// the same handles rather than a second writer onto the same files.
+/// One namespace's per-space keys, kept so a second resolution hands back
+/// the same handle rather than a second writer onto the same file.
 #[derive(Clone)]
 struct OpenNamespace {
-    /// The concrete entity key tree behind `entity`, which tests destroy
-    /// subject keys through.
-    #[cfg(test)]
-    erasure: Arc<KeystoreEntityKeys<Arc<FileReplica>>>,
-    entity: Arc<dyn EntityKeys + Send + Sync>,
-    space: Arc<dyn SpaceKeys + Send + Sync>,
+    spaces: Arc<NamespaceSpaceKeys>,
+}
+
+impl OpenNamespace {
+    /// The namespace's key sources, as its store is opened with them: every
+    /// space's entity keys and provisioning are the one keystore's per-space
+    /// keys.
+    fn keys(&self) -> NamespaceKeys {
+        NamespaceKeys {
+            entity: Arc::clone(&self.spaces) as Arc<dyn EntityKeySource>,
+            space: Arc::clone(&self.spaces) as Arc<dyn SpaceKeys + Send + Sync>,
+        }
+    }
 }
 
 impl std::fmt::Debug for KeystoreKeySources {
@@ -792,13 +768,12 @@ impl KeystoreKeySources {
         Ok(r)
     }
 
-    /// Open the namespace registry and entity key trees for this storage address.
+    /// Open the per-space keys of the namespace at this storage address.
     ///
-    /// The storage address is the whole address: it names this namespace's
-    /// directory, its replica subdirectory and the keystore scope the entity
-    /// key tree hangs under, so no two tenants share a file, a
-    /// destruction-log chain or a key id — and none of it moves when a tenant
-    /// is renamed.
+    /// The storage address names this namespace's directory and its replica
+    /// subdirectory, so no two tenants share a file or a destruction-log
+    /// chain — and none of it moves when a tenant is renamed. No space's key
+    /// is opened here.
     fn open_namespace(
         &self,
         namespace: &NamespacePaths,
@@ -822,48 +797,12 @@ impl KeystoreKeySources {
             path: spaces_path,
             source,
         })?;
-        let space = Arc::new(NamespaceSpaceKeys {
-            keystore: RwLock::new(spaces),
-            ring: self.kek.ring()?,
-            signer: self.signer()?,
-        });
-
-        // The entity half, under the reserved namespace-wide scope.
-        let entity_path = namespace.entity_keystore();
-        let entity_store = Keystore::open(
-            &entity_path,
-            self.replica_for(address, CustodyReplica::Entity, &entity_path)?,
-            self.verifier(),
-        )
-        .map_err(|source| NamespaceKeystoreError::Unopenable {
-            path: entity_path,
-            source,
-        })?;
-        // The scope is `(storage address, ENTITY_KEY_SCOPE)`, and the key ids
-        // of this tree derive from those two strings. The address is what
-        // makes them unique across the deployment: the entity scope has no
-        // space component to separate two tenants by.
-        let entity = Arc::new(KeystoreEntityKeys::new(
-            entity_store,
-            self.kek.ring()?,
-            address.to_string(),
-            ENTITY_KEY_SCOPE,
-        ));
-        // Nothing in the entity graph works before this scope has a key: no
-        // tag is computable and no subject data key can wrap. Minted here, at
-        // the one moment a namespace's key material comes into being, so a
-        // store is never keyed to a scope with no key.
-        if !entity.holds_space_key() {
-            entity
-                .mint_space_key()
-                .map_err(NamespaceKeystoreError::EntityScope)?;
-        }
-
         Ok(OpenNamespace {
-            #[cfg(test)]
-            erasure: Arc::clone(&entity),
-            entity: Arc::new(MintOnFirstWrite { inner: entity }),
-            space,
+            spaces: Arc::new(NamespaceSpaceKeys {
+                keystore: Arc::new(RwLock::new(spaces)),
+                ring: Arc::new(self.kek.ring()?),
+                signer: self.signer()?,
+            }),
         })
     }
 }
@@ -879,10 +818,7 @@ impl NamespaceKeySources for KeystoreKeySources {
         let address = namespace.uuid();
         let mut opened = self.opened.lock();
         if let Some(found) = opened.get(&address) {
-            return Ok(NamespaceKeys {
-                entity: Arc::clone(&found.entity),
-                space: Arc::clone(&found.space),
-            });
+            return Ok(found.keys());
         }
         let built = self.open_namespace(namespace).map_err(|e| match e {
             NamespaceKeystoreError::ReplicaLost { .. } => {
@@ -899,10 +835,7 @@ impl NamespaceKeySources for KeystoreKeySources {
                 NamespaceKeyError::new(&address.to_string(), e.to_string())
             }
         })?;
-        let keys = NamespaceKeys {
-            entity: Arc::clone(&built.entity),
-            space: Arc::clone(&built.space),
-        };
+        let keys = built.keys();
         opened.insert(address, built);
         Ok(keys)
     }
@@ -914,7 +847,7 @@ impl NamespaceKeySources for KeystoreKeySources {
 }
 
 // ---------------------------------------------------------------------------
-// The space half.
+// The per-space keys.
 // ---------------------------------------------------------------------------
 
 /// Every space key in one namespace, over one keystore.
@@ -922,16 +855,26 @@ impl NamespaceKeySources for KeystoreKeySources {
 /// Scope-taking, which is what a per-namespace store needs:
 /// [`brain_metadata::registry`] mints on the `created` branch of both
 /// creation paths — an explicit provision and the implicit create on first
-/// write — and it mints for whichever space the write names.
+/// write — and it mints for whichever space the write names. The same key is
+/// the root of that space's entity key tree ([`EntityKeySource`]).
 ///
-/// [`brain_metadata::registry::keys::KeystoreSpaceKeys`] cannot stand here:
-/// it is bound to one `(namespace, space)` at construction and answers
-/// `WrongScope` for every other, so a store serving more than one of a
-/// namespace's spaces would refuse every space but one.
+/// A space's handle is built per call from the space's scope: it shares this
+/// keystore and its lock, and opens no key until one is used.
 struct NamespaceSpaceKeys {
-    keystore: RwLock<Keystore<Arc<FileReplica>>>,
-    ring: KeyRing,
+    keystore: Arc<RwLock<Keystore<Arc<FileReplica>>>>,
+    ring: Arc<KeyRing>,
     signer: LogSigner,
+}
+
+impl NamespaceSpaceKeys {
+    /// The entity key tree of the one space `scope` names.
+    fn space(&self, scope: RowScope) -> Arc<KeystoreEntityKeys<Arc<FileReplica>>> {
+        Arc::new(KeystoreEntityKeys::shared(
+            Arc::clone(&self.keystore),
+            Arc::clone(&self.ring),
+            scope,
+        ))
+    }
 }
 
 /// Prints shape only. A `Debug` that rendered the ring or the signer would
@@ -979,29 +922,20 @@ impl SpaceKeys for NamespaceSpaceKeys {
         self.keystore
             .write()
             .destroy_space_key(&self.signer, namespace, space, now_unix_ms)?;
-        // §9a's purge guarantee is "no tag is computable and no mention is
-        // readable" once this returns. It holds of this space key and of
-        // everything wrapped under it — and in this build the namespace's
-        // entity graph is keyed under `ENTITY_KEY_SCOPE`, not under this
-        // space, so the mentions and name tags of the space just purged
-        // remain readable to a holder of the namespace's entity keystore.
-        // Said rather than hidden, every time it happens.
-        tracing::warn!(
-            target: "brain_server::keys",
-            namespace,
-            space,
-            entity_scope = ENTITY_KEY_SCOPE,
-            "space key destroyed; the entity graph's key tree is namespace-scoped in this \
-             build, so this purge does not make this space's name tags incomputable nor its \
-             mentions unreadable — only a namespace-level destruction does",
-        );
         Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// The entity half.
-// ---------------------------------------------------------------------------
+/// A space's entity keys. Never fails here: a space that holds no key, or
+/// whose key a purge destroyed, refuses at the first tag or seal, which is
+/// where a caller can act on it.
+impl EntityKeySource for NamespaceSpaceKeys {
+    fn space_keys(&self, scope: RowScope) -> Result<SpaceEntityKeys, MentionKeyError> {
+        Ok(Arc::new(MintOnFirstWrite {
+            inner: self.space(scope),
+        }))
+    }
+}
 
 /// The entity key source, minting a key the first time something is sealed
 /// under it — a subject's data key at that subject's first seal, and the
@@ -1040,10 +974,12 @@ impl std::fmt::Debug for MintOnFirstWrite {
 impl NameTagKey for MintOnFirstWrite {
     fn name_tag(
         &self,
+        generation: TagGeneration,
         entity_type: EntityTypeId,
         normalized_name: &str,
     ) -> Result<NameTag, MentionKeyError> {
-        self.inner.name_tag(entity_type, normalized_name)
+        self.inner
+            .name_tag(generation, entity_type, normalized_name)
     }
 }
 
@@ -1400,7 +1336,7 @@ mod tests {
         let generation_file = generation_custody_tree(&first.spaces_keystore());
         let reopened = Arc::new(d.sources());
         let (_, store) = d.shard("first-shard", NS_NAME, Arc::clone(&reopened));
-        assert!(store.entity_keys().is_ok());
+        assert!(store.entity_key_source().is_some());
         assert!(store
             .space_keys()
             .holds_space_key(&registry_ns, &registry_space));
@@ -1677,6 +1613,35 @@ mod tests {
         RowScope::from_bytes(NS.raw(), [0xAB; 16])
     }
 
+    /// The entity keys of the space `scope` in the namespace at `paths`,
+    /// once its key is minted the way space creation mints it.
+    fn created_space(
+        sources: &KeystoreKeySources,
+        paths: &NamespacePaths,
+        scope: RowScope,
+    ) -> SpaceEntityKeys {
+        let keys = sources.key_sources(paths).expect("keys open");
+        let (namespace, space) = brain_metadata::registry::keys::keystore_names(scope);
+        assert!(
+            keys.space
+                .mint_space_key(&namespace, &space)
+                .expect("space creation mints its key"),
+            "the space is new"
+        );
+        keys.entity
+            .space_keys(scope)
+            .expect("the space's entity keys")
+    }
+
+    /// Mint the key of the space `scope` through a store, as space creation does.
+    fn create_space(store: &brain_metadata::MetadataDb, scope: RowScope) {
+        let (namespace, space) = brain_metadata::registry::keys::keystore_names(scope);
+        assert!(store
+            .space_keys()
+            .mint_space_key(&namespace, &space)
+            .expect("space creation mints its key"));
+    }
+
     fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> MentionWrite {
         MentionWrite::named(
             subject,
@@ -1704,7 +1669,7 @@ mod tests {
         let store = d.store(Arc::new(d.sources()));
 
         assert!(
-            store.entity_keys().is_ok(),
+            store.entity_key_source().is_some(),
             "the entity graph's key source is attached when the store is opened"
         );
         let (ns_name, space_name) = brain_metadata::registry::keys::keystore_names(scope());
@@ -1723,7 +1688,7 @@ mod tests {
             let [person, ..] = brain_metadata::test_support::fixture_entity_types(&wtxn, NS.raw());
             entity_put(
                 &wtxn,
-                store.entity_keys().expect("key source"),
+                &*store.entity_keys(scope()).expect("key source"),
                 scope(),
                 id,
                 person,
@@ -1734,7 +1699,8 @@ mod tests {
         }
 
         let rtxn = store.read_txn().expect("rtxn");
-        let rendered = entity_rendered_name(&rtxn, store.entity_keys().unwrap(), id)
+        let keys = store.entity_keys(scope()).unwrap();
+        let rendered = entity_rendered_name(&rtxn, &*keys, id)
             .expect("render")
             .expect("the entity is named");
         assert_eq!(rendered.canonical_name, "Priya Raman");
@@ -1761,14 +1727,17 @@ mod tests {
         let paths = d.namespace("shard", NamespaceId::from(1));
 
         sources.key_sources(&paths).expect("keys open");
+        assert!(
+            !paths.registry_spaces_keystore().exists(),
+            "opening a namespace mints no space's key"
+        );
+        created_space(&sources, &paths, RowScope::from_bytes(1, [0xAB; 16]));
 
         assert!(
-            paths.entity_keystore().is_file(),
-            "the entity key tree is a file inside the namespace's directory"
+            paths.registry_spaces_keystore().is_file(),
+            "every space's key tree is in a file inside the namespace's directory"
         );
-        assert!(paths.entity_keystore().starts_with(paths.root()));
         assert!(paths.registry_spaces_keystore().starts_with(paths.root()));
-        assert!(!paths.registry_spaces_keystore().exists());
         assert!(paths.spaces_keystore().starts_with(paths.root()));
         assert!(!paths.spaces_keystore().exists());
 
@@ -1798,14 +1767,16 @@ mod tests {
     fn a_scoped_digest_through_the_namespaces_own_forwarder_reaches_its_key_source() {
         let d = Deployment::new();
         let sources = d.sources();
-        let here = sources
-            .key_sources(&d.namespace("shard", NamespaceId::from(1)))
-            .expect("first ns keys")
-            .entity;
-        let there = sources
-            .key_sources(&d.namespace("shard", NamespaceId::from(2)))
-            .expect("second ns keys")
-            .entity;
+        let here = created_space(
+            &sources,
+            &d.namespace("shard", NamespaceId::from(1)),
+            scope(),
+        );
+        let there = created_space(
+            &sources,
+            &d.namespace("shard", NamespaceId::from(2)),
+            scope(),
+        );
 
         let aad = RowAad::new(
             NS.raw().to_string(),
@@ -1861,32 +1832,59 @@ mod tests {
         ));
     }
 
-    /// A name tag is comparable across every subject in the scope and across
-    /// no two scopes — which is what makes it an index key at all, and what
-    /// makes destroying a scope's key destroy its whole index.
+    /// A name tag is comparable across every subject in the space and across
+    /// no two spaces — not two spaces of one namespace, nor two namespaces —
+    /// which is what makes it an index key at all, and what makes destroying a
+    /// space's key destroy its whole index.
     #[test]
-    fn a_name_tag_is_stable_within_a_namespace_and_differs_across_two() {
+    fn a_name_tag_is_stable_within_a_space_and_differs_across_spaces_and_namespaces() {
         let d = Deployment::new();
         let sources = d.sources();
-        let here = sources
-            .key_sources(&d.namespace("shard", NamespaceId::from(1)))
-            .expect("first ns keys")
-            .entity;
-        let there = sources
-            .key_sources(&d.namespace("shard", NamespaceId::from(2)))
-            .expect("second ns keys")
-            .entity;
+        let first = d.namespace("shard", NamespaceId::from(1));
+        let here = created_space(&sources, &first, scope());
+        let sibling = created_space(&sources, &first, RowScope::from_bytes(NS.raw(), [0xCD; 16]));
+        let there = created_space(
+            &sources,
+            &d.namespace("shard", NamespaceId::from(2)),
+            scope(),
+        );
 
-        let a = here.name_tag(EntityType::PERSON_ID, "priya raman").unwrap();
+        let a = here
+            .name_tag(
+                brain_metadata::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "priya raman",
+            )
+            .unwrap();
         assert_eq!(
             a,
-            here.name_tag(EntityType::PERSON_ID, "priya raman").unwrap(),
-            "two writes in one namespace compute one tag, or the uniqueness index is void"
+            here.name_tag(
+                brain_metadata::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "priya raman"
+            )
+            .unwrap(),
+            "two writes in one space compute one tag, or the uniqueness index is void"
+        );
+        assert_ne!(
+            a,
+            sibling
+                .name_tag(
+                    brain_metadata::TagGeneration::FIRST,
+                    EntityType::PERSON_ID,
+                    "priya raman"
+                )
+                .unwrap(),
+            "no two spaces of one namespace share one"
         );
         assert_ne!(
             a,
             there
-                .name_tag(EntityType::PERSON_ID, "priya raman")
+                .name_tag(
+                    brain_metadata::TagGeneration::FIRST,
+                    EntityType::PERSON_ID,
+                    "priya raman"
+                )
                 .unwrap(),
             "and no two namespaces share one"
         );
@@ -1922,10 +1920,11 @@ mod tests {
     fn a_subject_data_key_is_minted_at_its_first_seal_and_never_by_a_probe() {
         let d = Deployment::new();
         let sources = d.sources();
-        let keys = sources
-            .key_sources(&d.namespace("shard", NamespaceId::from(1)))
-            .expect("keys")
-            .entity;
+        let keys = created_space(
+            &sources,
+            &d.namespace("shard", NamespaceId::from(1)),
+            scope(),
+        );
 
         assert!(
             !keys.holds_subject(subject()),
@@ -1975,10 +1974,11 @@ mod tests {
 
         let d = Deployment::new();
         let sources = d.sources();
-        let keys = sources
-            .key_sources(&d.namespace("shard", NamespaceId::from(1)))
-            .expect("keys")
-            .entity;
+        let keys = created_space(
+            &sources,
+            &d.namespace("shard", NamespaceId::from(1)),
+            scope(),
+        );
 
         assert!(
             !keys.holds_space_payload_key(),
@@ -2042,7 +2042,7 @@ mod tests {
             brain_metadata::MetadataDb::open(d.dir.path().join("keyless.redb")).expect("open");
         assert!(
             matches!(
-                keyless.entity_keys(),
+                keyless.entity_keys(scope()),
                 Err(brain_metadata::EntityOpError::Key(
                     MentionKeyError::NoSpaceKey
                 ))
@@ -2061,16 +2061,16 @@ mod tests {
         // under another's. Both hold a key for this subject; neither holds
         // the other's.
         let other = Deployment::new();
-        let mine = d
-            .sources()
-            .key_sources(&d.namespace("shard", NamespaceId::from(1)))
-            .expect("mine")
-            .entity;
-        let theirs = other
-            .sources()
-            .key_sources(&other.namespace("shard", NamespaceId::from(1)))
-            .expect("theirs")
-            .entity;
+        let mine = created_space(
+            &d.sources(),
+            &d.namespace("shard", NamespaceId::from(1)),
+            scope(),
+        );
+        let theirs = created_space(
+            &other.sources(),
+            &other.namespace("shard", NamespaceId::from(1)),
+            scope(),
+        );
         let aad = MentionAad::stable(
             scope(),
             EntityId::new(),
@@ -2110,8 +2110,7 @@ mod tests {
     /// deployment, the first purge recorded by any keystore would leave every
     /// other keystore permanently behind a head it cannot reach, because the
     /// record names a key id those keystores do not hold. A single
-    /// `SPACE_DELETE` would then stop every other namespace from activating,
-    /// and stop the purged namespace's own entity keystore too.
+    /// `SPACE_DELETE` would then stop every other namespace from activating.
     ///
     /// So each keystore has its own log. This is the test that says so: a
     /// purge in one namespace, then every other key source still opens from
@@ -2128,10 +2127,17 @@ mod tests {
             brain_metadata::registry::keys::keystore_names(RowScope::from_bytes(11, [0xEE; 16]));
         let (sibling_ns, sibling_space) =
             brain_metadata::registry::keys::keystore_names(RowScope::from_bytes(11, [0xDD; 16]));
-        let (by_ns, by_space) =
-            brain_metadata::registry::keys::keystore_names(RowScope::from_bytes(12, [0xFF; 16]));
+        let by_scope = RowScope::from_bytes(12, [0xFF; 16]);
+        let (by_ns, by_space) = brain_metadata::registry::keys::keystore_names(by_scope);
+        let tag = |keys: &SpaceEntityKeys| {
+            keys.name_tag(
+                brain_metadata::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "priya raman",
+            )
+        };
 
-        // Both namespaces hold space keys, and both entity trees are live.
+        // Both namespaces hold space keys, and every space's entity tree is live.
         let purged_keys = first.key_sources(&purged).expect("purged ns");
         let by_keys = first.key_sources(&bystander).expect("bystander ns");
         assert!(purged_keys
@@ -2143,6 +2149,16 @@ mod tests {
             .mint_space_key(&sibling_ns, &sibling_space)
             .unwrap());
         assert!(by_keys.space.mint_space_key(&by_ns, &by_space).unwrap());
+        let purged_tree = purged_keys
+            .entity
+            .space_keys(RowScope::from_bytes(11, [0xEE; 16]))
+            .unwrap();
+        let sibling_tree = purged_keys
+            .entity
+            .space_keys(RowScope::from_bytes(11, [0xDD; 16]))
+            .unwrap();
+        let sibling_tag = tag(&sibling_tree).expect("a live space computes tags");
+        assert!(tag(&purged_tree).is_ok());
 
         // A purge: the space key is destroyed, recorded and replicated.
         purged_keys
@@ -2156,11 +2172,19 @@ mod tests {
                 .holds_space_key(&sibling_ns, &sibling_space),
             "a purge destroys the one space's key and no other in the namespace"
         );
+        assert!(
+            tag(&purged_tree).is_err(),
+            "no tag of the purged space is computable once its key is destroyed"
+        );
+        assert_eq!(
+            tag(&sibling_tree).expect("the sibling space still computes tags"),
+            sibling_tag,
+            "and the sibling's tags are the ones it computed before the purge"
+        );
 
         // Re-open the whole deployment from disk, as a restart does. Every
         // keystore has to open — the bystander's, and the purged namespace's
-        // own entity tree, which shares neither a key nor a log with the space
-        // key that died.
+        // own, whose other spaces outlive the key that died.
         let after = Arc::new(d.sources());
         let by_again = after
             .key_sources(&bystander)
@@ -2170,10 +2194,7 @@ mod tests {
             "and still holds its own space key"
         );
         assert!(
-            by_again
-                .entity
-                .name_tag(EntityType::PERSON_ID, "priya raman")
-                .is_ok(),
+            tag(&by_again.entity.space_keys(by_scope).unwrap()).is_ok(),
             "and its entity graph still computes tags"
         );
         let purged_again = after
@@ -2188,6 +2209,19 @@ mod tests {
         assert!(purged_again
             .space
             .holds_space_key(&sibling_ns, &sibling_space));
+        assert_eq!(
+            tag(&purged_again
+                .entity
+                .space_keys(RowScope::from_bytes(11, [0xDD; 16]))
+                .unwrap())
+            .expect("the sibling space computes tags after the reopen"),
+            sibling_tag
+        );
+        assert!(tag(&purged_again
+            .entity
+            .space_keys(RowScope::from_bytes(11, [0xEE; 16]))
+            .unwrap())
+        .is_err());
     }
 
     /// Two tenants whose shards interned them under the SAME `NamespaceId`
@@ -2231,16 +2265,31 @@ mod tests {
             "one interned id, two addresses, because each shard allocates its own",
         );
 
-        let acme = acme_store.entity_keys().expect("acme key source");
-        let globex = globex_store.entity_keys().expect("globex key source");
+        let acme_scope = RowScope::from_bytes(acme_id.raw(), [0xAB; 16]);
+        let globex_scope = RowScope::from_bytes(globex_id.raw(), [0xCD; 16]);
+        create_space(&acme_store, acme_scope);
+        create_space(&globex_store, globex_scope);
+        let acme = acme_store.entity_keys(acme_scope).expect("acme key source");
+        let globex = globex_store
+            .entity_keys(globex_scope)
+            .expect("globex key source");
 
         // The name-tag MAC key. A tag is the entity uniqueness index key, so
         // one shared tag key makes one tenant's index address the other's
         // rows.
         assert_ne!(
-            acme.name_tag(EntityType::PERSON_ID, "priya raman").unwrap(),
+            acme.name_tag(
+                brain_metadata::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "priya raman"
+            )
+            .unwrap(),
             globex
-                .name_tag(EntityType::PERSON_ID, "priya raman")
+                .name_tag(
+                    brain_metadata::TagGeneration::FIRST,
+                    EntityType::PERSON_ID,
+                    "priya raman"
+                )
                 .unwrap(),
             "two tenants must not compute one name tag for one name",
         );
@@ -2249,7 +2298,7 @@ mod tests {
         // tenants keying on one external identifier name the same subject;
         // what must not be the same is the key their mentions seal under.
         let acme_aad = MentionAad::stable(
-            RowScope::from_bytes(acme_id.raw(), [0xAB; 16]),
+            acme_scope,
             EntityId::new(),
             Some(subject()),
             NOW,
@@ -2273,7 +2322,7 @@ mod tests {
         // chain; the other tenant's rows stay readable and its keystore still
         // opens from disk, which a shared chain would refuse.
         let globex_aad = MentionAad::stable(
-            RowScope::from_bytes(globex_id.raw(), [0xCD; 16]),
+            globex_scope,
             EntityId::new(),
             Some(subject()),
             NOW,
@@ -2285,7 +2334,9 @@ mod tests {
 
         let signer = sources.signer().expect("signer");
         sources.key_sources(&acme_paths).expect("acme key sources");
-        let acme_erasure = Arc::clone(&sources.opened.lock()[&acme_paths.uuid()].erasure);
+        let acme_erasure = sources.opened.lock()[&acme_paths.uuid()]
+            .spaces
+            .space(acme_scope);
         acme_erasure
             .destroy_subject(&signer, subject(), 1_700_000_000_000)
             .expect("the erasure records its destruction");
@@ -2313,6 +2364,8 @@ mod tests {
                 .key_sources(&globex_paths)
                 .expect("the other tenant's keystore opens after the erasure")
                 .entity
+                .space_keys(globex_scope)
+                .expect("globex's space keys")
                 .holds_subject(subject()),
             "and still holds its own subject key",
         );
@@ -2334,17 +2387,15 @@ mod tests {
             brain_storage::NamespaceCatalog::reconcile(&shard_root, &[(1, "acme".to_owned())])
                 .expect("first catalog");
         let before = catalog.resolve(NamespaceId::from(1)).expect("address");
+        let space = RowScope::from_bytes(1, [0xAB; 16]);
         let aad = MentionAad::stable(
-            RowScope::from_bytes(1, [0xAB; 16]),
+            space,
             EntityId::new(),
             Some(subject()),
             NOW,
             MentionSequence::FIRST,
         );
-        let sealed = sources
-            .key_sources(&before)
-            .expect("keys")
-            .entity
+        let sealed = created_space(&sources, &before, space)
             .seal_mention(Some(subject()), &aad, b"Priya Raman")
             .expect("seal");
 
@@ -2360,6 +2411,8 @@ mod tests {
                 .key_sources(&after)
                 .expect("the renamed tenant's keystore opens")
                 .entity
+                .space_keys(space)
+                .expect("the space's keys")
                 .open_mention(Some(subject()), &aad, &sealed)
                 .expect("and reads what it sealed before the rename")
                 .as_slice(),
@@ -2379,6 +2432,7 @@ mod tests {
         let d = Deployment::new();
         let sources = Arc::new(d.sources());
         let store = d.store(Arc::clone(&sources));
+        create_space(&store, scope());
 
         let id = EntityId::new();
         {
@@ -2386,7 +2440,7 @@ mod tests {
             let [person, ..] = brain_metadata::test_support::fixture_entity_types(&wtxn, NS.raw());
             entity_put(
                 &wtxn,
-                store.entity_keys().expect("keys"),
+                &*store.entity_keys(scope()).expect("keys"),
                 scope(),
                 id,
                 person,
@@ -2401,11 +2455,11 @@ mod tests {
         // destroy anything. The tag key differs too, so nothing here claims
         // to be an erasure — only to be a row whose mentions do not open.
         let blind = Deployment::new();
-        let blind_keys = blind
-            .sources()
-            .key_sources(&blind.namespace("shard", NamespaceId::from(1)))
-            .expect("keys")
-            .entity;
+        let blind_keys = created_space(
+            &blind.sources(),
+            &blind.namespace("shard", NamespaceId::from(1)),
+            scope(),
+        );
 
         let rtxn = store.read_txn().expect("rtxn");
         assert!(
@@ -2426,7 +2480,7 @@ mod tests {
              which no write can produce, because a name must be non-empty"
         );
         assert!(
-            entity_rendered_name(&rtxn, store.entity_keys().unwrap(), id)
+            entity_rendered_name(&rtxn, &*store.entity_keys(scope()).unwrap(), id)
                 .expect("render")
                 .is_some(),
             "and the key source that wrote it still reads the name"

@@ -539,7 +539,6 @@ impl AmbiguityResolverWorker {
         // never to whichever tenant's proposal the sweep reached first.
         let (source_name, source_namespace, source_space) = {
             let db = metadata.as_ref();
-            let keys = db.entity_keys().map_err(|e| format!("entity keys: {e}"))?;
             let rtxn = db.read_txn().map_err(|e| format!("read_txn: {e}"))?;
             let t = rtxn
                 .open_table(ENTITIES_TABLE)
@@ -569,7 +568,10 @@ impl AmbiguityResolverWorker {
             // recheck must embed. An entity with no readable mention has no
             // surface to re-probe with, so the pair is left alone — pending,
             // not rejected.
-            let rendered = brain_metadata::entity::ops::entity_rendered_name(&rtxn, keys, source)
+            let keys = db
+                .entity_keys(r.scope())
+                .map_err(|e| format!("entity keys: {e}"))?;
+            let rendered = brain_metadata::entity::ops::entity_rendered_name(&rtxn, &*keys, source)
                 .map_err(|e| format!("source name: {e}"))?;
             // Unnamed: `None` is the absence, decided by the render.
             let Some(name) = rendered else {

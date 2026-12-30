@@ -962,8 +962,9 @@ fn entity_merge_then_repeat_is_exact() {
         proposals_removed: 2,
     };
     assert_eq!(checked, answer);
+    let base = f.next_lsn();
     assert_eq!(
-        f.commit(&edit, 2).unwrap(),
+        f.commit(&edit, base).unwrap(),
         SpaceEditOutcome::Applied(answer)
     );
     assert_eq!(f.entity_row(duplicate).merged_into(), Some(f.subject));
@@ -985,7 +986,7 @@ fn entity_merge_then_repeat_is_exact() {
         f.row(claim),
     );
     assert_eq!(
-        f.commit(&edit, 3).unwrap(),
+        f.commit(&edit, base + 1).unwrap(),
         SpaceEditOutcome::ExactRepeat {
             answer,
             at_unix_nanos: edit.origin().at_unix_nanos
@@ -1000,8 +1001,8 @@ fn entity_merge_then_repeat_is_exact() {
         ),
         rows_before
     );
-    assert_eq!(f.receipt(request).unwrap().lsn(), Lsn(2));
-    assert_eq!(f.next_lsn(), 4);
+    assert_eq!(f.receipt(request).unwrap().lsn(), Lsn(base));
+    assert_eq!(f.next_lsn(), base + 2);
 
     let again = f.edit(
         RequestId::new(),
@@ -1010,7 +1011,7 @@ fn entity_merge_then_repeat_is_exact() {
         f.merge_op(f.subject, duplicate),
     );
     assert!(matches!(
-        f.commit(&again, 4),
+        f.commit(&again, base + 2),
         Err(SpaceEditError::EntityMerge(EntityMergeOpError::AlreadyMerged(id, into)))
             if id == duplicate && into == f.subject
     ));
@@ -1022,6 +1023,7 @@ fn entity_unmerge_restores() {
     let duplicate = f.entity("augusta ada");
     let claim = f.claim_on(duplicate, "london", Polarity::Affirmed, TrustTier::Observed);
     let before = (f.entity_row(duplicate), f.row(claim));
+    let base = f.next_lsn();
     f.commit(
         &f.edit(
             RequestId::new(),
@@ -1029,7 +1031,7 @@ fn entity_unmerge_restores() {
             T0 + DAY,
             f.merge_op(f.subject, duplicate),
         ),
-        2,
+        base,
     )
     .unwrap();
 
@@ -1045,7 +1047,7 @@ fn entity_unmerge_restores() {
         survivor: f.subject,
     };
     assert_eq!(
-        f.commit(&edit, 3).unwrap(),
+        f.commit(&edit, base + 1).unwrap(),
         SpaceEditOutcome::Applied(answer)
     );
     let restored = f.entity_row(duplicate);
@@ -1065,7 +1067,7 @@ fn entity_unmerge_restores() {
     }
 
     assert_eq!(
-        f.commit(&edit, 4).unwrap(),
+        f.commit(&edit, base + 2).unwrap(),
         SpaceEditOutcome::ExactRepeat {
             answer,
             at_unix_nanos: edit.origin().at_unix_nanos
@@ -1078,7 +1080,7 @@ fn entity_unmerge_restores() {
         SpaceEditOp::EntityUnmerge { merged: duplicate },
     );
     assert!(matches!(
-        f.commit(&again, 5),
+        f.commit(&again, base + 3),
         Err(SpaceEditError::EntityMerge(EntityMergeOpError::NotMerged(id))) if id == duplicate
     ));
 }
@@ -1103,8 +1105,9 @@ fn entity_tombstone_clears_proposals() {
         id: duplicate,
         proposals_removed: 2,
     };
+    let base = f.next_lsn();
     assert_eq!(
-        f.commit(&edit, 2).unwrap(),
+        f.commit(&edit, base).unwrap(),
         SpaceEditOutcome::Applied(answer)
     );
     assert!(f.entity_row(duplicate).is_tombstoned());
@@ -1120,7 +1123,7 @@ fn entity_tombstone_clears_proposals() {
     }
 
     assert_eq!(
-        f.commit(&edit, 3).unwrap(),
+        f.commit(&edit, base + 1).unwrap(),
         SpaceEditOutcome::ExactRepeat {
             answer,
             at_unix_nanos: edit.origin().at_unix_nanos
@@ -1134,7 +1137,7 @@ fn entity_tombstone_clears_proposals() {
         SpaceEditOp::EntityTombstone { id: duplicate },
     );
     assert_eq!(
-        f.commit(&again, 4).unwrap(),
+        f.commit(&again, base + 2).unwrap(),
         SpaceEditOutcome::Applied(SpaceEditAnswer::EntityAlreadyTombstoned { id: duplicate })
     );
     assert_eq!(f.entity_row(duplicate), row);
@@ -1245,8 +1248,9 @@ fn relation_supersede_chains() {
         version: 2,
     };
     assert_eq!(f.check(&first).unwrap(), first_answer);
+    let base = f.next_lsn();
     assert_eq!(
-        f.commit(&first, 2).unwrap(),
+        f.commit(&first, base).unwrap(),
         SpaceEditOutcome::Applied(first_answer)
     );
     let second = f.edit(
@@ -1259,7 +1263,7 @@ fn relation_supersede_chains() {
         },
     );
     assert_eq!(
-        f.commit(&second, 3).unwrap(),
+        f.commit(&second, base + 1).unwrap(),
         SpaceEditOutcome::Applied(SpaceEditAnswer::RelationSuperseded {
             old: r2,
             new: r3,
@@ -1287,7 +1291,7 @@ fn relation_supersede_chains() {
 
     let rows_before = (f.relation_row(r1), f.relation_row(r2));
     assert_eq!(
-        f.commit(&first, 4).unwrap(),
+        f.commit(&first, base + 2).unwrap(),
         SpaceEditOutcome::ExactRepeat {
             answer: first_answer,
             at_unix_nanos: first.origin().at_unix_nanos
@@ -1304,7 +1308,7 @@ fn relation_supersede_chains() {
         },
     );
     assert!(matches!(
-        f.commit(&stale, 5),
+        f.commit(&stale, base + 3),
         Err(SpaceEditError::Relation(RelationOpError::AlreadySuperseded(id, by)))
             if id == r1 && by == r2
     ));
@@ -1323,8 +1327,9 @@ fn relation_tombstone_then_repeat() {
         SpaceEditOp::RelationTombstone { id: r1 },
     );
     let answer = SpaceEditAnswer::RelationTombstoned { id: r1 };
+    let base = f.next_lsn();
     assert_eq!(
-        f.commit(&edit, 2).unwrap(),
+        f.commit(&edit, base).unwrap(),
         SpaceEditOutcome::Applied(answer)
     );
     let row = f.relation_row(r1);
@@ -1332,7 +1337,7 @@ fn relation_tombstone_then_repeat() {
     assert_eq!(row.tombstoned_at_unix_nanos, Some(T0 + DAY));
 
     assert_eq!(
-        f.commit(&edit, 3).unwrap(),
+        f.commit(&edit, base + 1).unwrap(),
         SpaceEditOutcome::ExactRepeat {
             answer,
             at_unix_nanos: edit.origin().at_unix_nanos
@@ -1345,7 +1350,7 @@ fn relation_tombstone_then_repeat() {
         SpaceEditOp::RelationTombstone { id: r1 },
     );
     assert_eq!(
-        f.commit(&again, 4).unwrap(),
+        f.commit(&again, base + 2).unwrap(),
         SpaceEditOutcome::Applied(SpaceEditAnswer::RelationAlreadyTombstoned { id: r1 })
     );
     assert_eq!(f.relation_row(r1), row, "a second tombstone changes no row");
@@ -1359,7 +1364,7 @@ fn relation_tombstone_then_repeat() {
         SpaceEditOp::RelationTombstone { id: missing },
     );
     assert!(matches!(
-        f.commit(&refused, 5),
+        f.commit(&refused, base + 3),
         Err(SpaceEditError::Relation(RelationOpError::NotFound(id))) if id == missing
     ));
     assert!(f.receipt(unknown).is_none(), "a refusal commits nothing");
@@ -1371,7 +1376,8 @@ fn entity_conflicting_repeat_is_corruption() {
     let duplicate = f.entity("augusta ada");
     let request = RequestId::new();
     let original = f.edit(request, 1, T0 + DAY, f.merge_op(f.subject, duplicate));
-    f.commit(&original, 2).unwrap();
+    let base = f.next_lsn();
+    f.commit(&original, base).unwrap();
     let rows = (f.entity_row(f.subject), f.entity_row(duplicate));
 
     let other_digest = f.edit(request, 2, T0 + DAY, f.merge_op(f.subject, duplicate));
@@ -1389,15 +1395,15 @@ fn entity_conflicting_repeat_is_corruption() {
             ))
         ));
         assert!(matches!(
-            f.commit(conflicting, 3),
+            f.commit(conflicting, base + 1),
             Err(SpaceEditError::Corruption(
                 SpaceEditCorruption::ConflictingRepeat
             ))
         ));
     }
     assert_eq!((f.entity_row(f.subject), f.entity_row(duplicate)), rows);
-    assert_eq!(f.receipt(request).unwrap().lsn(), Lsn(2));
-    assert_eq!(f.next_lsn(), 3);
+    assert_eq!(f.receipt(request).unwrap().lsn(), Lsn(base));
+    assert_eq!(f.next_lsn(), base + 1);
 }
 
 #[test]

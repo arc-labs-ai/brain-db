@@ -1405,11 +1405,13 @@ pub fn statement_document(
     if scope.namespace() != namespace {
         return Ok(None);
     }
-    let keys = metadata.entity_keys().map_err(|error| error.to_string())?;
+    let keys = metadata
+        .entity_keys(scope)
+        .map_err(|error| error.to_string())?;
     let memories = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|error| error.to_string())?;
-    let name = |entity| scoped_entity_name(&rtxn, scope, keys, entity);
+    let name = |entity| scoped_entity_name(&rtxn, scope, &*keys, entity);
     let fact = project_fact_row(&rtxn, scope, &name, &memories, id, &row)
         .map_err(|error| error.to_string())?;
     Ok(Some(fact.map_or_else(

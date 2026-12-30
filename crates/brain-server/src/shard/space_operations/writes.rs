@@ -27,7 +27,7 @@ use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceUse, ResidentSpace
 use brain_protocol::envelope::response::{MemoryFeedbackResponse, ResponseBody, TxnCommitResponse};
 use brain_protocol::{ReextractResponse, StatementCreateResponse};
 use brain_storage::layout::SpacePaths;
-use brain_storage::wal::{Lsn, WalRecord};
+use brain_storage::wal::{DurableLsn, Lsn, WalRecord};
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
 use brain_workers::workers::space_consolidation::ConsolidationApplied;
 use brain_workers::workers::space_link::LinkCommit;
@@ -56,6 +56,7 @@ use super::erasure::{PendingSubjectErase, SpaceSubjectErasure, SubjectEraseWrite
 use super::errors::{owner_faulted, unavailable};
 use super::flow::{ProcessingBacklog, ProcessingFlow};
 use super::history_expiry::HistoryExpiry;
+use super::key_rotation::{KeyRotation, KeyRotationWrite, PendingKeyRotation};
 use super::memory_vectors::{MemoryVectorsWrite, PendingMemoryVectors};
 use super::now_unix_nanos;
 use super::reclaim::{PendingReclaim, ReclaimExpired};
@@ -132,6 +133,8 @@ pub enum SlotWrite {
     Restore(RestoreWrite, LaneReply<AdminRestoreOutcome>),
     /// An erasure of one subject from the generation.
     SubjectErase(SubjectEraseWrite, LaneReply<SpaceSubjectErasure>),
+    /// A rotation of the generation's root key.
+    KeyRotation(KeyRotationWrite, LaneReply<KeyRotation>),
     /// An operator requeue of memories for derivation.
     Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
     SchemaPage(SchemaPageWrite, LaneReply<()>),
@@ -457,6 +460,7 @@ impl SlotWrite {
             Self::Schema(_, reply) => Reply::Schema(reply, Err(refusal)),
             Self::Restore(_, reply) => Reply::Restore(reply, Err(refusal)),
             Self::SubjectErase(_, reply) => Reply::SubjectErase(reply, Err(refusal)),
+            Self::KeyRotation(_, reply) => Reply::KeyRotation(reply, Err(refusal)),
             Self::Reextract(_, reply) => Reply::Reextract(reply, Err(refusal)),
             Self::Requeue(_, reply) => Reply::Requeue(reply, Err(refusal)),
             Self::SchemaPage(_, reply) => Reply::SchemaPage(reply, Err(refusal)),
@@ -876,6 +880,7 @@ enum Reply {
         LaneReply<SpaceSubjectErasure>,
         Result<SpaceSubjectErasure, OpError>,
     ),
+    KeyRotation(LaneReply<KeyRotation>, Result<KeyRotation, OpError>),
     Reextract(
         LaneReply<ReextractResponse>,
         Result<ReextractResponse, OpError>,
@@ -961,6 +966,7 @@ impl Answer {
             Reply::Schema(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Restore(reply, result) => reply.send(result),
             Reply::SubjectErase(reply, result) => reply.send(result),
+            Reply::KeyRotation(reply, result) => reply.send(result),
             Reply::Reextract(reply, result) => reply.send(result),
             Reply::Requeue(reply, result) => reply.send(result),
             Reply::SchemaPage(reply, result) => reply.send(result),
@@ -1008,6 +1014,7 @@ pub enum PendingWrite {
     Schema(Box<PendingSchema>, LaneReply<ResponseBody>),
     Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
     SubjectErase(Box<PendingSubjectErase>, LaneReply<SpaceSubjectErasure>),
+    KeyRotation(Box<PendingKeyRotation>, LaneReply<KeyRotation>),
     Reextract(Box<PendingReextract>, LaneReply<ReextractResponse>),
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
     SchemaPage(Box<PendingSchemaPage>, LaneReply<()>),
@@ -1085,6 +1092,7 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::SessionForget(..) => true,
         SlotWrite::Reextract(..)
         | SlotWrite::Encode(..)
+        | SlotWrite::KeyRotation(..)
         | SlotWrite::ClearHint(..)
         | SlotWrite::Usage(..)
         | SlotWrite::RecallUsage(..)
@@ -1197,6 +1205,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             Reply::SubjectErase,
             |pending, reply| PendingWrite::SubjectErase(Box::new(pending), reply),
         ),
+        SlotWrite::KeyRotation(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::KeyRotation,
+            |pending, reply| PendingWrite::KeyRotation(Box::new(pending), reply),
+        ),
         SlotWrite::Reextract(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Reextract, |pending, reply| {
                 PendingWrite::Reextract(Box::new(pending), reply)
@@ -1287,8 +1301,9 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
 pub fn finish(
     ctx: &LaneCtx<'_>,
     pending: PendingWrite,
-    outcome: Result<Lsn, WalSinkError>,
+    receipt: Result<DurableLsn, WalSinkError>,
 ) -> Finished {
+    let outcome = receipt.clone().map(DurableLsn::lsn);
     let restores_source = matches!(&pending, PendingWrite::Restore(..));
     let memory_change = pending
         .memory_transition()
@@ -1392,6 +1407,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::SubjectErase(reply, result)),
+            }
+        }
+        PendingWrite::KeyRotation(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, receipt);
+            Finished {
+                effect,
+                answer: Answer(Reply::KeyRotation(reply, result)),
             }
         }
         PendingWrite::Reextract(pending, reply) => {

@@ -111,11 +111,13 @@ fn add_spelling(db: &crate::MetadataDb, entity: EntityId, spelling: &str) {
 }
 
 fn name_key(name: &str) -> OpenReferenceKey {
-    OpenReferenceKey::name(&keys(), name).unwrap().unwrap()
+    OpenReferenceKey::name(&keys(), crate::TagGeneration::FIRST, name)
+        .unwrap()
+        .unwrap()
 }
 
 fn description_key(description: &str) -> OpenReferenceKey {
-    OpenReferenceKey::description(&keys(), description)
+    OpenReferenceKey::description(&keys(), crate::TagGeneration::FIRST, description)
         .unwrap()
         .unwrap()
 }
@@ -875,10 +877,15 @@ fn a_description_anchored_to_a_merged_entity_moves_to_the_survivor_keeping_one_h
         let (_dir, mut db, _) = fixture();
         db.set_entity_keys(std::sync::Arc::new(keys()));
         let anchored = |anchor: EntityId| {
-            OpenReferenceKey::anchored_description(&keys(), domain.description, Some(anchor))
-                .unwrap()
-                .unwrap()
-                .tag()
+            OpenReferenceKey::anchored_description(
+                &keys(),
+                crate::TagGeneration::FIRST,
+                domain.description,
+                Some(anchor),
+            )
+            .unwrap()
+            .unwrap()
+            .tag()
         };
         let holder = |db: &crate::MetadataDb, anchor: EntityId| {
             let txn = db.write_txn().unwrap();
@@ -977,9 +984,14 @@ fn opened_anchored(
 fn unmerging_an_anchor_returns_the_descriptions_its_merge_moved() {
     for domain in DOMAINS {
         let anchored = |anchor: EntityId| {
-            OpenReferenceKey::anchored_description(&keys(), domain.description, Some(anchor))
-                .unwrap()
-                .unwrap()
+            OpenReferenceKey::anchored_description(
+                &keys(),
+                crate::TagGeneration::FIRST,
+                domain.description,
+                Some(anchor),
+            )
+            .unwrap()
+            .unwrap()
         };
         let holder = |db: &crate::MetadataDb, anchor: EntityId| {
             let txn = db.write_txn().unwrap();
@@ -1016,9 +1028,14 @@ fn unmerging_an_anchor_returns_the_descriptions_its_merge_moved() {
 fn an_open_entity_waiting_under_a_merged_anchor_waits_under_the_survivor_until_unmerged() {
     for domain in DOMAINS {
         let anchored = |anchor: EntityId| {
-            OpenReferenceKey::anchored_description(&keys(), domain.description, Some(anchor))
-                .unwrap()
-                .unwrap()
+            OpenReferenceKey::anchored_description(
+                &keys(),
+                crate::TagGeneration::FIRST,
+                domain.description,
+                Some(anchor),
+            )
+            .unwrap()
+            .unwrap()
         };
         let (_dir, mut db, _) = fixture();
         db.set_entity_keys(std::sync::Arc::new(keys()));
@@ -1400,9 +1417,14 @@ fn a_scoped_description_is_never_resolved_by_a_name_its_words_spell() {
             MentionOrder::Arrival,
         )
         .unwrap();
-        let key = OpenReferenceKey::anchored_description(&keys(), description, Some(anchor))
-            .unwrap()
-            .unwrap();
+        let key = OpenReferenceKey::anchored_description(
+            &keys(),
+            crate::TagGeneration::FIRST,
+            description,
+            Some(anchor),
+        )
+        .unwrap()
+        .unwrap();
         let unanchored = description_key(description).tag();
         hold_description(&txn, scope(), open, key, unanchored).unwrap();
         open_entity(&txn, scope(), open, &[key], &[], AT).unwrap();

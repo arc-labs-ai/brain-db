@@ -28,6 +28,7 @@ use brain_core::{
 };
 use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::relation::types::relation_type_intern;
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::{
     relation_create, relation_get, relation_list_from, relation_list_to, traverse, MetadataDb,
     RelationListFilter, RowScope, TraversalConfig, TraversalDirection, MAX_DEPTH,
@@ -59,7 +60,7 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
         normalize_name(name),
         T0,
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -71,7 +72,7 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -121,7 +122,7 @@ fn fresh_rel(t: RelationTypeId, from: EntityId, to: EntityId, symmetric: bool) -
 /// applying the rest of the sequence. Any other error is a test bug and
 /// panics.
 fn try_create(db: &MetadataDb, r: &Relation) {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     match relation_create(
         &wtxn,
         scope(),
@@ -131,7 +132,7 @@ fn try_create(db: &MetadataDb, r: &Relation) {
         T0,
     ) {
         Ok(_) => {
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
         Err(brain_metadata::RelationOpError::CardinalityViolation { .. }) => {
             // Pre-existing on-disk conflict (>1). The create is rejected
@@ -316,9 +317,9 @@ proptest! {
         // --- Symmetric: create (A, B). ---
         let r = fresh_rel(sym, a, b, true);
         let sym_id = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope(), T0);
             let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::NONE, &r, T0).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             id
         };
 
@@ -341,10 +342,10 @@ proptest! {
         // (B, A) resolves to the SAME edge — the reverse create dedups.
         let mirror = fresh_rel(sym, b, a, true);
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope(), T0);
             let mirror_id =
                 relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::NONE, &mirror, T0).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             prop_assert_eq!(mirror_id, sym_id, "(B,A) did not dedup onto (A,B)");
         }
         let rtxn = db.read_txn().unwrap();
@@ -355,9 +356,9 @@ proptest! {
         // --- Asymmetric: create (A, B) is one-directional. ---
         let ar = fresh_rel(asym, a, b, false);
         let asym_id = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope(), T0);
             let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::NONE, &ar, T0).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             id
         };
         let rtxn = db.read_txn().unwrap();
@@ -527,7 +528,7 @@ fn symmetric_bookend_visible_from_both_sides() {
     let t = intern_type(&db, "married_to_bk", Cardinality::ManyToMany, true);
     let r = fresh_rel(t, a, b, true);
     let id = {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope(), T0);
         let id = relation_create(
             &wtxn,
             scope(),
@@ -537,7 +538,7 @@ fn symmetric_bookend_visible_from_both_sides() {
             T0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     };
     let rtxn = db.read_txn().unwrap();

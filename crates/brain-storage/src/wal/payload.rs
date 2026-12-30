@@ -36,6 +36,7 @@ mod space_claim;
 mod space_derivation;
 mod space_edit;
 mod space_entity_vectors;
+mod space_key_rotation;
 mod space_link;
 mod space_retire;
 mod space_subject_erase;
@@ -66,6 +67,9 @@ pub use space_edit::{
 };
 pub use space_entity_vectors::{
     SpaceEntityVectorsPayload, SpaceEntityVectorsPayloadError, MAX_SPACE_ENTITY_VECTORS_BODY,
+};
+pub use space_key_rotation::{
+    SpaceKeyRotationPayload, SpaceKeyRotationPayloadError, SPACE_KEY_ROTATION_PAYLOAD_LEN,
 };
 pub use space_link::{SpaceLinkPayload, SpaceLinkPayloadError, MAX_SPACE_LINK_BODY};
 pub use space_retire::{SpaceRetirePayload, SpaceRetirePayloadError, SPACE_RETIRE_PAYLOAD_LEN};
@@ -854,6 +858,7 @@ impl WalPayload {
             WalRecordKind::SpaceUsage => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceRetire => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceSubjectErase => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceKeyRotation => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceConsolidation | WalRecordKind::OperationReceipt => {
                 return Err(WalPayloadError::ExactSpaceDispatch);
             }

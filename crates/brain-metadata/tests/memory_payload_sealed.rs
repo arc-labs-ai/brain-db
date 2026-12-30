@@ -39,37 +39,75 @@
 use redb::ReadableTable;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId, TrustTier};
 use brain_crypto::{
     generate_kek, KeyRing, Keystore, KeystoreError, LogSigner, LogVerifier, MemoryReplica,
 };
 use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+use brain_metadata::tables::memory_artifacts::{
+    ArtifactQuestion, ArtifactQuestionAnswer, ArtifactQuestionSource, ArtifactSection,
+    ArtifactSectionData, SourceSpan, ARTIFACT_SECTIONS_TABLE,
+};
 use brain_metadata::tables::memory_payload::{
     self, keying_of_row_in_write, MemoryPayloadClass, TextReader,
 };
 use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::test_support::graph_with_nodes_and_edges;
 use brain_metadata::{
-    ArtifactReader, InMemorySpaceKeys, MemoryPayload, MemoryPayloadError, MetadataDb, RowScope,
-    SubjectId,
+    ArtifactBundle, ArtifactReader, InMemorySpaceKeys, MemoryPayload, MemoryPayloadError,
+    MetadataDb, QuestionsSection, RowScope, SubjectId,
+};
+use brain_protocol::envelope::response::{
+    EncodeGraphNode, EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField,
+    EncodeStageRecord,
 };
 
-const NS: &str = "acme";
 const SPACE: &str = "prod";
 const AT_MS: u64 = 1_700_000_000_000;
 
 /// The text an erasure must make unreadable.
 const SECRET_TEXT: &str = "alice banked at northgate credit union until march";
 
-/// The bundle an erasure must make unreadable with it: the analyzed terms of
-/// the text above and an entity node whose display name IS the entity name §9a counts as sealed.
-const SECRET_BUNDLE: &str = concat!(
-    r#"{"keyword_fields":[{"field":"text","terms":["alice","bank","northgate","credit","union"]}],"#,
-    r#""graph":{"nodes":[{"id":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"name":"Northgate Credit Union","kind":"entity","#,
-    r#""type_qname":"acme:Organization"}],"edges":[]}}"#,
-);
-
 type Keys = KeystoreEntityKeys<Arc<MemoryReplica>>;
+
+/// The artifacts an erasure must make unreadable with the text: the analyzed
+/// terms of [`SECRET_TEXT`] and an entity node whose display name IS the
+/// entity name §9a counts as sealed.
+fn secret_artifact() -> EncodeStageArtifact {
+    EncodeStageArtifact {
+        keyword_fields: vec![EncodeStageKeywordField {
+            field: "text".into(),
+            terms: ["alice", "bank", "northgate", "credit", "union"]
+                .map(String::from)
+                .to_vec(),
+        }],
+        graph: Some(EncodeStageGraph {
+            nodes: vec![EncodeGraphNode {
+                id: [0; 16],
+                name: Some("Northgate Credit Union".into()),
+                kind: "entity".into(),
+                type_qname: "acme:Organization".into(),
+            }],
+            edges: Vec::new(),
+        }),
+        ..EncodeStageArtifact::default()
+    }
+}
+
+/// The sections the write path seals for [`secret_artifact`].
+fn secret_sections() -> [ArtifactSectionData; 2] {
+    let artifact = secret_artifact();
+    [
+        ArtifactSectionData::Keywords(artifact.keyword_fields),
+        ArtifactSectionData::Graph(artifact.graph),
+    ]
+}
+
+/// The bundle a reader assembles from [`secret_sections`].
+fn secret_bundle() -> ArtifactBundle {
+    ArtifactBundle::of_outputs(secret_artifact())
+}
 
 fn alice() -> SubjectId {
     SubjectId::from_bytes([1; 16])
@@ -130,11 +168,10 @@ impl Deployment {
     /// and every delegated write would refuse here while succeeding in a real
     /// deployment.
     fn keyed(&self, space: &str, subjects: &[SubjectId]) -> Arc<Keys> {
-        let keys = Arc::new(KeystoreEntityKeys::new(
+        let keys = Arc::new(KeystoreEntityKeys::for_space(
             self.open_keystore(space).unwrap(),
             self.ring(),
-            NS,
-            space,
+            labelled(space),
         ));
         keys.mint_space_key().unwrap();
         keys.mint_space_payload_key().unwrap();
@@ -180,7 +217,10 @@ fn write_memory(db: &MetadataDb, id: MemoryId, subject: Option<SubjectId>) {
 }
 
 fn write_memory_in(db: &MetadataDb, id: MemoryId, subject: Option<SubjectId>, at_space: SpaceId) {
-    let keys = db.subject_keys();
+    let keys = db.subject_keys(scope());
+    let keys = keys
+        .as_deref()
+        .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys);
     let wtxn = db.write_txn().unwrap();
     {
         let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -189,19 +229,31 @@ fn write_memory_in(db: &MetadataDb, id: MemoryId, subject: Option<SubjectId>, at
     }
     let keying = keying_of_row_in_write(&wtxn, id).unwrap();
     memory_payload::put_text_keyed(&wtxn, keys, &keying, id, SECRET_TEXT.as_bytes()).unwrap();
-    memory_payload::put_artifacts_keyed(&wtxn, keys, &keying, id, SECRET_BUNDLE.as_bytes())
-        .unwrap();
+    memory_payload::put_artifact_sections(&wtxn, keys, &keying, secret_sections()).unwrap();
     wtxn.commit().unwrap();
 }
 
 fn read_text(db: &MetadataDb, id: MemoryId) -> Result<Option<String>, MemoryPayloadError> {
     let rtxn = db.read_txn().unwrap();
-    TextReader::open(&rtxn, db.subject_keys(), scope())?.get_string(id)
+    TextReader::open(
+        &rtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        scope(),
+    )?
+    .get_string(id)
 }
 
-fn read_bundle(db: &MetadataDb, id: MemoryId) -> Result<Option<String>, MemoryPayloadError> {
+fn read_bundle(
+    db: &MetadataDb,
+    id: MemoryId,
+) -> Result<Option<ArtifactBundle>, MemoryPayloadError> {
     let rtxn = db.read_txn().unwrap();
-    ArtifactReader::open(&rtxn, db.subject_keys(), scope())?.get_string(id)
+    ArtifactReader::open(
+        &rtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        scope(),
+    )?
+    .bundle(id)
 }
 
 /// The stored value, straight off the table, with no key in the picture.
@@ -269,8 +321,9 @@ fn and_its_analyzed_terms_and_node_names_are_unreadable_too() {
 
     write_memory(&db, id, Some(alice()));
     let before = read_bundle(&db, id).unwrap().expect("a live key reads it");
-    assert!(
-        before.contains("northgate") && before.contains("Northgate Credit Union"),
+    assert_eq!(
+        before,
+        secret_bundle(),
         "the fixture bundle really carries the analyzed terms and the node name"
     );
 
@@ -305,8 +358,8 @@ fn a_memory_whose_key_is_intact_still_reads_after_another_subjects_erasure() {
         "one subject's erasure reaches exactly that subject's memories"
     );
     assert_eq!(
-        read_bundle(&db, his).unwrap().as_deref(),
-        Some(SECRET_BUNDLE),
+        read_bundle(&db, his).unwrap(),
+        Some(secret_bundle()),
         "and leaves the other subject's bundle readable"
     );
 }
@@ -393,9 +446,13 @@ fn a_payload_moved_to_another_scope_does_not_open() {
     // Read the relocated row in ITS own scope, under the same live key.
     let rtxn = db.read_txn().unwrap();
     let other_scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::from([0xCD; 16]));
-    let got = TextReader::open(&rtxn, db.subject_keys(), other_scope)
-        .unwrap()
-        .get_string(elsewhere);
+    let got = TextReader::open(
+        &rtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        other_scope,
+    )
+    .unwrap()
+    .get_string(elsewhere);
     assert_eq!(
         got,
         Err(MemoryPayloadError::Unreadable),
@@ -420,7 +477,7 @@ fn a_memorys_text_does_not_open_as_its_artifact_bundle() {
     let keying = memory_payload::keying(&rtxn, scope(), id).unwrap();
     assert_eq!(
         memory_payload::open(
-            db.subject_keys(),
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
             &keying,
             MemoryPayloadClass::Artifacts,
             &text_payload,
@@ -514,12 +571,21 @@ fn multibyte_utf8_survives_both_payload_classes_byte_for_byte() {
     let keys = dep.keyed(SPACE, &[alice()]);
     let (_dir, db) = store(&keys);
 
-    let bundle = format!(r#"{{"keyword_fields":[{{"field":"text","terms":["{MULTIBYTE}"]}}]}}"#);
+    let bundle = ArtifactBundle::of_outputs(EncodeStageArtifact {
+        keyword_fields: vec![EncodeStageKeywordField {
+            field: "text".into(),
+            terms: vec![MULTIBYTE.into()],
+        }],
+        ..EncodeStageArtifact::default()
+    });
     for (id, subject, expected_class) in [
         (MemoryId::from_raw(12), Some(alice()), "sealed"),
         (MemoryId::from_raw(13), None, "unattributed"),
     ] {
-        let subject_keys = db.subject_keys();
+        let subject_keys = db.subject_keys(scope());
+        let subject_keys = subject_keys
+            .as_deref()
+            .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys);
         let wtxn = db.write_txn().unwrap();
         {
             let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -529,7 +595,7 @@ fn multibyte_utf8_survives_both_payload_classes_byte_for_byte() {
         let keying = keying_of_row_in_write(&wtxn, id).unwrap();
         memory_payload::put_text_keyed(&wtxn, subject_keys, &keying, id, MULTIBYTE.as_bytes())
             .unwrap();
-        memory_payload::put_artifacts_keyed(&wtxn, subject_keys, &keying, id, bundle.as_bytes())
+        memory_payload::put_artifacts_keyed(&wtxn, subject_keys, &keying, id, bundle.clone())
             .unwrap();
         wtxn.commit().unwrap();
 
@@ -539,9 +605,9 @@ fn multibyte_utf8_survives_both_payload_classes_byte_for_byte() {
             "{expected_class} memory text must come back byte-for-byte"
         );
         assert_eq!(
-            read_bundle(&db, id).unwrap().as_deref(),
-            Some(bundle.as_str()),
-            "{expected_class} artifact bundle must come back byte-for-byte"
+            read_bundle(&db, id).unwrap().as_ref(),
+            Some(&bundle),
+            "{expected_class} artifact bundle must come back equal"
         );
     }
 }
@@ -645,7 +711,229 @@ fn no_subject_erasure_reaches_an_unattributed_memorys_text() {
          is why this class stays in I4's NOT-REACHED column"
     );
     assert!(
-        db.subject_keys().unwrap().holds_space_payload_key(),
+        db.subject_keys(scope()).unwrap().holds_space_payload_key(),
         "and the key itself survives every subject destruction"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The stored section format.
+// ---------------------------------------------------------------------------
+
+/// Every artifact section reads back equal to what was written, in both seal
+/// classes, including every 16-byte id it carries: graph node ids, edge
+/// endpoints, the record's memory id (wider than 64 bits) and a question
+/// answer's statement id. A stored id keeps the one shape the wire allows — a
+/// 16-byte byte string — so a section holding a node is never unreadable.
+#[test]
+fn every_artifact_section_and_each_id_in_it_reads_back_equal_to_what_was_written() {
+    let dep = Deployment::new();
+    let keys = dep.keyed(SPACE, &[alice()]);
+    let (_dir, db) = store(&keys);
+
+    let graph = graph_with_nodes_and_edges();
+    let statement = StatementId::from_bytes([0xC3; 16]);
+    let span = SourceSpan::new(6, 12).unwrap();
+
+    for (id, subject) in [
+        (MemoryId::from_be_bytes([0xD4; 16]), Some(alice())),
+        (MemoryId::from_be_bytes([0xE5; 16]), None),
+    ] {
+        let record = EncodeStageRecord {
+            memory_id: u128::from_be_bytes(id.to_be_bytes()),
+            kind: 1,
+            salience: 0.5,
+            ingested_at: 1_700_000_000_000_000_000,
+            created_at: None,
+            vector_dim: 384,
+            text_len: SECRET_TEXT.len() as u32,
+            lsn: 42,
+        };
+        let keywords = vec![EncodeStageKeywordField {
+            field: "text".into(),
+            terms: vec!["northgate".into()],
+        }];
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&id.to_be_bytes(), row(id, subject, space()))
+            .unwrap();
+        let keying = keying_of_row_in_write(&wtxn, id).unwrap();
+        memory_payload::put_artifact_sections(
+            &wtxn,
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+            &keying,
+            [
+                ArtifactSectionData::Record(Some(record.clone())),
+                ArtifactSectionData::Keywords(keywords.clone()),
+                ArtifactSectionData::Graph(Some(graph.clone())),
+                ArtifactSectionData::Questions(vec![ArtifactQuestion {
+                    ordinal: 0,
+                    text: "Where did alice bank?".into(),
+                    source: ArtifactQuestionSource::Turn,
+                    answer: Some(ArtifactQuestionAnswer::new(span, statement)),
+                }]),
+            ],
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let keys = db.subject_keys(scope());
+        let reader =
+            ArtifactReader::open(&rtxn, keys.as_deref().map(|keys| keys as _), scope()).unwrap();
+        assert_eq!(
+            reader.graph(id).unwrap(),
+            Some(graph.clone()),
+            "the graph section, node ids and edge endpoints included, reads back as written"
+        );
+        let outputs = reader
+            .outputs(id)
+            .unwrap()
+            .expect("the sections are present");
+        assert_eq!(outputs.record, Some(record));
+        assert_eq!(outputs.keyword_fields, keywords);
+        assert_eq!(outputs.graph, Some(graph.clone()));
+        let page = reader
+            .section(id, ArtifactSection::Questions, usize::MAX)
+            .unwrap()
+            .expect("the questions section is present");
+        let ArtifactSectionData::Questions(questions) = page.data else {
+            panic!("the questions section reads as questions");
+        };
+        let answer = questions[0].answer.expect("the answer survives");
+        assert_eq!(answer.statement_id(), statement);
+        assert_eq!(answer.span(), span);
+    }
+}
+
+/// An artifact bundle written whole — record, keyword fields, a graph with
+/// nodes and edges, and questions at a revision — reads back whole and equal,
+/// in both seal classes.
+#[test]
+fn an_artifact_bundle_holding_a_graph_with_nodes_reads_back_equal() {
+    let dep = Deployment::new();
+    let keys = dep.keyed(SPACE, &[alice()]);
+    let (_dir, db) = store(&keys);
+    let statement = StatementId::from_bytes([0xC3; 16]);
+    let span = SourceSpan::new(6, 12).unwrap();
+
+    for (id, subject) in [
+        (MemoryId::from_be_bytes([0xD6; 16]), Some(alice())),
+        (MemoryId::from_be_bytes([0xE7; 16]), None),
+    ] {
+        let bundle = ArtifactBundle::of_outputs(EncodeStageArtifact {
+            record: Some(EncodeStageRecord {
+                memory_id: u128::from_be_bytes(id.to_be_bytes()),
+                kind: 1,
+                salience: 0.5,
+                ingested_at: 1_700_000_000_000_000_000,
+                created_at: None,
+                vector_dim: 384,
+                text_len: SECRET_TEXT.len() as u32,
+                lsn: 42,
+            }),
+            keyword_fields: vec![EncodeStageKeywordField {
+                field: "text".into(),
+                terms: vec!["northgate".into()],
+            }],
+            graph: Some(graph_with_nodes_and_edges()),
+            ..EncodeStageArtifact::default()
+        })
+        .with_questions(QuestionsSection::Present {
+            revision: Some(7),
+            questions: vec![ArtifactQuestion {
+                ordinal: 0,
+                text: "Where did alice bank?".into(),
+                source: ArtifactQuestionSource::Turn,
+                answer: Some(ArtifactQuestionAnswer::new(span, statement)),
+            }],
+        });
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&id.to_be_bytes(), row(id, subject, space()))
+            .unwrap();
+        let keying = keying_of_row_in_write(&wtxn, id).unwrap();
+        memory_payload::put_artifacts_keyed(
+            &wtxn,
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+            &keying,
+            id,
+            bundle.clone(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let read = read_bundle(&db, id)
+            .unwrap()
+            .expect("the bundle's sections are present");
+        assert_eq!(read, bundle);
+        assert_eq!(
+            read.graph(),
+            Some(&graph_with_nodes_and_edges()),
+            "node ids and edge endpoints come back as written"
+        );
+        assert!(matches!(
+            read.questions(),
+            QuestionsSection::Present {
+                revision: Some(7),
+                ..
+            }
+        ));
+    }
+}
+
+/// A stored section whose bytes are cut short is refused with the section it
+/// belongs to and a typed `Unreadable` — never a panic, never an empty graph.
+#[test]
+fn a_truncated_stored_graph_section_is_refused_as_unreadable() {
+    let dep = Deployment::new();
+    let keys = dep.keyed(SPACE, &[alice()]);
+    let (_dir, db) = store(&keys);
+    let id = MemoryId::from_raw(16);
+    write_memory(&db, id, Some(alice()));
+
+    let wtxn = db.write_txn().unwrap();
+    {
+        let mut table = wtxn.open_table(ARTIFACT_SECTIONS_TABLE).unwrap();
+        let MemoryPayload::Subject(mut sealed) = table
+            .get(ArtifactSection::Graph.key(id))
+            .unwrap()
+            .expect("the graph section is stored")
+            .value()
+        else {
+            panic!("a subject-named row stores a subject-keyed seal");
+        };
+        sealed.ciphertext.truncate(sealed.ciphertext.len() / 2);
+        table
+            .insert(
+                ArtifactSection::Graph.key(id),
+                MemoryPayload::Subject(sealed),
+            )
+            .unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let keys = db.subject_keys(scope());
+    let reader =
+        ArtifactReader::open(&rtxn, keys.as_deref().map(|keys| keys as _), scope()).unwrap();
+    let error = reader.graph(id).unwrap_err();
+    assert_eq!(error.section, ArtifactSection::Graph);
+    assert_eq!(error.source, MemoryPayloadError::Unreadable);
+    assert_eq!(
+        reader.outputs(id).err(),
+        Some(MemoryPayloadError::Unreadable),
+        "a reader assembling every section refuses rather than dropping the graph"
+    );
+}
+
+/// The space a test names by `label`, distinct for every label.
+fn labelled(label: &str) -> brain_metadata::RowScope {
+    let mut id = [0u8; 16];
+    for (slot, byte) in id.iter_mut().zip(label.bytes()) {
+        *slot = byte;
+    }
+    brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), id)
 }

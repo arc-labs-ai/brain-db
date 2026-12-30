@@ -35,9 +35,11 @@
 //! # Rotation invalidates every tag
 //!
 //! A new space key is a new MAC key, so every stored tag becomes
-//! incomputable and the uniqueness index stops matching. A rotation
-//! therefore reindexes the tags from the mentions, or it is refused
-//! ([`TagReindex`]) — never committed with the index silently voided.
+//! incomputable and the uniqueness index stops matching. A rotation is
+//! therefore staged in the keystore, logged, applied to the tag index under
+//! both keys, and only then activated
+//! ([`crate::Keystore::stage_space_key_rotation`]): the index and the key are
+//! never on different generations once the rotation is complete.
 
 use std::fmt;
 
@@ -180,94 +182,6 @@ impl NameTagMacKey {
     }
 }
 
-/// Why a rotation was refused, as the caller that could not reindex states
-/// it. A refusal leaves the space on its old key, where every stored tag is
-/// still valid.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{detail}")]
-pub struct ReindexRefused {
-    /// What the caller could not do, for the operator's log.
-    pub detail: String,
-}
-
-impl ReindexRefused {
-    /// Refuse with a reason.
-    #[must_use]
-    pub fn new(detail: impl Into<String>) -> Self {
-        Self {
-            detail: detail.into(),
-        }
-    }
-}
-
-/// Reindexing every entity name tag in a space under a new MAC key.
-///
-/// A space-key rotation changes the name-tag MAC key, so every stored tag
-/// becomes incomputable at once. The preimages — the entity mentions — are
-/// outside this crate, so the keystore cannot reindex and must not pretend
-/// the index survived: a rotation is committed only once an implementation
-/// of this trait reports the tags recomputed, and is otherwise refused.
-pub trait TagReindex {
-    /// Recompute every stored name tag in `(namespace, space)` from its
-    /// mentions, replacing the tags keyed by `old` with tags keyed by `new`.
-    /// An entity row with no surviving mention has no preimage to reindex and
-    /// is collected rather than carried forward.
-    ///
-    /// Returns how many tags were rewritten, which the rotation reports.
-    ///
-    /// # Errors
-    /// [`ReindexRefused`] when the tags cannot be recomputed — which refuses
-    /// the rotation rather than voiding the index.
-    fn reindex(
-        &mut self,
-        namespace: &str,
-        space: &str,
-        old: &NameTagMacKey,
-        new: &NameTagMacKey,
-    ) -> Result<usize, ReindexRefused>;
-}
-
-/// A reindexer that refuses every rotation.
-///
-/// What a caller with no route to the mentions passes, so that the refusal is
-/// explicit at the call site instead of being a silently voided index.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RefuseReindex;
-
-impl TagReindex for RefuseReindex {
-    fn reindex(
-        &mut self,
-        _namespace: &str,
-        _space: &str,
-        _old: &NameTagMacKey,
-        _new: &NameTagMacKey,
-    ) -> Result<usize, ReindexRefused> {
-        Err(ReindexRefused::new(
-            "this caller cannot reach the entity mentions, so no tag can be recomputed",
-        ))
-    }
-}
-
-/// A reindexer for a space that holds no tags.
-///
-/// The one space where a rotation needs no reindex: a space configured to
-/// refuse entity extraction has no entity rows and therefore no tags. Using
-/// it anywhere else voids the entity index.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoEntityTags;
-
-impl TagReindex for NoEntityTags {
-    fn reindex(
-        &mut self,
-        _namespace: &str,
-        _space: &str,
-        _old: &NameTagMacKey,
-        _new: &NameTagMacKey,
-    ) -> Result<usize, ReindexRefused> {
-        Ok(0)
-    }
-}
-
 /// The ring that wraps the keys one level below `material`.
 ///
 /// Uniform at every level of the tree: a parent's wrapping subkey is a keyed
@@ -401,33 +315,6 @@ mod tests {
             a.name_tag_mac_key().mac(preimage),
             b.name_tag_mac_key().mac(preimage),
             "a tag is comparable across no two spaces"
-        );
-    }
-
-    #[test]
-    fn a_reindexer_that_cannot_reach_the_mentions_refuses() {
-        let sk = SpaceKey::generate().unwrap();
-        let new = SpaceKey::generate().unwrap();
-        let refused = RefuseReindex
-            .reindex(
-                "acme",
-                "prod",
-                &sk.name_tag_mac_key(),
-                &new.name_tag_mac_key(),
-            )
-            .unwrap_err();
-        assert!(refused.detail.contains("mentions"), "{refused}");
-        assert_eq!(
-            NoEntityTags
-                .reindex(
-                    "acme",
-                    "prod",
-                    &sk.name_tag_mac_key(),
-                    &new.name_tag_mac_key()
-                )
-                .unwrap(),
-            0,
-            "a space that refuses entity extraction holds no tag to reindex"
         );
     }
 

@@ -384,19 +384,23 @@ pub fn dispatch(
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
-    /// The entity key source a name-touching phase needs. A space with none
-    /// is in the same state a purged space is in, and refuses the write.
-    fn required<'s>(
-        store: &'s brain_metadata::MetadataDb,
+    /// The entity keys of the write's space, which a name-touching phase
+    /// needs. A space with none is in the same state a purged space is in,
+    /// and refuses the write.
+    fn required(
+        store: &brain_metadata::MetadataDb,
+        scope: brain_metadata::RowScope,
         phase: &Phase,
-    ) -> Result<&'s dyn brain_metadata::tables::entity_mention::EntityKeys, ApplyError> {
-        store.entity_keys().map(|k| k as _).map_err(|e| {
+    ) -> Result<brain_metadata::SpaceEntityKeys, ApplyError> {
+        store.entity_keys(scope).map_err(|e| {
             ApplyError::Metadata(format!(
                 "phase {} needs the entity key source: {e}",
                 phase.tag()
             ))
         })
     }
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    let optional = || store.entity_keys(scope).ok();
     match phase {
         Phase::UpsertMemory { .. } => memory::apply_upsert_memory(
             wtxn,
@@ -405,23 +409,23 @@ pub fn dispatch(
             // write needs the subject key source exactly as a name-touching
             // phase does. A space with none refuses the write rather than
             // storing the text in the clear.
-            required(store, phase)?,
+            &*required(store, scope, phase)?,
             phase,
             write,
         ),
         Phase::UpsertEntity { .. } => {
-            entity::apply_upsert_entity(wtxn, required(store, phase)?, phase, write)
+            entity::apply_upsert_entity(wtxn, &*required(store, scope, phase)?, phase, write)
         }
         Phase::UpsertStatement { .. } => statement::apply_upsert_statement(
             wtxn,
-            store.entity_keys().ok().map(|keys| keys as _),
+            optional().as_deref().map(|keys| keys as _),
             phase,
             write,
         ),
         // The qualified relation row and its graph postings share one write transaction.
         Phase::UpsertRelation { .. } => relation::apply_upsert_relation(
             wtxn,
-            store.entity_keys().ok().map(|keys| keys as _),
+            optional().as_deref().map(|keys| keys as _),
             phase,
             write,
         ),
@@ -430,7 +434,7 @@ pub fn dispatch(
         Phase::Unlink { .. } => edge::apply_unlink(wtxn, phase, write),
         Phase::Tombstone { target, .. } => match target {
             crate::write::TombstoneTarget::Entity(_) => {
-                entity::apply_tombstone_entity(wtxn, required(store, phase)?, phase, write)
+                entity::apply_tombstone_entity(wtxn, &*required(store, scope, phase)?, phase, write)
             }
             crate::write::TombstoneTarget::Statement(_) => {
                 statement::apply_tombstone_statement(wtxn, phase, write)
@@ -442,13 +446,13 @@ pub fn dispatch(
         Phase::Supersede { target, .. } => match target {
             crate::write::SupersedeTarget::Statement(_) => statement::apply_supersede_statement(
                 wtxn,
-                store.entity_keys().ok().map(|keys| keys as _),
+                optional().as_deref().map(|keys| keys as _),
                 phase,
                 write,
             ),
             crate::write::SupersedeTarget::Relation(_) => relation::apply_supersede_relation(
                 wtxn,
-                store.entity_keys().ok().map(|k| k as _),
+                optional().as_deref().map(|keys| keys as _),
                 phase,
                 write,
             ),
@@ -457,10 +461,10 @@ pub fn dispatch(
         Phase::VoidStatement { .. } => statement::apply_void_statement(wtxn, phase, write),
         Phase::RetierStatement { .. } => statement::apply_retier_statement(wtxn, phase, write),
         Phase::UpdateEntity { .. } => {
-            entity::apply_update_entity(wtxn, required(store, phase)?, phase, write)
+            entity::apply_update_entity(wtxn, &*required(store, scope, phase)?, phase, write)
         }
         Phase::RenameEntity { .. } => {
-            entity::apply_rename_entity(wtxn, required(store, phase)?, phase, write)
+            entity::apply_rename_entity(wtxn, &*required(store, scope, phase)?, phase, write)
         }
         Phase::UnmergeEntities { .. } => entity::apply_unmerge_entities(wtxn, phase, write),
         Phase::MergeEntities { .. } => entity::apply_merge_entities(wtxn, phase, write),

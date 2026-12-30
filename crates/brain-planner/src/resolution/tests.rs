@@ -672,7 +672,7 @@ mod index {
         brain_metadata::test_support::fixture_entity_types(&wtxn, scope().namespace_id);
         entity_put(
             &wtxn,
-            db.entity_keys().expect("keys"),
+            &*db.entity_keys(scope()).expect("keys"),
             scope(),
             id,
             EntityType::PERSON_ID,

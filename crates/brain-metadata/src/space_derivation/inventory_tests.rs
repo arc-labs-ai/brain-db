@@ -1034,7 +1034,9 @@ fn canonical_identity_and_source_admission_follow_the_selected_pin() {
     let before = VersionRead::open(&read, scope, Some(T0)).unwrap();
     let after = VersionRead::open(&read, scope, Some(T0 + 1)).unwrap();
     let entity_type = EntityType::PERSON_ID;
-    let name_tag = crate::entity::ops::name_tag_of(&keys, entity_type, "Inlet").unwrap();
+    let name_tag =
+        crate::entity::ops::name_tag_of(&keys, crate::TagGeneration::FIRST, entity_type, "Inlet")
+            .unwrap();
     let name = VersionRow::EntityName {
         entity_type,
         name_tag,

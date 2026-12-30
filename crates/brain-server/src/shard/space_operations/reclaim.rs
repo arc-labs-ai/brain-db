@@ -354,7 +354,10 @@ mod tests {
                         assert_eq!(record.kind, WalRecordKind::SpaceTransaction);
                         let transaction = SpaceTransactionPayload::decode(&record.payload).unwrap();
                         assert_eq!(transaction.members().len(), 2);
-                        message.reply.send(Ok(vec![Lsn(1)])).unwrap();
+                        message
+                            .reply
+                            .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(1))]))
+                            .unwrap();
                     };
                     let (count, ()) = tokio::join!(reclaim(), sync);
                     assert_eq!(count.unwrap(), 2);

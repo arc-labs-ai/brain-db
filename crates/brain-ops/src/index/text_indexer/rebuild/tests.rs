@@ -200,7 +200,7 @@ fn put_entity(metadata: &mut MetadataDb, name: &str, type_id: EntityTypeId) -> E
     let wtxn = metadata.write_txn().expect("wtxn");
     brain_metadata::entity::ops::entity_put_named(
         &wtxn,
-        metadata.entity_keys().unwrap(),
+        &*metadata.entity_keys(__ts()).unwrap(),
         __ts(),
         &entity,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
@@ -310,7 +310,7 @@ fn create_statement(
         .unwrap();
     brain_metadata::tables::memory_payload::put_text_self_scoped(
         &txn,
-        Some(metadata.entity_keys().unwrap()),
+        Some(&*metadata.entity_keys(__ts()).unwrap()),
         source,
         b"evidence",
     )
@@ -343,7 +343,7 @@ fn create_statement(
             __ts(),
             brain_core::SessionId::NONE,
             &stmt,
-            metadata.entity_keys().unwrap(),
+            &*metadata.entity_keys(__ts()).unwrap(),
             0,
         )
         .expect("create")
@@ -496,7 +496,7 @@ fn rebuild_memory_text_indexes_the_memory_text_alone() {
         &wtxn,
         Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
         with_bundle,
-        &serde_json::to_vec(&artifact).expect("serialize artifact"),
+        brain_metadata::ArtifactBundle::of_outputs(artifact),
     )
     .expect("insert artifact");
     wtxn.commit().expect("commit");
@@ -569,7 +569,7 @@ fn rebuild_statements_indexes_an_event_fact_with_a_source_citation() {
         __ts(),
         SessionId::NONE,
         &event,
-        metadata.entity_keys().unwrap(),
+        &*metadata.entity_keys(__ts()).unwrap(),
         at,
     )
     .expect("create event");

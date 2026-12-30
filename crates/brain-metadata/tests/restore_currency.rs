@@ -5,7 +5,9 @@ use brain_core::{
 };
 use brain_metadata::cascade::{cascade_forget_to_statements, cascade_revert_forget, UndoWriteCtx};
 use brain_metadata::statement::resolve::{contest_names, contest_resolve};
-use brain_metadata::test_support::{open_fixture_store, write_memory, FIXTURE_TYPE_NAMESPACE};
+use brain_metadata::test_support::{
+    open_fixture_store, write_memory, FixtureGraphWrite, FIXTURE_TYPE_NAMESPACE,
+};
 use brain_metadata::{
     entity_put_named, normalize_name, pack_evidence_ids, predicate_intern, statement_cell_read,
     statement_create, statement_get, DeclScope, MetadataDb, RowScope,
@@ -34,7 +36,7 @@ impl Cell {
         let db = open_fixture_store(dir.path().join("metadata.redb"), FIXTURE_TYPE_NAMESPACE);
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xab; 16]);
         let subject = EntityId::new();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope, NOW);
         for slot in [A_MEMORY, B_MEMORY, C_MEMORY] {
             write_memory(&wtxn, scope, memory(slot)).unwrap();
         }
@@ -67,7 +69,7 @@ impl Cell {
             NOW,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         Self {
             _dir: dir,
             db,
@@ -78,7 +80,7 @@ impl Cell {
     }
 
     fn assert_claim(&self, object: &str, polarity: Polarity, slot: u16, at: u64) -> StatementId {
-        let wtxn = self.db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, at);
         let extractor = ExtractorId::from(0);
         let evidence = pack_evidence_ids(
             &wtxn,
@@ -109,12 +111,12 @@ impl Cell {
             statement_create(&wtxn, self.scope, SessionId::NONE, &claim, at).unwrap(),
             claim.id
         );
-        wtxn.commit().unwrap();
+        wtxn.publish();
         claim.id
     }
 
     fn forget(&self, slot: u16, at: u64) {
-        let wtxn = self.db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, at);
         let summary = cascade_forget_to_statements(
             &wtxn,
             memory(slot),
@@ -126,15 +128,15 @@ impl Cell {
         )
         .unwrap();
         assert_eq!(summary.tombstoned_statement_ids.len(), 1);
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     fn restore_a(&self) {
-        let wtxn = self.db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, NOW + 4);
         let summary =
             cascade_revert_forget(&wtxn, self.scope, memory(A_MEMORY), NOW + 4, 100).unwrap();
         assert_eq!(summary.statements_untombstoned, 1);
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     fn claim(&self, id: StatementId) -> Statement {
@@ -190,10 +192,10 @@ fn restored_contest_loser_points_at_the_winner() {
     assert_eq!(cell.claim(b).currency, Currency::Contested);
     cell.forget(A_MEMORY, NOW + 2);
 
-    let wtxn = cell.db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&cell.db, cell.scope, NOW + 3);
     assert!(contest_names(&wtxn, cell.scope, cell.subject, cell.predicate, a).unwrap());
     contest_resolve(&wtxn, cell.scope, cell.subject, cell.predicate, b, NOW + 3).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     cell.assert_current(&[unrelated, b], NOW + 3);
 
     cell.restore_a();
@@ -258,9 +260,9 @@ fn restored_contest_member_never_links_an_unrelated_value() {
     assert_eq!(cell.claim(b).currency, Currency::Contested);
     cell.forget(A_MEMORY, NOW + 2);
 
-    let wtxn = cell.db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&cell.db, cell.scope, NOW + 3);
     contest_resolve(&wtxn, cell.scope, cell.subject, cell.predicate, b, NOW + 3).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     cell.assert_current(&[unrelated, b], NOW + 3);
     cell.forget(C_MEMORY, NOW + 4);
     cell.assert_current(&[unrelated], NOW + 4);

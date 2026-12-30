@@ -41,6 +41,7 @@ use brain_metadata::tables::statement::{
     STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
     STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::{
     entity_get, entity_put_named, entity_tombstone, normalize_name, predicate_intern,
     relation_create, relation_get, relation_list_from, relation_list_to, relation_type_intern,
@@ -99,9 +100,9 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
 }
 
 fn put_entity_with_id(db: &MetadataDb, id: EntityId, name: &str) {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     put_entity_in(&wtxn, id, name);
-    wtxn.commit().unwrap();
+    wtxn.publish();
 }
 
 /// A Fact predicate with an Entity or Value object; `single` declares it
@@ -174,9 +175,9 @@ fn root_claim(subject: EntityId, predicate: PredicateId, object: StatementObject
 }
 
 fn create_claim(db: &MetadataDb, s: &Statement, at: u64) -> StatementId {
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), at);
     let id = statement_create(&wtxn, scope(), SessionId::NONE, s, at).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -195,7 +196,7 @@ fn new_relation(rt: RelationTypeId, from: EntityId, to: EntityId, symmetric: boo
 }
 
 fn create_relation(db: &MetadataDb, r: &Relation) -> RelationId {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     let id = relation_create(
         &wtxn,
         scope(),
@@ -205,7 +206,7 @@ fn create_relation(db: &MetadataDb, r: &Relation) -> RelationId {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -213,7 +214,7 @@ fn try_create_relation(
     db: &MetadataDb,
     r: &Relation,
 ) -> Result<RelationId, brain_metadata::RelationOpError> {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     let out = relation_create(
         &wtxn,
         scope(),
@@ -223,13 +224,13 @@ fn try_create_relation(
         T0,
     );
     if out.is_ok() {
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
     out
 }
 
 fn merge(db: &MetadataDb, survivor: EntityId, merged: EntityId, at: u64) {
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), at);
     merge_entity(
         &wtxn,
         survivor,
@@ -242,14 +243,14 @@ fn merge(db: &MetadataDb, survivor: EntityId, merged: EntityId, at: u64) {
         at,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 }
 
 fn try_unmerge(db: &MetadataDb, merged: EntityId, at: u64) -> Result<EntityId, EntityMergeOpError> {
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), at);
     let out = unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), at);
     if out.is_ok() {
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
     out
 }
@@ -873,11 +874,11 @@ mod unmerge {
 
         let winner = root_claim(s, pred, text("Bergen"));
         let w = {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope(), T0 + 2 * SECOND);
             let id =
                 statement_supersede(&wtxn, scope(), SessionId::NONE, r, &winner, T0 + 2 * SECOND)
                     .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             id
         };
         let w_row = statement(&db, w);
@@ -947,9 +948,9 @@ mod unmerge {
     }
 
     fn tombstone(db: &MetadataDb, id: EntityId) {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
         entity_tombstone(&wtxn, &fixture_entity_keys(), id).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     /// Statements never go back to an entity tombstoned after the merge.
@@ -1010,7 +1011,7 @@ mod supersession {
         let pred = intern_pred(&db, "history_lives_in", OBJECT_VALUE, true);
         let first = create_claim(&db, &root_claim(m, pred, text("Paris")), T0);
         let second = {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope(), T0 + SECOND);
             let id = statement_supersede(
                 &wtxn,
                 scope(),
@@ -1020,7 +1021,7 @@ mod supersession {
                 T0 + SECOND,
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             id
         };
         (dir, db, s, m, first, second)
@@ -1208,9 +1209,9 @@ mod relation {
         let a = put_entity(&db, "Live A");
         let gone = put_entity(&db, "Gone G");
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope(), T0);
             entity_tombstone(&wtxn, &fixture_entity_keys(), gone).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
         let knows = intern_rel_type(&db, "tomb_knows", Cardinality::ManyToMany, false);
         let refused = try_create_relation(&db, &new_relation(knows, a, gone, false));
@@ -1258,7 +1259,7 @@ mod traversal {
         other: Option<(RelationTypeId, usize)>,
     ) -> (EntityId, Vec<EntityId>) {
         let hub = EntityId::new();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
         put_entity_in(&wtxn, hub, "Hub");
         let mut reached = Vec::new();
         let mut make = |ty: RelationTypeId, n: usize, tag: &str, keep: bool| {
@@ -1284,7 +1285,7 @@ mod traversal {
         }
         make(rt, leaves, "Leaf", true);
         drop(make);
-        wtxn.commit().unwrap();
+        wtxn.publish();
         reached.sort_by_key(|e| e.to_bytes());
         (hub, reached)
     }

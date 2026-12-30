@@ -27,6 +27,7 @@ use brain_core::{
 use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::{statement_cell_read, statement_create, StatementOpError};
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 
 const T0: u64 = 1_700_000_000_000_000_000;
@@ -56,7 +57,7 @@ fn put_entity(db: &MetadataDb, scope: RowScope, id: EntityId, name: &str) {
         normalize_name(name),
         T0,
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope, T0);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -68,7 +69,7 @@ fn put_entity(db: &MetadataDb, scope: RowScope, id: EntityId, name: &str) {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 }
 
 fn intern_single(db: &MetadataDb, name: &str) -> PredicateId {
@@ -172,9 +173,9 @@ fn the_resident_space_may_still_claim_about_its_own_subject() {
     put_entity(&db, space_a(), subject, "priya");
 
     let s = claim(subject, predicate, "engineer");
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&db, space_a(), T0);
     statement_create(&wtxn, space_a(), SessionId::NONE, &s, T0).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 
     let rtxn = db.read_txn().unwrap();
     let readout = statement_cell_read(&rtxn, space_a(), subject, predicate, 0).unwrap();
@@ -196,9 +197,9 @@ fn two_spaces_cannot_share_one_cell() {
 
     {
         let s = claim(subject, predicate, "engineer");
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, space_a(), T0);
         statement_create(&wtxn, space_a(), SessionId::NONE, &s, T0).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
     {
         let s = claim(subject, predicate, "auditor");

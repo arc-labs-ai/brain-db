@@ -60,10 +60,12 @@ use crate::entity::ops::{
     entity_identity_get, entity_identity_get_inside_wtxn, entity_rendered_name,
     entity_rendered_name_inside_wtxn, EntityOpError,
 };
+use crate::entity::rotation::TagSnapshot;
 use crate::row_aad::{push_hex, SPACE_KEYED};
 use crate::tables::entity::EntityMetadata;
 use crate::tables::entity_mention::{
-    EntityKeys, MentionKeyError, NameTag, NameTagKey, RowAad, SubjectDataKeys, NAME_TAG_LEN,
+    EntityKeys, MentionKeyError, NameTag, NameTagKey, RowAad, SubjectDataKeys, TagGeneration,
+    NAME_TAG_LEN,
 };
 use crate::tables::scope::RowScope;
 use crate::tables::vector_pointer::mark_reclaim_identity_changed;
@@ -411,7 +413,7 @@ impl std::fmt::Debug for EmbedRequest {
 impl EmbedRequest {
     /// The request to embed `spelling`, the canonical spelling of `entity`
     /// that a queue read rendered, sealed under `sealed_under`'s key (`None`
-    /// for the space payload key). Apply stores its vector only while the
+    /// for the space payload key), tagged in tag generation `generation`. Apply stores its vector only while the
     /// entity is still spelled so and its spelling still comes from that
     /// subject's mention.
     ///
@@ -420,11 +422,12 @@ impl EmbedRequest {
     /// spelling.
     pub fn new(
         keys: &dyn NameTagKey,
+        generation: TagGeneration,
         entity: EntityId,
         spelling: String,
         sealed_under: Option<SubjectId>,
     ) -> Result<Self, SpaceEntityVectorsError> {
-        let name = spelling_tag(keys, &spelling)?;
+        let name = spelling_tag(keys, generation, &spelling)?;
         Ok(Self {
             entity,
             spelling,
@@ -936,23 +939,22 @@ pub fn entity_embed_queue(
     };
     let mut out = Vec::with_capacity(queued.len());
     for entity in queued {
-        let live = entity_identity_get(txn, entity)?.is_some_and(|row| is_live(&row));
-        let rendered = if live {
-            entity_rendered_name(txn, keys, entity)?
-        } else {
-            None
+        let live = entity_identity_get(txn, entity)?.filter(is_live);
+        let rendered = match &live {
+            Some(_) => entity_rendered_name(txn, keys, entity)?,
+            None => None,
         };
-        out.push(match rendered {
-            Some(rendered) => {
+        out.push(match (rendered, live) {
+            (Some(rendered), Some(row)) => {
                 let spelling = rendered.canonical_name;
                 EmbedCandidate::Embed(EmbedRequest {
                     entity,
-                    name: spelling_tag(keys, &spelling)?,
+                    name: spelling_tag(keys, txn.tag_generation(row.scope())?, &spelling)?,
                     spelling,
                     sealed_under: rendered.subject,
                 })
             }
-            None => EmbedCandidate::Unnamed(entity),
+            _ => EmbedCandidate::Unnamed(entity),
         });
     }
     Ok(out)
@@ -1326,7 +1328,9 @@ fn settle(
     else {
         return Ok(EntityVectorSettlement::Requeued);
     };
-    if rendered.subject != *sealed_under || spelling_tag(keys, &rendered.canonical_name)? != *name {
+    if rendered.subject != *sealed_under
+        || spelling_tag(keys, txn.tag_generation(scope)?, &rendered.canonical_name)? != *name
+    {
         return Ok(EntityVectorSettlement::Requeued);
     }
     Ok(if vector.is_some() {
@@ -1907,12 +1911,16 @@ fn entity_row_id(entity: EntityId) -> u128 {
 
 /// A keyed tag of the exact canonical spelling a vector embeds; it confirms
 /// no guessed spelling to a reader without the tag key.
-fn spelling_tag(keys: &dyn NameTagKey, spelling: &str) -> Result<NameTag, SpaceEntityVectorsError> {
+fn spelling_tag(
+    keys: &dyn NameTagKey,
+    generation: TagGeneration,
+    spelling: &str,
+) -> Result<NameTag, SpaceEntityVectorsError> {
     let mut preimage = String::with_capacity(SPELLING_TAG_DOMAIN.len() + spelling.len());
     preimage.push_str(SPELLING_TAG_DOMAIN);
     preimage.push_str(spelling);
     let tag = keys
-        .name_tag(SPELLING_TAG_TYPE, &preimage)
+        .name_tag(generation, SPELLING_TAG_TYPE, &preimage)
         .map_err(SpaceEntityVectorsError::NameTag);
     preimage.zeroize();
     tag
@@ -2724,7 +2732,7 @@ mod tests {
         create(&f, 0x42, "Acme Corporation", None, 3);
         let mut candidates = queue(&f, &keys()).into_iter();
         let mut alice = request(candidates.next().unwrap());
-        alice.name = spelling_tag(&keys(), "Alice J.").unwrap();
+        alice.name = spelling_tag(&keys(), crate::TagGeneration::FIRST, "Alice J.").unwrap();
         let wrong_subject = {
             let mut acme = request(candidates.next().unwrap());
             acme.sealed_under = Some(ALICE);
@@ -2767,13 +2775,21 @@ mod tests {
         let alice = request(candidates.next().unwrap());
         let rebuilt = EmbedRequest::new(
             &keys(),
+            crate::TagGeneration::FIRST,
             alice.entity(),
             alice.spelling().to_owned(),
             alice.sealed_under(),
         )
         .unwrap();
         assert_eq!(rebuilt, alice);
-        let stale = EmbedRequest::new(&keys(), entity_id(0x42), "Acme Corp".into(), None).unwrap();
+        let stale = EmbedRequest::new(
+            &keys(),
+            crate::TagGeneration::FIRST,
+            entity_id(0x42),
+            "Acme Corp".into(),
+            None,
+        )
+        .unwrap();
         let sealed = record(
             1,
             vec![
