@@ -610,14 +610,29 @@ smoke. The release binary cannot build natively on macOS.
 
 ### What CI actually gates
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is authoritative:
-`cargo fmt --check`; a `cargo metadata --locked` check that the lockfile agrees
-with the manifest; a workspace build of all targets; the test suite (sequential
-link and `--test-threads=1`, because the release-shaped link graph and the
-per-test shard startup each OOM the runner otherwise); doctests; `clippy
---all-features -D warnings`; `cargo doc` with `RUSTDOCFLAGS=-D warnings`; and a
-release build of `brain-server`. Separate jobs run Miri over `brain-storage`'s
-unsafe byte-logic units and `cargo audit`. `fuzz/` holds cargo-fuzz targets.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is authoritative. Its
+jobs run in parallel:
+
+- **Lint** — `cargo fmt --check`, a `cargo metadata --locked` check that the
+  lockfile agrees with the manifest, `clippy --all-features -D warnings`, and a
+  compile check of benches and examples.
+- **Cargo doc** (`RUSTDOCFLAGS=-D warnings`), **Doc tests** and a **Release
+  build smoke** of `brain-server`.
+- **Build tests** — builds every test binary once, without debug info, and
+  writes one `cargo nextest archive` per shard group (`server`: brain-server;
+  `rest`: every other crate).
+- **Test (group k/n)** — each job downloads only its group's archive and runs
+  one nextest hash partition of it with `--profile ci`: no retries, and
+  brain-server's tests one at a time, since each boots a shard.
+- **Build & test** — the required check; it passes only when every job above
+  passed.
+
+[`.github/scripts/test-shards.sh`](.github/scripts/test-shards.sh) holds the
+group table. `check` fails unless every lib, bin and test target of every
+workspace member is in exactly one group; `check-archives` fails unless every
+built test binary is in exactly one archive. A new crate joins `rest`.
+Separate jobs run Miri over `brain-storage`'s unsafe byte-logic units and
+`cargo audit`. `fuzz/` holds cargo-fuzz targets.
 
 Note that CI does **not** run the criterion benches. They stay compile-checked
 and are operator-run tools, not gates.

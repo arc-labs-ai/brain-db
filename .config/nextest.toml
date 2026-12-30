@@ -23,13 +23,12 @@ heavy-server = { max-threads = 1 }
 filter = 'package(brain-server)'
 test-group = 'heavy-server'
 
-# CI profile: same behavior, plus retry genuinely-flaky live/integration tests
-# once so a transient TCP/timeout blip doesn't fail the whole gate. Select with
-# `cargo nextest run --profile ci`.
+# CI profile: same behavior, and no retries — a test that fails once fails the
+# gate. Select with `cargo nextest run --profile ci`.
 [profile.ci]
 fail-fast = false
 slow-timeout = { period = "120s", terminate-after = 10 }
-retries = 1
+retries = 0
 
 [[profile.ci.overrides]]
 filter = 'package(brain-server)'
