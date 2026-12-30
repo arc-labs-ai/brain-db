@@ -1212,6 +1212,7 @@ mod session_scope_tests {
         StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
     };
     use brain_metadata::entity::ops::{entity_put, MentionWrite};
+    use brain_metadata::test_support::FixtureGraphWrite;
     use brain_protocol::envelope::request::ReasonRequest;
     use futures_lite::future::block_on;
 
@@ -1290,7 +1291,7 @@ mod session_scope_tests {
 
     fn name(f: &Fixture, session: u64, spelling: &str) -> EntityId {
         let store = f.ctx.tenant_store().unwrap();
-        let wtxn = store.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&store, f.ctx.caller_scope(), 1);
         brain_metadata::test_support::fixture_entity_types(
             &wtxn,
             f.ctx.caller_scope().namespace_id,
@@ -1311,7 +1312,7 @@ mod session_scope_tests {
             ),
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -1324,7 +1325,7 @@ mod session_scope_tests {
         object: &str,
     ) -> StatementId {
         let store = f.ctx.tenant_store().unwrap();
-        let wtxn = store.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&store, f.ctx.caller_scope(), 1);
         let predicate = predicate_get_or_create(&wtxn);
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             f.ids[memory],
@@ -1356,7 +1357,7 @@ mod session_scope_tests {
             1,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 

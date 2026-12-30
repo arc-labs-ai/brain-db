@@ -18,12 +18,11 @@ use brain_protocol::ops::memory::{
 
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::RecallSlots;
-use crate::query::{
-    attach_reach, entity_occurrences, EventAdjacency, OccurrenceAccess, Reach, ReachAdmission,
-};
+use crate::query::{attach_reach, OccurrenceAccess, Reach, ReachAdmission};
 use crate::recall_limits::{GRAPH_DEPTH, HOP_SEEDS};
 use crate::retrieval::filters::{assertion_time_matches, posted_time_matches};
 
+use super::adjacency::{entity_occurrences, EventAdjacency};
 use super::cue_terms::WeightedCue;
 use super::gate::{
     match_evidence_path, record_vote, EvidenceView, LiveEvidencePath, MatchedOperands,

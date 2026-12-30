@@ -11,7 +11,6 @@ use super::{
     WorkBudget,
 };
 
-mod adjacency;
 mod answer_proof;
 mod completion;
 mod expand;
@@ -26,7 +25,6 @@ pub use scratch::{sort_by, Scratch, Table};
 mod scratch;
 mod seek;
 
-pub use adjacency::{entity_occurrences, EventAdjacency};
 pub use answer_proof::{
     AnswerAmbiguity, AnswerAtom, AnswerDelivery, AnswerDeliveryFailure, AnswerDerivation,
     AnswerDisposition, AnswerInsufficiency, AnswerNegativeRule, AnswerOccurrence, AnswerProjector,

@@ -88,6 +88,8 @@ use crate::executor::{
     QuantizedVector, ResidentHypeVectors, ResidentStatementVectors, StatementVectorWidth,
 };
 
+#[path = "resident_exact_recall_adjacency.rs"]
+mod adjacency;
 #[path = "resident_exact_recall_consolidated.rs"]
 mod consolidated;
 #[path = "resident_exact_recall_coverage.rs"]
