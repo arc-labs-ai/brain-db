@@ -53,6 +53,8 @@ unicode-segmentation = "1.13.2"
 unicode-normalization.workspace = true
 
 [dev-dependencies]
+# Resolver tests open fixture stores through `brain_metadata::test_support`.
+brain-metadata = { path = "../brain-metadata", features = ["test-support"] }
 tempfile = { workspace = true }
 criterion.workspace = true
 # Property tests exercise resolver determinism + threshold

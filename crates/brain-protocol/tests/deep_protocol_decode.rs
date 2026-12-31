@@ -1939,11 +1939,60 @@ mod integers {
         }
 
         let link = link_body(0.5);
-        assert!(RequestBody::decode(Opcode::LinkReq, &with_field(&link, "kind", uint(8))).is_ok());
-        assert_malformed(
-            RequestBody::decode(Opcode::LinkReq, &with_field(&link, "kind", uint(9))),
-            "edge kind 9",
-        );
+        let kinds = edge_kinds();
+        let link_kind =
+            |value: Value| RequestBody::decode(Opcode::LinkReq, &with_field(&link, "kind", value));
+        for kind in kinds {
+            match link_kind(uint(u64::from(kind as u8))) {
+                Ok(RequestBody::Link(decoded)) => assert_eq!(decoded.kind, kind),
+                other => panic!("edge kind {kind:?}: expected a LINK body, got {other:?}"),
+            }
+        }
+        let outside = (0..=u64::from(u16::MAX))
+            .chain([u64::from(u32::MAX), u64::MAX])
+            .filter(|value| !kinds.iter().any(|kind| u64::from(*kind as u8) == *value));
+        for value in outside {
+            assert_malformed(link_kind(uint(value)), &format!("edge kind {value}"));
+        }
+        for (case, value) in [
+            ("-1", int(-1)),
+            ("variant name", Value::Text("Caused".into())),
+        ] {
+            assert_malformed(link_kind(value), &format!("edge kind {case}"));
+        }
+    }
+
+    /// Every edge kind the wire defines. The match is exhaustive, so a new
+    /// kind does not compile until it is matched here, and a kind matched but
+    /// not listed decodes where the closed-enum test expects a refusal.
+    fn edge_kinds() -> [EdgeKindWire; 10] {
+        let kinds = [
+            EdgeKindWire::Caused,
+            EdgeKindWire::FollowedBy,
+            EdgeKindWire::DerivedFrom,
+            EdgeKindWire::SimilarTo,
+            EdgeKindWire::Contradicts,
+            EdgeKindWire::Supports,
+            EdgeKindWire::References,
+            EdgeKindWire::PartOf,
+            EdgeKindWire::Supersedes,
+            EdgeKindWire::ContinuedBy,
+        ];
+        for kind in kinds {
+            match kind {
+                EdgeKindWire::Caused
+                | EdgeKindWire::FollowedBy
+                | EdgeKindWire::DerivedFrom
+                | EdgeKindWire::SimilarTo
+                | EdgeKindWire::Contradicts
+                | EdgeKindWire::Supports
+                | EdgeKindWire::References
+                | EdgeKindWire::PartOf
+                | EdgeKindWire::Supersedes
+                | EdgeKindWire::ContinuedBy => {}
+            }
+        }
+        kinds
     }
 }
 

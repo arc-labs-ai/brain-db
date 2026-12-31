@@ -509,7 +509,12 @@ fn the_resume_pass_finishes_a_phase_1_whose_key_half_already_happened() {
     assert!(report.failed.is_empty());
     assert!(is_orphaned(&db, id));
     assert_eq!(
-        entity_recoverable_name(&db.read_txn().unwrap(), db.entity_keys().unwrap(), id).unwrap(),
+        entity_recoverable_name(
+            &db.read_txn().unwrap(),
+            &*db.entity_keys(scope()).unwrap(),
+            id
+        )
+        .unwrap(),
         None,
         "no mention of any residency is recoverable",
     );
@@ -579,9 +584,13 @@ fn the_resume_pass_leaves_a_subject_whose_key_is_still_live() {
     assert_eq!(report.subjects_resumed, 0);
     assert!(!is_orphaned(&db, id));
     assert_eq!(
-        entity_recoverable_name(&db.read_txn().unwrap(), db.entity_keys().unwrap(), id)
-            .unwrap()
-            .map(|n| n.canonical_name),
+        entity_recoverable_name(
+            &db.read_txn().unwrap(),
+            &*db.entity_keys(scope()).unwrap(),
+            id
+        )
+        .unwrap()
+        .map(|n| n.canonical_name),
         Some("Priya Patel".to_string()),
         "and the entity is still named",
     );
@@ -640,7 +649,7 @@ fn a_phase_two_pass_that_cannot_meet_its_deadline_reports_it_rather_than_retryin
         orphan_one(&db)
     };
     // Reopened with NO key source — the state a purged space is in.
-    let db = brain_metadata::test_support::open_fixture_store(
+    let db = brain_metadata::test_support::open_unkeyed_fixture_store(
         &path,
         brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
     );
@@ -840,7 +849,7 @@ fn the_worker_expires_a_closed_window_and_collects_on_a_store_with_a_key_source(
         let dir = tempfile::tempdir().unwrap();
         let (executor, ns) = keyed_shard(dir.path());
         assert!(
-            ns.entity_keys().is_ok(),
+            ns.entity_key_source().is_some(),
             "the resolver must key the store it opens, or no mention is readable",
         );
 
@@ -849,7 +858,7 @@ fn the_worker_expires_a_closed_window_and_collects_on_a_store_with_a_key_source(
             let wtxn = ns.write_txn().unwrap();
             entity_put(
                 &wtxn,
-                ns.entity_keys().unwrap(),
+                &*ns.entity_keys(scope()).unwrap(),
                 scope(),
                 id,
                 person(),
@@ -862,7 +871,7 @@ fn the_worker_expires_a_closed_window_and_collects_on_a_store_with_a_key_source(
             let wtxn = ns.write_txn().unwrap();
             entity_forget_memory(
                 &wtxn,
-                ns.entity_keys().unwrap(),
+                &*ns.entity_keys(scope()).unwrap(),
                 scope(),
                 MemoryId::from_raw(7),
             )
@@ -932,7 +941,7 @@ fn the_worker_cycle_drives_the_phase_1_pass_and_it_waits_for_a_destruction() {
             let wtxn = ns.write_txn().unwrap();
             entity_put(
                 &wtxn,
-                ns.entity_keys().unwrap(),
+                &*ns.entity_keys(scope()).unwrap(),
                 scope(),
                 id,
                 person(),
@@ -963,9 +972,13 @@ fn the_worker_cycle_drives_the_phase_1_pass_and_it_waits_for_a_destruction() {
         assert!(last.phase1.failed.is_empty());
         assert!(row_exists(&ns, id), "and the row is untouched",);
         assert_eq!(
-            entity_recoverable_name(&ns.read_txn().unwrap(), ns.entity_keys().unwrap(), id)
-                .unwrap()
-                .map(|n| n.canonical_name),
+            entity_recoverable_name(
+                &ns.read_txn().unwrap(),
+                &*ns.entity_keys(scope()).unwrap(),
+                id
+            )
+            .unwrap()
+            .map(|n| n.canonical_name),
             Some("Priya Patel".to_string()),
         );
     });
@@ -1017,7 +1030,7 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
         // The handle the sweep will use. Held here so the row can be read
         // back through it — redb refuses a second open of one file.
         let ns = executor.stores.get(NamespaceId::SYSTEM).unwrap();
-        assert!(ns.entity_keys().is_err(), "the store is keyless");
+        assert!(ns.entity_key_source().is_none(), "the store is keyless");
         let ctx = worker_ctx(executor);
 
         // Deadline zero: the first cycle is the scope's first sighting, so

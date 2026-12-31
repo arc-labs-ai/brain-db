@@ -497,7 +497,7 @@ pub fn apply_schema_activation(
     lsn: Lsn,
     limits: SchemaSnapshotLimits,
 ) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
-    let next = require_record_lsn(lsn)?;
+    require_record_lsn(lsn)?;
     let scope = RowScope::new(record.local_namespace(), record.identity().space());
     require_owner(&txn, record.identity(), scope)?;
     let (request, sealed, declarations) = open_activation(record)?;
@@ -588,7 +588,7 @@ pub fn apply_schema_activation(
         snapshot.effective_epoch(),
         snapshot.generation_id(),
     )?;
-    txn.open_table(NEXT_LSN_TABLE)?.insert((), next)?;
+    crate::records_frontier::advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(SpaceSchemaOutcome::Applied { version })
 }

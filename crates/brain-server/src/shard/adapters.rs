@@ -1516,7 +1516,8 @@ mod tests {
             let scope =
                 brain_metadata::RowScope::from_bytes(NamespaceId::SYSTEM.into(), space.into());
             let paths = SpacePaths::at(metadata.path().parent().unwrap(), space);
-            let crypto = brain_metadata::FrameCrypto::new(scope, metadata.subject_keys().unwrap());
+            let keys = metadata.subject_keys(scope).unwrap();
+            let crypto = brain_metadata::FrameCrypto::new(scope, &*keys);
             let key = FrameKey {
                 space,
                 subject: None,
@@ -2853,7 +2854,7 @@ mod tests {
                         &store,
                         scope,
                         &frames,
-                        store.subject_keys().unwrap(),
+                        &*store.subject_keys(scope).unwrap(),
                     )
                     .unwrap()
                 }

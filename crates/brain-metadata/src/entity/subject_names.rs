@@ -4,7 +4,8 @@ use brain_core::{EntityId, EntityTypeId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use super::ops::{normalize_name, EntityOpError};
-use crate::tables::entity_mention::{MentionKeyError, NameTag, NameTagKey};
+use super::rotation::TagSnapshot;
+use crate::tables::entity_mention::{MentionKeyError, NameTag, NameTagKey, TagGeneration};
 use crate::tables::scope::RowScope;
 
 pub type SubjectNameKey = (u32, [u8; 16], NameTag, [u8; 16]);
@@ -21,21 +22,24 @@ const TYPE_FREE_NAME_TAG_TYPE: u32 = 0;
 
 pub fn subject_name_tag(
     keys: &(impl NameTagKey + ?Sized),
+    generation: TagGeneration,
     spelling: &str,
 ) -> Result<Option<NameTag>, MentionKeyError> {
-    subject_name_tag_normalized(keys, &normalize_name(spelling))
+    subject_name_tag_normalized(keys, generation, &normalize_name(spelling))
 }
 
 /// Tags NFC, lowercased, single-space-joined text. For text `t`, the tag of
-/// its folded form equals `subject_name_tag(keys, t)`.
+/// its folded form equals `subject_name_tag(keys, generation, t)`.
 pub fn subject_name_tag_normalized(
     keys: &(impl NameTagKey + ?Sized),
+    generation: TagGeneration,
     folded: &str,
 ) -> Result<Option<NameTag>, MentionKeyError> {
     if folded.is_empty() {
         return Ok(None);
     }
     Ok(Some(keys.name_tag(
+        generation,
         EntityTypeId::from(TYPE_FREE_NAME_TAG_TYPE),
         folded,
     )?))
@@ -48,7 +52,7 @@ pub fn index_subject_name(
     entity: EntityId,
     spelling: &str,
 ) -> Result<(), EntityOpError> {
-    let Some(tag) = subject_name_tag(keys, spelling)? else {
+    let Some(tag) = subject_name_tag(keys, wtxn.tag_generation(scope)?, spelling)? else {
         return Ok(());
     };
     let ns = scope.namespace_id;

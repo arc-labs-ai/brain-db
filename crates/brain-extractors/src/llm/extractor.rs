@@ -149,6 +149,14 @@ pub struct LlmExtractorInner {
 /// bills for each attempt.
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 
+/// The windows of one memory composed at once for a tenant holding `share`
+/// calls of its key's window: the share, never more than one call plus the
+/// waiters the key queues per slot, and at least one.
+fn window_parallelism_within(share: usize) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(share.min(1 + WAITERS_PER_SLOT))
+        .unwrap_or(std::num::NonZeroUsize::MIN)
+}
+
 /// Composes one assertion window under the namespace's provider credential.
 pub struct LlmComposer<'a> {
     resolver: &'a dyn LlmCredentialResolver,
@@ -185,9 +193,9 @@ impl ComposePort for LlmComposer<'_> {
     /// their windows together never queue more calls than the key admits as
     /// waiters, and a window waits for a slot instead of being refused.
     fn window_parallelism(&self) -> std::num::NonZeroUsize {
-        let share = brain_llm::providers::pool::namespace_slots(self.namespace).capacity();
-        std::num::NonZeroUsize::new(share.min(1 + WAITERS_PER_SLOT))
-            .unwrap_or(std::num::NonZeroUsize::MIN)
+        window_parallelism_within(
+            brain_llm::providers::pool::namespace_slots(self.namespace).capacity(),
+        )
     }
 
     fn compose<'a>(
@@ -203,7 +211,7 @@ impl ComposePort for LlmComposer<'_> {
                 .await;
             let client = match credential {
                 CredentialOutcome::Ready(credential) => credential.client,
-                CredentialOutcome::Missing => return Err(ComposeFailure::Provider),
+                CredentialOutcome::Missing => return Err(ComposeFailure::ProviderRefused),
                 CredentialOutcome::Unavailable => return Err(ComposeFailure::Deferred),
             };
             let message = compose_message(&input)?;
@@ -308,14 +316,14 @@ fn compose_provider_failure(error: LlmError) -> ComposeFailure {
         LlmError::RateLimit { .. } | LlmError::Overloaded { .. } => ComposeFailure::Deferred,
         LlmError::QuotaExhausted
         | LlmError::PausedTurn { .. }
-        | LlmError::SchemaTooLarge { .. } => ComposeFailure::Provider,
+        | LlmError::SchemaTooLarge { .. } => ComposeFailure::ProviderRefused,
         LlmError::Refused { .. } | LlmError::EmptyContent { .. } => ComposeFailure::Declined,
         LlmError::OutputDecodeFailed { .. } | LlmError::ValidationFailed { .. } => {
             ComposeFailure::InvalidOutput
         }
         error => match error.failure_class() {
             FailureClass::Transient => ComposeFailure::Unavailable,
-            FailureClass::Permanent => ComposeFailure::Provider,
+            FailureClass::Permanent => ComposeFailure::ProviderRefused,
         },
     }
 }
@@ -1806,10 +1814,9 @@ impl LlmExtractor {
                 .as_ref()
                 .zip(ctx.llm_cache)
                 .and_then(|(cache, scope)| {
-                    scope
-                        .keying
-                        .get(&mem.id)
-                        .map(|keying| (cache, keying, scope.keys))
+                    let keying = scope.keying.get(&mem.id)?;
+                    let keys = scope.keys.space_keys(keying.scope()).ok()?;
+                    Some((cache, keying, keys))
                 });
             let cache_request = LlmCacheRequest {
                 extractor_id: extractor_id_raw,
@@ -1818,8 +1825,8 @@ impl LlmExtractor {
             };
 
             // ----- 1. Cache lookup ---------------------------------------------
-            if let Some((cache, keying, keys)) = cache_entry {
-                let read = cache_get(cache, keys, keying, &cache_request);
+            if let Some((cache, keying, keys)) = &cache_entry {
+                let read = cache_get(cache, &**keys, keying, &cache_request);
                 if let Some(reason) = read.miss_reason() {
                     tracing::debug!(
                         target: "brain_extractors::llm",
@@ -2112,12 +2119,12 @@ impl LlmExtractor {
             };
 
             // ----- 5. Cache write ----------------------------------------------
-            if let Some((cache, keying, keys)) = cache_entry {
+            if let Some((cache, keying, keys)) = &cache_entry {
                 let blob = parsed.to_string().into_bytes();
                 let token_count = total_tokens.try_into().unwrap_or(u32::MAX);
                 if let Err(e) = cache_put(
                     cache,
-                    keys,
+                    &**keys,
                     keying,
                     &cache_request,
                     &blob,

@@ -284,7 +284,9 @@ fn holder(db: &crate::MetadataDb, spelling: &str) -> StatedHolder {
 }
 
 fn waiting(db: &crate::MetadataDb, name: &str) -> Vec<EntityId> {
-    let key = OpenReferenceKey::name(&keys(), name).unwrap().unwrap();
+    let key = OpenReferenceKey::name(&keys(), crate::TagGeneration::FIRST, name)
+        .unwrap()
+        .unwrap();
     let txn = db.write_txn().unwrap();
     let found = open_reference::matching(&txn, scope(), key, MAX_LATE_RESOLUTIONS_PER_KEY)
         .unwrap()

@@ -58,6 +58,8 @@ use brain_metadata::tables::scope::RowScope;
 use brain_metadata::ClassVectors;
 use redb::ReadableTable;
 
+use super::shape::above;
+
 use crate::executor::{
     quantize, reduce, MemberListing, QuantizedVector, ResidentStatementVectors,
     StatementVectorWidth,
@@ -229,7 +231,9 @@ impl TopicFloor {
         let median = median_of(&mut scores)?;
         let mut deviations: Vec<f64> = scores.iter().map(|s| (s - median).abs()).collect();
         let deviation = median_of(&mut deviations)?;
-        let spread = scores.last().is_some_and(|&top| top - median > deviation);
+        let spread = scores
+            .last()
+            .is_some_and(|&top| above(top as f32, (median + deviation) as f32));
         let scale = f64::from(MEMBERSHIP_OUTLIER_Z) * f64::from(MAD_NORMAL_SCALE);
         Some(Self {
             floor: (median + scale * deviation) as f32,
@@ -248,16 +252,19 @@ impl TopicFloor {
     /// it, so only an upper tail measures it: a population whose every score
     /// lies within the band or below it (one value, two scores, scores
     /// evenly about the median, one value with weaker scores under it)
-    /// separates no score.
+    /// separates no score. A score above the band by no more than
+    /// computation precision lies within it: a spread made only of
+    /// sub-precision differences is no spread.
     #[must_use]
     pub const fn spread(self) -> bool {
         self.spread
     }
 
-    /// Whether `score` lies above the floor.
+    /// Whether `score` lies above the floor by more than computation
+    /// precision.
     #[must_use]
     pub fn admits(self, score: f32) -> bool {
-        score > self.floor
+        above(score, self.floor)
     }
 }
 

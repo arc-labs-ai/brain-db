@@ -3,8 +3,8 @@
 
 use crate::{
     Collected, CryptoError, Destroyed, GenerationRootProof, KeyId, KeyRing, Keystore,
-    KeystoreError, LogSigner, LogVerifier, NameTagMacKey, PurgeReleased, Purged, Rotated,
-    TagReindex, Tombstone, WriteOnceReplica,
+    KeystoreError, LogSigner, LogVerifier, NameTagMacKey, PurgeReleased, Purged,
+    RotationCompletion, RotationId, RotationTagKeys, StagedRotation, Tombstone, WriteOnceReplica,
 };
 use aws_lc_rs::rand::fill;
 use std::path::Path;
@@ -185,29 +185,58 @@ impl<R: WriteOnceReplica> GenerationKeystore<R> {
         Ok(KeyRing::new(0, &material)?)
     }
 
-    /// The generation root's name-tag MAC key, after proving this exact root
-    /// binding. Every tag dies with the root, and no two generations share a
-    /// tag key.
+    /// The generation the root is on, after proving this exact root binding.
+    /// A root is minted on generation 1 and each completed rotation advances
+    /// it by one.
     ///
     /// # Errors
     /// [`KeystoreError::UnknownSpaceKey`] when the generation has no root,
     /// [`KeystoreError::SpaceKeyDestroyed`] after a purge, and
     /// [`KeystoreError::GenerationBindingMismatch`] for another binding.
+    pub fn root_generation(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+    ) -> Result<u32, KeystoreError> {
+        Ok(self.live_root(ring, names, binding)?.rotation())
+    }
+
+    /// The name-tag MAC key of root generation `generation`, after proving
+    /// this exact root binding: the active generation, a staged one, or the
+    /// generation the last activation retired. Every tag dies with the root,
+    /// and no two roots or root generations share a tag key.
+    ///
+    /// # Errors
+    /// [`KeystoreError::UnknownSpaceKey`] when the generation has no root,
+    /// [`KeystoreError::SpaceKeyDestroyed`] after a purge,
+    /// [`KeystoreError::GenerationBindingMismatch`] for another binding, and
+    /// [`KeystoreError::TagGenerationUnavailable`] for a root generation
+    /// custody no longer serves.
     pub fn name_tag_mac_key(
         &self,
         ring: &KeyRing,
         names: &GenerationKeyNames,
         binding: GenerationBindingId,
+        generation: u32,
     ) -> Result<NameTagMacKey, KeystoreError> {
+        self.live_root(ring, names, binding)?;
+        self.owner
+            .name_tag_mac_key_at(ring, names.namespace(), names.space(), generation)
+    }
+
+    fn live_root(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+    ) -> Result<GenerationRootProof, KeystoreError> {
         let key_id = KeyId::space_key(names.namespace(), names.space());
         match self
             .owner
             .probe_generation_root(ring, names, Some(binding))?
         {
-            GenerationProbe::Live(_) => {
-                self.owner
-                    .name_tag_mac_key(ring, names.namespace(), names.space())
-            }
+            GenerationProbe::Live(proof) => Ok(proof),
             GenerationProbe::Absent => Err(KeystoreError::UnknownSpaceKey { key_id }),
             GenerationProbe::Destroyed(tombstone) => Err(KeystoreError::SpaceKeyDestroyed {
                 key_id,
@@ -216,14 +245,77 @@ impl<R: WriteOnceReplica> GenerationKeystore<R> {
         }
     }
 
-    pub fn rotate_root(
+    /// The root's staged rotation, if one is not complete.
+    #[must_use]
+    pub fn staged_root_rotation(&self, names: &GenerationKeyNames) -> Option<StagedRotation> {
+        self.owner
+            .staged_space_key_rotation(names.namespace(), names.space())
+    }
+
+    /// Whether any root this custody holds has a staged rotation.
+    #[must_use]
+    pub fn holds_staged_rotation(&self) -> bool {
+        self.owner.holds_staged_rotation()
+    }
+
+    /// Stop serving the root generation the last activation retired.
+    pub fn drop_retired_root(&mut self, names: &GenerationKeyNames) {
+        self.owner
+            .drop_retired_space_key(names.namespace(), names.space());
+    }
+
+    /// Stage the root's next rotation; see [`Keystore::stage_space_key_rotation`].
+    pub fn stage_root_rotation(
         &mut self,
         ring: &KeyRing,
         names: &GenerationKeyNames,
-        reindex: &mut impl TagReindex,
-    ) -> Result<Rotated, KeystoreError> {
+    ) -> Result<StagedRotation, KeystoreError> {
         self.owner
-            .rotate_space_key(ring, names.namespace(), names.space(), reindex)
+            .stage_space_key_rotation(ring, names.namespace(), names.space())
+    }
+
+    /// The staged rotation's tag keys; see [`Keystore::rotation_tag_keys`].
+    pub fn root_rotation_tag_keys(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        rotation: RotationId,
+        to_generation: u32,
+    ) -> Result<RotationTagKeys, KeystoreError> {
+        self.owner.rotation_tag_keys(
+            ring,
+            names.namespace(),
+            names.space(),
+            rotation,
+            to_generation,
+        )
+    }
+
+    /// Activate a staged rotation; see [`Keystore::complete_space_key_rotation`].
+    pub fn complete_root_rotation(
+        &mut self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        rotation: RotationId,
+        to_generation: u32,
+    ) -> Result<RotationCompletion, KeystoreError> {
+        self.owner.complete_space_key_rotation(
+            ring,
+            names.namespace(),
+            names.space(),
+            rotation,
+            to_generation,
+        )
+    }
+
+    /// Drop a staged rotation; see [`Keystore::abandon_space_key_rotation`].
+    pub fn abandon_root_rotation(
+        &mut self,
+        names: &GenerationKeyNames,
+        rotation: RotationId,
+    ) -> Result<bool, KeystoreError> {
+        self.owner
+            .abandon_space_key_rotation(names.namespace(), names.space(), rotation)
     }
     pub fn destroy_root(
         &mut self,
@@ -317,12 +409,21 @@ pub trait GenerationKeyReader {
         subject: Option<&str>,
     ) -> Result<KeyRing, KeystoreError>;
 
-    /// The generation root's name-tag MAC key.
+    /// The generation the root is on; proves the root live under `binding`.
+    fn root_generation(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+    ) -> Result<u32, KeystoreError>;
+
+    /// The name-tag MAC key of root generation `generation`.
     fn name_tag_mac_key(
         &self,
         ring: &KeyRing,
         names: &GenerationKeyNames,
         binding: GenerationBindingId,
+        generation: u32,
     ) -> Result<NameTagMacKey, KeystoreError>;
 }
 
@@ -337,13 +438,23 @@ impl<R: WriteOnceReplica> GenerationKeyReader for GenerationKeystore<R> {
         GenerationKeystore::payload_ring(self, ring, names, binding, subject)
     }
 
+    fn root_generation(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+    ) -> Result<u32, KeystoreError> {
+        GenerationKeystore::root_generation(self, ring, names, binding)
+    }
+
     fn name_tag_mac_key(
         &self,
         ring: &KeyRing,
         names: &GenerationKeyNames,
         binding: GenerationBindingId,
+        generation: u32,
     ) -> Result<NameTagMacKey, KeystoreError> {
-        GenerationKeystore::name_tag_mac_key(self, ring, names, binding)
+        GenerationKeystore::name_tag_mac_key(self, ring, names, binding, generation)
     }
 }
 
@@ -351,8 +462,8 @@ impl<R: WriteOnceReplica> GenerationKeyReader for GenerationKeystore<R> {
 mod tests {
     use super::*;
     use crate::{
-        generate_kek, Confirmation, KeyId, KeyPersistenceError, MemoryReplica, NoEntityTags,
-        ReplicaError, SignedRecord,
+        generate_kek, Confirmation, KeyId, KeyPersistenceError, MemoryReplica, ReplicaError,
+        SignedRecord,
     };
     use std::fs;
     use std::sync::Arc;
@@ -616,17 +727,17 @@ mod tests {
         let proof = owner.mint_root(&f.ring, &target).unwrap();
         let other = owner.mint_root(&f.ring, &sibling).unwrap();
         let first = owner
-            .name_tag_mac_key(&f.ring, &target, proof.binding())
+            .name_tag_mac_key(&f.ring, &target, proof.binding(), 1)
             .unwrap();
         let foreign = owner
-            .name_tag_mac_key(&f.ring, &sibling, other.binding())
+            .name_tag_mac_key(&f.ring, &sibling, other.binding(), 1)
             .unwrap();
         assert_ne!(first.mac(b"alice"), foreign.mac(b"alice"));
         drop(owner);
         let reopened = f
             .reopen()
             .unwrap()
-            .name_tag_mac_key(&f.ring, &target, proof.binding())
+            .name_tag_mac_key(&f.ring, &target, proof.binding(), 1)
             .unwrap();
         assert_eq!(first.mac(b"alice"), reopened.mac(b"alice"));
     }
@@ -639,22 +750,149 @@ mod tests {
         let mut owner = f.create();
         let proof = owner.mint_root(&f.ring, &target).unwrap();
         assert!(matches!(
-            owner.name_tag_mac_key(&f.ring, &missing, proof.binding()),
+            owner.name_tag_mac_key(&f.ring, &missing, proof.binding(), 1),
             Err(KeystoreError::UnknownSpaceKey { .. })
         ));
         assert!(matches!(
             owner.name_tag_mac_key(
                 &f.ring,
                 &target,
-                GenerationBindingId::from_bytes([7; 16]).unwrap()
+                GenerationBindingId::from_bytes([7; 16]).unwrap(),
+                1
             ),
             Err(KeystoreError::GenerationBindingMismatch)
         ));
         owner.destroy_root(&f.signer, &target, 1).unwrap();
         assert!(matches!(
-            owner.name_tag_mac_key(&f.ring, &target, proof.binding()),
+            owner.name_tag_mac_key(&f.ring, &target, proof.binding(), 1),
             Err(KeystoreError::SpaceKeyDestroyed { seq: 1, .. })
         ));
+    }
+
+    #[test]
+    fn a_rotated_root_keys_tags_per_generation_and_keeps_every_payload_readable() {
+        let f = Fixture::new();
+        let target = names(NS, GEN);
+        let mut owner = f.create();
+        let proof = owner.mint_root(&f.ring, &target).unwrap();
+        let row = crate::Binding::row(NS, "memory", "text");
+        let sealed = owner
+            .admit_payload_ring(&f.ring, &target, proof.binding(), Some("subject-a"))
+            .unwrap()
+            .seal(b"payload", row)
+            .unwrap();
+        let first = owner
+            .name_tag_mac_key(&f.ring, &target, proof.binding(), 1)
+            .unwrap()
+            .mac(b"alice");
+        let staged = owner.stage_root_rotation(&f.ring, &target).unwrap();
+        assert_eq!(owner.staged_root_rotation(&target), Some(staged));
+        assert!(owner.holds_staged_rotation());
+        assert_eq!(
+            owner
+                .root_generation(&f.ring, &target, proof.binding())
+                .unwrap(),
+            1
+        );
+        let next = owner
+            .name_tag_mac_key(&f.ring, &target, proof.binding(), 2)
+            .unwrap()
+            .mac(b"alice");
+        assert_ne!(first, next);
+        owner
+            .complete_root_rotation(&f.ring, &target, staged.rotation, staged.to_generation)
+            .unwrap();
+        assert_eq!(owner.staged_root_rotation(&target), None);
+        assert!(!owner.holds_staged_rotation());
+        assert_eq!(
+            owner
+                .root_generation(&f.ring, &target, proof.binding())
+                .unwrap(),
+            2
+        );
+        let tag = |owner: &GenerationKeystore<_>, generation| {
+            owner
+                .name_tag_mac_key(&f.ring, &target, proof.binding(), generation)
+                .map(|key| key.mac(b"alice"))
+        };
+        assert_eq!(tag(&owner, 1).unwrap(), first);
+        assert_eq!(tag(&owner, 2).unwrap(), next);
+        owner.drop_retired_root(&target);
+        assert!(matches!(
+            tag(&owner, 1),
+            Err(KeystoreError::TagGenerationUnavailable { generation: 1, .. })
+        ));
+        let opened = owner
+            .payload_ring(&f.ring, &target, proof.binding(), Some("subject-a"))
+            .unwrap();
+        assert_eq!(opened.open(&sealed, row).unwrap().as_slice(), b"payload");
+        drop(owner);
+        let reopened = f.reopen().unwrap();
+        assert_eq!(tag(&reopened, 2).unwrap(), next);
+        assert!(tag(&reopened, 1).is_err());
+        let opened = reopened
+            .payload_ring(&f.ring, &target, proof.binding(), Some("subject-a"))
+            .unwrap();
+        assert_eq!(opened.open(&sealed, row).unwrap().as_slice(), b"payload");
+    }
+
+    #[test]
+    fn a_rotated_root_keeps_the_space_payload_key_and_its_payloads_across_reopen() {
+        let f = Fixture::new();
+        let target = names(NS, GEN);
+        let mut owner = f.create();
+        let proof = owner.mint_root(&f.ring, &target).unwrap();
+        let credential = crate::Binding::row(NS, "space-credential", "provider-key");
+        let sealed = owner
+            .admit_payload_ring(&f.ring, &target, proof.binding(), None)
+            .unwrap()
+            .seal(b"provider-key", credential)
+            .unwrap();
+        let subject = owner
+            .admit_payload_ring(&f.ring, &target, proof.binding(), Some("subject-a"))
+            .unwrap()
+            .seal(b"payload", credential)
+            .unwrap();
+
+        let staged = owner.stage_root_rotation(&f.ring, &target).unwrap();
+        let RotationCompletion::Activated(rotated) = owner
+            .complete_root_rotation(&f.ring, &target, staged.rotation, staged.to_generation)
+            .unwrap()
+        else {
+            panic!("a staged rotation activates");
+        };
+        assert_eq!(
+            rotated.data_keys_rewrapped, 2,
+            "the space payload key is rewrapped with the subject's key"
+        );
+        drop(owner);
+
+        let mut reopened = f.reopen().unwrap();
+        assert_eq!(
+            reopened
+                .root_generation(&f.ring, &target, proof.binding())
+                .unwrap(),
+            2
+        );
+        let opened = reopened
+            .payload_ring(&f.ring, &target, proof.binding(), None)
+            .unwrap();
+        assert_eq!(
+            opened.open(&sealed, credential).unwrap().as_slice(),
+            b"provider-key"
+        );
+        let admitted = reopened
+            .admit_payload_ring(&f.ring, &target, proof.binding(), None)
+            .unwrap();
+        assert_eq!(
+            admitted.open(&sealed, credential).unwrap().as_slice(),
+            b"provider-key",
+            "admission after a rotation reuses the space payload key"
+        );
+        assert!(
+            opened.open(&subject, credential).is_err(),
+            "the space payload key never opens a subject's payload"
+        );
     }
 
     #[test]
@@ -663,8 +901,9 @@ mod tests {
         let target = names(NS, GEN);
         let mut owner = f.create();
         let before = owner.mint_root(&f.ring, &target).unwrap();
+        let staged = owner.stage_root_rotation(&f.ring, &target).unwrap();
         owner
-            .rotate_root(&f.ring, &target, &mut NoEntityTags)
+            .complete_root_rotation(&f.ring, &target, staged.rotation, staged.to_generation)
             .unwrap();
         let after = live(
             owner
@@ -817,8 +1056,9 @@ mod tests {
         let mut original = f.create();
         original.mint_root(&f.ring, &target).unwrap();
         let mut replacement = f.reopen().unwrap();
+        let staged = replacement.stage_root_rotation(&f.ring, &target).unwrap();
         replacement
-            .rotate_root(&f.ring, &target, &mut NoEntityTags)
+            .complete_root_rotation(&f.ring, &target, staged.rotation, staged.to_generation)
             .unwrap();
         assert!(matches!(
             original.lookup_existing(&f.ring, &target),
@@ -915,7 +1155,7 @@ mod tests {
             sealed.push((subject, admitted.seal(b"payload", binding).unwrap()));
         }
         let owner_tag = owner
-            .name_tag_mac_key(&f.ring, &target, proof.binding())
+            .name_tag_mac_key(&f.ring, &target, proof.binding(), 1)
             .unwrap()
             .mac(b"alice");
         let reader: &dyn GenerationKeyReader = &owner;
@@ -927,7 +1167,7 @@ mod tests {
         }
         assert_eq!(
             reader
-                .name_tag_mac_key(&f.ring, &target, proof.binding())
+                .name_tag_mac_key(&f.ring, &target, proof.binding(), 1)
                 .unwrap()
                 .mac(b"alice"),
             owner_tag
@@ -939,7 +1179,8 @@ mod tests {
             reader.name_tag_mac_key(
                 &f.ring,
                 &target,
-                GenerationBindingId::from_bytes([7; 16]).unwrap()
+                GenerationBindingId::from_bytes([7; 16]).unwrap(),
+                1
             ),
             Err(KeystoreError::GenerationBindingMismatch)
         ));

@@ -477,13 +477,40 @@ impl ExtractionWorkerMetrics {
 struct Worker {
     child: Child,
     generation: u64,
-    retiring: Option<RestartCause>,
+    /// The worker was killed after a failure whose restart is already
+    /// scheduled; reaping it schedules nothing further.
+    retiring: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestartCause {
     ProcessFault,
     ModelUnavailable,
+}
+
+/// A start refused because the worker is restarting after a failure: the
+/// failure's cause and the backoff left before the restart may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestartBackoff {
+    cause: RestartCause,
+    retry_after: Duration,
+}
+
+impl RestartBackoff {
+    /// A process fault leaves the classifier unavailable; an unavailable
+    /// model fails the inference. Both name the backoff left.
+    fn into_error(self) -> ExtractorError {
+        let retry_after_ms = self.retry_after.as_millis();
+        match self.cause {
+            RestartCause::ProcessFault => unavailable(
+                "internal",
+                format!("classifier restarting; retry after {retry_after_ms} ms"),
+            ),
+            RestartCause::ModelUnavailable => ExtractorError::InferenceFailed {
+                reason: format!("worker model restarting; retry after {retry_after_ms} ms"),
+            },
+        }
+    }
 }
 
 struct RestartPolicy {
@@ -512,16 +539,13 @@ impl RestartPolicy {
         *delay = next_backoff(*delay);
     }
 
-    fn check(&self, now: Instant) -> Result<(), ExtractorError> {
+    /// Refuses a start until the scheduled restart is due.
+    fn check(&self, now: Instant) -> Result<(), RestartBackoff> {
         match self.retry {
-            Some((at, RestartCause::ProcessFault)) if now < at => {
-                Err(unavailable("internal", "classifier restart backoff"))
-            }
-            Some((at, RestartCause::ModelUnavailable)) if now < at => {
-                Err(ExtractorError::InferenceFailed {
-                    reason: "worker model unavailable during restart backoff".into(),
-                })
-            }
+            Some((at, cause)) if now < at => Err(RestartBackoff {
+                cause,
+                retry_after: at - now,
+            }),
             _ => Ok(()),
         }
     }
@@ -547,11 +571,14 @@ impl Process {
         self.restart.failed(Instant::now(), cause);
     }
 
+    /// Kills the current worker after an observed failure and schedules its
+    /// restart from this moment.
     fn retire(&mut self, cause: RestartCause) -> io::Result<()> {
         let worker = self.worker.as_mut().expect("current worker generation");
-        if worker.retiring.is_none() {
+        if !worker.retiring {
             worker.child.kill()?;
-            worker.retiring = Some(cause);
+            worker.retiring = true;
+            self.record_failure(cause);
         }
         Ok(())
     }
@@ -561,12 +588,10 @@ impl Process {
             return Ok(());
         };
         if let Some(status) = worker.child.try_wait()? {
-            let retirement = worker.retiring;
+            let retired = worker.retiring;
             self.worker = None;
             metrics.up.store(false, Relaxed);
-            if let Some(cause) = retirement {
-                self.record_failure(cause);
-            } else if !status.success() {
+            if !retired && !status.success() {
                 self.record_failure(RestartCause::ProcessFault);
                 tracing::warn!(exit_code = status.code(), "extraction worker exited");
             }
@@ -652,7 +677,7 @@ impl Inner {
             let mut process = self.process.lock();
             process.refresh(&self.metrics).map_err(internal)?;
             match &process.worker {
-                Some(worker) if worker.retiring.is_none() => return Ok(worker.generation),
+                Some(worker) if !worker.retiring => return Ok(worker.generation),
                 Some(_) => {
                     drop(process);
                     std::thread::sleep(
@@ -664,7 +689,10 @@ impl Inner {
                 None => break process,
             }
         };
-        process.restart.check(Instant::now())?;
+        process
+            .restart
+            .check(Instant::now())
+            .map_err(RestartBackoff::into_error)?;
         let restarting = process.restart.restarting();
         match self.command.lock().spawn() {
             Ok(child) => {
@@ -673,7 +701,7 @@ impl Inner {
                 process.worker = Some(Worker {
                     child,
                     generation,
-                    retiring: None,
+                    retiring: false,
                 });
                 self.metrics.starts.inc();
                 if restarting {
@@ -832,7 +860,7 @@ impl Inner {
         if process
             .worker
             .as_ref()
-            .is_some_and(|w| w.generation == generation && w.retiring.is_none())
+            .is_some_and(|w| w.generation == generation && !w.retiring)
         {
             match &response {
                 Ok(Response {

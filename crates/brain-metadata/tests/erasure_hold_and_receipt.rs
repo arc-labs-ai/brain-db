@@ -57,9 +57,19 @@ const SPACE: &str = "prod";
 const AT_MS: u64 = 1_700_000_000_000;
 const NOW: u64 = 1_700_000_000_000_000_000;
 const SECRET_TEXT: &str = "alice banked at northgate credit union until march";
-const SECRET_BUNDLE: &str = r#"{"keyword_fields":[],"graph":{"nodes":[],"edges":[]}}"#;
 
 type Keys = KeystoreEntityKeys<Arc<MemoryReplica>>;
+
+/// Artifacts sealed beside [`SECRET_TEXT`]: an empty keyword list and an
+/// empty graph.
+fn secret_bundle() -> brain_metadata::ArtifactBundle {
+    brain_metadata::ArtifactBundle::of_outputs(
+        brain_protocol::envelope::response::EncodeStageArtifact {
+            graph: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+}
 
 fn alice() -> SubjectId {
     SubjectId::from_bytes([1; 16])
@@ -101,11 +111,10 @@ impl Deployment {
         )
     }
     fn keyed(&self, space: &str, subjects: &[SubjectId]) -> Arc<Keys> {
-        let keys = Arc::new(KeystoreEntityKeys::new(
+        let keys = Arc::new(KeystoreEntityKeys::for_space(
             self.open_keystore(space).unwrap(),
             self.ring(),
-            NS,
-            space,
+            labelled(space),
         ));
         keys.mint_space_key().unwrap();
         keys.mint_space_payload_key().unwrap();
@@ -150,7 +159,10 @@ fn row(id: MemoryId, subject: Option<SubjectId>, at_space: SpaceId) -> MemoryMet
 /// then the membership index entry, then both payloads sealed against the
 /// row. The index entry is not decoration: phase 1's unname sweep ranges it.
 fn write_memory(db: &MetadataDb, id: MemoryId, subject: Option<SubjectId>) {
-    let keys = db.subject_keys();
+    let keys = db.subject_keys(scope());
+    let keys = keys
+        .as_deref()
+        .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys);
     let wtxn = db.write_txn().unwrap();
     {
         let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -166,16 +178,19 @@ fn write_memory(db: &MetadataDb, id: MemoryId, subject: Option<SubjectId>) {
     .unwrap();
     let keying = keying_of_row_in_write(&wtxn, id).unwrap();
     memory_payload::put_text_keyed(&wtxn, keys, &keying, id, SECRET_TEXT.as_bytes()).unwrap();
-    memory_payload::put_artifacts_keyed(&wtxn, keys, &keying, id, SECRET_BUNDLE.as_bytes())
-        .unwrap();
+    memory_payload::put_artifacts_keyed(&wtxn, keys, &keying, id, secret_bundle()).unwrap();
     wtxn.commit().unwrap();
 }
 
 fn read_text(db: &MetadataDb, id: MemoryId) -> Result<Option<String>, MemoryPayloadError> {
     let rtxn = db.read_txn().unwrap();
-    TextReader::open(&rtxn, db.subject_keys(), scope())
-        .unwrap()
-        .get_string(id)
+    TextReader::open(
+        &rtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        scope(),
+    )
+    .unwrap()
+    .get_string(id)
 }
 
 fn stored_text(db: &MetadataDb, id: MemoryId) -> MemoryPayload {
@@ -635,7 +650,12 @@ fn a_payload_write_to_an_unnamed_row_refuses_rather_than_storing_the_space_key_f
     subject_erase_phase1(&db, keys.as_ref(), &d.signer, scope(), alice(), AT_MS).unwrap();
     let before = stored_text(&db, id);
     let wtxn = db.write_txn().unwrap();
-    let result = memory_payload::put_text_self_scoped(&wtxn, db.subject_keys(), id, b"rewritten");
+    let result = memory_payload::put_text_self_scoped(
+        &wtxn,
+        db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+        id,
+        b"rewritten",
+    );
     assert_eq!(
         result,
         Err(MemoryPayloadError::SubjectUnnamed),
@@ -673,7 +693,13 @@ fn the_guard_is_one_directional_so_a_reassignment_may_still_re_key_its_row() {
     }
     // §3c's reassignment puts the payload under the destination subject's key in the same transaction as the column write; a symmetric guard would refuse this legal transition.
     assert!(
-        memory_payload::put_text_self_scoped(&wtxn, db.subject_keys(), id, b"reassigned").is_ok(),
+        memory_payload::put_text_self_scoped(
+            &wtxn,
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
+            id,
+            b"reassigned"
+        )
+        .is_ok(),
         "reassignment from a space-sealed row to a named subject is allowed"
     );
     wtxn.commit().unwrap();
@@ -779,4 +805,13 @@ fn a_receipt_drafted_from_a_real_phase_1_carries_its_counts_and_the_limit() {
         rendered.contains("not stated"),
         "the receipt distinguishes endpoints not stated from no endpoint copy"
     );
+}
+
+/// The space a test names by `label`, distinct for every label.
+fn labelled(label: &str) -> brain_metadata::RowScope {
+    let mut id = [0u8; 16];
+    for (slot, byte) in id.iter_mut().zip(label.bytes()) {
+        *slot = byte;
+    }
+    brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), id)
 }

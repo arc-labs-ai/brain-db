@@ -284,16 +284,17 @@ fn entity_rows(stores: &dyn TenantStores) -> Result<(Vec<EntityRow>, Swept), Str
     let mut rows = Vec::new();
     let swept = stores.visit(&mut |_, store| {
         let entity_keys = store
-            .entity_keys()
-            .map_err(|e| format!("no entity key source for {}: {e}", store.path().display()))?;
+            .entity_key_source()
+            .ok_or_else(|| format!("no entity key source for {}", store.path().display()))?;
         let rtxn = store
             .read_txn()
             .map_err(|e| format!("read_txn failed for {}: {e}", store.path().display()))?;
         rows.extend(
-            brain_metadata::entity::ops::entity_iter_all_live_with_vectors(&rtxn, entity_keys)
-                .map_err(|e| {
-                    format!("metadata scan failed for {}: {e:?}", store.path().display())
-                })?,
+            brain_metadata::entity::ops::entity_iter_all_live_with_vectors(
+                &rtxn,
+                entity_keys.as_ref(),
+            )
+            .map_err(|e| format!("metadata scan failed for {}: {e:?}", store.path().display()))?,
         );
         Ok(())
     })?;
@@ -617,9 +618,11 @@ mod tests {
         }
     }
 
-    /// The key source `open_db` attached, for a call that takes it directly.
-    fn keys(db: &MetadataDb) -> &(dyn brain_metadata::EntityKeys + Send + Sync) {
-        db.entity_keys().expect("the fixture store has key sources")
+    /// The fixture space's keys from the source `open_db` attached, for a
+    /// call that takes them directly.
+    fn keys(db: &MetadataDb) -> brain_metadata::SpaceEntityKeys {
+        db.entity_keys(scope())
+            .expect("the fixture store has key sources")
     }
 
     /// One mention of `spelling`, by the fixture subject.
@@ -647,7 +650,7 @@ mod tests {
         );
         brain_metadata::entity_put(
             wtxn,
-            keys(db),
+            &*keys(db),
             scope(),
             id,
             person,

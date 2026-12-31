@@ -69,28 +69,35 @@ const DEFINITION_PREDICATE: &str = "defined_dispatch";
 const RELATION: &str = "assertions:issued_to";
 const ORIGINAL: &str = "Bench A sent out 2 mL of Resin R to Dock D, sealed.";
 const ORIGINAL_ENTITIES: [&str; 3] = ["Bench A", "Resin R", "Dock D"];
-const FRESH: &str = "Bench B passed along 2 mL of Resin S to Dock E, sealed.";
+const FRESH: &str = "Bench B passed along 2 mL of Resin S to Dock E and Dock F, sealed.";
 const FRESH_ENTITIES: [&str; 3] = ["Bench B", "Resin S", "Dock E"];
+/// A second receiving station the fresh memory names.
+const SECOND_RECIPIENT: &str = "Dock F";
 
 struct FixtureDetector(String);
 
 impl ClassifierModel for FixtureDetector {
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
-        let entities = match text {
-            ORIGINAL => ORIGINAL_ENTITIES,
-            FRESH => FRESH_ENTITIES,
+        let entities: &[&str] = match text {
+            ORIGINAL => &ORIGINAL_ENTITIES,
+            FRESH => &[
+                FRESH_ENTITIES[0],
+                FRESH_ENTITIES[1],
+                FRESH_ENTITIES[2],
+                SECOND_RECIPIENT,
+            ],
             _ => return Ok(Vec::new()),
         };
         if !labels.contains(&self.0.as_str()) {
             return Ok(Vec::new());
         }
         Ok(entities
-            .into_iter()
+            .iter()
             .map(|entity| {
                 let span = quote(text, entity);
                 ClassifiedSpan {
                     label: self.0.clone(),
-                    text: entity.into(),
+                    text: (*entity).into(),
                     char_start: span.start() as usize,
                     char_end: span.end() as usize,
                     confidence: 0.99,
@@ -457,8 +464,9 @@ async fn user_roles_specialise_structural_slots() {
             assert_eq!(prompt["utterance"], FRESH);
             let matching = open_proposal(&prompt, "passed along", FRESH_ENTITIES);
             let mut duplicate = matching.clone();
+            // A second recipient the declared relation has no slot for.
             duplicate["roles"].as_array_mut().unwrap().push(json!({
-                "slot": "recipient", "value": entity_finding(&prompt, FRESH_ENTITIES[1])
+                "slot": "recipient", "value": entity_finding(&prompt, SECOND_RECIPIENT)
             }));
             let mut wrong_value = matching.clone();
             // A recipient the memory spells as plain words, not an entity.

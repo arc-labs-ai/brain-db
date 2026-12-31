@@ -184,10 +184,15 @@ fn lookup(db: &crate::MetadataDb, span: &str) -> InventoryMatch<EntityId> {
 /// The single-holder verdict of `words` scoped to `anchor`, as a binding
 /// reads it.
 fn bound(db: &crate::MetadataDb, words: &str, anchor: Option<EntityId>) -> DescriptionHolder {
-    let tag = OpenReferenceKey::anchored_description(&fixture_entity_keys(), words, anchor)
-        .unwrap()
-        .unwrap()
-        .tag();
+    let tag = OpenReferenceKey::anchored_description(
+        &fixture_entity_keys(),
+        crate::TagGeneration::FIRST,
+        words,
+        anchor,
+    )
+    .unwrap()
+    .unwrap()
+    .tag();
     let txn = db.write_txn().unwrap();
     let found = description_holder(&txn, scope(), tag).unwrap();
     txn.abort().unwrap();
@@ -196,10 +201,11 @@ fn bound(db: &crate::MetadataDb, words: &str, anchor: Option<EntityId>) -> Descr
 
 /// The words rows naming `entity` under `words`.
 fn words_rows(db: &crate::MetadataDb, words: &str, entity: EntityId) -> usize {
-    let tag = OpenReferenceKey::description(&fixture_entity_keys(), words)
-        .unwrap()
-        .unwrap()
-        .tag();
+    let tag =
+        OpenReferenceKey::description(&fixture_entity_keys(), crate::TagGeneration::FIRST, words)
+            .unwrap()
+            .unwrap()
+            .tag();
     let (ns, space) = (scope().namespace_id, scope().space_id_bytes);
     let read = db.read_txn().unwrap();
     let table = read.open_table(ENTITY_DESCRIPTION_WORDS_TABLE).unwrap();
@@ -422,9 +428,14 @@ fn confirming_an_open_entity_holds_its_anchored_words_for_recall() {
         reopen(&db, held[0]);
         let keys = fixture_entity_keys();
         let txn = db.write_txn().unwrap();
-        let tag = description_tag(&keys, domain.words, Some(speakers[0]))
-            .unwrap()
-            .unwrap();
+        let tag = description_tag(
+            &keys,
+            crate::TagGeneration::FIRST,
+            domain.words,
+            Some(speakers[0]),
+        )
+        .unwrap()
+        .unwrap();
         keep_words(
             &txn,
             &keys,

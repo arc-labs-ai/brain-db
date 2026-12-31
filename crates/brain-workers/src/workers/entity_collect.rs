@@ -349,15 +349,16 @@ pub fn erasure_phase1_resume_pass(
     if candidates.is_empty() {
         return Ok(report);
     }
-    let Ok(keys) = metadata.entity_keys() else {
-        // No key source: the question "was this subject's key destroyed"
-        // has no answer here, and an unanswerable question is not a
-        // licence. Counted, so a deployment that lost its key material
-        // does not look like one with no erasures outstanding.
-        report.subjects_unrecorded = candidates.len();
-        return Ok(report);
-    };
     for (scope, subject) in candidates {
+        let Ok(keys) = metadata.entity_keys(scope) else {
+            // No key source for the space: the question "was this subject's
+            // key destroyed" has no answer here, and an unanswerable question
+            // is not a licence. Counted, so a deployment that lost its key
+            // material does not look like one with no erasures outstanding.
+            report.subjects_unrecorded += 1;
+            continue;
+        };
+        let keys = &*keys;
         match keys.subject_key_state(subject) {
             SubjectKeyState::Live => {
                 report.subjects_live += 1;
@@ -713,7 +714,7 @@ pub fn forget_grace_expire_pass(
     limit: usize,
 ) -> Result<GracePassReport, WorkerError> {
     let mut report = GracePassReport::default();
-    if limit == 0 || metadata.entity_keys().is_err() {
+    if limit == 0 || metadata.entity_key_source().is_none() {
         return Ok(report);
     }
     let page = grace_candidates(metadata, now_unix_nanos, grace_nanos, limit, &mut report)?;
@@ -736,10 +737,11 @@ pub fn forget_grace_expire_pass(
         }
         let scope = RowScope::from_bytes(group.0, group.1);
         let keys = metadata
-            .entity_keys()
+            .entity_keys(scope)
             .map_err(|e| WorkerError::Ops(format!("entity keys: {e}")))?;
-        let pass = entity_forget_grace_expire(&wtxn, keys, scope, MemoryId::from_be_bytes(group.2))
-            .map_err(|e| WorkerError::Ops(format!("grace expire: {e}")))?;
+        let pass =
+            entity_forget_grace_expire(&wtxn, &*keys, scope, MemoryId::from_be_bytes(group.2))
+                .map_err(|e| WorkerError::Ops(format!("grace expire: {e}")))?;
         report.memories_expired += 1;
         report.deleted_mentions += pass.deleted_mentions;
         report.deleted_relations += pass.deleted_relations;
@@ -900,13 +902,13 @@ pub fn erasure_phase2_pass(
         // Collect. A store with no key source cannot answer what is
         // still readable, so the pass does not run there — and that is
         // the condition the deadline exists to surface, not one to hide.
-        let outcome = match metadata.entity_keys() {
+        let outcome = match metadata.entity_keys(scope) {
             Err(e) => Err(format!("no key source for this store: {e}")),
             Ok(keys) => {
                 let wtxn = metadata
                     .write_txn()
                     .map_err(|err| WorkerError::Ops(format!("phase2 wtxn: {err}")))?;
-                match entity_collect_orphaned(&wtxn, keys, scope) {
+                match entity_collect_orphaned(&wtxn, &*keys, scope) {
                     Err(e) => Err(format!("collect orphaned: {e}")),
                     Ok(collected) => {
                         if completed
@@ -1372,7 +1374,8 @@ mod tests {
                 brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
             )
             .with_entity_keys(Arc::new(keys));
-            let keys = db.entity_keys().unwrap();
+            let keys = db.entity_keys(scope).unwrap();
+            let keys = &*keys;
             let expired = EntityId::new();
             let write = db.write_txn().unwrap();
             for index in 1..=recent + 1 {
@@ -1488,7 +1491,7 @@ mod tests {
             keys.destroy_subject(self.0);
             keys.admit_subject(FIXTURE_SUBJECT, [0x42; 32]);
             Ok(NamespaceKeys {
-                entity: Arc::new(keys),
+                entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(Arc::new(keys))),
                 space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
             })
         }
@@ -1530,7 +1533,7 @@ mod tests {
             let write = metadata.write_txn().unwrap();
             entity_put(
                 &write,
-                metadata.entity_keys().unwrap(),
+                &*metadata.entity_keys(scope).unwrap(),
                 scope,
                 entity,
                 EntityType::PERSON_ID,
@@ -1612,7 +1615,8 @@ mod tests {
             let space = SpaceId::from([0xab; 16]);
             let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xab; 16]);
             let memory = fixture.sentinel_memory;
-            let keys = metadata.entity_keys().unwrap();
+            let keys = metadata.entity_keys(scope).unwrap();
+            let keys = &*keys;
             let now = now_unix_nanos();
             let mut row = MemoryMetadata::new_active(
                 memory,

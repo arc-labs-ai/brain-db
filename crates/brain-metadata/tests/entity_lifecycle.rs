@@ -18,6 +18,7 @@
 //! - a surviving statement keeps a nameless row alive rather than
 //!   dangling, and that statement does not become `Unsupported`.
 
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::RelationAttribution;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -33,17 +34,17 @@ use brain_metadata::entity::lifecycle::{
     entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
     entity_forget_memory, entity_forget_revert, try_collect, Collected,
 };
-use brain_metadata::entity::ops::{name_tag_of, MAX_ENTITY_MENTIONS};
+use brain_metadata::entity::ops::MAX_ENTITY_MENTIONS;
 use brain_metadata::recovery::phase_bodies::{
     encode_entity_create, encode_entity_rename, encode_entity_update, EntityCreateBody,
     EntityRenameBody, EntityUpdateBody, MentionBody,
 };
-use brain_metadata::tables::entity::EntityMetadata;
 use brain_metadata::tables::entity_mention::{
     citations_for_mention_bounds, AttributeIntent, MentionCitationRow, MentionPayload,
     ENTITY_MENTION_CITATIONS_TABLE,
 };
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::TagGeneration;
 use brain_metadata::{
     entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mention_record,
     entity_mentions, entity_put, entity_recoverable_name, entity_rename, entity_rendered_name,
@@ -345,14 +346,10 @@ fn empty_attribute_update_survives_rename_live_and_on_wal_replay() {
     wtxn.commit().unwrap();
     assert_attributes(&db, b"");
 
-    let tag = name_tag_of(keys.as_ref(), person(), &create.spelling).unwrap();
     let mut phases = vec![
         (
             WalRecordKind::EntityCreate,
-            encode_entity_create(&EntityCreateBody {
-                row: EntityMetadata::new_identity(id, scope, person(), tag),
-                mention: create,
-            }),
+            encode_entity_create(&EntityCreateBody::new(id, scope, person(), create)),
         ),
         (
             WalRecordKind::EntityUpdate,
@@ -530,7 +527,6 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
         attributes_blob: Vec::new(),
     };
     let create = body(1, 0, "Alice");
-    let tag = name_tag_of(keys.as_ref(), person(), &create.spelling).unwrap();
     seed_memories(&db, 1..=3);
     let wtxn = db.write_txn().unwrap();
     entity_put(
@@ -546,10 +542,7 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
 
     let mut phases = vec![(
         WalRecordKind::EntityCreate,
-        encode_entity_create(&EntityCreateBody {
-            row: EntityMetadata::new_identity(id, scope, person(), tag),
-            mention: create,
-        }),
+        encode_entity_create(&EntityCreateBody::new(id, scope, person(), create)),
     )];
     for update in [body(2, 1, "A."), body(3, 2, "ALICE")] {
         let wtxn = db.write_txn().unwrap();
@@ -831,7 +824,6 @@ impl MentionHistory {
                 attributes_blob: attributes.to_vec(),
             };
             let record = if self.records.is_empty() {
-                let tag = name_tag_of(self.keys.as_ref(), person(), spelling).unwrap();
                 entity_put(
                     &txn,
                     self.keys.as_ref(),
@@ -843,10 +835,12 @@ impl MentionHistory {
                 .unwrap();
                 entity_phase(
                     WalRecordKind::EntityCreate,
-                    encode_entity_create(&EntityCreateBody {
-                        row: EntityMetadata::new_identity(self.id, history_scope(), person(), tag),
+                    encode_entity_create(&EntityCreateBody::new(
+                        self.id,
+                        history_scope(),
+                        person(),
                         mention,
-                    }),
+                    )),
                 )
             } else {
                 entity_mention_record(
@@ -1194,7 +1188,8 @@ fn mention_cap_is_checked_against_each_write_transaction() {
     let identity = entity_identity_get(&rtxn, id).unwrap().unwrap();
     assert_eq!(
         identity.name_tag,
-        brain_metadata::name_tag_of(keys.as_ref(), person(), "Priya Patel").unwrap()
+        brain_metadata::name_tag_of(keys.as_ref(), TagGeneration::FIRST, person(), "Priya Patel")
+            .unwrap()
     );
 }
 
@@ -1298,7 +1293,7 @@ fn two_subjects_naming_the_same_entity_produce_one_entity_and_one_id() {
     let first = EntityId::new();
     let second = EntityId::new();
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&db, scope(), NOW + SEC);
     let a = entity_resolve_or_create(
         &wtxn,
         keys.as_ref(),
@@ -1317,7 +1312,7 @@ fn two_subjects_naming_the_same_entity_produce_one_entity_and_one_id() {
         &mention(bob(), 2, NOW + SEC, "Acme Corp"),
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 
     assert_eq!(a, b, "one name, one entity");
     assert_eq!(a, first, "the first writer's id is the one that survives");

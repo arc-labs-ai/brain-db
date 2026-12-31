@@ -26,12 +26,11 @@
 //! the same one, so a handle that invented a key would mint entities no
 //! later write can find.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use brain_crypto::{
     generate_data_key, Destroyed, KeyId, KeyRing, Keystore, KeystoreError, LogSigner, Purged,
-    Rotated, SealedSecret, TagReindex, WriteOnceReplica,
+    SealedSecret, WriteOnceReplica,
 };
 use parking_lot::RwLock;
 use zeroize::Zeroizing;
@@ -39,26 +38,32 @@ use zeroize::Zeroizing;
 use crate::row_aad::RowBinding;
 use crate::tables::entity_mention::{
     name_tag_with, subject_keyed_digest_with, MentionKeyError, NameTag, NameTagKey, RowAad,
-    SubjectDataKeys, SubjectId, SubjectKeyState, KEY_LEN, SUBJECT_DIGEST_LEN,
+    SubjectDataKeys, SubjectId, SubjectKeyState, TagGeneration, KEY_LEN, SUBJECT_DIGEST_LEN,
 };
+use crate::tables::scope::RowScope;
 use brain_core::EntityTypeId;
+use std::sync::Arc;
+
+#[cfg(any(test, feature = "test-support"))]
+mod custody;
+#[cfg(any(test, feature = "test-support"))]
+pub use custody::KeystoreSpaceCustody;
 
 /// The key source the entity graph reads, backed by the keystore.
 ///
 /// Bound to one `(namespace, space)`: the keystore names a space by the
-/// strings it was minted under, and this handle carries them so a call
-/// site passes neither.
+/// strings [`crate::registry::keys::keystore_names`] derives from its row
+/// scope, and this handle carries them so a call site passes neither.
 ///
-/// The keystore is behind a lock because minting, rotating and destroying
-/// take `&mut` while the key source is shared as
-/// `Arc<dyn EntityKeys + Send + Sync>`. A reindexer handed to
-/// [`KeystoreEntityKeys::rotate_space_key`] must not read this handle —
-/// it opens the mentions through a [`SubjectKeySnapshot`] instead.
+/// The keystore is shared, behind a lock, by every handle over the
+/// namespace's spaces, because minting, rotating and destroying take
+/// `&mut` and one keystore file has one writer.
 pub struct KeystoreEntityKeys<R: WriteOnceReplica> {
     namespace: String,
     space: String,
-    ring: KeyRing,
-    keystore: RwLock<Keystore<R>>,
+    scope: RowScope,
+    ring: Arc<KeyRing>,
+    keystore: Arc<RwLock<Keystore<R>>>,
 }
 
 /// Prints shape only. A `Debug` that rendered the ring or the keystore
@@ -74,27 +79,33 @@ impl<R: WriteOnceReplica> std::fmt::Debug for KeystoreEntityKeys<R> {
 }
 
 impl<R: WriteOnceReplica> KeystoreEntityKeys<R> {
-    /// Bind a keystore to one `(namespace, space)`.
-    ///
-    /// `namespace` and `space` are the keystore's own names for the
-    /// space — the strings its key ids are derived from — and must be the
-    /// ones the space key was minted under, or every lookup answers
-    /// `UnknownSpaceKey`.
-    pub fn new(
-        keystore: Keystore<R>,
-        ring: KeyRing,
-        namespace: impl Into<String>,
-        space: impl Into<String>,
-    ) -> Self {
+    /// Bind a keystore of its own to the one space `scope` names.
+    pub fn for_space(keystore: Keystore<R>, ring: KeyRing, scope: RowScope) -> Self {
+        Self::shared(Arc::new(RwLock::new(keystore)), Arc::new(ring), scope)
+    }
+
+    /// Bind a keystore shared with the namespace's other spaces to the one
+    /// space `scope` names. Every handle over one keystore file shares its
+    /// lock, so a rotation of one space orders with every other space's
+    /// mint and destruction in that file.
+    pub fn shared(keystore: Arc<RwLock<Keystore<R>>>, ring: Arc<KeyRing>, scope: RowScope) -> Self {
+        let (namespace, space) = crate::registry::keys::keystore_names(scope);
         Self {
-            namespace: namespace.into(),
-            space: space.into(),
+            namespace,
+            space,
+            scope,
             ring,
-            keystore: RwLock::new(keystore),
+            keystore,
         }
     }
 
-    /// The space this handle keys.
+    /// The one space these keys key.
+    #[must_use]
+    pub fn scope(&self) -> RowScope {
+        self.scope
+    }
+
+    /// The space this handle keys, as the keystore names it.
     #[must_use]
     pub fn scope_names(&self) -> (&str, &str) {
         (&self.namespace, &self.space)
@@ -316,42 +327,6 @@ impl<R: WriteOnceReplica> KeystoreEntityKeys<R> {
             .destroy_space_key(signer, &self.namespace, &self.space, now_unix_ms)
     }
 
-    /// Rotate this space's key, reindexing every stored name tag under
-    /// the new MAC key in the same step.
-    ///
-    /// The rotation does not happen unless `reindex` reports the tags
-    /// recomputed: a new space key is a new MAC key, so a rotation that
-    /// skipped the reindex would leave every tag in the space
-    /// incomputable and the uniqueness index silently void. A refusal
-    /// leaves the space on its old key with every tag still valid.
-    ///
-    /// `reindex` must not read this handle — it holds the lock for the
-    /// whole rotation. [`KeystoreEntityKeys::subject_keys`] is how a
-    /// reindexer gets at the mentions instead.
-    ///
-    /// Which reindexer belongs here is the caller's statement about the
-    /// space: [`crate::entity::reindex::EntityTagReindex`] for a space
-    /// with entities, `NoEntityTags` for a space that refuses entity
-    /// extraction and therefore holds no tag, and `RefuseReindex` from a
-    /// caller with no route to the mentions — which refuses rather than
-    /// voiding an index it cannot rebuild.
-    ///
-    /// # Errors
-    /// [`KeystoreError::RotationRefused`] when the tags cannot be
-    /// recomputed; [`KeystoreError::RotationNotDurable`] when they were
-    /// recomputed and the new generation could not be written — the
-    /// recovery is to run the rotation again;
-    /// [`KeystoreError::UnknownSpaceKey`] and
-    /// [`KeystoreError::SpaceKeyDestroyed`] as elsewhere.
-    pub fn rotate_space_key(
-        &self,
-        reindex: &mut impl TagReindex,
-    ) -> Result<Rotated, KeystoreError> {
-        self.keystore
-            .write()
-            .rotate_space_key(&self.ring, &self.namespace, &self.space, reindex)
-    }
-
     /// One subject's wrapping of a shared row's key.
     ///
     /// A shared row keeps its own stored-random key, wrapped once per
@@ -416,39 +391,6 @@ impl<R: WriteOnceReplica> KeystoreEntityKeys<R> {
         KeyId::row_key_wrapping(&self.namespace, &self.space, &subject_name(subject), row)
     }
 
-    /// The data keys of `subjects`, unwrapped into a snapshot a reindexer
-    /// can open mentions with while the keystore is held for a rotation.
-    ///
-    /// Sound because a rotation rewraps a subject data key without
-    /// changing its material: a snapshot taken before one opens exactly
-    /// the mentions the rotation must re-derive the tags from. A subject
-    /// whose key is destroyed is left out, so its mentions stay
-    /// unreadable through the snapshot too.
-    ///
-    /// # Errors
-    /// [`KeystoreError::Crypto`] when a slot does not open under this
-    /// ring, and the storage errors of an unwrap.
-    pub fn subject_keys(
-        &self,
-        subjects: impl IntoIterator<Item = SubjectId>,
-    ) -> Result<SubjectKeySnapshot, KeystoreError> {
-        let ks = self.keystore.read();
-        let mut dks = BTreeMap::new();
-        for subject in subjects {
-            let key_id = self.subject_key_id(subject);
-            if !ks.holds_data_key(key_id) {
-                continue;
-            }
-            let dk = ks.unwrap_data_key(&self.ring, &self.namespace, key_id)?;
-            let material: [u8; KEY_LEN] = dk
-                .as_slice()
-                .try_into()
-                .map_err(|_| KeystoreError::InvalidDataKey)?;
-            dks.insert(subject.to_bytes(), Zeroizing::new(material));
-        }
-        Ok(SubjectKeySnapshot { dks })
-    }
-
     /// A ring over one subject's data key, for the moment a seal takes.
     fn subject_ring(&self, subject: SubjectId) -> Result<KeyRing, MentionKeyError> {
         let key_id = self.subject_key_id(subject);
@@ -484,17 +426,25 @@ impl<R: WriteOnceReplica> KeystoreEntityKeys<R> {
     }
 }
 
+/// A tag under the generation the caller's snapshot records: the active,
+/// the staged, or the just-retired generation of the space key.
 impl<R: WriteOnceReplica> NameTagKey for KeystoreEntityKeys<R> {
     fn name_tag(
         &self,
+        generation: TagGeneration,
         entity_type: EntityTypeId,
         normalized_name: &str,
     ) -> Result<NameTag, MentionKeyError> {
         let mac = self
             .keystore
             .read()
-            .name_tag_mac_key(&self.ring, &self.namespace, &self.space)
-            .map_err(|_| MentionKeyError::NoSpaceKey)?;
+            .name_tag_mac_key_at(&self.ring, &self.namespace, &self.space, generation.get())
+            .map_err(|error| match error {
+                KeystoreError::TagGenerationUnavailable { generation, .. } => {
+                    MentionKeyError::TagGenerationUnavailable { generation }
+                }
+                _ => MentionKeyError::NoSpaceKey,
+            })?;
         Ok(name_tag_with(mac.as_bytes(), entity_type, normalized_name))
     }
 }
@@ -628,116 +578,6 @@ impl<R: WriteOnceReplica> SubjectDataKeys for KeystoreEntityKeys<R> {
     }
 }
 
-/// Subject data keys taken out of the keystore, for the span of one
-/// operation that cannot reach into it.
-///
-/// Constructible only by [`KeystoreEntityKeys::subject_keys`], so no
-/// caller can put a key in here that the keystore did not wrap. It
-/// computes no name tag — it is not an [`crate::EntityKeys`] — because a
-/// tag key is held at space level and a snapshot of subject keys is not
-/// a licence to compute one.
-pub struct SubjectKeySnapshot {
-    dks: BTreeMap<[u8; 16], Zeroizing<[u8; KEY_LEN]>>,
-}
-
-/// Prints shape only.
-impl std::fmt::Debug for SubjectKeySnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SubjectKeySnapshot")
-            .field("subjects", &self.dks.len())
-            .finish()
-    }
-}
-
-impl SubjectKeySnapshot {
-    /// How many subjects' keys the snapshot holds.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.dks.len()
-    }
-
-    /// Whether the snapshot holds no key at all — a space whose every
-    /// contributing subject has been erased.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.dks.is_empty()
-    }
-
-    fn ring_for(&self, subject: SubjectId) -> Result<KeyRing, MentionKeyError> {
-        let dk = self
-            .dks
-            .get(&subject.to_bytes())
-            .ok_or(MentionKeyError::NoSubjectKey)?;
-        Ok(KeyRing::new(0, dk.as_ref())?)
-    }
-}
-
-impl SubjectDataKeys for SubjectKeySnapshot {
-    fn holds_subject(&self, subject: SubjectId) -> bool {
-        self.dks.contains_key(&subject.to_bytes())
-    }
-
-    fn seal_subject_payload(
-        &self,
-        subject: SubjectId,
-        aad: &RowAad,
-        plaintext: &[u8],
-    ) -> Result<SealedSecret, MentionKeyError> {
-        Ok(self.ring_for(subject)?.seal(plaintext, aad.binding())?)
-    }
-
-    fn open_subject_payload(
-        &self,
-        subject: SubjectId,
-        aad: &RowAad,
-        sealed: &SealedSecret,
-    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
-        Ok(self.ring_for(subject)?.open(sealed, aad.binding())?)
-    }
-
-    /// From the snapshotted material, so an operation running without the
-    /// keystore computes the same digest the keystore-backed source does —
-    /// and computes none at all for a subject the snapshot does not hold.
-    fn subject_keyed_digest(
-        &self,
-        subject: SubjectId,
-        _aad: &RowAad,
-        domain: &str,
-        preimage: &[u8],
-    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
-        let material = self
-            .dks
-            .get(&subject.to_bytes())
-            .ok_or(MentionKeyError::NoSubjectKey)?;
-        Ok(subject_keyed_digest_with(material, domain, preimage))
-    }
-
-    /// A snapshot of **subject** keys holds no space-level key, and
-    /// refuses rather than reaching for one: it exists for a rotation's
-    /// reindex, which re-derives name tags from mentions and touches no
-    /// unattributed payload. A snapshot that could seal one would be a
-    /// licence the rotation never asked for.
-    fn holds_space_payload_key(&self) -> bool {
-        false
-    }
-
-    fn seal_space_payload(
-        &self,
-        _aad: &RowAad,
-        _plaintext: &[u8],
-    ) -> Result<SealedSecret, MentionKeyError> {
-        Err(MentionKeyError::NoSpaceKey)
-    }
-
-    fn open_space_payload(
-        &self,
-        _aad: &RowAad,
-        _sealed: &SealedSecret,
-    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
-        Err(MentionKeyError::NoSpaceKey)
-    }
-}
-
 /// A subject's name in the keystore: the hex of its 16 id bytes.
 ///
 /// The keystore names a destroyable key by the scope it belongs to, so
@@ -758,17 +598,16 @@ mod tests {
     use std::sync::Arc;
 
     use brain_core::{EntityId, MemoryId, NamespaceId};
-    use brain_crypto::{
-        generate_kek, LogSigner, LogVerifier, MemoryReplica, NameTagMacKey, ReindexRefused,
-    };
+    use brain_crypto::{generate_kek, LogSigner, LogVerifier, MemoryReplica};
 
     use super::*;
+    use crate::entity::rotation::SpaceKeyCustody;
     use crate::tables::entity_mention::{
         MentionAad, MentionCitation, MentionIdentity, MentionPayload, MentionSequence,
     };
     use crate::tables::scope::RowScope;
+    use brain_crypto::RotationCompletion;
 
-    const NS: &str = "acme";
     const SPACE: &str = "prod";
 
     struct Fixture {
@@ -799,7 +638,7 @@ mod tests {
             )
             .unwrap();
             let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
-            KeystoreEntityKeys::new(ks, ring, NS, space)
+            KeystoreEntityKeys::for_space(ks, ring, labelled(space))
         }
 
         fn minted(&self, space: &str) -> KeystoreEntityKeys<Arc<MemoryReplica>> {
@@ -807,10 +646,36 @@ mod tests {
             k.mint_space_key().unwrap();
             k
         }
+
+        /// A handle bound to the one space `scope` names, its key minted.
+        fn minted_space(&self, scope: RowScope) -> KeystoreEntityKeys<Arc<MemoryReplica>> {
+            let ks = Keystore::open(
+                &self
+                    .dir
+                    .path()
+                    .join(format!("keystore-{:02x}", scope.space_id_bytes[0])),
+                Arc::clone(&self.replica),
+                self.verifier(),
+            )
+            .unwrap();
+            let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+            let k = KeystoreEntityKeys::for_space(ks, ring, scope);
+            k.mint_space_key().unwrap();
+            k
+        }
     }
 
     fn scope() -> RowScope {
         RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    /// The space a test names by `label`, distinct for every label.
+    fn labelled(label: &str) -> RowScope {
+        let mut id = [0u8; 16];
+        for (slot, byte) in id.iter_mut().zip(label.bytes()) {
+            *slot = byte;
+        }
+        RowScope::from_bytes(NamespaceId::SYSTEM.raw(), id)
     }
 
     fn subject() -> SubjectId {
@@ -825,7 +690,7 @@ mod tests {
         let k = f.keys(SPACE);
         assert!(!k.holds_space_key());
         assert_eq!(
-            k.name_tag(EntityTypeId::from(1), "acme corp"),
+            k.name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp"),
             Err(MentionKeyError::NoSpaceKey),
         );
         assert!(
@@ -843,20 +708,26 @@ mod tests {
         let here = f.minted(SPACE);
         let there = f.minted("staging");
 
-        let a = here.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
+        let a = here
+            .name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+            .unwrap();
         assert_eq!(
             a,
-            here.name_tag(EntityTypeId::from(1), "acme corp").unwrap(),
+            here.name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+                .unwrap(),
             "a tag is comparable across every subject in one space"
         );
         assert_ne!(
             a,
-            there.name_tag(EntityTypeId::from(1), "acme corp").unwrap(),
+            there
+                .name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+                .unwrap(),
             "a tag is comparable across no two spaces"
         );
         assert_ne!(
             a,
-            here.name_tag(EntityTypeId::from(2), "acme corp").unwrap(),
+            here.name_tag(TagGeneration::FIRST, EntityTypeId::from(2), "acme corp")
+                .unwrap(),
             "the type is in the preimage"
         );
     }
@@ -890,7 +761,7 @@ mod tests {
             "the subject data key under it is orphaned by the same destruction"
         );
         assert_eq!(
-            k.name_tag(EntityTypeId::from(1), "acme corp"),
+            k.name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp"),
             Err(MentionKeyError::NoSpaceKey),
         );
         assert_eq!(
@@ -1104,30 +975,40 @@ mod tests {
     }
 
     #[test]
-    fn a_rotation_is_refused_when_its_reindexer_cannot_run() {
-        // The refusal leaves the space on its old key, where every
-        // stored tag is still valid — asserted by recomputing one.
+    fn a_staged_rotation_moves_no_tag_until_it_is_activated() {
         let f = Fixture::new();
-        let k = f.minted(SPACE);
-        let before = k.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
-        assert_eq!(k.space_key_generation(), Some(1));
+        let k = f.minted_space(scope());
+        let custody = k.custody();
+        let before = k
+            .name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+            .unwrap();
 
-        let err = k
-            .rotate_space_key(&mut brain_crypto::RefuseReindex)
-            .unwrap_err();
-        assert!(matches!(err, KeystoreError::RotationRefused { .. }));
-        assert_eq!(k.space_key_generation(), Some(1));
+        let staged = custody.stage().unwrap();
+        assert_eq!(custody.staged(), Some(staged));
+        assert_eq!(custody.active_generation(), Some(1));
         assert_eq!(
-            k.name_tag(EntityTypeId::from(1), "acme corp").unwrap(),
+            k.name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+                .unwrap(),
             before,
-            "a refused rotation changes no key, so no tag moved"
+            "a staged generation keys no tag"
+        );
+        assert!(matches!(
+            custody.stage(),
+            Err(KeystoreError::RotationPending { .. })
+        ));
+        assert!(custody.abandon(staged.rotation).unwrap());
+        assert_eq!(custody.staged(), None);
+        assert_eq!(
+            k.name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+                .unwrap(),
+            before
         );
     }
 
     #[test]
-    fn a_rotation_changes_the_tag_key_and_keeps_every_data_key_openable() {
+    fn an_activated_rotation_changes_the_tag_key_and_keeps_every_data_key_openable() {
         let f = Fixture::new();
-        let k = f.minted(SPACE);
+        let k = f.minted_space(scope());
         k.mint_subject(subject()).unwrap();
         let aad = MentionAad::stable(
             scope(),
@@ -1143,35 +1024,55 @@ mod tests {
                 &MentionPayload::named("Priya").encode(),
             )
             .unwrap();
-        let before = k.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
+        let before = k
+            .name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+            .unwrap();
 
-        /// Accepts the rotation and records the keys it was handed.
-        struct Accept {
-            moved: bool,
-        }
-        impl TagReindex for Accept {
-            fn reindex(
-                &mut self,
-                _namespace: &str,
-                _space: &str,
-                old: &NameTagMacKey,
-                new: &NameTagMacKey,
-            ) -> Result<usize, ReindexRefused> {
-                self.moved = old.as_bytes() != new.as_bytes();
-                Ok(1)
-            }
-        }
-
-        let mut accept = Accept { moved: false };
-        let rotated = k.rotate_space_key(&mut accept).unwrap();
-        assert!(accept.moved, "the reindexer is handed two different keys");
+        let custody = k.custody();
+        let staged = custody.stage().unwrap();
+        let tag_keys = custody
+            .tag_keys(staged.rotation, staged.to_generation)
+            .unwrap();
+        assert_ne!(tag_keys.old.as_bytes(), tag_keys.new.as_bytes());
+        let mut published = false;
+        let completion = custody
+            .activate(staged.rotation, staged.to_generation, &mut || {
+                published = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(published, "the index publishes before the key activates");
+        let RotationCompletion::Activated(rotated) = completion else {
+            panic!("a staged rotation activates: {completion:?}");
+        };
         assert_eq!((rotated.from_generation, rotated.to_generation), (1, 2));
-        assert_eq!(rotated.tags_reindexed, 1);
 
-        assert_ne!(
-            k.name_tag(EntityTypeId::from(1), "acme corp").unwrap(),
+        let second = TagGeneration::from_keystore(2);
+        let after = k
+            .name_tag(second, EntityTypeId::from(1), "acme corp")
+            .unwrap();
+        assert_ne!(after, before, "a new space key is a new MAC key");
+        assert_eq!(
+            after,
+            name_tag_with(tag_keys.new.as_bytes(), EntityTypeId::from(1), "acme corp"),
+            "the space is on the staged key"
+        );
+        assert_eq!(
+            k.name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+                .unwrap(),
             before,
-            "a new space key is a new MAC key"
+            "a snapshot keyed under the retired generation still computes its tags"
+        );
+        custody.drop_retired();
+        assert!(
+            k.name_tag(TagGeneration::FIRST, EntityTypeId::from(1), "acme corp")
+                .is_err(),
+            "a dropped retired generation refuses its tags rather than answering"
+        );
+        assert_eq!(
+            k.name_tag(second, EntityTypeId::from(1), "acme corp")
+                .unwrap(),
+            after
         );
         assert_eq!(
             k.open_mention(Some(subject()), &aad, &sealed)
@@ -1182,44 +1083,12 @@ mod tests {
     }
 
     #[test]
-    fn a_subject_key_snapshot_holds_only_keys_the_keystore_wrapped() {
+    fn a_custody_keys_only_the_space_it_was_built_for() {
         let f = Fixture::new();
-        let k = f.minted(SPACE);
-        let erased = SubjectId::from_bytes([5; 16]);
-        k.mint_subject(subject()).unwrap();
-        k.mint_subject(erased).unwrap();
-        k.destroy_subject(&f.signer, erased, 1_700_000_000_000)
-            .unwrap();
-
-        let never_minted = SubjectId::from_bytes([6; 16]);
-        let snap = k.subject_keys([subject(), erased, never_minted]).unwrap();
-        assert_eq!(snap.len(), 1);
-        assert!(snap.holds_subject(subject()));
-        assert!(
-            !snap.holds_subject(erased) && !snap.holds_subject(never_minted),
-            "a destroyed or absent key is left out, so its mentions stay unreadable"
-        );
-
-        let aad = MentionAad::stable(
-            scope(),
-            EntityId::new(),
-            Some(subject()),
-            7,
-            MentionSequence::FIRST,
-        );
-        let sealed = k
-            .seal_mention(
-                Some(subject()),
-                &aad,
-                &MentionPayload::named("Priya").encode(),
-            )
-            .unwrap();
-        assert_eq!(
-            snap.open_mention(Some(subject()), &aad, &sealed)
-                .map(|p| MentionPayload::decode(&p).unwrap().spelling),
-            Ok("Priya".to_string()),
-            "the snapshot is the same key material, so it opens the same mentions"
-        );
+        let k = f.minted_space(scope());
+        let custody = KeystoreSpaceCustody::new(Arc::new(k));
+        assert_eq!(custody.scope(), scope());
+        assert_eq!(custody.staged(), None);
     }
 
     #[test]
@@ -1237,12 +1106,10 @@ mod tests {
     #[test]
     fn key_material_is_not_rendered_by_debug() {
         let f = Fixture::new();
-        let k = f.minted(SPACE);
+        let k = f.minted_space(scope());
         let shown = format!("{k:?}");
         assert!(shown.contains("holds_space_key: true"), "{shown}");
-        assert_eq!(
-            format!("{:?}", k.subject_keys([]).unwrap()),
-            "SubjectKeySnapshot { subjects: 0 }"
-        );
+        let custody = k.custody();
+        assert!(format!("{custody:?}").starts_with("KeystoreSpaceCustody"));
     }
 }

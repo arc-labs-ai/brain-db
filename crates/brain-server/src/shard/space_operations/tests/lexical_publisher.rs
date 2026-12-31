@@ -10,7 +10,7 @@ use proptest::prelude::*;
 
 use brain_index::{
     LexicalGenerationIdentity, LexicalIndexes, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, RankedItemId, SpaceAddress, StatementTail,
+    LexicalRetrieverConfig, LexicalScope, PinnedStatementTail, RankedItemId, SpaceAddress,
     TantivyLexicalRetriever,
 };
 use brain_metadata::{
@@ -28,17 +28,22 @@ use brain_protocol::{ForgetMode, ForgetRequest, RequestBody, ResponseBody};
 use brain_workers::workers::DerivationMemberOutcome;
 use tracing::Instrument;
 
+use brain_core::deadline::ServiceDeadline;
+
+use super::super::lexical_publisher::{LaneRefusalReport, ParkedPublications};
 use super::derivation::{encode, target};
 use super::session_delete::{request, Seeder, DELETED};
 use super::*;
 
 /// The statement indexer as a space owner reaches it: the publications it
 /// received and when, whether it goes down after a number of publications,
-/// dropping every later one unanswered, whether it refuses every publication with a commit failure, whether it is
+/// dropping every later one unanswered, whether it refuses every publication, or a number of
+/// the first ones, with a commit failure, whether it is
 /// severed, losing every op as a crash loses its queued batch, and whether
 /// it holds the next publication until it is let through.
 struct IndexerLink {
     refusing: AtomicBool,
+    refusals_left: AtomicUsize,
     severed: AtomicBool,
     publications: AtomicUsize,
     down_after: AtomicUsize,
@@ -51,6 +56,7 @@ impl Default for IndexerLink {
     fn default() -> Self {
         Self {
             refusing: AtomicBool::new(false),
+            refusals_left: AtomicUsize::new(0),
             severed: AtomicBool::new(false),
             publications: AtomicUsize::new(0),
             down_after: AtomicUsize::new(usize::MAX),
@@ -73,6 +79,25 @@ impl IndexerLink {
         let link = Arc::new(Self::default());
         link.refusing.store(true, Ordering::SeqCst);
         link
+    }
+
+    /// A link to an indexer that refuses its first `publications` and takes
+    /// every later one.
+    fn refusing_first(publications: usize) -> Arc<Self> {
+        let link = Arc::new(Self::default());
+        link.refusals_left.store(publications, Ordering::SeqCst);
+        link
+    }
+
+    /// Whether the publication arriving now is refused.
+    fn refuses(&self) -> bool {
+        self.refusing.load(Ordering::SeqCst)
+            || self
+                .refusals_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
     }
 
     fn recover(&self) {
@@ -144,7 +169,7 @@ impl IndexerLink {
                 }
             }
             let op = match op {
-                StatementTextOp::Tracked(publication) if self.refusing.load(Ordering::SeqCst) => {
+                StatementTextOp::Tracked(publication) if self.refuses() => {
                     publication.refuse(StatementPublicationError::Commit);
                     continue;
                 }
@@ -307,8 +332,12 @@ impl LexicalOwner {
             .collect()
     }
 
-    /// Search facts after capturing the generation's unpublished tail.
-    async fn search_statements(&self, fixture: &Fixture) -> (StatementTail, Vec<RankedItemId>) {
+    /// Search facts over the generation's unpublished tail, pinned beside the
+    /// statement documents published when the snapshot it was read from opened.
+    async fn search_statements(
+        &self,
+        fixture: &Fixture,
+    ) -> (PinnedStatementTail, Vec<RankedItemId>) {
         let published = self
             .owner
             .published(Self::key(fixture), JobClass::Foreground, None)
@@ -316,21 +345,34 @@ impl LexicalOwner {
             .unwrap();
         let identity = published.identity();
         let read = published.read().unwrap();
-        let tail = read
-            .records()
-            .with_scoped_snapshot(unavailable, |txn, scope| {
-                read_statement_tail(txn, identity, scope, read.keys()).map_err(unavailable)
-            })
-            .unwrap();
         let generation = LexicalGenerationIdentity::new(
             *identity.namespace().as_bytes(),
             *identity.space().0.as_bytes(),
             *identity.generation().as_bytes(),
         )
         .unwrap();
-        let hits = TantivyLexicalRetriever::new(Arc::clone(&self.indexes))
+        let address = SpaceAddress::new(fixture.namespace, identity.space());
+        let retriever = TantivyLexicalRetriever::new(Arc::clone(&self.indexes));
+        let mut tail = None;
+        let published_statements = retriever
+            .published_statements(address, generation, &mut || {
+                tail = Some(
+                    read.records()
+                        .with_scoped_snapshot(unavailable, |txn, scope| {
+                            read_statement_tail(txn, identity, scope, read.keys())
+                                .map_err(unavailable)
+                        })
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+        let tail = tail
+            .expect("pinning opens the snapshot")
+            .with_published(published_statements)
+            .unwrap();
+        let hits = retriever
             .retrieve_facts(
-                SpaceAddress::new(fixture.namespace, identity.space()),
+                address,
                 generation,
                 &LexicalQuery {
                     terms: vec!["Google".into()],
@@ -773,13 +815,13 @@ fn a_committed_statement_is_found_by_text_search_before_its_publication() {
         assert_eq!(lexical.pending(&fixture).await, 1);
         assert!(lexical.statement_hits(&fixture).is_empty());
         let (tail, hits) = lexical.search_statements(&fixture).await;
-        assert!(!tail.is_empty());
+        assert!(!tail.tail().is_empty());
         assert_eq!(hits, [statement]);
 
         drop(release);
         lexical.published_everything(&fixture).await;
         let (tail, hits) = lexical.search_statements(&fixture).await;
-        assert!(tail.is_empty());
+        assert!(tail.tail().is_empty());
         assert_eq!(hits, [statement]);
         lexical.stop().await;
     });
@@ -810,14 +852,14 @@ fn the_first_statement_of_a_new_space_is_found_before_its_first_publication() {
         assert!(!lexical.indexes.is_resident(space));
         assert_eq!(lexical.pending(&fixture).await, 1);
         let (tail, hits) = lexical.search_statements(&fixture).await;
-        assert!(!tail.is_empty());
+        assert!(!tail.tail().is_empty());
         assert_eq!(hits, [statement]);
         assert!(!path.exists());
 
         drop(release);
         lexical.published_everything(&fixture).await;
         let (tail, hits) = lexical.search_statements(&fixture).await;
-        assert!(tail.is_empty());
+        assert!(tail.tail().is_empty());
         assert_eq!(hits, [statement]);
         lexical.stop().await;
     });
@@ -925,7 +967,7 @@ proptest! {
 
                 assert_hits(&lexical, &fixture, &committed[..settled_count]);
                 let (tail, hits) = lexical.search_statements(&fixture).await;
-                assert!(!tail.is_empty());
+                assert!(!tail.tail().is_empty());
                 assert_each_hit_once(&hits, &committed);
 
                 // An occupied writer leaves the searchable page pending until retry.
@@ -936,14 +978,14 @@ proptest! {
                 }
                 assert_eq!(lexical.pending(&fixture).await, committed.len() - settled_count);
                 let (tail, hits) = lexical.search_statements(&fixture).await;
-                assert!(!tail.is_empty());
+                assert!(!tail.tail().is_empty());
                 assert_each_hit_once(&hits, &committed);
 
                 drop(writer);
                 lexical.trigger_publication(&fixture).await;
                 lexical.published_everything(&fixture).await;
                 let (tail, hits) = lexical.search_statements(&fixture).await;
-                assert!(tail.is_empty());
+                assert!(tail.tail().is_empty());
                 assert_each_hit_once(&hits, &committed);
             }
             lexical.stop().await;
@@ -1210,6 +1252,134 @@ fn failed_publication_is_retried_when_the_indexer_resumes_without_another_write(
         );
         assert_eq!(settled.pipeline.summary(), PipelineSummary::Settled);
         assert_eq!(settled.events().last(), Some(&WriteEvent::Settled));
+        lexical.stop().await;
+    });
+}
+
+/// A publication that failed an attempt runs again once the retry backoff
+/// for that attempt has passed, with no further write, admission or
+/// announcement of the indexer: the statement becomes searchable and the
+/// write settles.
+#[test]
+fn failed_publication_runs_again_after_its_retry_backoff_with_no_other_trigger() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let backoff = Duration::from_millis(300);
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = IndexerLink::refusing_first(1);
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.owner.lexical_publisher.set_retry_backoff(
+            brain_core::retry_backoff::RetryBackoff::new(backoff, backoff).unwrap(),
+        );
+        lexical.reopen_space(&fixture).await;
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settled = loop {
+            let settlement = lexical.settlement(&fixture, fixture.memory(1)).await;
+            if settlement.lexical() == PipelineStageState::Completed {
+                break settlement;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the failed publication never ran again: {:?}",
+                settlement.lexical_events()
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(
+            matches!(
+                settled.lexical_events().as_slice(),
+                [
+                    WriteEvent::Queued(_),
+                    WriteEvent::Started(_),
+                    WriteEvent::Retrying(_),
+                    WriteEvent::Started(_),
+                    WriteEvent::Completed { .. }
+                ]
+            ),
+            "{:?}",
+            settled.lexical_events()
+        );
+        assert_eq!(settled.pipeline.summary(), PipelineSummary::Settled);
+        let arrivals = link.arrivals();
+        assert_eq!(arrivals.len(), 2, "one refused publication and one retry");
+        assert!(
+            arrivals[1].saturating_duration_since(arrivals[0]) >= backoff,
+            "the retry waited for its backoff"
+        );
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the retried statement is searchable"
+        );
+        lexical.stop().await;
+    });
+}
+
+/// A publication whose lane step expires in the lane's queue before it
+/// starts runs again on the retry backoff, with no further write, admission
+/// or announcement of the indexer: it starts, the statement becomes
+/// searchable and the write settles.
+#[test]
+fn publication_whose_lane_step_expired_starts_and_settles_with_no_other_trigger() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let backoff = Duration::from_millis(300);
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.owner.lexical_publisher.set_retry_backoff(
+            brain_core::retry_backoff::RetryBackoff::new(backoff, backoff).unwrap(),
+        );
+        lexical.reopen_space(&fixture).await;
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        lexical
+            .owner
+            .expired_lexical_steps
+            .store(1, Ordering::SeqCst);
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settled = loop {
+            let settlement = lexical.settlement(&fixture, fixture.memory(1)).await;
+            if settlement.lexical() == PipelineStageState::Completed {
+                break settlement;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the queued publication never started: {:?}",
+                settlement.lexical_events()
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            lexical.owner.expired_lexical_steps.load(Ordering::SeqCst),
+            0,
+            "the lane expired the publication's first step"
+        );
+        assert!(
+            matches!(
+                settled.lexical_events().as_slice(),
+                [
+                    WriteEvent::Queued(_),
+                    WriteEvent::Started(_),
+                    WriteEvent::Completed { .. }
+                ]
+            ),
+            "{:?}",
+            settled.lexical_events()
+        );
+        assert_eq!(settled.pipeline.summary(), PipelineSummary::Settled);
+        assert_eq!(link.publications(), 1, "one publication, after the retry");
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the statement is searchable"
+        );
         lexical.stop().await;
     });
 }
@@ -2306,4 +2476,434 @@ fn close_publishes_the_changes_a_write_triggered_before_the_lanes_close() {
         );
         restarted.stop().await;
     });
+}
+
+/// A space owner whose writes leave their lexical changes pending without
+/// triggering the publisher, with `committed` derivations of their own,
+/// published only by a retry. Answers the owner, its link and the
+/// committed statements.
+async fn changes_left_for_a_retry(
+    fixture: &Fixture,
+    committed: u64,
+) -> (LexicalOwner, Arc<IndexerLink>, Vec<RankedItemId>) {
+    let policy = CommitPolicy::new(256, Duration::from_secs(60));
+    let link = Arc::new(IndexerLink::default());
+    let lexical = LexicalOwner::start_with(fixture, policy, Arc::clone(&link), true);
+    lexical.reopen_space(fixture).await;
+    let mut statements = Vec::new();
+    for slot in 1..=committed {
+        statements.push(lexical.commit_distinct_statement(fixture, slot).await);
+    }
+    lexical.lane_idle(fixture).await;
+    assert!(lexical.pending(fixture).await > 0);
+    assert!(lexical.statement_hits(fixture).is_empty());
+    (lexical, link, statements)
+}
+
+impl LexicalOwner {
+    /// Park the space's publication as its lane refusing a step with
+    /// `retry_after` parks it, answering how the refusal is reported.
+    fn lane_refused(&self, fixture: &Fixture, retry_after: Duration) -> Option<LaneRefusalReport> {
+        self.owner
+            .lexical_publisher
+            .lane_refused(fixture.first, Self::key(fixture), retry_after)
+    }
+}
+
+/// Two resident generations of `fixture`'s namespace, with their slot keys.
+fn parked_spaces(fixture: &Fixture) -> [(SpaceIdentity, SlotKey); 2] {
+    [fixture.first, fixture.sibling].map(|identity| {
+        (
+            identity,
+            SlotKey::new(fixture.namespace, identity.space()).unwrap(),
+        )
+    })
+}
+
+/// Every parked publication is due at its retry time and not before; the
+/// earliest one is due first.
+#[test]
+fn parked_publication_is_due_at_its_retry_time_and_not_before() {
+    let fixture = Fixture::new();
+    let [(refused, refused_key), (deferred, deferred_key)] = parked_spaces(&fixture);
+    let now = Instant::now();
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    assert!(parked.park_unless_parked(deferred, deferred_key, now + Duration::from_millis(90)));
+    assert!(parked.retry_at(refused, refused_key, now + Duration::from_millis(44)));
+
+    assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(44)));
+    assert!(parked
+        .take_due(now + Duration::from_millis(43), 16)
+        .is_empty());
+    let due = parked.take_due(now + Duration::from_millis(44), 16);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, refused);
+    assert_eq!(parked.count(), 1, "the later entry stays parked");
+    assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(90)));
+    assert_eq!(
+        parked.take_due(now + Duration::from_millis(90), 16).len(),
+        1
+    );
+    assert_eq!(parked.next_retry(), None);
+}
+
+/// One wake of the retry task takes at most its limit of due publications,
+/// earliest first; the rest stay due for the next wake.
+#[test]
+fn due_publications_beyond_one_wakes_limit_stay_due_for_the_next() {
+    let fixture = Fixture::new();
+    let [(early, early_key), (late, late_key)] = parked_spaces(&fixture);
+    let now = Instant::now();
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    parked.retry_at(late, late_key, now + Duration::from_millis(20));
+    parked.retry_at(early, early_key, now + Duration::from_millis(10));
+
+    let first = parked.take_due(now + Duration::from_millis(30), 1);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, early, "the earliest due publication goes first");
+    assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(20)));
+    let second = parked.take_due(now + Duration::from_millis(30), 1);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].0, late);
+    assert_eq!(parked.count(), 0);
+}
+
+/// A generation's runs that end unsettled in a row are counted, so each
+/// waits a longer retry backoff; a published page or a run that reads
+/// nothing pending starts the count again, and so does leaving residency.
+#[test]
+fn unsettled_runs_in_a_row_grow_the_retry_backoff_until_one_settles() {
+    let fixture = Fixture::new();
+    let [(space, _), _] = parked_spaces(&fixture);
+    let backoff = brain_core::retry_backoff::RetryBackoff::new(
+        Duration::from_secs(1),
+        Duration::from_secs(8),
+    )
+    .unwrap();
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    let delays: Vec<_> = (0..5)
+        .map(|_| backoff.delay_nanos(parked.ended_unsettled(space)) / 1_000_000_000)
+        .collect();
+    assert_eq!(delays, [1, 2, 4, 8, 8]);
+
+    parked.drained(space);
+    assert_eq!(
+        parked.ended_unsettled(space),
+        1,
+        "a drained run starts again"
+    );
+    parked.ended_unsettled(space);
+    parked.published(space, Instant::now());
+    assert_eq!(
+        parked.ended_unsettled(space),
+        1,
+        "a published page starts again"
+    );
+    parked.forget(space);
+    assert_eq!(parked.ended_unsettled(space), 1, "residency ends the count");
+}
+
+/// A retry refused again parks with its new hint; an earlier retry time
+/// replaces a later one and a later one never postpones an earlier one.
+#[test]
+fn refused_retry_parks_again_with_the_earliest_retry_time() {
+    let fixture = Fixture::new();
+    let [(space, key), _] = parked_spaces(&fixture);
+    let now = Instant::now();
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    assert!(parked.retry_at(space, key, now + Duration::from_millis(300)));
+    assert!(parked.retry_at(space, key, now + Duration::from_millis(50)));
+    assert!(!parked.retry_at(space, key, now + Duration::from_millis(400)));
+    assert_eq!(parked.count(), 1, "one entry per generation");
+    assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(50)));
+    assert_eq!(
+        parked.take_due(now + Duration::from_millis(50), 16).len(),
+        1
+    );
+
+    assert!(parked.retry_at(space, key, now + Duration::from_millis(120)));
+    assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(120)));
+    assert!(!parked.park_unless_parked(space, key, now + Duration::from_millis(10)));
+    assert_eq!(
+        parked.next_retry(),
+        Some(now + Duration::from_millis(120)),
+        "an unsettled run keeps the retry time it was parked on"
+    );
+}
+
+/// The indexer's announcement takes every parked publication before its
+/// retry time.
+#[test]
+fn announcement_takes_every_parked_publication_before_its_retry_time() {
+    let fixture = Fixture::new();
+    let [(refused, refused_key), (deferred, deferred_key)] = parked_spaces(&fixture);
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    parked.retry_at(
+        refused,
+        refused_key,
+        Instant::now() + Duration::from_secs(60),
+    );
+    parked.park_unless_parked(
+        deferred,
+        deferred_key,
+        Instant::now() + Duration::from_secs(5),
+    );
+    let mut taken: Vec<_> = parked
+        .take_all()
+        .into_iter()
+        .map(|(space, _)| space)
+        .collect();
+    taken.sort_by_key(|space| space.space().0);
+    let mut expected = vec![refused, deferred];
+    expected.sort_by_key(|space| space.space().0);
+    assert_eq!(taken, expected);
+    assert_eq!(parked.count(), 0);
+    assert_eq!(parked.next_retry(), None);
+}
+
+/// A publication its lane refused runs again once the retry hint has passed,
+/// with no announcement, admission or write to wake it, and publishes every
+/// pending change in one page in commit order.
+#[test]
+fn publication_refused_by_its_lane_runs_again_after_the_retry_hint_alone() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let (lexical, link, statements) = changes_left_for_a_retry(&fixture, 2).await;
+        let finished = lexical.owner.lexical_publisher.finished();
+        let hint = Duration::from_millis(150);
+
+        let refused = Instant::now();
+        assert_eq!(
+            lexical.lane_refused(&fixture, hint),
+            Some(LaneRefusalReport::Parked),
+            "the first refusal warns"
+        );
+        assert_eq!(lexical.owner.lexical_publisher.stalled(), 1);
+        glommio::timer::sleep(hint / 3).await;
+        assert_eq!(
+            lexical.owner.lexical_publisher.finished(),
+            finished,
+            "the retry ran before its hint"
+        );
+        lexical.finished_since(finished).await;
+        let waited = refused.elapsed();
+
+        assert!(waited >= hint, "retried after {waited:?}, before {hint:?}");
+        assert!(
+            waited < hint + Duration::from_secs(5),
+            "retried only after {waited:?}"
+        );
+        assert_eq!(lexical.pending(&fixture).await, 0);
+        assert_eq!(link.publications(), 1, "one page carried both changes");
+        assert_hits(&lexical, &fixture, &statements);
+        assert_eq!(lexical.owner.lexical_publisher.parked(), 0);
+        assert_eq!(
+            lexical.owner.lexical_publisher.stalled(),
+            0,
+            "the published page ends the lane-refusal record"
+        );
+        lexical.stop().await;
+    });
+}
+
+/// An earlier retry hint wakes a retry task already sleeping toward a later
+/// one: the publication runs at the earliest hint it was given.
+#[test]
+fn earlier_retry_hint_wakes_the_retry_sleeping_toward_a_later_one() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let (lexical, _link, statements) = changes_left_for_a_retry(&fixture, 1).await;
+        let finished = lexical.owner.lexical_publisher.finished();
+
+        lexical.lane_refused(&fixture, Duration::from_secs(60));
+        glommio::timer::sleep(Duration::from_millis(20)).await;
+        let refused = Instant::now();
+        lexical.lane_refused(&fixture, Duration::from_millis(50));
+        lexical.finished_since(finished).await;
+
+        assert!(
+            refused.elapsed() < Duration::from_secs(10),
+            "the later hint held the retry"
+        );
+        assert_eq!(lexical.pending(&fixture).await, 0);
+        assert_hits(&lexical, &fixture, &statements);
+        lexical.stop().await;
+    });
+}
+
+/// A parked publication waiting out a long retry hint takes no lane job and
+/// runs nothing while it waits, and the close ends its retry at once: the
+/// owner stops long before the hint and drops later refusals.
+#[test]
+fn parked_retry_takes_no_lane_job_while_waiting_and_the_close_cancels_it() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let (lexical, link, _) = changes_left_for_a_retry(&fixture, 1).await;
+        let finished = lexical.owner.lexical_publisher.finished();
+        let steps = lexical.owner.lexical_publisher.steps();
+
+        lexical.lane_refused(&fixture, Duration::from_secs(60));
+        glommio::timer::sleep(Duration::from_millis(200)).await;
+        assert_eq!(lexical.owner.lexical_publisher.finished(), finished);
+        assert_eq!(
+            lexical.owner.lexical_publisher.steps(),
+            steps,
+            "the parked publication ran no step on its lane"
+        );
+        assert_eq!(link.publications(), 0);
+        assert_eq!(lexical.owner.lexical_publisher.parked(), 1);
+
+        let stopping = Instant::now();
+        let owner = Arc::clone(&lexical.owner);
+        lexical.stop().await;
+        assert!(
+            stopping.elapsed() < Duration::from_secs(10),
+            "the close waited on the parked retry"
+        );
+        assert_eq!(owner.lexical_publisher.parked(), 0);
+        assert_eq!(
+            owner.lexical_publisher.lane_refused(
+                fixture.first,
+                LexicalOwner::key(&fixture),
+                Duration::from_millis(5),
+            ),
+            None,
+            "a refusal after the close is not reported"
+        );
+        assert_eq!(
+            owner.lexical_publisher.parked(),
+            0,
+            "a refusal after the close is dropped"
+        );
+        glommio::timer::sleep(Duration::from_millis(50)).await;
+        assert_eq!(link.publications(), 0, "no retry ran after the close");
+    });
+}
+
+/// The indexer's announcement publishes a parked publication long before the
+/// retry hint its lane gave, and consumes the timed entry.
+#[test]
+fn announcement_publishes_a_lane_refused_publication_before_its_retry_hint() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let lexical = LexicalOwner::start(&fixture, policy);
+        lexical.reopen_space(&fixture).await;
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let finished = lexical.owner.lexical_publisher.finished();
+        lexical.quiesce(&fixture).await;
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.finished_since(finished).await;
+        lexical.lane_refused(&fixture, Duration::from_secs(60));
+
+        let announced = Instant::now();
+        lexical.resume(&fixture).await;
+
+        assert!(announced.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)]
+        );
+        assert_eq!(lexical.pending(&fixture).await, 0);
+        assert_eq!(lexical.owner.lexical_publisher.parked(), 0);
+        lexical.stop().await;
+    });
+}
+
+/// A generation's first lane refusal warns, repeat refusals within the stall
+/// bound are debug, each further stall bound crossed warns once, and the
+/// page that publishes reports how long it was parked and how often refused.
+#[test]
+fn lane_refusals_warn_on_parking_and_per_stall_bound_and_publication_reports_the_stall() {
+    let fixture = Fixture::new();
+    let [(space, _), _] = parked_spaces(&fixture);
+    let bound = Duration::from_millis(100);
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::new(bound).unwrap());
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+
+    let first = parked.refused(space, at(0));
+    assert_eq!(first, LaneRefusalReport::Parked);
+    assert_eq!(first.level(), tracing::Level::WARN);
+    let repeat = parked.refused(space, at(40));
+    assert_eq!(
+        repeat,
+        LaneRefusalReport::Refused {
+            parked: Duration::from_millis(40),
+            refusals: 2
+        }
+    );
+    assert_eq!(repeat.level(), tracing::Level::DEBUG);
+    let crossed = parked.refused(space, at(130));
+    assert_eq!(
+        crossed,
+        LaneRefusalReport::PastBound {
+            parked: Duration::from_millis(130),
+            refusals: 3
+        }
+    );
+    assert_eq!(crossed.level(), tracing::Level::WARN);
+    assert_eq!(
+        parked.refused(space, at(190)).level(),
+        tracing::Level::DEBUG,
+        "one warning per bound crossed, not per retry"
+    );
+    assert_eq!(
+        parked.refused(space, at(450)),
+        LaneRefusalReport::PastBound {
+            parked: Duration::from_millis(450),
+            refusals: 5
+        },
+        "skipped bounds warn once"
+    );
+    assert_eq!(
+        parked.refused(space, at(480)).level(),
+        tracing::Level::DEBUG
+    );
+
+    let resumed = parked.published(space, at(500)).expect("it had parked");
+    assert_eq!(resumed.parked(), Duration::from_millis(500));
+    assert_eq!(resumed.refusals(), 6);
+    assert_eq!(parked.stalled(), 0);
+    assert_eq!(
+        parked.published(space, at(510)),
+        None,
+        "a page with no refusal before it reports nothing"
+    );
+    assert_eq!(
+        parked.refused(space, at(520)),
+        LaneRefusalReport::Parked,
+        "a refusal after publishing parks afresh"
+    );
+}
+
+/// A new trigger unparks a lane-refused publication but keeps its refusal
+/// record, so its next refusal is a repeat; leaving residency ends the
+/// record, and so does the close.
+#[test]
+fn lane_refusal_record_outlives_a_trigger_and_ends_with_residency() {
+    let fixture = Fixture::new();
+    let [(space, key), (sibling, sibling_key)] = parked_spaces(&fixture);
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    let now = Instant::now();
+    assert_eq!(parked.refused(space, now), LaneRefusalReport::Parked);
+    parked.retry_at(space, key, now + Duration::from_millis(10));
+    parked.remove(space);
+    assert_eq!(parked.count(), 0);
+    assert_eq!(parked.stalled(), 1, "a trigger keeps the refusal record");
+    assert_eq!(
+        parked
+            .refused(space, now + Duration::from_millis(5))
+            .level(),
+        tracing::Level::DEBUG
+    );
+
+    parked.forget(space);
+    assert_eq!(parked.stalled(), 0);
+    assert_eq!(parked.refused(space, now), LaneRefusalReport::Parked);
+    assert_eq!(parked.refused(sibling, now), LaneRefusalReport::Parked);
+    parked.retry_at(sibling, sibling_key, now);
+    parked.clear();
+    assert_eq!(parked.stalled(), 0);
+    assert_eq!(parked.count(), 0);
 }

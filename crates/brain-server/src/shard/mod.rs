@@ -237,6 +237,14 @@ enum ShardRequest {
         namespace: brain_storage::NamespaceUuid,
         reply_tx: Sender<Result<quarantine::LiftOutcome, ShardError>>,
     },
+    /// Rotate the root key of one space's generation through the space's
+    /// lane: the rotation is logged, synced and applied at its WAL position.
+    RotateSpaceKey {
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        deadline: std::time::Instant,
+        reply_tx: oneshot::Sender<Result<space_operations::KeyRotation, OpError>>,
+    },
     /// Snapshot the HNSW index counts. Used by the admin `/metrics`
     /// path to emit `brain_hnsw_*` families.
     HnswSnapshot {
@@ -781,6 +789,10 @@ pub struct ShardSpawnConfig {
     channel_capacity: usize,
     /// How long an event page stays resumable after its cursor is issued.
     event_cursor_idle: std::time::Duration,
+    /// How long the shard's exit waits for its blocking pool's lanes: the
+    /// server's shard drain budget. Lanes still in a job then are named in a
+    /// WARN and left detached, so a stuck job cannot hold the shard thread.
+    blocking_drain: std::time::Duration,
     /// How many shards this deployment runs in total (`[storage]
     /// shard_count`). A shard only ever reads its own data, so handlers
     /// need this to say whether their answer covers the deployment —
@@ -920,6 +932,9 @@ pub struct LlmSpawnConfig {
     /// stages degraded with a per-write reason, which is what a test harness
     /// that never registers a credential wants.
     pub credentials: Option<Arc<self::credential_resolver::ShardCredentials>>,
+    /// The deployment's egress policy: a tenant embedding endpoint is used
+    /// only when it admits it.
+    pub egress: brain_llm::EgressPolicy,
 }
 
 /// Knobs ferried from `Config.rerank` into the spawn path.
@@ -1276,6 +1291,13 @@ pub enum ShardSpawnConfigError {
 const SHARD_CHANNEL_CAPACITY: usize = 1024;
 
 impl ShardSpawnConfig {
+    /// Wait at most `drain` for the shard's blocking lanes when it exits.
+    #[must_use]
+    pub fn with_blocking_drain(mut self, drain: std::time::Duration) -> Self {
+        self.blocking_drain = drain;
+        self
+    }
+
     pub fn with_statement_maintainers(
         mut self,
         maintainers: Arc<brain_metadata::StatementMaintainers>,
@@ -1366,6 +1388,7 @@ impl ShardSpawnConfig {
             )),
             channel_capacity: SHARD_CHANNEL_CAPACITY,
             event_cursor_idle: space_operations::RegistryBounds::EVENT_CURSOR_IDLE,
+            blocking_drain: crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET,
             total_shards: 1,
             data_dir: data_dir.into(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
@@ -1457,6 +1480,7 @@ impl ShardSpawnConfig {
             )),
             channel_capacity: SHARD_CHANNEL_CAPACITY,
             event_cursor_idle: space_operations::RegistryBounds::EVENT_CURSOR_IDLE,
+            blocking_drain: crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET,
             total_shards: cfg.storage.shards(),
             data_dir: cfg.storage.data_dir.clone(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
@@ -1505,6 +1529,7 @@ impl ShardSpawnConfig {
                             .max_item_attributable_failures,
                         max_attempts: cfg.workers.extractor.max_transient_attempts,
                     },
+                    backoff: cfg.workers.extractor.retry_backoff,
                 },
             },
             causal_edge: CausalEdgeSpawnConfig {
@@ -1582,6 +1607,7 @@ impl ShardSpawnConfig {
                 extractor_max_tokens: cfg.extractors.llm.max_tokens(),
                 compose_window_tokens: cfg.extractors.llm.compose_window_tokens(),
                 credentials: deps.credentials,
+                egress: cfg.egress.policy(),
             },
             embedding_identity: deps.embedding_identity,
             key_sources: deps.key_sources,
@@ -1675,6 +1701,14 @@ impl ShardSpawnConfig {
         custody: Option<Arc<keys::KeystoreKeySources>>,
     ) -> Self {
         self.generation_custody = custody;
+        self
+    }
+
+    /// The grace after which reclamation removes a tombstoned memory.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_forget_grace(mut self, grace: ForgetGrace) -> Self {
+        self.forget_grace = grace;
         self
     }
 
@@ -2681,6 +2715,39 @@ impl ShardHandle {
             })
             .map_err(|_| ShardError::ShardDisconnected)?;
         reply_rx.recv().map_err(|_| ShardError::ShardDisconnected)?
+    }
+
+    /// Rotate the root key of the generation `(namespace, space)` names on
+    /// this shard, behind every write the space's lane already holds: the
+    /// next root generation is staged, its record is logged and synced
+    /// through this shard's WAL, and the generation's name tags are re-keyed
+    /// at that position before the generation activates. Every other space
+    /// keeps its key.
+    ///
+    /// # Errors
+    /// The lane's refusal or fault — space write backpressure when the lane
+    /// cannot reach the rotation before `deadline` — and
+    /// [`DispatchError::ShardDisconnected`] when the shard is gone.
+    pub async fn rotate_space_key(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        deadline: std::time::Instant,
+    ) -> Result<space_operations::KeyRotation, DispatchError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(ShardRequest::RotateSpaceKey {
+                namespace,
+                space,
+                deadline,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| DispatchError::ShardDisconnected)?;
+        reply_rx
+            .await
+            .map_err(|_| DispatchError::ShardDisconnected)?
+            .map_err(DispatchError::Op)
     }
 
     /// Send a native request and its authenticated effective caller to the shard.
@@ -3716,7 +3783,6 @@ impl Shard {
                 rebuild::TenantStores::visit(&stores, &mut |_, store| {
                     // A store without its keys answers every surface `None`:
                     // the rows are still listed, their words are not.
-                    let keys = store.entity_keys().ok();
                     let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
                     let table = rtxn
                         .open_table(ENTITY_RESOLUTION_AUDIT_TABLE)
@@ -3738,8 +3804,10 @@ impl Shard {
                             brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes);
                         // An unopenable surface — the subject erased — is
                         // `None`, the same answer as a row that has none.
-                        let candidate_name = keys
-                            .and_then(|k| row.open_candidate(k, scope).ok().flatten())
+                        let candidate_name = store
+                            .entity_keys(scope)
+                            .ok()
+                            .and_then(|k| row.open_candidate(&*k, scope).ok().flatten())
                             .map(|name| name.to_string());
                         ordered.push(ResolutionAuditView {
                             audit: row,
@@ -4988,6 +5056,25 @@ impl RecoverySinks for ShardRecoverySinks {
             .apply_subject_erase(&self.stores, lsn, record)
     }
 
+    fn apply_space_key_rotation(
+        &self,
+        lsn: brain_storage::wal::DurableLsn,
+        record: &brain_storage::wal::payload::SpaceKeyRotationPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_key_rotation(&self.stores, lsn, record)
+    }
+
     fn namespace_sink(
         &self,
         namespace: brain_core::NamespaceId,
@@ -5372,6 +5459,7 @@ impl WalReplyDisposition {
                     | WalRecordKind::SpaceEntityVectors
                     | WalRecordKind::SpaceRetire
                     | WalRecordKind::SpaceSubjectErase
+                    | WalRecordKind::SpaceKeyRotation
                     | WalRecordKind::SpaceConsolidation
                     | WalRecordKind::OperationReceipt
             ) {
@@ -5384,13 +5472,13 @@ impl WalReplyDisposition {
     fn complete(
         self,
         watermark: &RedbCommittedWatermark,
-        reply: flume::Sender<Result<Vec<Lsn>, WalSinkError>>,
-        outcome: Result<Vec<Lsn>, WalSinkError>,
+        reply: flume::Sender<Result<Vec<brain_storage::wal::DurableLsn>, WalSinkError>>,
+        outcome: Result<Vec<brain_storage::wal::DurableLsn>, WalSinkError>,
     ) {
         if self != Self::OutsideMetadata {
             if let Ok(lsns) = &outcome {
                 if let Some((first, last)) = lsns.first().zip(lsns.last()) {
-                    let (first, last) = (first.raw(), last.raw());
+                    let (first, last) = (first.lsn().raw(), last.lsn().raw());
                     watermark.reserve(first, last);
                     if reply.send(outcome).is_err() && self == Self::MayAbandon {
                         watermark.abandon(first, last);
@@ -5407,7 +5495,7 @@ impl WalReplyDisposition {
 struct EnqueuedBatch {
     enqueued: Result<brain_storage::wal::Enqueued, WalSinkError>,
     disposition: WalReplyDisposition,
-    reply: flume::Sender<Result<Vec<Lsn>, WalSinkError>>,
+    reply: flume::Sender<Result<Vec<brain_storage::wal::DurableLsn>, WalSinkError>>,
 }
 
 impl EnqueuedBatch {
@@ -5443,6 +5531,17 @@ pub fn spawn_shard(
     cfg: ShardSpawnConfig,
 ) -> Result<(ShardHandle, ShardJoiner), ShardError> {
     spawn_shard_with_bounds(shard_id, cfg, brain_core::bounds::active(), None)
+}
+
+/// Give the calling shard thread its blocking pool, sized by the bounds in
+/// force. The shard closes it with [`brain_blocking::close`] and its drain
+/// budget once its teardown has finished.
+fn install_blocking_pool() {
+    let installed = brain_blocking::install(brain_blocking::Pool::for_current_thread());
+    assert!(
+        installed.is_ok(),
+        "a shard thread starts without a blocking pool"
+    );
 }
 
 /// Start a shard with its own grant from the boot schema budget.
@@ -6026,7 +6125,9 @@ fn spawn_shard_with_bounds(
     let (shard_ready_tx, shard_ready_rx) = flume::bounded::<Result<(), ShardError>>(1);
     #[cfg(feature = "telemetry")]
     let (span_ready_for_shard, span_ready) = flume::bounded(1);
+    let blocking_drain = cfg.blocking_drain;
     let run_shard = move || {
+        install_blocking_pool();
         let run = async move {
             // Build per-shard HNSW; tombstones rebuilt by HnswMaintenanceWorker.
             let (hnsw_shared, hnsw_writer) = SharedHnsw::new_with_pending_capacity(
@@ -6496,6 +6597,7 @@ fn spawn_shard_with_bounds(
                         bound_identity,
                         dispatcher.fingerprint(),
                         self::tenant_embedder::DEFAULT_TENANT_DISPATCHERS,
+                        llm_config_for_closure.egress,
                     ))
                         as Arc<dyn brain_ops::embed_credential::TenantEmbedderResolver>
                 });
@@ -7240,6 +7342,7 @@ fn spawn_shard_with_bounds(
                 memory_repair_rx,
             )
             .await;
+            let _ = brain_blocking::close(blocking_drain);
         };
         run.instrument(executor_span)
     };
@@ -7956,6 +8059,31 @@ async fn shard_main_loop(
                     debug!("RebuildIndex reply dropped (caller gone)");
                 }
             }
+            ShardRequest::RotateSpaceKey {
+                namespace,
+                space,
+                deadline,
+                reply_tx,
+            } => {
+                let space_operations = shard.space_operations.clone();
+                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
+                    let distrusting = space_operations.clone();
+                    let work = async move {
+                        space_operations
+                            .rotate_space_key(namespace, space, deadline)
+                            .await
+                    };
+                    dispatch_reply(
+                        reply_tx,
+                        false,
+                        "RotateSpaceKey",
+                        contain_space_request("RotateSpaceKey", work, move || {
+                            distrusting.distrust_after_panic(space)
+                        }),
+                    )
+                })
+                .await;
+            }
             ShardRequest::LiftQuarantine {
                 namespace,
                 reply_tx,
@@ -8440,7 +8568,7 @@ async fn shard_main_loop(
                                         brain_protocol::envelope::response::ResponseBody::Recall(response),
                                     )),
                                 brain_ops::OwnerRequest::SpaceCreate(request) => space_operations
-                                    .create_admitted(caller, request, publication_cache)
+                                    .create_admitted_until(caller, request, publication_cache, deadline)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::SpaceCreate(response),
@@ -9086,6 +9214,7 @@ mod tests {
             WalRecordKind::SpaceEntityVectors,
             WalRecordKind::SpaceRetire,
             WalRecordKind::SpaceSubjectErase,
+            WalRecordKind::SpaceKeyRotation,
             WalRecordKind::SpaceConsolidation,
             WalRecordKind::OperationReceipt,
         ] {
@@ -9095,13 +9224,20 @@ mod tests {
             WalReplyDisposition::for_records(&[wal_reply_record(kind, 0)]).complete(
                 &watermark,
                 reply,
-                Ok(vec![Lsn(11)]),
+                Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(11))]),
             );
 
             let (reply, receiver) = flume::bounded(1);
             WalReplyDisposition::for_records(&[wal_reply_record(WalRecordKind::Encode, 0)])
-                .complete(&watermark, reply, Ok(vec![Lsn(12)]));
-            assert_eq!(receiver.try_recv().unwrap().unwrap(), [Lsn(12)]);
+                .complete(
+                    &watermark,
+                    reply,
+                    Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(12))]),
+                );
+            assert_eq!(
+                receiver.try_recv().unwrap().unwrap(),
+                [brain_storage::wal::DurableLsn::fixture(Lsn(12))]
+            );
             watermark.commit(12, 12);
             assert_eq!(watermark.load(), 10, "{kind:?} must survive lost reply");
             watermark.commit(11, 11);
@@ -9125,7 +9261,7 @@ mod tests {
             WalReplyDisposition::for_records(&[wal_reply_record(kind, 0)]).complete(
                 &watermark,
                 reply,
-                Ok(vec![Lsn(11)]),
+                Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(11))]),
             );
             watermark.reserve(12, 12);
             watermark.commit(12, 12);
@@ -9951,6 +10087,170 @@ mod tests {
         server.stop().await;
     }
 
+    /// When a server's stop returns, every store file its shards opened is
+    /// closed: the same data directory reopens at once, round after round,
+    /// with writes and their background derivations in flight at each stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_server_has_closed_every_store_it_opened() {
+        use crate::classifier_native_fixture::support_harness::{
+            start_with_provider_from_config, stub_dispatcher, ProviderKey,
+        };
+        use crate::classifier_native_fixture::{generation_records, Client, NAMESPACE, TARGET};
+
+        const ROUNDS: usize = 30;
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..ROUNDS {
+            let server = start_with_provider_from_config(
+                dir.path(),
+                stub_dispatcher(),
+                ProviderKey {
+                    namespace: NAMESPACE,
+                    provider: "openai",
+                    base_url: "https://provider.invalid/v1",
+                    model: "fixture-chat",
+                    api_key: "sk-fixture-stop-reopen",
+                },
+                |_| {},
+            )
+            .await;
+            let mut client = Client::connect(&server).await;
+            if round == 0 {
+                client.create_space(TARGET).await;
+            }
+            client
+                .encode(
+                    TARGET,
+                    &format!("Ada met Grace in London on visit {round}."),
+                )
+                .await;
+            drop(client);
+            server.stop().await;
+            let records = generation_records(dir.path(), TARGET);
+            if let Err(error) = brain_metadata::MetadataDb::open(&records) {
+                panic!("round {round}: the stopped server still holds its records: {error}");
+            }
+        }
+    }
+
+    /// A shard thread's blocking pool waits for its lanes at most the
+    /// server's shard drain budget, unless a caller sets its own.
+    #[test]
+    fn shard_blocking_drain_is_the_shard_drain_budget() {
+        let cfg = crate::config::Config::for_tests();
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert_eq!(
+            spawn.blocking_drain,
+            crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET
+        );
+        let fixture = stub_spawn_config(TempDir::new().unwrap().path());
+        assert_eq!(
+            fixture.blocking_drain,
+            crate::shutdown::DEFAULT_SHARD_DRAIN_BUDGET
+        );
+        let set = fixture.with_blocking_drain(std::time::Duration::from_millis(5));
+        assert_eq!(set.blocking_drain, std::time::Duration::from_millis(5));
+    }
+
+    /// A shard thread whose blocking job is stuck past its drain deadline
+    /// still exits at that deadline, and its close logs a WARN naming the
+    /// pool and the stuck lane.
+    #[test]
+    fn a_shard_thread_whose_blocking_job_is_stuck_exits_at_its_drain_deadline() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let drain = Duration::from_millis(200);
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicBool::new(false));
+        let log = LogBuffer::default();
+        let (job_release, job_started, writer) =
+            (Arc::clone(&release), Arc::clone(&started), log.clone());
+        let stopping = Instant::now();
+        let shard_thread = glommio::LocalExecutorBuilder::default()
+            .name("brain-shard-stuck")
+            .spawn(move || {
+                install_blocking_pool();
+                async move {
+                    let running = Arc::clone(&job_started);
+                    let stuck = brain_blocking::spawn(move || {
+                        running.store(true, Ordering::SeqCst);
+                        let (open, opened) = &*job_release;
+                        let mut open = open.lock().unwrap();
+                        while !*open {
+                            open = opened.wait(open).unwrap();
+                        }
+                    });
+                    drop(stuck);
+                    while !job_started.load(Ordering::SeqCst) {
+                        glommio::timer::sleep(Duration::from_millis(5)).await;
+                    }
+                    let subscriber = tracing_subscriber::fmt()
+                        .json()
+                        .with_max_level(tracing::Level::WARN)
+                        .with_writer(move || writer.clone())
+                        .finish();
+                    let closing = Instant::now();
+                    let drained = tracing::subscriber::with_default(subscriber, || {
+                        brain_blocking::close(drain).expect("the shard thread has its pool")
+                    });
+                    (drained, closing.elapsed())
+                }
+            })
+            .unwrap();
+        let (drained, closed_in) = shard_thread.join().unwrap();
+        let stopped_in = stopping.elapsed();
+        {
+            let (open, opened) = &*release;
+            *open.lock().unwrap() = true;
+            opened.notify_all();
+        }
+
+        assert!(
+            closed_in >= drain && closed_in < drain + Duration::from_secs(2),
+            "the close waited {closed_in:?} against a {drain:?} deadline"
+        );
+        assert!(
+            stopped_in < drain + Duration::from_secs(5),
+            "the shard thread took {stopped_in:?} to exit"
+        );
+        assert_eq!(drained.running_lanes().len(), 1, "{drained:?}");
+        let bytes = log.0.lock().unwrap();
+        let events: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let warn = events
+            .iter()
+            .find(|event| {
+                event["fields"]["message"]
+                    == "blocking pool drain deadline passed; lanes left detached"
+            })
+            .expect("the close logs the stuck lane");
+        assert_eq!(warn["level"], "WARN");
+        let pool = warn["fields"]["pool"].as_str().expect("the pool is named");
+        assert!(pool.starts_with("blk-brain-shard-stuck"), "{pool}");
+        assert_eq!(warn["fields"]["running"], 1);
+        assert_eq!(
+            warn["fields"]["running_lanes"],
+            drained.running_lanes()[0].to_string()
+        );
+    }
+
     #[test]
     fn memories_forget_grace_reaches_workers_from_config() {
         #[derive(serde::Deserialize)]
@@ -10257,6 +10557,21 @@ mod tests {
         assert!(ShardSpawnConfig::validate_pending_capacity(PendingCapacity::default()).is_ok());
     }
 
+    /// A data directory holding generation custody keys and no namespace:
+    /// the namespace a test's first create admits is the only one its shard
+    /// catalog names, so no other tenant's store competes for a namespace
+    /// store slot.
+    fn custody_only_root() -> (tempfile::TempDir, Arc<keys::KeystoreKeySources>) {
+        let root = tempfile::tempdir().unwrap();
+        let keystore = crate::config::KeystoreConfig {
+            dir: Some(root.path().join("keys")),
+            replica_dir: Some(root.path().join("replica")),
+            signing_seed: None,
+        };
+        let keys = Arc::new(keys::open(&keystore, root.path(), None).unwrap());
+        (root, keys)
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn publication_cache_admission() {
         use brain_core::CacheConsumer;
@@ -10264,8 +10579,45 @@ mod tests {
         use brain_protocol::SpaceCreateRequest;
         use brain_storage::SpaceGenerationPaths;
 
-        let (root, keys, caller) = space_operations::published_encode_fixture();
+        let (root, keys) = custody_only_root();
         let shard_root = root.path().join("0");
+        let caller = brain_ops::RequestCaller::from_scope(
+            brain_core::SpaceId::from([45; 16]),
+            [7; 16],
+            [8; 16],
+            "publication-admission".into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_space_string("publication-existing".into());
+        // A first boot publishes the space every later refusal must leave as
+        // it is.
+        {
+            let config =
+                stub_spawn_config(root.path()).with_generation_custody(Some(Arc::clone(&keys)));
+            let (handle, joiner) = spawn_shard(0, config).unwrap();
+            let existing = handle
+                .dispatch_op(
+                    RequestBody::SpaceCreate(SpaceCreateRequest {
+                        metadata: None,
+                        act_as: None,
+                        extraction: brain_protocol::ExtractionMode::Enabled,
+                    }),
+                    caller.clone(),
+                    tracing::Span::none(),
+                )
+                .await
+                .expect("publish the existing space");
+            assert!(matches!(
+                existing,
+                brain_ops::DispatchOutcome::Single(brain_protocol::ResponseBody::SpaceCreate(response))
+                    if response.created
+            ));
+            drop(handle);
+            tokio::task::spawn_blocking(move || joiner.join())
+                .await
+                .unwrap()
+                .unwrap();
+        }
         let new_space = brain_core::SpaceId::from([47; 16]);
         let inspect = || {
             let shared =
@@ -10338,44 +10690,98 @@ mod tests {
         ));
         assert_eq!(budget.reserved_by(consumer), 0);
 
-        let occupied = budget.reserve(consumer, bytes).unwrap();
-        let new_caller = brain_ops::RequestCaller::from_scope(
-            new_space,
-            [7; 16],
-            [8; 16],
-            caller.namespace.clone(),
-            brain_metadata::api_keys::bits::ENCODE,
-        )
-        .with_space_string("publication-admission".into());
-        let refused = handle
-            .dispatch_op(
-                RequestBody::SpaceCreate(SpaceCreateRequest {
-                    metadata: None,
-                    act_as: None,
-                    extraction: brain_protocol::ExtractionMode::Enabled,
-                }),
-                new_caller,
-                tracing::Span::none(),
+        let create = || {
+            RequestBody::SpaceCreate(SpaceCreateRequest {
+                metadata: None,
+                act_as: None,
+                extraction: brain_protocol::ExtractionMode::Enabled,
+            })
+        };
+        let caller_for = |space: [u8; 16], name: &str| {
+            brain_ops::RequestCaller::from_scope(
+                brain_core::SpaceId::from(space),
+                [7; 16],
+                [8; 16],
+                caller.namespace.clone(),
+                brain_metadata::api_keys::bits::ENCODE,
             )
-            .await;
+            .with_space_string(name.into())
+        };
+
+        let occupied = budget.reserve(consumer, bytes).unwrap();
+        let short_deadline = brain_protocol::envelope::RequestEnvelope {
+            timeout_ms: std::num::NonZeroU32::new(200),
+            ..Default::default()
+        };
+        let asked = std::time::Instant::now();
+        let refused = handle
+            .dispatch_operation(
+                create(),
+                caller_for([47; 16], "publication-admission"),
+                tracing::Span::none(),
+                short_deadline,
+                brain_telemetry::StageClock::start(),
+                None,
+            )
+            .await
+            .map(|reply| reply.result);
+        let waited = asked.elapsed();
+        // The deadline refusal is an overload, so it carries the hint every
+        // overload refusal gives.
+        let overload_hint = brain_ops::OpError::Overloaded(String::new()).retry_after_ms();
+        assert!(overload_hint.is_some());
+        assert!(
+            matches!(
+                refused,
+                Ok(Err(DispatchError::Op(ref error)))
+                    if error.error_code() == brain_ops::ErrorCode::Overloaded
+                        && error.retry_after_ms() == overload_hint
+                        && error.to_string().contains(
+                            "no space publication cache was released before the request deadline"
+                        )
+            ),
+            "expected the deadline admission refusal with the overload retry hint, got {refused:?}"
+        );
+        assert!(
+            waited >= std::time::Duration::from_millis(200)
+                && waited < std::time::Duration::from_secs(5),
+            "the refusal waits for the request's own deadline, not the service default: {waited:?}"
+        );
+
+        let released = std::time::Duration::from_millis(100);
+        let asked = std::time::Instant::now();
+        let (waiting, ()) = tokio::join!(
+            handle.dispatch_op(
+                create(),
+                caller_for([48; 16], "publication-released"),
+                tracing::Span::none(),
+            ),
+            async {
+                tokio::time::sleep(released).await;
+                drop(occupied);
+            }
+        );
+        let waited = asked.elapsed();
+        assert!(
+            matches!(
+                waiting,
+                Ok(brain_ops::DispatchOutcome::Single(
+                    brain_protocol::ResponseBody::SpaceCreate(ref response)
+                )) if response.created
+            ),
+            "a create waiting for a publication cache proceeds once one is released, got {waiting:?}"
+        );
+        assert!(
+            waited >= released,
+            "the create waited for the release: {waited:?}"
+        );
+
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            matches!(
-                refused,
-                Err(DispatchError::Op(ref error))
-                    if error.error_code() == brain_ops::ErrorCode::Overloaded
-                        && error.retry_after_ms() == Some(1000)
-            ),
-            "expected typed admission refusal, got {:?}",
-            refused.err()
-        );
         assert_eq!(inspect(), before);
-        assert_eq!(budget.reserved_by(consumer), bytes);
-        drop(occupied);
         assert_eq!(budget.reserved_by(consumer), 0);
     }
 
@@ -10385,7 +10791,7 @@ mod tests {
         use brain_ops::{DispatchOutcome, RequestCaller};
         use brain_protocol::{ResponseBody, SpaceCreateRequest, SpaceDeleteRequest};
 
-        let (root, keys, caller) = space_operations::published_encode_fixture();
+        let (root, keys) = custody_only_root();
         let consumer = CacheConsumer::SpacePublicationPageCaches;
         let boot = crate::machine::reserve_boot_memory(None, brain_core::bounds::active()).unwrap();
         let budget = boot.runtime_envelope(0, consumer).unwrap();
@@ -10398,7 +10804,7 @@ mod tests {
             brain_core::SpaceId::from([48; 16]),
             [7; 16],
             [8; 16],
-            caller.namespace,
+            "publication-cycles".into(),
             brain_metadata::api_keys::bits::FULL,
         )
         .with_space_string("publication-cycles".into());
@@ -11967,7 +12373,7 @@ mod tests {
                 _namespace: &brain_storage::NamespacePaths,
             ) -> Result<NamespaceKeys, NamespaceKeyError> {
                 Ok(NamespaceKeys {
-                    entity: self.0.clone(),
+                    entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(self.0.clone())),
                     space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
                 })
             }
@@ -12050,7 +12456,10 @@ mod tests {
         }
         write.commit().unwrap();
         assert!(keys.destroy_subject(FIXTURE_SUBJECT));
-        assert!(metadata.subject_keys().unwrap().holds_space_payload_key());
+        assert!(metadata
+            .subject_keys(brain_metadata::RowScope::new(namespace, SpaceId::default()))
+            .unwrap()
+            .holds_space_payload_key());
 
         let source = RedbRebuildSource::<VECTOR_DIM>::new(
             fixture.stores.clone(),
@@ -13080,7 +13489,16 @@ mod tests {
             let fixture = ReplayFixture::new();
             let namespace = fixture.intern("acme");
             let store = fixture.stores.get(namespace).unwrap();
-            let p = replay_vector_encode(namespace, subject, store.subject_keys().unwrap());
+            let p = replay_vector_encode(
+                namespace,
+                subject,
+                &*store
+                    .subject_keys(brain_metadata::RowScope::new(
+                        namespace,
+                        brain_core::SpaceId::from([3; 16]),
+                    ))
+                    .unwrap(),
+            );
             let payload = WalPayload::Encode(p.clone());
             fixture.write_wal(vec![WalRecord::from_typed(Lsn(0), 0, 1, 0, &payload)]);
 
@@ -13103,10 +13521,9 @@ mod tests {
                 },
             );
             let segment = VectorSegment::open(&paths, p.space_id, pointer.segment).unwrap();
-            let crypto = FrameCrypto::new(
-                brain_metadata::RowScope::new(namespace, p.space_id),
-                store.subject_keys().unwrap(),
-            );
+            let scope = brain_metadata::RowScope::new(namespace, p.space_id);
+            let keys = store.subject_keys(scope).unwrap();
+            let crypto = FrameCrypto::new(scope, &*keys);
             let body = open_frame(
                 &segment,
                 &crypto,
@@ -13172,7 +13589,9 @@ mod tests {
                 _namespace: &brain_storage::NamespacePaths,
             ) -> Result<NamespaceKeys, NamespaceKeyError> {
                 Ok(NamespaceKeys {
-                    entity: self.entity.clone(),
+                    entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(
+                        self.entity.clone(),
+                    )),
                     space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
                 })
             }
@@ -13244,10 +13663,12 @@ mod tests {
         );
 
         let txn = tenant.read_txn().expect("tenant read transaction");
+        let scope = brain_metadata::RowScope::new(namespace, brain_core::SpaceId::default());
+        let keys = tenant.subject_keys(scope);
         let text = brain_metadata::tables::memory_payload::TextReader::open(
             &txn,
-            tenant.subject_keys(),
-            brain_metadata::RowScope::new(namespace, brain_core::SpaceId::default()),
+            keys.as_deref().map(|keys| keys as _),
+            scope,
         )
         .expect("open the tenant's sealed text table");
         assert_eq!(

@@ -50,6 +50,8 @@ impl Lsn {
     }
 }
 
+pub use crate::durable_lsn::DurableLsn;
+
 impl fmt::Display for Lsn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Rendered as a decimal LSN — readable in logs, sortable as a string

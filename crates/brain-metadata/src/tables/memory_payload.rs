@@ -264,6 +264,15 @@ pub enum MemoryPayloadError {
     #[error("memory {memory_id:?} moved during every vector read attempt")]
     VectorRelocationLimit { memory_id: MemoryId },
 
+    /// A write whose encoded artifact section is larger than the per-section
+    /// limit. Refused before anything is sealed or stored.
+    #[error("artifact section {section:?} is {bytes} bytes, over the {limit}-byte limit")]
+    SectionTooLarge {
+        section: ArtifactSection,
+        bytes: usize,
+        limit: usize,
+    },
+
     /// redb failed.
     #[error("storage: {0}")]
     Storage(String),
@@ -331,6 +340,12 @@ impl MemoryKeying {
             memory: row.memory_id(),
             subject: row.subject(),
         })
+    }
+
+    /// The space the memory's payloads are sealed in, whose keys open them.
+    #[must_use]
+    pub fn scope(&self) -> RowScope {
+        self.scope
     }
 
     #[must_use]
@@ -770,7 +785,9 @@ use super::memory_artifacts::{
     ARTIFACT_SECTIONS_TABLE,
 };
 use super::text::TEXTS_TABLE;
-use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageGraph};
+use brain_protocol::envelope::response::{
+    EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord,
+};
 
 fn storage<E: std::fmt::Display>(what: &str, e: &E) -> MemoryPayloadError {
     MemoryPayloadError::Storage(format!("{what}: {e}"))
@@ -1180,6 +1197,43 @@ fn with_section(section: ArtifactSection, source: MemoryPayloadError) -> Artifac
     ArtifactSectionError { section, source }
 }
 
+/// The stored form of one artifact section: a single CBOR item, so every
+/// 16-byte id is a 16-byte byte string at rest exactly as on the wire. A
+/// section over [`MAX_ARTIFACT_SECTION_BYTES`] is refused before it is sealed
+/// with [`MemoryPayloadError::SectionTooLarge`].
+fn encode_artifact_section<T: serde::Serialize>(
+    section: ArtifactSection,
+    value: &T,
+) -> Result<Zeroizing<Vec<u8>>, MemoryPayloadError> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    ciborium::into_writer(value, &mut *bytes).map_err(|_| MemoryPayloadError::Unreadable)?;
+    if bytes.len() > MAX_ARTIFACT_SECTION_BYTES {
+        return Err(MemoryPayloadError::SectionTooLarge {
+            section,
+            bytes: bytes.len(),
+            limit: MAX_ARTIFACT_SECTION_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Decode an opened artifact section. Anything but exactly one well-formed
+/// CBOR item of the section's shape — truncated, trailing bytes, an id that is
+/// not a 16-byte byte string — is [`MemoryPayloadError::Unreadable`].
+fn decode_artifact_section<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, MemoryPayloadError> {
+    if bytes.len() > MAX_ARTIFACT_SECTION_BYTES {
+        return Err(MemoryPayloadError::Unreadable);
+    }
+    let mut rest = bytes;
+    let value = ciborium::from_reader(&mut rest).map_err(|_| MemoryPayloadError::Unreadable)?;
+    if !rest.is_empty() {
+        return Err(MemoryPayloadError::Unreadable);
+    }
+    Ok(value)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredQuestions {
     revision: Option<u64>,
@@ -1199,8 +1253,7 @@ fn open_artifact_section(
     let Some(bytes) = open_artifact_section_bytes(table, keys, keying, section)? else {
         return Ok(None);
     };
-    let data: ArtifactSectionData =
-        serde_json::from_slice(&bytes).map_err(|_| MemoryPayloadError::Unreadable)?;
+    let data: ArtifactSectionData = decode_artifact_section(&bytes)?;
     if data.section() != section {
         return Err(MemoryPayloadError::Unreadable);
     }
@@ -1213,7 +1266,7 @@ fn open_questions(
     keying: &MemoryKeying,
 ) -> Result<Option<StoredQuestions>, MemoryPayloadError> {
     open_artifact_section_bytes(table, keys, keying, ArtifactSection::Questions)?
-        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| MemoryPayloadError::Unreadable))
+        .map(|bytes| decode_artifact_section(&bytes))
         .transpose()
 }
 
@@ -1230,25 +1283,58 @@ fn open_artifact_section_bytes(
         return Ok(None);
     };
     let aad = keying.aad(MemoryPayloadClass::Artifacts, Some(section));
-    let bytes = open_with_aad(keys, keying, &aad, &stored.value())?;
-    if bytes.len() > MAX_ARTIFACT_SECTION_BYTES {
-        return Err(MemoryPayloadError::Unreadable);
-    }
-    Ok(Some(bytes))
+    Ok(Some(open_with_aad(keys, keying, &aad, &stored.value())?))
 }
 
 /// A scoped reader for independently sealed artifact sections.
 pub struct ArtifactReader<'k> {
     sections: Option<redb::ReadOnlyTable<[u8; 17], MemoryPayload>>,
     memories: redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
-    keys: Option<&'k dyn SubjectDataKeys>,
+    keys: Option<ReaderKeys<'k>>,
     scope: RowScope,
+}
+
+/// The subject data keys a reader opens sections with: borrowed from the
+/// caller, or the reader's own handle on its space's keys.
+enum ReaderKeys<'k> {
+    Borrowed(&'k dyn SubjectDataKeys),
+    Space(crate::SpaceEntityKeys),
+}
+
+impl ReaderKeys<'_> {
+    fn get(&self) -> &dyn SubjectDataKeys {
+        match self {
+            Self::Borrowed(keys) => *keys,
+            Self::Space(keys) => &**keys,
+        }
+    }
 }
 
 impl<'k> ArtifactReader<'k> {
     pub fn open(
         rtxn: &redb::ReadTransaction,
         keys: Option<&'k dyn SubjectDataKeys>,
+        scope: RowScope,
+    ) -> Result<Self, MemoryPayloadError> {
+        Self::open_with(rtxn, keys.map(ReaderKeys::Borrowed), scope)
+    }
+
+    /// A reader that holds its space's keys itself, for a caller that keeps
+    /// one reader per space without holding the keys alongside.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_for_space(
+        rtxn: &redb::ReadTransaction,
+        keys: Option<crate::SpaceEntityKeys>,
+        scope: RowScope,
+    ) -> Result<Self, MemoryPayloadError> {
+        Self::open_with(rtxn, keys.map(ReaderKeys::Space), scope)
+    }
+
+    fn open_with(
+        rtxn: &redb::ReadTransaction,
+        keys: Option<ReaderKeys<'k>>,
         scope: RowScope,
     ) -> Result<Self, MemoryPayloadError> {
         let sections = match rtxn.open_table(ARTIFACT_SECTIONS_TABLE) {
@@ -1264,6 +1350,10 @@ impl<'k> ArtifactReader<'k> {
             keys,
             scope,
         })
+    }
+
+    fn keys(&self) -> Option<&dyn SubjectDataKeys> {
+        self.keys.as_ref().map(ReaderKeys::get)
     }
 
     fn keying(&self, id: MemoryId) -> Result<MemoryKeying, MemoryPayloadError> {
@@ -1288,7 +1378,7 @@ impl<'k> ArtifactReader<'k> {
         let keying = self
             .keying(id)
             .map_err(|source| with_section(section, source))?;
-        let data = open_artifact_section(table, self.keys, &keying, section)
+        let data = open_artifact_section(table, self.keys(), &keying, section)
             .map_err(|source| with_section(section, source))?;
         Ok(data.map(|data| data.into_page(limit.min(MAX_ARTIFACT_SECTION_ITEMS))))
     }
@@ -1302,7 +1392,7 @@ impl<'k> ArtifactReader<'k> {
         let keying = self
             .keying(id)
             .map_err(|source| with_section(section, source))?;
-        Ok(open_questions(table, self.keys, &keying)
+        Ok(open_questions(table, self.keys(), &keying)
             .map_err(|source| with_section(section, source))?
             .and_then(|stored| stored.revision))
     }
@@ -1316,7 +1406,7 @@ impl<'k> ArtifactReader<'k> {
         let keying = self
             .keying(id)
             .map_err(|source| with_section(section, source))?;
-        match open_artifact_section(table, self.keys, &keying, section)
+        match open_artifact_section(table, self.keys(), &keying, section)
             .map_err(|source| with_section(section, source))?
         {
             Some(ArtifactSectionData::Graph(graph)) => Ok(graph),
@@ -1332,48 +1422,31 @@ impl<'k> ArtifactReader<'k> {
         if !artifact_sections_present(table, id)? {
             return Ok(None);
         }
-        read_artifact_outputs(table, self.keys, &self.keying(id)?)
+        read_artifact_outputs(table, self.keys(), &self.keying(id)?)
     }
 
-    /// Full inspection and snapshot readers assemble their bundle from its sections.
-    pub fn get(&self, id: MemoryId) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
+    /// Every section of one memory as one typed bundle, or `None` when the
+    /// memory has no section.
+    pub fn bundle(&self, id: MemoryId) -> Result<Option<ArtifactBundle>, MemoryPayloadError> {
         let Some(table) = &self.sections else {
             return Ok(None);
         };
         if !artifact_sections_present(table, id)? {
             return Ok(None);
         }
-        read_artifact_bundle(table, self.keys, &self.keying(id)?)
+        read_artifact_bundle(table, self.keys(), &self.keying(id)?)
     }
 
-    pub fn get_string(&self, id: MemoryId) -> Result<Option<String>, MemoryPayloadError> {
-        self.get(id)?
-            .map(|bytes| {
-                String::from_utf8(bytes.to_vec()).map_err(|_| MemoryPayloadError::Unreadable)
-            })
-            .transpose()
-    }
-
-    pub fn get_of_row(
+    /// [`Self::bundle`] keyed by a row the caller already holds.
+    pub fn bundle_of_row(
         &self,
         row: &MemoryMetadata,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
+    ) -> Result<Option<ArtifactBundle>, MemoryPayloadError> {
         let Some(table) = &self.sections else {
             return Ok(None);
         };
         let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
-        read_artifact_bundle(table, self.keys, &MemoryKeying::of_row(scope, row)?)
-    }
-
-    pub fn get_string_of_row(
-        &self,
-        row: &MemoryMetadata,
-    ) -> Result<Option<String>, MemoryPayloadError> {
-        self.get_of_row(row)?
-            .map(|bytes| {
-                String::from_utf8(bytes.to_vec()).map_err(|_| MemoryPayloadError::Unreadable)
-            })
-            .transpose()
+        read_artifact_bundle(table, self.keys(), &MemoryKeying::of_row(scope, row)?)
     }
 
     pub fn present(&self, id: MemoryId) -> Result<bool, MemoryPayloadError> {
@@ -1401,15 +1474,65 @@ pub fn artifact_sections_present(
     Ok(false)
 }
 
-/// Snapshot representation of all the artifact sections.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct ArtifactBundle {
-    #[serde(flatten)]
-    artifact: EncodeStageArtifact,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    questions_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    questions: Vec<ArtifactQuestion>,
+/// The questions section of an [`ArtifactBundle`]. Read back, `Absent` is a
+/// memory with no stored questions section; written, `Absent` leaves a stored
+/// questions section as it is and `Present` replaces it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum QuestionsSection {
+    #[default]
+    Absent,
+    /// HyPE questions generated at `revision`.
+    Present {
+        revision: Option<u64>,
+        questions: Vec<ArtifactQuestion>,
+    },
+}
+
+/// Every artifact section of one memory as one value: the record, the keyword
+/// fields, the graph and the questions section. Reads assemble it from the
+/// sealed sections and writes split it back into them; it has no byte form of
+/// its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArtifactBundle {
+    record: Option<EncodeStageRecord>,
+    keyword_fields: Vec<EncodeStageKeywordField>,
+    graph: Option<EncodeStageGraph>,
+    questions: QuestionsSection,
+}
+
+impl ArtifactBundle {
+    /// A bundle of the record, keyword fields and graph of `outputs` and no
+    /// questions section. The vector and the derivation receipt are not
+    /// artifact sections and are not kept.
+    pub fn of_outputs(outputs: EncodeStageArtifact) -> Self {
+        Self {
+            record: outputs.record,
+            keyword_fields: outputs.keyword_fields,
+            graph: outputs.graph,
+            questions: QuestionsSection::Absent,
+        }
+    }
+
+    /// This bundle with `questions` as its questions section.
+    pub fn with_questions(self, questions: QuestionsSection) -> Self {
+        Self { questions, ..self }
+    }
+
+    pub fn record(&self) -> Option<&EncodeStageRecord> {
+        self.record.as_ref()
+    }
+
+    pub fn keyword_fields(&self) -> &[EncodeStageKeywordField] {
+        &self.keyword_fields
+    }
+
+    pub fn graph(&self) -> Option<&EncodeStageGraph> {
+        self.graph.as_ref()
+    }
+
+    pub fn questions(&self) -> &QuestionsSection {
+        &self.questions
+    }
 }
 
 fn read_artifact_outputs(
@@ -1442,20 +1565,23 @@ fn read_artifact_bundle(
     table: &impl ReadableTable<[u8; 17], MemoryPayload>,
     keys: Option<&dyn SubjectDataKeys>,
     keying: &MemoryKeying,
-) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
-    let artifact = read_artifact_outputs(table, keys, keying)?;
-    let (questions_revision, questions) = match open_questions(table, keys, keying)? {
-        Some(stored) => (stored.revision, stored.questions),
-        None if artifact.is_none() => return Ok(None),
-        None => (None, Vec::new()),
+) -> Result<Option<ArtifactBundle>, MemoryPayloadError> {
+    let outputs = read_artifact_outputs(table, keys, keying)?;
+    let questions = match open_questions(table, keys, keying)? {
+        Some(stored) => QuestionsSection::Present {
+            revision: stored.revision,
+            questions: stored.questions,
+        },
+        None if outputs.is_none() => return Ok(None),
+        None => QuestionsSection::Absent,
     };
-    let bundle = ArtifactBundle {
-        artifact: artifact.unwrap_or_default(),
-        questions_revision,
+    let outputs = outputs.unwrap_or_default();
+    Ok(Some(ArtifactBundle {
+        record: outputs.record,
+        keyword_fields: outputs.keyword_fields,
+        graph: outputs.graph,
         questions,
-    };
-    let json = serde_json::to_vec(&bundle).map_err(|_| MemoryPayloadError::Unreadable)?;
-    Ok(Some(Zeroizing::new(json)))
+    }))
 }
 
 pub fn artifact_outputs_in_write(
@@ -1469,75 +1595,64 @@ pub fn artifact_outputs_in_write(
     Ok(read_artifact_outputs(&table, keys, keying)?.unwrap_or_default())
 }
 
-pub fn open_artifacts_in_write(
-    wtxn: &redb::WriteTransaction,
-    keys: Option<&dyn SubjectDataKeys>,
-    id: MemoryId,
-) -> Result<Option<Zeroizing<Vec<u8>>>, MemoryPayloadError> {
-    let keying = keying_of_row_in_write(wtxn, id)?;
-    let table = wtxn
-        .open_table(ARTIFACT_SECTIONS_TABLE)
-        .map_err(|e| storage("open artifact sections", &e))?;
-    read_artifact_bundle(&table, keys, &keying)
-}
-
 pub fn put_artifacts(
     wtxn: &redb::WriteTransaction,
     keys: Option<&dyn SubjectDataKeys>,
     scope: RowScope,
     id: MemoryId,
-    plaintext: &[u8],
+    bundle: ArtifactBundle,
 ) -> Result<(), MemoryPayloadError> {
-    put_artifacts_keyed(
-        wtxn,
-        keys,
-        &keying_in_write(wtxn, scope, id)?,
-        id,
-        plaintext,
-    )
+    put_artifacts_keyed(wtxn, keys, &keying_in_write(wtxn, scope, id)?, id, bundle)
 }
 
 pub fn put_artifacts_self_scoped(
     wtxn: &redb::WriteTransaction,
     keys: Option<&dyn SubjectDataKeys>,
     id: MemoryId,
-    plaintext: &[u8],
+    bundle: ArtifactBundle,
 ) -> Result<(), MemoryPayloadError> {
-    put_artifacts_keyed(
-        wtxn,
-        keys,
-        &keying_of_row_in_write(wtxn, id)?,
-        id,
-        plaintext,
-    )
+    put_artifacts_keyed(wtxn, keys, &keying_of_row_in_write(wtxn, id)?, id, bundle)
 }
 
+/// Write every section `bundle` carries for memory `id`. Its record, keyword
+/// and graph sections are always written; its questions section only when it
+/// is [`QuestionsSection::Present`].
 pub fn put_artifacts_keyed(
     wtxn: &redb::WriteTransaction,
     keys: Option<&dyn SubjectDataKeys>,
     keying: &MemoryKeying,
     id: MemoryId,
-    plaintext: &[u8],
+    bundle: ArtifactBundle,
 ) -> Result<(), MemoryPayloadError> {
     if keying.memory != id {
         return Err(MemoryPayloadError::NoRow);
     }
-    let bundle: ArtifactBundle =
-        serde_json::from_slice(plaintext).map_err(|_| MemoryPayloadError::Unreadable)?;
-    let [record, keywords, graph] = artifact_output_sections(bundle.artifact);
-    let outputs = [record, keywords, graph];
-    if bundle.questions_revision.is_none() && bundle.questions.is_empty() {
-        return put_artifact_sections(wtxn, keys, keying, outputs);
+    let ArtifactBundle {
+        record,
+        keyword_fields,
+        graph,
+        questions,
+    } = bundle;
+    let outputs = [
+        ArtifactSectionData::Record(record),
+        ArtifactSectionData::Keywords(keyword_fields),
+        ArtifactSectionData::Graph(graph),
+    ];
+    match questions {
+        QuestionsSection::Absent => put_artifact_sections(wtxn, keys, keying, outputs),
+        QuestionsSection::Present {
+            revision,
+            questions,
+        } => put_artifact_sections_at_revision(
+            wtxn,
+            keys,
+            keying,
+            outputs
+                .into_iter()
+                .chain([ArtifactSectionData::Questions(questions)]),
+            revision,
+        ),
     }
-    put_artifact_sections_at_revision(
-        wtxn,
-        keys,
-        keying,
-        outputs
-            .into_iter()
-            .chain([ArtifactSectionData::Questions(bundle.questions)]),
-        bundle.questions_revision,
-    )
 }
 
 pub fn artifact_output_sections(artifact: EncodeStageArtifact) -> [ArtifactSectionData; 3] {
@@ -1601,16 +1716,15 @@ fn put_artifact_sections_at_revision(
     for data in sections {
         let section = data.section();
         let bytes = match data {
-            ArtifactSectionData::Questions(questions) => serde_json::to_vec(&StoredQuestions {
-                revision,
-                questions,
-            }),
-            other => serde_json::to_vec(&other),
+            ArtifactSectionData::Questions(questions) => encode_artifact_section(
+                section,
+                &StoredQuestions {
+                    revision,
+                    questions,
+                },
+            )?,
+            other => encode_artifact_section(section, &other)?,
         };
-        let bytes = Zeroizing::new(bytes.map_err(|_| MemoryPayloadError::Unreadable)?);
-        if bytes.len() > MAX_ARTIFACT_SECTION_BYTES {
-            return Err(MemoryPayloadError::Unreadable);
-        }
         let aad = keying.aad(MemoryPayloadClass::Artifacts, Some(section));
         let value = seal_with_aad(keys, keying, &aad, &bytes)?;
         sealed.push((section.key(keying.memory), value));
@@ -1833,6 +1947,281 @@ mod artifact_section_tests {
         let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
         assert!(!reader.present(target).unwrap());
         assert!(reader.present(MemoryId::from_be_bytes([2; 16])).unwrap());
+    }
+    /// One keyword section whose encoded form is exactly `bytes` long: one
+    /// field holding one term padded to the size.
+    fn keywords_encoding_to(bytes: usize) -> ArtifactSectionData {
+        let keywords = |len: usize| {
+            ArtifactSectionData::Keywords(vec![EncodeStageKeywordField {
+                field: "text".into(),
+                terms: vec!["k".repeat(len)],
+            }])
+        };
+        let probe = 1 << 20;
+        let overhead = encode_artifact_section(ArtifactSection::Keywords, &keywords(probe))
+            .unwrap()
+            .len()
+            - probe;
+        keywords(bytes - overhead)
+    }
+
+    #[test]
+    fn an_artifact_section_over_the_size_limit_is_refused_on_write_and_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::from([1; 16]);
+        let scope = RowScope::new(namespace, space);
+        let id = MemoryId::from_be_bytes([1; 16]);
+        let row = MemoryMetadata::new_active(
+            id,
+            namespace,
+            space,
+            SessionId::from(0),
+            id.slot(),
+            id.version(),
+            Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            1_000,
+        );
+        let keying = MemoryKeying::of_row(scope, &row).unwrap();
+        let write = db.write_txn().unwrap();
+        write
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), row)
+            .unwrap();
+        write.commit().unwrap();
+
+        let write = db.write_txn().unwrap();
+        assert_eq!(
+            put_artifact_sections(
+                &write,
+                Some(&keys),
+                &keying,
+                [keywords_encoding_to(MAX_ARTIFACT_SECTION_BYTES + 1)],
+            ),
+            Err(MemoryPayloadError::SectionTooLarge {
+                section: ArtifactSection::Keywords,
+                bytes: MAX_ARTIFACT_SECTION_BYTES + 1,
+                limit: MAX_ARTIFACT_SECTION_BYTES,
+            }),
+            "a section one byte over the limit is refused before it is sealed"
+        );
+        write.commit().unwrap();
+        {
+            let read = db.read_txn().unwrap();
+            let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+            assert!(
+                !reader.present(id).unwrap(),
+                "the refused write stored nothing"
+            );
+        }
+
+        let at_limit = keywords_encoding_to(MAX_ARTIFACT_SECTION_BYTES);
+        let ArtifactSectionData::Keywords(written) = &at_limit else {
+            unreachable!("the fixture is a keyword section");
+        };
+        let written = written.clone();
+        let write = db.write_txn().unwrap();
+        put_artifact_sections(&write, Some(&keys), &keying, [at_limit])
+            .expect("a section of exactly the limit is accepted");
+        write.commit().unwrap();
+        {
+            let read = db.read_txn().unwrap();
+            let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+            let page = reader
+                .section(id, ArtifactSection::Keywords, usize::MAX)
+                .unwrap()
+                .expect("the section at the limit is stored");
+            let ArtifactSectionData::Keywords(read_back) = page.data else {
+                panic!("a keyword section reads as keywords");
+            };
+            assert_eq!(read_back, written);
+        }
+
+        let mut oversized = Vec::new();
+        ciborium::into_writer(
+            &keywords_encoding_to(MAX_ARTIFACT_SECTION_BYTES + 1),
+            &mut oversized,
+        )
+        .unwrap();
+        assert_eq!(oversized.len(), MAX_ARTIFACT_SECTION_BYTES + 1);
+        let aad = keying.aad(
+            MemoryPayloadClass::Artifacts,
+            Some(ArtifactSection::Keywords),
+        );
+        let sealed = seal_with_aad(Some(&keys), &keying, &aad, &oversized).unwrap();
+        let write = db.write_txn().unwrap();
+        write
+            .open_table(ARTIFACT_SECTIONS_TABLE)
+            .unwrap()
+            .insert(ArtifactSection::Keywords.key(id), sealed)
+            .unwrap();
+        write.commit().unwrap();
+        let read = db.read_txn().unwrap();
+        let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
+        let error = reader
+            .section(id, ArtifactSection::Keywords, usize::MAX)
+            .unwrap_err();
+        assert_eq!(error.section, ArtifactSection::Keywords);
+        assert_eq!(
+            error.source,
+            MemoryPayloadError::Unreadable,
+            "a stored section over the limit is refused on read, though it is well-formed CBOR"
+        );
+    }
+}
+
+#[cfg(test)]
+mod artifact_section_codec_tests {
+    use super::super::memory_artifacts::ArtifactQuestionSource;
+    use super::*;
+    use crate::test_support::graph_with_nodes_and_edges;
+
+    fn graph() -> ArtifactSectionData {
+        ArtifactSectionData::Graph(Some(graph_with_nodes_and_edges()))
+    }
+
+    #[test]
+    fn a_stored_graph_section_keeps_every_id_a_byte_string_and_decodes_equal() {
+        let written = graph();
+        let bytes = encode_artifact_section(ArtifactSection::Graph, &written).unwrap();
+        let ArtifactSectionData::Graph(Some(expected)) = written else {
+            unreachable!("the fixture is a graph");
+        };
+        let ArtifactSectionData::Graph(Some(read)) =
+            decode_artifact_section::<ArtifactSectionData>(&bytes).unwrap()
+        else {
+            panic!("a graph section decodes as a graph");
+        };
+        assert_eq!(read, expected);
+
+        let value: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let node_id = value
+            .as_map()
+            .and_then(|outer| outer.first())
+            .and_then(|(_, graph)| graph.as_map())
+            .and_then(|fields| fields.iter().find(|(k, _)| k.as_text() == Some("nodes")))
+            .and_then(|(_, nodes)| nodes.as_array()?.first()?.as_map())
+            .and_then(|node| node.iter().find(|(k, _)| k.as_text() == Some("id")))
+            .map(|(_, id)| id.clone());
+        assert_eq!(
+            node_id,
+            Some(ciborium::Value::Bytes(vec![0xA1; 16])),
+            "a node id is a 16-byte byte string at rest, as on the wire"
+        );
+    }
+
+    #[test]
+    fn a_truncated_or_padded_section_is_refused_as_unreadable() {
+        let bytes = encode_artifact_section(ArtifactSection::Graph, &graph()).unwrap();
+        for cut in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+            assert_eq!(
+                decode_artifact_section::<ArtifactSectionData>(&bytes[..cut]).err(),
+                Some(MemoryPayloadError::Unreadable),
+                "a section cut at {cut} of {} bytes is refused",
+                bytes.len()
+            );
+        }
+        let mut padded = bytes.to_vec();
+        padded.push(0);
+        assert_eq!(
+            decode_artifact_section::<ArtifactSectionData>(&padded).err(),
+            Some(MemoryPayloadError::Unreadable),
+            "bytes after the section's one CBOR item are refused"
+        );
+    }
+
+    #[test]
+    fn a_stored_node_id_written_as_an_integer_array_is_refused() {
+        let as_array = ciborium::Value::Map(vec![(
+            ciborium::Value::Text("Graph".into()),
+            ciborium::Value::Map(vec![
+                (
+                    ciborium::Value::Text("nodes".into()),
+                    ciborium::Value::Array(vec![ciborium::Value::Map(vec![
+                        (
+                            ciborium::Value::Text("id".into()),
+                            ciborium::Value::Array(
+                                (0..16)
+                                    .map(|_| ciborium::Value::Integer(7.into()))
+                                    .collect(),
+                            ),
+                        ),
+                        (ciborium::Value::Text("name".into()), ciborium::Value::Null),
+                        (
+                            ciborium::Value::Text("kind".into()),
+                            ciborium::Value::Text("entity".into()),
+                        ),
+                        (
+                            ciborium::Value::Text("type_qname".into()),
+                            ciborium::Value::Text(String::new()),
+                        ),
+                    ])]),
+                ),
+                (
+                    ciborium::Value::Text("edges".into()),
+                    ciborium::Value::Array(Vec::new()),
+                ),
+            ]),
+        )]);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&as_array, &mut bytes).unwrap();
+        assert_eq!(
+            decode_artifact_section::<ArtifactSectionData>(&bytes).err(),
+            Some(MemoryPayloadError::Unreadable)
+        );
+    }
+    /// A section stored as JSON — the graph holding a node, the questions
+    /// with their revision, the record — is not the stored format and is
+    /// refused as unreadable; no reader falls back to JSON.
+    #[test]
+    fn a_section_stored_as_json_is_refused_as_unreadable() {
+        let graph = serde_json::to_vec(&graph()).unwrap();
+        assert_eq!(
+            decode_artifact_section::<ArtifactSectionData>(&graph).err(),
+            Some(MemoryPayloadError::Unreadable),
+            "a JSON graph section holding a node is refused"
+        );
+
+        let questions = serde_json::to_vec(&StoredQuestions {
+            revision: Some(3),
+            questions: vec![ArtifactQuestion {
+                ordinal: 0,
+                text: "Where did alice bank?".into(),
+                source: ArtifactQuestionSource::Turn,
+                answer: None,
+            }],
+        })
+        .unwrap();
+        assert_eq!(
+            decode_artifact_section::<StoredQuestions>(&questions).err(),
+            Some(MemoryPayloadError::Unreadable),
+            "a JSON questions section is refused"
+        );
+
+        let record = serde_json::to_vec(&ArtifactSectionData::Record(Some(EncodeStageRecord {
+            memory_id: u128::MAX - 7,
+            kind: 1,
+            salience: 0.5,
+            ingested_at: 1_700_000_000_000_000_000,
+            created_at: None,
+            vector_dim: 384,
+            text_len: 51,
+            lsn: 42,
+        })))
+        .unwrap();
+        assert_eq!(
+            decode_artifact_section::<ArtifactSectionData>(&record).err(),
+            Some(MemoryPayloadError::Unreadable),
+            "a JSON record section is refused"
+        );
     }
 }
 

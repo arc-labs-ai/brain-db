@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use brain_storage::wal::record::{Lsn, WalRecord};
+use brain_storage::wal::record::{DurableLsn, Lsn, WalRecord};
 use brain_storage::wal::wal::WalError;
 use brain_storage::wal::CommitError;
 use parking_lot::Mutex;
@@ -272,7 +272,9 @@ impl WalSink for FailingWalSink {
 /// `append_many` handles both shapes uniformly.
 pub struct WalAppendMessage {
     pub records: Vec<WalRecord>,
-    pub reply: flume::Sender<Result<Vec<Lsn>, WalSinkError>>,
+    /// Answered with the WAL's durability receipts once the sync covering
+    /// every record has completed.
+    pub reply: flume::Sender<Result<Vec<DurableLsn>, WalSinkError>>,
 }
 
 /// Send-side handle the writer holds. The receiving end of the same
@@ -342,8 +344,13 @@ impl ChannelWalSink {
 /// A submitted batch's durability: its LSNs in input order once every
 /// record is on stable storage, or why they never will be.
 pub struct WalTicket {
-    durable: flume::Receiver<Result<Vec<Lsn>, WalSinkError>>,
-    outcome: Option<Result<Vec<Lsn>, WalSinkError>>,
+    durable: flume::Receiver<Result<Vec<DurableLsn>, WalSinkError>>,
+    outcome: Option<Result<Vec<DurableLsn>, WalSinkError>>,
+}
+
+/// The positions of durability receipts, in order.
+fn positions(receipts: Result<Vec<DurableLsn>, WalSinkError>) -> Result<Vec<Lsn>, WalSinkError> {
+    receipts.map(|receipts| receipts.into_iter().map(DurableLsn::lsn).collect())
 }
 
 impl WalTicket {
@@ -374,7 +381,7 @@ impl WalTicket {
     }
 
     /// The outcome, waiting for it if it is not yet known.
-    pub async fn outcome(mut self) -> Result<Vec<Lsn>, WalSinkError> {
+    pub async fn outcome(mut self) -> Result<Vec<DurableLsn>, WalSinkError> {
         self.settled().await;
         self.outcome.unwrap_or(Err(WalSinkError::Disconnected))
     }
@@ -400,10 +407,12 @@ impl WalSink for ChannelWalSink {
             })
             .await
             .map_err(|_| WalSinkError::Disconnected)?;
-            let lsns = reply_rx
-                .recv_async()
-                .await
-                .map_err(|_| WalSinkError::Disconnected)??;
+            let lsns = positions(
+                reply_rx
+                    .recv_async()
+                    .await
+                    .map_err(|_| WalSinkError::Disconnected)?,
+            )?;
             let lsn = *lsns
                 .first()
                 .ok_or_else(|| WalSinkError::Internal("drain returned empty LSN vec".into()))?;
@@ -416,8 +425,28 @@ impl WalSink for ChannelWalSink {
         &'a self,
         records: Vec<WalRecord>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Lsn>, WalSinkError>> + Send + 'a>> {
+        Box::pin(async move { positions(self.append_durable(records).await) })
+    }
+
+    fn current_tail_lsn(&self) -> u64 {
+        self.cached_tail.load(Ordering::Relaxed)
+    }
+}
+
+impl ChannelWalSink {
+    /// Append `records` as one submission and answer the WAL's durability
+    /// receipts, in input order, once the sync covering every record has
+    /// completed: the positions an operation logged ahead of its effect
+    /// applies at.
+    ///
+    /// # Errors
+    /// The drain's or the WAL's failure; no receipt is answered then.
+    pub async fn append_durable(
+        &self,
+        records: Vec<WalRecord>,
+    ) -> Result<Vec<DurableLsn>, WalSinkError> {
         let tx = self.tx.clone();
-        Box::pin(async move {
+        {
             if records.is_empty() {
                 return Ok(Vec::new());
             }
@@ -439,14 +468,10 @@ impl WalSink for ChannelWalSink {
                 .await
                 .map_err(|_| WalSinkError::Disconnected)??;
             if let Some(last) = lsns.last() {
-                self.bump_cached_tail(last.raw().saturating_add(1));
+                self.bump_cached_tail(last.lsn().raw().saturating_add(1));
             }
             Ok(lsns)
-        })
-    }
-
-    fn current_tail_lsn(&self) -> u64 {
-        self.cached_tail.load(Ordering::Relaxed)
+        }
     }
 }
 
@@ -579,7 +604,9 @@ mod tests {
         // Drain both: pop two messages, reply with synthetic LSNs.
         for expected in 1..=2u64 {
             let msg = rx.recv_async().await.unwrap();
-            msg.reply.send(Ok(vec![Lsn(expected)])).unwrap();
+            msg.reply
+                .send(Ok(vec![DurableLsn::fixture(Lsn(expected))]))
+                .unwrap();
         }
         assert_eq!(first.await.unwrap().unwrap(), 1);
         assert_eq!(second.await.unwrap().unwrap(), 2);
@@ -600,11 +627,21 @@ mod tests {
         let head = rx.recv_async().await.unwrap();
         let next = rx.recv_async().await.unwrap();
         assert_eq!((head.records.len(), next.records.len()), (2, 1));
-        next.reply.send(Ok(vec![Lsn(3)])).unwrap();
-        head.reply.send(Ok(vec![Lsn(1), Lsn(2)])).unwrap();
+        next.reply
+            .send(Ok(vec![DurableLsn::fixture(Lsn(3))]))
+            .unwrap();
+        head.reply
+            .send(Ok(vec![
+                DurableLsn::fixture(Lsn(1)),
+                DurableLsn::fixture(Lsn(2)),
+            ]))
+            .unwrap();
         assert!(first.is_settled());
-        assert_eq!(first.outcome().await.unwrap(), vec![Lsn(1), Lsn(2)]);
-        assert_eq!(second.outcome().await.unwrap(), vec![Lsn(3)]);
+        assert_eq!(
+            positions(first.outcome().await).unwrap(),
+            vec![Lsn(1), Lsn(2)]
+        );
+        assert_eq!(positions(second.outcome().await).unwrap(), vec![Lsn(3)]);
     }
 
     #[tokio::test]
@@ -665,7 +702,7 @@ mod tests {
             // the channel as one message.
             let msg = rx.recv_async().await.unwrap();
             assert_eq!(msg.records.len(), 3);
-            let lsns = (1..=3u64).map(Lsn).collect();
+            let lsns = (1..=3u64).map(|n| DurableLsn::fixture(Lsn(n))).collect();
             msg.reply.send(Ok(lsns)).unwrap();
             // Confirm nothing more arrives.
             assert!(rx.try_recv().is_err());

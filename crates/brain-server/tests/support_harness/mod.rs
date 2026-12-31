@@ -312,10 +312,22 @@ impl Server {
         }
     }
 
+    /// Stop the server. The data listener stops accepting and returns once
+    /// every connection task has ended, cancelling any still running at its
+    /// shutdown budget; the admin listener stops; every shard executor is
+    /// joined. When this returns, every store file the server opened is
+    /// closed and the data directory can be reopened at once. Stopping
+    /// consumes the server, so it happens once.
     pub async fn stop(mut self) {
         self.trigger.signal();
-        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.listener_handle).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.admin_handle).await;
+        let _ = (&mut self.listener_handle).await;
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.admin_handle)
+            .await
+            .is_err()
+        {
+            self.admin_handle.abort();
+            let _ = (&mut self.admin_handle).await;
+        }
         drop(self.handles);
         for joiner in self.joiners.iter_mut().filter_map(|j| j.take()) {
             let _ = tokio::task::spawn_blocking(move || joiner.join())
@@ -400,23 +412,29 @@ pub async fn start_with_real_keystore_drain_disabled(data_dir: &Path) -> Server 
 }
 
 /// Budget two namespaces and three resident spaces at the default per-space size.
+///
+/// A process fixes its bounds on first read, and every server start reads
+/// them, so a test binary that needs these bounds anywhere calls this first in
+/// every test that starts a server. Calling it again, from any copy of this
+/// module in the binary, finds the same bounds in force.
+///
+/// # Panics
+///
+/// When other bounds were fixed first.
 pub fn install_multi_namespace_bounds() {
-    use brain_core::bounds::{install, space_registry_bounds, MachineBounds};
+    use brain_core::bounds::{active, install, space_registry_bounds, MachineBounds};
 
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        let defaults = MachineBounds::default();
-        let slot = space_registry_bounds(&defaults, defaults.requests_per_shard);
-        let bounds = MachineBounds {
-            open_namespace_stores_per_shard: 2,
-            space_records_cache_share_bytes: 3 * slot.slot_charge_bytes(),
-            ..defaults
-        };
-        assert!(
-            install(bounds),
-            "install bounds before starting a fixture shard"
-        );
-    });
+    let defaults = MachineBounds::default();
+    let slot = space_registry_bounds(&defaults, defaults.requests_per_shard);
+    let bounds = MachineBounds {
+        open_namespace_stores_per_shard: 2,
+        space_records_cache_share_bytes: 3 * slot.slot_charge_bytes(),
+        ..defaults
+    };
+    assert!(
+        install(bounds) || *active() == bounds,
+        "install bounds before starting a fixture shard"
+    );
 }
 
 /// [`start_with_real_keystore`] embedding on `dispatcher`.
@@ -808,6 +826,7 @@ pub async fn start_with_configured_provider(
                     compose_window_tokens: None,
                     model: None,
                     credentials: Some(credentials.clone()),
+                    egress: brain_llm::EgressPolicy::Hosted,
                 }),
         )
     })
@@ -863,6 +882,7 @@ pub async fn start_full_pipeline_in(
                 compose_window_tokens: None,
                 model: None,
                 credentials: Some(credentials.clone()),
+                egress: brain_llm::EgressPolicy::Hosted,
             })
             .with_rerank(RerankSpawnConfig { enabled: false })
     })

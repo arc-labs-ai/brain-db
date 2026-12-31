@@ -1,17 +1,14 @@
 #![cfg(target_os = "linux")]
 
-//! Once the space's text index covers every write in the recall's snapshot,
-//! the memory-text lane takes its candidates from the index's best hits. A
-//! hit the recall may not read (here: a memory of another speaker than the
-//! one the request names) does not count toward the lane's depth: while fewer
-//! eligible hits than the depth come back and the index had more to give, the
-//! lane asks it again for more. The lane hands on every eligible match up to
-//! its depth, however many ineligible hits outrank them.
+//! The memory-text lane ranks the matches of the recall's own snapshot. A
+//! match the recall may not read (here: a memory of another speaker than the
+//! one the request names) is rejected before it is admitted, so it never
+//! counts toward the lane's depth: the lane hands on every eligible match up
+//! to its depth, however many ineligible matches outscore them, as soon as
+//! the writes have settled.
 
 mod support_derived;
 mod support_harness;
-
-use std::time::Duration;
 
 use brain_protocol::ops::memory::{
     MemoryListStateWire, RecallResponseFrame, RecallTraceLane, RecallTraceRetriever,
@@ -38,9 +35,6 @@ const ELIGIBLE: usize = 24;
 /// The answers asked for: fewer than the eligible memories, so a full answer
 /// is all eligible.
 const ANSWERS: usize = 10;
-/// How long the space's text index may take to cover the writes in a debug
-/// build.
-const COVERED_WITHIN: Duration = Duration::from_secs(180);
 
 async fn encode_said_by(client: &mut Client, speaker: &str, text: &str) {
     let (_, body) = client
@@ -100,17 +94,18 @@ fn lexical_lane(frame: &RecallResponseFrame) -> &RecallTraceRetriever {
         .expect("a memory-text lane")
 }
 
-/// A `name=value` counter of the lane's status detail.
-fn counter(lane: &RecallTraceRetriever, name: &str) -> Option<String> {
+/// A `name=value` count of the lane's status detail.
+fn count(lane: &RecallTraceRetriever, name: &str) -> u64 {
     lane.status_detail
         .split([' ', '|'])
         .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
-        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("no {name} in {:?}", lane.status_detail))
+        .parse()
+        .expect("a count")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_covered_recall_hands_on_every_eligible_match_ranked_below_a_full_depth_of_ineligible_hits(
-) {
+async fn a_recall_hands_on_every_eligible_match_ranked_below_a_full_depth_of_ineligible_matches() {
     let data = tempfile::tempdir().expect("isolated storage");
     let server = support_harness::start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[SPACE.namespace]).await;
@@ -131,29 +126,21 @@ async fn a_covered_recall_hands_on_every_eligible_match_ranked_below_a_full_dept
     }
     client.wait_settled(SPACE, SUBJECT).await;
 
-    // The lane answers from the index alone once it covers every write: the
-    // search is partitioned and no posting is walked.
-    let (frame, lane) = tokio::time::timeout(COVERED_WITHIN, async {
-        loop {
-            let frame = match client.call(recall_said_by(NAMED)).await {
-                (_, ResponseBody::Recall(frame)) => frame,
-                (opcode, other) => panic!("RECALL failed: opcode={opcode:#06x} {other:?}"),
-            };
-            let lane = lexical_lane(&frame).clone();
-            if counter(&lane, "source").as_deref() == Some("partitioned")
-                && counter(&lane, "posting_entries").as_deref() == Some("0")
-            {
-                return (frame, lane);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the text index covers every write");
+    let frame = match client.call(recall_said_by(NAMED)).await {
+        (_, ResponseBody::Recall(frame)) => frame,
+        (opcode, other) => panic!("RECALL failed: opcode={opcode:#06x} {other:?}"),
+    };
+    let lane = lexical_lane(&frame);
+    assert_eq!(
+        count(lane, "predicate_rejections"),
+        OUTRANKING as u64,
+        "every ineligible match is read and rejected: {:?}",
+        lane.status_detail
+    );
     assert_eq!(
         lane.candidate_count as usize,
         ELIGIBLE.min(DEPTH),
-        "the lane hands on every eligible match below {OUTRANKING} ineligible hits: {:?}",
+        "the lane hands on every eligible match below {OUTRANKING} ineligible matches: {:?}",
         lane.status_detail
     );
     assert_eq!(frame.memories.len(), ANSWERS, "the recall answers in full");

@@ -1,42 +1,41 @@
 //! The cue terms that carry weight in one recall's lexical matching.
 //!
-//! A memory holds a term when its text holds it or when its memory document
-//! does: the document the memory lexical lane searches, which carries the
-//! memory's text, the descriptions of what is attached to it and its derived
-//! texts (the questions it answers, the classes of the entities its live
-//! facts bind and those facts' relation words). A term no memory holds is
-//! the most specific thing a cue asks about. A term held by half the space's
-//! memories or more tells no memories apart (its Robertson–Spärck Jones
-//! relevance weight is not positive; see [`Spread`]). Whenever the cue holds a term that tells them
-//! apart or that no memory holds, the terms held by half the memories or more
-//! carry no weight in any lexical match of the recall: memory text,
-//! statements, derived documents and the relevance gate. A cue made only of
-//! such common terms keeps them, and they never count as evidence that a hit
-//! answers the cue ([`WeightedCue::coverage`]).
+//! A memory holds a term when its text, its attachments' descriptions or
+//! the questions it answers hold it, or when the derived texts of its live
+//! facts do (the classes of the entities they bind and their relation
+//! words), as the recall's snapshot counts them: the text postings and the
+//! generation's term rows maintained with the records. A term no
+//! memory holds is the most specific thing a cue asks about. A term held by
+//! half the space's memories or more tells no memories apart (its
+//! Robertson–Spärck Jones relevance weight is not positive; see [`Spread`]).
+//! Whenever the cue holds a term that tells them apart or that no memory
+//! holds, the terms held by half the memories or more carry no weight in any
+//! lexical match of the recall: memory text, statements, derived documents
+//! and the relevance gate. A cue made only of such common terms keeps them,
+//! and they never count as evidence that a hit answers the cue
+//! ([`WeightedCue::coverage`]). The weights are a function of the snapshot
+//! alone; no search index is read.
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU64;
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_index::tantivy_shard::tokenizer::{lexical_query_terms, lexical_terms};
-use brain_index::{LexicalGenerationIdentity, LexicalRetriever, SpaceAddress};
 use brain_metadata::tables::lexical_postings::term_tells_apart;
 
-use super::super::postings::{cue_term_postings, LexicalOverlay};
+use super::super::postings::{cue_term_postings, CueTermCounts, LexicalOverlay};
 use super::{GenerationKeyError, RecallResult, SubjectDataKeys, SubjectId};
 
 /// Weighs `cue` against the space's memories as the recall's transaction
 /// sees them: their text postings in `source` with `overlay`'s pending writes
-/// applied and, through `retriever`, the memory documents of `generation`.
-/// A space whose term key does not open keeps every term; the lexical lane
-/// reports that refusal itself. A memory index that cannot be read leaves
-/// the text postings to weigh the cue.
+/// applied and, when the generation's term rows cover `source`'s records,
+/// the memberships those rows count. A space whose term key does not open
+/// keeps every term; the lexical lane reports that refusal itself.
 pub fn weigh_cue<K: SubjectDataKeys>(
     source: &redb::ReadTransaction,
     cue: &str,
     keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    (namespace, space, generation): (NamespaceId, SpaceId, LexicalGenerationIdentity),
-    (retriever, overlay): (Option<&dyn LexicalRetriever>, Option<LexicalOverlay<'_>>),
+    (namespace, space): (NamespaceId, SpaceId),
+    overlay: Option<LexicalOverlay<'_>>,
     checkpoint: impl FnMut() -> RecallResult<()>,
 ) -> RecallResult<WeightedCue> {
     let mut terms = lexical_terms(cue);
@@ -45,7 +44,11 @@ pub fn weigh_cue<K: SubjectDataKeys>(
     if terms.is_empty() {
         return Ok(WeightedCue::unweighed(cue));
     }
-    let Some((memories, text)) = cue_term_postings(
+    let Some(CueTermCounts {
+        memories,
+        text,
+        derived,
+    }) = cue_term_postings(
         source,
         &terms,
         keys,
@@ -56,62 +59,24 @@ pub fn weigh_cue<K: SubjectDataKeys>(
     else {
         return Ok(WeightedCue::unweighed(cue));
     };
-    let Some(cap) = NonZeroU64::new(memories.div_ceil(2)) else {
+    if memories == 0 {
         return Ok(WeightedCue::unweighed(cue));
-    };
-    let held = term_holders(&terms, &text, cap, |asked| {
-        retriever
-            .map(|retriever| {
-                retriever.memory_term_holders(SpaceAddress::new(namespace, space), generation, asked)
-            })
-            .transpose()
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "memory term holders unreadable; cue weighed by memory text");
-                None
-            })
-            .unwrap_or_default()
-    });
-    let held: HashMap<&str, u64> = terms.iter().map(String::as_str).zip(held).collect();
+    }
+    let derived = derived.unwrap_or_default();
+    let held: HashMap<&str, u64> = terms
+        .iter()
+        .zip(text)
+        .enumerate()
+        .map(|(at, (term, text))| {
+            (
+                term.as_str(),
+                text.max(derived.get(at).copied().unwrap_or(0)),
+            )
+        })
+        .collect();
     Ok(WeightedCue::weigh(cue, memories, |term| {
         held.get(term).copied().unwrap_or(0)
     }))
-}
-
-/// How many memories hold each of `terms`, in order: the larger of its text
-/// count in `text` and the number of memories whose memory document holds it,
-/// as `derived` counts them. A term the text of `cap` memories (half the
-/// space) or more holds is [`Spread::Common`] with a zero relevance weight
-/// however many memory documents hold it, so `derived` is asked only for the
-/// terms under `cap`: the terms that can still tell memories apart.
-fn term_holders(
-    terms: &[String],
-    text: &[u64],
-    cap: NonZeroU64,
-    derived: impl FnOnce(&[String]) -> Vec<u64>,
-) -> Vec<u64> {
-    let asked: Vec<String> = terms
-        .iter()
-        .zip(text)
-        .filter(|(_, &held)| held < cap.get())
-        .map(|(term, _)| term.clone())
-        .collect();
-    let counted = if asked.is_empty() {
-        Vec::new()
-    } else {
-        derived(&asked)
-    };
-    let mut counted = counted.into_iter();
-    terms
-        .iter()
-        .zip(text)
-        .map(|(_, &held)| {
-            if held < cap.get() {
-                held.max(counted.next().unwrap_or(0))
-            } else {
-                held
-            }
-        })
-        .collect()
 }
 
 /// One cue's terms after the space's statistics weighed them.
@@ -138,7 +103,7 @@ impl WeightedCue {
 
     /// Weighs `cue` against a space of `memories` memories. `holders` gives,
     /// for an analyzed term, how many of those memories hold it: at least as
-    /// many as its text postings or its memory documents show.
+    /// many as its text postings or the generation's term rows show.
     pub fn weigh(cue: &str, memories: u64, holders: impl Fn(&str) -> u64) -> Self {
         let mut cue_terms = Self::unweighed(cue);
         let mut weights: Vec<(String, f64)> = cue_terms
@@ -391,55 +356,5 @@ mod tests {
             WeightedCue::unweighed("el sensor").coverage(&held(space[0])),
             None
         );
-    }
-
-    proptest::proptest! {
-        /// Weighing a cue counts memory documents only for the terms the text
-        /// of fewer than half the memories holds, and weighs every term exactly
-        /// as a count of every term's memory documents would.
-        #[test]
-        fn memory_documents_are_read_only_for_terms_that_can_tell_memories_apart(
-            memories in 1_u64..100_000,
-            shares in proptest::collection::vec((0.0_f64..=1.5, 0.0_f64..=1.5), 1..16),
-        ) {
-            let cue: Vec<String> = (0..shares.len()).map(|at| format!("w{at}q")).collect();
-            let cue = cue.join(" ");
-            let mut terms = lexical_terms(&cue);
-            terms.sort_unstable();
-            terms.dedup();
-            let cap = std::num::NonZeroU64::new(memories.div_ceil(2)).expect("memories");
-            let count = |share: f64| ((share * memories as f64) as u64).min(memories);
-            let text: Vec<u64> = shares.iter().take(terms.len()).map(|(at, _)| count(*at)).collect();
-            let derived: Vec<u64> = shares
-                .iter()
-                .take(terms.len())
-                .map(|(_, at)| count(*at).min(cap.get()))
-                .collect();
-            let mut asked = Vec::new();
-            let held = super::term_holders(&terms, &text, cap, |terms_asked| {
-                asked = terms_asked.to_vec();
-                terms_asked
-                    .iter()
-                    .map(|term| derived[terms.iter().position(|t| t == term).expect("cue term")])
-                    .collect()
-            });
-            let under_cap: Vec<String> = terms
-                .iter()
-                .zip(&text)
-                .filter(|(_, &held)| held < cap.get())
-                .map(|(term, _)| term.clone())
-                .collect();
-            proptest::prop_assert_eq!(&asked, &under_cap);
-            let every: Vec<u64> = text.iter().zip(&derived).map(|(t, d)| *t.max(d)).collect();
-            let weigh = |counts: &[u64]| {
-                WeightedCue::weigh(&cue, memories, |term| {
-                    terms.iter().position(|t| t == term).map_or(0, |at| counts[at])
-                })
-            };
-            let (bounded, counted) = (weigh(&held), weigh(&every));
-            proptest::prop_assert_eq!(&bounded.index_terms, &counted.index_terms);
-            proptest::prop_assert_eq!(&bounded.query_terms, &counted.query_terms);
-            proptest::prop_assert_eq!(&bounded.weights, &counted.weights);
-        }
     }
 }

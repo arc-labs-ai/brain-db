@@ -18,11 +18,13 @@ use brain_metadata::entity::ops::{put_assertion_entity, MentionWrite, OPEN_ASSER
 use brain_metadata::tables::entity_mention::{
     fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
 };
+use brain_metadata::tables::memory::{MemoryVersion, MEMORIES_TABLE};
 use brain_metadata::{InMemoryEntityKeys, RowScope, SpacePlacements};
 use brain_ops::{NativeSpaceRead, OpError};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_storage::SpaceGenerationPaths;
+use redb::ReadableTable;
 
 #[allow(dead_code)]
 mod published_space {
@@ -85,6 +87,25 @@ fn records(fixture: &PublishedSpace, space: SpaceId) -> redb::Database {
     redb::Database::open(paths.records()).unwrap()
 }
 
+/// Publish `write`'s graph edits in `scope` as one WAL member at the next WAL
+/// position, as the shard's writer publishes a graph member; reads see only
+/// published versions. A foreign `scope` is registered in the store first.
+fn publish<T>(
+    db: &redb::Database,
+    scope: RowScope,
+    foreign: bool,
+    write: impl FnOnce(&StatementWriteTransaction) -> T,
+) -> T {
+    let txn = StatementWriteTransaction::begin(db, None).unwrap();
+    if foreign {
+        published_space::register_row_scope(&txn, scope);
+    }
+    txn.begin_fixture_graph(scope);
+    let written = write(&txn);
+    txn.commit_fixture_graph(scope, 1, &fixture_entity_keys());
+    written
+}
+
 fn seed_entity(
     txn: &redb::WriteTransaction,
     keys: &InMemoryEntityKeys,
@@ -130,6 +151,11 @@ fn seed_statement(
     let source = MemoryId::pack(scope.namespace_id, 900, 1);
     brain_metadata::test_support::write_memory(txn, scope, source).unwrap();
     brain_metadata::test_support::write_memory_text(txn, source, "evidence");
+    {
+        let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+        let row = memories.get(source.to_be_bytes()).unwrap().unwrap().value();
+        MemoryVersion::write_head(txn, &mut memories, &row).unwrap();
+    }
     let id = StatementId::new();
     let statement = Statement::new_root(
         id,
@@ -309,14 +335,15 @@ fn entity_name_resolves_within_the_callers_namespace() {
     let second = EntityId::from_bytes([2; 16]);
     for (space, own_id, foreign_id) in [(primary, first, second), (sibling, second, first)] {
         let db = records(&fixture, space);
-        let txn = db.begin_write().unwrap();
         let keys = fixture_entity_keys();
         let own = RowScope::new(fixture.namespace(), space);
         let foreign = RowScope::from_bytes(own.namespace_id + 1, own.space_id_bytes);
-        published_space::register_row_scope(&txn, foreign);
-        seed_entity(&txn, &keys, own, own_id, "Jorr Smith");
-        seed_entity(&txn, &keys, foreign, foreign_id, "Jorr Smith");
-        txn.commit().unwrap();
+        publish(&db, own, false, |txn| {
+            seed_entity(txn, &keys, own, own_id, "Jorr Smith");
+        });
+        publish(&db, foreign, true, |txn| {
+            seed_entity(txn, &keys, foreign, foreign_id, "Jorr Smith");
+        });
     }
     let own = resolve_entity(&fixture, primary, "Jorr Smith");
     let other = resolve_entity(&fixture, sibling, "Jorr Smith");
@@ -339,18 +366,15 @@ fn statement_does_not_leak_across_namespaces() {
     let mut own_statement = None;
     for (space, foreign) in [(primary, false), (sibling, true)] {
         let db = records(&fixture, space);
-        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let own = RowScope::new(fixture.namespace(), space);
         let scope = RowScope::from_bytes(own.namespace_id + u32::from(foreign), own.space_id_bytes);
-        if foreign {
-            published_space::register_row_scope(&txn, scope);
-        }
-        seed_entity(&txn, &fixture_entity_keys(), scope, subject, "Acme Subject");
-        let statement = seed_statement(&txn, scope, subject, "ceo");
+        let statement = publish(&db, scope, foreign, |txn| {
+            seed_entity(txn, &fixture_entity_keys(), scope, subject, "Acme Subject");
+            seed_statement(txn, scope, subject, "ceo")
+        });
         if !foreign {
             own_statement = Some(statement.to_bytes());
         }
-        txn.commit().unwrap();
     }
 
     assert!(
@@ -370,20 +394,17 @@ fn relation_does_not_leak_across_namespaces() {
     let mut own_relation = None;
     for (space, foreign) in [(primary, false), (sibling, true)] {
         let db = records(&fixture, space);
-        let txn = db.begin_write().unwrap();
         let own = RowScope::new(fixture.namespace(), space);
         let scope = RowScope::from_bytes(own.namespace_id + u32::from(foreign), own.space_id_bytes);
-        if foreign {
-            published_space::register_row_scope(&txn, scope);
-        }
         let keys = fixture_entity_keys();
-        seed_entity(&txn, &keys, scope, from, "Acme From");
-        seed_entity(&txn, &keys, scope, to, "Acme To");
-        let relation = seed_relation(&txn, scope, from, to);
+        let relation = publish(&db, scope, foreign, |txn| {
+            seed_entity(txn, &keys, scope, from, "Acme From");
+            seed_entity(txn, &keys, scope, to, "Acme To");
+            seed_relation(txn, scope, from, to)
+        });
         if !foreign {
             own_relation = Some(relation.to_bytes());
         }
-        txn.commit().unwrap();
     }
 
     assert!(
@@ -401,19 +422,19 @@ fn spaces_isolated_within_one_namespace() {
     let second = EntityId::from_bytes([2; 16]);
     let statement = {
         let db = records(&fixture, primary);
-        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let scope = RowScope::new(fixture.namespace(), primary);
-        seed_entity(&txn, &fixture_entity_keys(), scope, first, "Jorr Smith");
-        let statement = seed_statement(&txn, scope, first, "lead");
-        txn.commit().unwrap();
+        let statement = publish(&db, scope, false, |txn| {
+            seed_entity(txn, &fixture_entity_keys(), scope, first, "Jorr Smith");
+            seed_statement(txn, scope, first, "lead")
+        });
         statement.to_bytes()
     };
     {
         let db = records(&fixture, sibling);
-        let txn = db.begin_write().unwrap();
         let scope = RowScope::new(fixture.namespace(), sibling);
-        seed_entity(&txn, &fixture_entity_keys(), scope, second, "Jorr Smith");
-        txn.commit().unwrap();
+        publish(&db, scope, false, |txn| {
+            seed_entity(txn, &fixture_entity_keys(), scope, second, "Jorr Smith");
+        });
     }
 
     assert_ne!(first, second);

@@ -37,6 +37,7 @@ use crate::entity::ops::{
     put_kind_qualified_entity, put_open_entity_ordered, put_speaker_group_ordered, EntityOpError,
     MentionOrder, MentionWrite,
 };
+use crate::entity::rotation::TagSnapshot;
 use crate::open_reference::OpenReferenceKey;
 use crate::relation::ops::relation_create_ordered;
 use crate::relation::types::relation_type_intern_or_get;
@@ -64,7 +65,7 @@ use super::assertion_projection::{
 };
 use super::edge_ends::EdgeEnds;
 use super::{
-    assertion_projection, citation_text_error, documents, entity_name, hype, live_entity_in,
+    assertion_projection, citation_text_error, documents, entity_name, live_entity_in,
     memory_links, open_source_text, record_relation_supersession, relation_request, restatement,
     schema_rebuild_error, source_str, statement_objects, table_error, AssertionPredecessor,
     CommittedObject, DerivationHistory, DerivedDocumentPath, DerivedSearchDocument, GraphRows,
@@ -95,6 +96,7 @@ pub fn apply_prepared_assertion_set(
         times,
     } = predecessor;
     let scope = derivation.scope();
+    let generation = txn.tag_generation(scope).map_err(EntityOpError::from)?;
     let memory = set.rows.key().memory_id();
     let source_bytes = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
     let text = source_str(&source_bytes)?;
@@ -208,7 +210,9 @@ pub fn apply_prepared_assertion_set(
     // rows are written.
     let arrivals = std::cell::RefCell::new(Vec::<OpenReferenceKey>::new());
     let name_arrival = |spelling: &str| -> Result<(), SpaceDerivationError> {
-        if let Some(key) = OpenReferenceKey::name(keys, spelling).map_err(EntityOpError::from)? {
+        if let Some(key) =
+            OpenReferenceKey::name(keys, generation, spelling).map_err(EntityOpError::from)?
+        {
             arrivals.borrow_mut().push(key);
         }
         Ok(())
@@ -303,7 +307,7 @@ pub fn apply_prepared_assertion_set(
                         Some(opening) => {
                             let key = match &opening.key {
                                 OpenKeyWords::Name(name) => {
-                                    let key = OpenReferenceKey::name(keys, name)
+                                    let key = OpenReferenceKey::name(keys, generation, name)
                                         .map_err(EntityOpError::from)?
                                         .ok_or(EntityOpError::MentionIndexCorrupt)?;
                                     keep_words(
@@ -352,6 +356,7 @@ pub fn apply_prepared_assertion_set(
                                 if let Some(description) = &group.description {
                                     if let Some(key) = OpenReferenceKey::anchored_description(
                                         keys,
+                                        generation,
                                         description,
                                         Some(group.speaker),
                                     )
@@ -522,7 +527,7 @@ pub fn apply_prepared_assertion_set(
             }
             continue;
         }
-        let Some(tag) = description_tag(keys, &described.description, described.anchor)
+        let Some(tag) = description_tag(keys, generation, &described.description, described.anchor)
             .map_err(SpaceDerivationError::Seal)?
         else {
             continue;
@@ -1207,10 +1212,11 @@ pub fn apply_prepared_assertion_set(
         }
 
         let mut primary = None;
-        let edge_sense = match (assertion.predicate(), effects.edges.is_empty()) {
-            (Some(sense), false) => {
-                Some((sense, open_vocabulary.sense(txn, derivation, sense, at)?))
-            }
+        // A fact's edges are keyed by its canonical predicate: wordings filed
+        // under one predicate state one relation between the same entities in
+        // the same role, and the label keeps each wording's sense as detail.
+        let edge_sense = match (assertion.predicate(), canonical, effects.edges.is_empty()) {
+            (Some(sense), Some(canonical), false) => Some((sense, canonical)),
             _ => None,
         };
         let mut sense_type = None;
@@ -1358,16 +1364,17 @@ pub fn apply_prepared_assertion_set(
         .iter()
         .filter_map(|&(entity, span)| span.slice(text).ok().map(|words| (entity, words)));
     propose_short_form_merges(txn, cited, &declared, at)?;
-    rows.search_documents.extend(hype::replace_hype_questions(
-        txn,
-        derivation.identity,
-        scope,
-        memory,
-        text,
-        derivation.subject,
-        keys,
-        &set.questions,
-    )?);
+    rows.search_documents
+        .extend(super::publish_answered_questions(
+            txn,
+            derivation.identity,
+            scope,
+            memory,
+            text,
+            derivation.subject,
+            keys,
+            &set.questions,
+        )?);
     for alias in aliases {
         let span = alias.span();
         span.slice(text)
@@ -1990,21 +1997,6 @@ impl OpenVocabulary {
                 None => self.predicate(txn, derivation, sense, at)?,
             },
         }))
-    }
-
-    /// The predicate sense used by a graph edge, independent of the cell
-    /// holding a property's value.
-    fn sense(
-        &self,
-        txn: &WriteTransaction,
-        derivation: &SpaceDerivation,
-        sense: &brain_core::nodes::AssertionPredicate,
-        at: u64,
-    ) -> Result<PredicateId, SpaceDerivationError> {
-        match sense.resolution() {
-            PredicateResolution::Declared(id) => Ok(id),
-            PredicateResolution::Open => self.predicate(txn, derivation, sense, at),
-        }
     }
 }
 

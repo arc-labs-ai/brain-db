@@ -16,7 +16,7 @@ use brain_metadata::entity::ops::{
     described_tag, name_tag_of, put_open_entity_ordered, put_speaker_group_ordered,
     speaker_group_tag, MentionOrder, OPEN_ASSERTION_ENTITY_TYPE,
 };
-use brain_metadata::entity::reindex::{subjects_in_scope, EntityTagReindex};
+use brain_metadata::entity::rotation::TagSnapshot;
 use brain_metadata::open_reference::{self, OpenReferenceKey};
 use brain_metadata::registry::{keys::InMemorySpaceKeys, space_create};
 use brain_metadata::tables::entity::{
@@ -25,7 +25,8 @@ use brain_metadata::tables::entity::{
 };
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::open_reference::OPEN_REFERENCE_KEYS_TABLE;
-use brain_metadata::{entity_put, MentionWrite, MetadataDb, RowScope, SubjectId};
+use brain_metadata::test_support::rotate_space_key;
+use brain_metadata::{entity_put, MentionWrite, MetadataDb, RowScope, SubjectId, TagGeneration};
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -60,7 +61,7 @@ const DOMAINS: [(&str, &str, &str, &str, &str); 3] = [
 
 type Keys = KeystoreEntityKeys<Arc<MemoryReplica>>;
 
-fn key_source(dir: &tempfile::TempDir, signer: &LogSigner) -> Keys {
+fn key_source(dir: &tempfile::TempDir, signer: &LogSigner, scope: RowScope) -> Keys {
     let store = Keystore::open(
         &dir.path().join("rotating"),
         Arc::new(MemoryReplica::new()),
@@ -68,7 +69,7 @@ fn key_source(dir: &tempfile::TempDir, signer: &LogSigner) -> Keys {
     )
     .unwrap();
     let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
-    KeystoreEntityKeys::new(store, ring, "test", "rotating")
+    KeystoreEntityKeys::for_space(store, ring, scope)
 }
 
 /// An active memory of `scope` in `slot`, and `spelling` as its mention.
@@ -166,8 +167,8 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
         brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
     );
     let signer = LogSigner::generate().unwrap();
-    let keys = key_source(&dir, &signer);
     let scope = RowScope::from_bytes(1, [5; 16]);
+    let keys = key_source(&dir, &signer, scope);
     keys.mint_space_key().unwrap();
     keys.mint_subject(STATER).unwrap();
     let txn = db.write_txn().unwrap();
@@ -203,7 +204,7 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
             MentionOrder::Arrival,
         )
         .unwrap();
-        let key = OpenReferenceKey::name(&keys, waiting_name)
+        let key = OpenReferenceKey::name(&keys, TagGeneration::FIRST, waiting_name)
             .unwrap()
             .unwrap();
         keep_words(
@@ -285,17 +286,16 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
     let old_words: Vec<[u8; 32]> = DOMAINS
         .iter()
         .map(|(_, _, description, _, _)| {
-            OpenReferenceKey::description(&keys, description)
+            OpenReferenceKey::description(&keys, TagGeneration::FIRST, description)
                 .unwrap()
                 .unwrap()
                 .tag()
         })
         .collect();
 
-    let subjects = subjects_in_scope(&db.read_txn().unwrap(), scope).unwrap();
-    let snapshot = keys.subject_keys(subjects).unwrap();
-    let mut reindex = EntityTagReindex::new(&db, "test", "rotating", scope, &snapshot);
-    keys.rotate_space_key(&mut reindex).unwrap();
+    rotate_space_key(&db, &keys.custody(), NOW + 1_000).unwrap();
+    let rotated = db.read_txn().unwrap().tag_generation(scope).unwrap();
+    assert_eq!(rotated, TagGeneration::from_keystore(2));
 
     assert_eq!(
         (
@@ -312,7 +312,7 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
         "every description's words row moves with it"
     );
     for ((entity, (_, _, description, _, _)), old) in written.iter().zip(DOMAINS).zip(&old_words) {
-        let now = OpenReferenceKey::description(&keys, description)
+        let now = OpenReferenceKey::description(&keys, rotated, description)
             .unwrap()
             .unwrap()
             .tag();
@@ -330,7 +330,7 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
         written.iter().zip(DOMAINS)
     {
         let txn = db.write_txn().unwrap();
-        let key = OpenReferenceKey::name(&keys, waiting_name)
+        let key = OpenReferenceKey::name(&keys, rotated, waiting_name)
             .unwrap()
             .unwrap();
         let found = open_reference::matching(&txn, scope, key, 8).unwrap();
@@ -339,10 +339,14 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
             &[entity.open],
             "{waiting_name}: still waits"
         );
-        let anchored =
-            OpenReferenceKey::anchored_description(&keys, description, Some(entity.speaker))
-                .unwrap()
-                .unwrap();
+        let anchored = OpenReferenceKey::anchored_description(
+            &keys,
+            rotated,
+            description,
+            Some(entity.speaker),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             description_holder(&txn, scope, anchored.tag()).unwrap(),
             DescriptionHolder::One(entity.described),
@@ -353,7 +357,7 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
             identity_holder(
                 &db,
                 scope,
-                name_tag_of(&keys, OPEN_ASSERTION_ENTITY_TYPE, waiting_name).unwrap()
+                name_tag_of(&keys, rotated, OPEN_ASSERTION_ENTITY_TYPE, waiting_name).unwrap()
             ),
             Some(entity.open),
             "{waiting_name}: the open entity keeps its name identity, not its words"
@@ -362,7 +366,7 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
             identity_holder(
                 &db,
                 scope,
-                speaker_group_tag(&keys, entity.speaker, Some(group_description)).unwrap()
+                speaker_group_tag(&keys, rotated, entity.speaker, Some(group_description)).unwrap()
             ),
             Some(entity.group),
             "{group_description}: the group keeps its speaker's identity"
@@ -371,7 +375,14 @@ fn a_key_rotation_rekeys_open_description_and_group_keys_without_stale_rows() {
             identity_holder(
                 &db,
                 scope,
-                described_tag(&keys, OPEN_ASSERTION_ENTITY_TYPE, description, None).unwrap()
+                described_tag(
+                    &keys,
+                    rotated,
+                    OPEN_ASSERTION_ENTITY_TYPE,
+                    description,
+                    None
+                )
+                .unwrap()
             ),
             None,
             "{description}: a confirmed entity's description is no identity"

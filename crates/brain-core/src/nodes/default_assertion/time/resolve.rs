@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use crate::nodes::assertion_derivation::AssertionId;
 use crate::time::{
-    CivilDateTime, RecurrenceRule, Span, SpanError, TimePoint, TimePrecision, ZoneOffset,
+    CivilDateTime, ClockTime, EdtfQualifier, RecurrenceRule, Span, SpanError, TimePoint,
+    TimePrecision, UnplacedDate, ZoneOffset,
 };
 
 use super::{AnchorOffset, AnchorRelation, AssertionTime, TimeAnchor, TimeExplanationRef, Zone};
@@ -15,8 +16,6 @@ const SECOND: i128 = 1_000_000_000;
 const MINUTE: i128 = 60 * SECOND;
 const HOUR: i128 = 60 * MINUTE;
 const DAY: i128 = 24 * HOUR;
-/// A leap year, against which a yearless month and day is checked.
-const LEAP_YEAR: i32 = 2000;
 const UNRESOLVED: AssertionTimeBounds = AssertionTimeBounds {
     start: AssertionTimeBound::Unresolved,
     end: AssertionTimeBound::Unresolved,
@@ -815,96 +814,83 @@ impl ParsedDate {
     }
 
     fn parse(value: &str) -> Option<Self> {
-        let (value, uncertain, approximate) = match value.as_bytes().last() {
-            Some(b'?') => (value.strip_suffix('?')?, true, false),
-            Some(b'~') => (value.strip_suffix('~')?, false, true),
-            Some(b'%') => (value.strip_suffix('%')?, true, true),
-            _ => (value, false, false),
-        };
+        let (value, qualifier) = EdtfQualifier::split(value);
+        let uncertain = qualifier.is_some_and(EdtfQualifier::uncertain);
+        let approximate = qualifier.is_some_and(EdtfQualifier::approximate);
         if let Some(clock) = value.strip_prefix('T') {
-            let clock = parse_clock(clock)?;
-            CivilDateTime::new(
-                2000,
-                1,
-                1,
-                clock.hour,
-                clock.minute,
-                clock.second,
-                clock.fraction,
-            )
-            .ok()?;
+            let clock = ClockTime::parse(clock)?;
             return Some(Self {
-                placement: Placement::TimeOfDay(clock.offset),
+                placement: Placement::TimeOfDay(clock.offset()),
                 uncertain,
                 approximate,
             });
         }
-        let (period, unspecified) = if let Some((date, clock)) = value.split_once('T') {
-            let date = DateComponents::parse(date)?;
-            if date.width != Some(Duration::nanos(DAY)) {
-                return None;
-            }
-            let clock = parse_clock(clock)?;
-            let Some(year) = date.year else {
-                CivilDateTime::new(
-                    LEAP_YEAR,
-                    date.month,
-                    date.day,
-                    clock.hour,
-                    clock.minute,
-                    clock.second,
-                    clock.fraction,
-                )
-                .ok()?;
+        let (date, clock) = match value.split_once('T') {
+            Some((date, clock)) => (date, Some(ClockTime::parse(clock)?)),
+            None => (value, None),
+        };
+        let date = match DateComponents::parse(date)? {
+            DateComponents::Unplaced(date) => {
+                if clock.is_some() && !date.names_one_day() {
+                    return None;
+                }
                 return Some(Self {
                     placement: Placement::Unplaced,
                     uncertain: true,
                     approximate,
                 });
-            };
-            if date.unspecified {
-                return None;
             }
-            let start = CivilDateTime::new(
-                year,
-                date.month,
-                date.day,
-                clock.hour,
-                clock.minute,
-                clock.second,
-                clock.fraction,
-            )
-            .ok()?;
-            (
+            DateComponents::Placed(date) => date,
+        };
+        let period = match clock {
+            Some(clock) => {
+                if date.width != Some(Duration::nanos(DAY)) || date.unspecified {
+                    return None;
+                }
                 Some(CalendarPeriod {
-                    start,
-                    width: clock.width,
-                    offset: clock.offset,
-                }),
-                false,
-            )
-        } else {
-            let date = DateComponents::parse(value)?;
-            let period = match (date.year, date.width) {
-                (Some(year), Some(width)) => Some(CalendarPeriod {
-                    start: CivilDateTime::new(year, date.month, date.day, 0, 0, 0, 0).ok()?,
+                    start: CivilDateTime::new(
+                        date.year,
+                        date.month,
+                        date.day,
+                        clock.hour(),
+                        clock.minute(),
+                        clock.second(),
+                        clock.nanosecond(),
+                    )
+                    .ok()?,
+                    width: Duration::nanos(clock.width_nanos()),
+                    offset: clock.offset(),
+                })
+            }
+            None => match date.width {
+                Some(width) => Some(CalendarPeriod {
+                    start: CivilDateTime::new(date.year, date.month, date.day, 0, 0, 0, 0).ok()?,
                     width,
                     offset: None,
                 }),
-                _ => None,
-            };
-            (period, date.unspecified)
+                None => None,
+            },
         };
         Some(Self {
             placement: period.map_or(Placement::Unplaced, Placement::Period),
-            uncertain: uncertain || unspecified,
+            uncertain: uncertain || date.unspecified,
             approximate,
         })
     }
 }
 
-struct DateComponents {
-    year: Option<i32>,
+/// The date part of an EDTF value.
+enum DateComponents {
+    /// A calendar period in a stated year.
+    Placed(CalendarDate),
+    /// A date whose year is not stated: valid in some year, never bounded.
+    Unplaced(UnplacedDate),
+}
+
+/// A calendar period in a stated year: its first day, and its width when the
+/// calendar fixes one (a season's does not).
+struct CalendarDate {
+    year: i32,
     month: u8,
     day: u8,
     width: Option<Duration>,
@@ -918,13 +904,16 @@ impl DateComponents {
             if magnitude.len() < 5 || magnitude.starts_with('0') || !digits(magnitude) {
                 return None;
             }
-            return Some(Self {
-                year: year.parse().ok(),
+            return Some(Self::Placed(CalendarDate {
+                year: year.parse().ok()?,
                 month: 1,
                 day: 1,
                 width: Some(Duration::months(12)),
                 unspecified: false,
-            });
+            }));
+        }
+        if let Some(date) = UnplacedDate::parse(date) {
+            return Some(Self::Unplaced(date));
         }
 
         let (sign, date) = date.strip_prefix('-').map_or((1, date), |date| (-1, date));
@@ -934,10 +923,6 @@ impl DateComponents {
         let day = fields.next();
         if year.len() != 4 || fields.next().is_some() {
             return None;
-        }
-        // protocol-token: ISO 8601 / TIMEX3 unknown-year placeholder
-        if year == "XXXX" {
-            return (sign > 0).then(|| Self::yearless(month?, day)).flatten();
         }
 
         let year_digits = year.trim_end_matches('X');
@@ -976,94 +961,14 @@ impl DateComponents {
             }
             (None, Some(_)) => return None,
         };
-        Some(Self {
-            year: Some(year),
+        Some(Self::Placed(CalendarDate {
+            year,
             month,
             day,
             width,
             unspecified,
-        })
+        }))
     }
-}
-
-impl DateComponents {
-    /// A month, or a month and day, stated without a year: valid in some year, never bounded.
-    fn yearless(month: &str, day: Option<&str>) -> Option<Self> {
-        let month = fixed_digits(month, 2).filter(|month| (1..=12).contains(month))?;
-        let (day, width) = match day {
-            Some(day) => (fixed_digits(day, 2)?, Duration::nanos(DAY)),
-            None => (1, Duration::months(1)),
-        };
-        CivilDateTime::new(LEAP_YEAR, month, day, 0, 0, 0, 0).ok()?;
-        Some(Self {
-            year: None,
-            month,
-            day,
-            width: Some(width),
-            unspecified: true,
-        })
-    }
-}
-
-struct Clock {
-    hour: u8,
-    minute: u8,
-    second: u8,
-    fraction: u32,
-    width: Duration,
-    offset: Option<ZoneOffset>,
-}
-
-fn parse_clock(value: &str) -> Option<Clock> {
-    let (clock, offset) = if let Some(clock) = value.strip_suffix('Z') {
-        (clock, Some(ZoneOffset::UTC))
-    } else if let Some(position) = value.find(['+', '-']) {
-        let (clock, suffix) = value.split_at(position);
-        let sign = if suffix.starts_with('-') { -1 } else { 1 };
-        let suffix = &suffix[1..];
-        let (hour, minute) = suffix.split_once(':').unwrap_or((suffix, "00"));
-        let (hour, minute) = (fixed_digits(hour, 2)?, fixed_digits(minute, 2)?);
-        if minute >= 60 {
-            return None;
-        }
-        let seconds = sign * (i32::from(hour) * 3600 + i32::from(minute) * 60);
-        (clock, Some(ZoneOffset::from_seconds(seconds).ok()?))
-    } else {
-        (value, None)
-    };
-
-    let mut fields = clock.split(':');
-    let hour = fixed_digits(fields.next()?, 2)?;
-    let minute = fixed_digits(fields.next()?, 2)?;
-    let Some(second) = fields.next() else {
-        return Some(Clock {
-            hour,
-            minute,
-            second: 0,
-            fraction: 0,
-            width: Duration::nanos(MINUTE),
-            offset,
-        });
-    };
-    if fields.next().is_some() {
-        return None;
-    }
-    let (second, fraction, width) = match second.split_once(['.', ',']) {
-        Some((second, fraction)) => (
-            second,
-            u32::try_from(fraction_units(fraction, SECOND)?).ok()?,
-            SECOND / 10_i128.pow(fraction.len() as u32),
-        ),
-        None => (second, 0, SECOND),
-    };
-    Some(Clock {
-        hour,
-        minute,
-        second: fixed_digits(second, 2)?,
-        fraction,
-        width: Duration::nanos(width),
-        offset,
-    })
 }
 
 fn packable_instant(nanos: i128) -> Option<TimePoint> {

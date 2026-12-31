@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_ops::writer::{WalSinkError, WalTicket};
-use brain_storage::wal::Lsn;
+use brain_storage::wal::DurableLsn;
 
 use super::registry::{LaneRunner, LaneRunnerFactory, LaneSeats, Slot, SlotKey};
 use super::write_group::{TurnFacts, WriteGroup};
@@ -92,7 +92,7 @@ impl LoggedGroup {
     }
 
     /// Each member's disposition, once [`Self::is_durable`] holds.
-    async fn outcomes(&mut self) -> Vec<Result<Lsn, WalSinkError>> {
+    async fn outcomes(&mut self) -> Vec<Result<DurableLsn, WalSinkError>> {
         let durable = std::mem::replace(&mut self.durable, Err(WalSinkError::Disconnected));
         let logged = match durable {
             Ok(ticket) => ticket.outcome().await,
@@ -244,7 +244,7 @@ impl WritePipeline {
             if let Some(Ok(last)) = outcomes.last() {
                 self.operations
                     .wal
-                    .bump_cached_tail(last.raw().saturating_add(1));
+                    .bump_cached_tail(last.lsn().raw().saturating_add(1));
             }
             for (mut member, outcome) in
                 std::mem::take(&mut group.members).into_iter().zip(outcomes)
@@ -257,7 +257,9 @@ impl WritePipeline {
         let Some(first) = members.first() else {
             return;
         };
-        self.operations.hold_after_sync(&first.outcome).await;
+        self.operations
+            .hold_after_sync(first.outcome.as_ref().ok().map(|lsn| lsn.lsn()))
+            .await;
         let Some(held) = self.held.take() else {
             // Every logged write was staged under the held writer, which is
             // released only once nothing is in flight; dropping the writes

@@ -7,7 +7,7 @@ use brain_core::nodes::assertion_derivation::AssertionId;
 use brain_core::nodes::{Attachment, CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
-use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
+use brain_index::{LexicalRetriever, RankedItem, RankedItemId};
 use brain_metadata::attribution::subject_references;
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::query_access::{
@@ -79,8 +79,7 @@ use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::Retriever;
 
 use super::postings::{
-    Bm25Scorer, LexicalCounters, LexicalCoverageRefusal, LexicalOverlay, LexicalTraversal,
-    PredicateWork, LOOKUP_STEPS,
+    Bm25Scorer, LexicalCounters, LexicalOverlay, LexicalTraversal, PredicateWork,
 };
 use super::*;
 use crate::executor::{AnnGraph, PinnedAnn, ResidentSpaceVectors, VectorAccessCosts};
@@ -88,6 +87,8 @@ use crate::executor::{
     QuantizedVector, ResidentHypeVectors, ResidentStatementVectors, StatementVectorWidth,
 };
 
+#[path = "resident_exact_recall_adjacency.rs"]
+mod adjacency;
 #[path = "resident_exact_recall_consolidated.rs"]
 mod consolidated;
 #[path = "resident_exact_recall_coverage.rs"]
@@ -149,10 +150,7 @@ use consolidated::DerivedFromReads;
 use coverage::{CoveragePool, CoverageRead, CoverageSelection, COVERAGE_POOL};
 use cue_terms::{weigh_cue, WeightedCue};
 use diversity::Diversity;
-use lexical::{
-    merge_memory_lexical, pending_replacements, MemoryLexicalFallback, MemoryLexicalProvenance,
-    MemoryLexicalSearch, MemoryLexicalWork, LEXICAL_DEPTH,
-};
+use lexical::{pending_replacements, rank_memory_lexical, MemoryLexicalScope, MemoryLexicalWork};
 use occurrences::OccurrenceRead;
 use premise::{EvidenceRead, PremiseCue, ReadFault, StoredLexicon, PREMISE_HITS};
 pub use premise::{
@@ -353,10 +351,10 @@ pub struct ExactRecallInputs<'a> {
     overlay: Option<RecallTxnOverlay>,
     limits: RecallLimits,
     read_at_unix_nanos: u64,
+    scored_at_unix_nanos: u64,
     record_as_of: Option<u64>,
     inventory_keys: Option<&'a dyn EntityKeys>,
     admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
-    memory_retriever: Option<&'a dyn LexicalRetriever>,
     memory_kind: Option<MemoryKind>,
     sessions: &'a [u64],
     graph_enabled: bool,
@@ -502,10 +500,10 @@ impl<'a> ExactRecallInputs<'a> {
             overlay: None,
             limits: RecallLimits::default(),
             read_at_unix_nanos: 0,
+            scored_at_unix_nanos: 0,
             record_as_of: None,
             inventory_keys: None,
             admits_mention: &|_, _| true,
-            memory_retriever: None,
             memory_kind: None,
             sessions: &[],
             graph_enabled: false,
@@ -635,14 +633,12 @@ impl<'a> ExactRecallInputs<'a> {
         mut self,
         inventory_keys: Option<&'a dyn EntityKeys>,
         admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
-        memory_retriever: Option<&'a dyn LexicalRetriever>,
         sessions: &'a [u64],
         kind: Option<MemoryKind>,
         graph_enabled: bool,
     ) -> Self {
         self.inventory_keys = inventory_keys;
         self.admits_mention = admits_mention;
-        self.memory_retriever = memory_retriever;
         self.memory_kind = kind;
         self.sessions = sessions;
         self.graph_enabled = graph_enabled;
@@ -699,7 +695,7 @@ impl<'a> ExactRecallInputs<'a> {
     pub fn with_statement_search(
         mut self,
         retriever: &'a dyn LexicalRetriever,
-        tail: &'a brain_index::StatementTail,
+        tail: &'a brain_index::PinnedStatementTail,
         sessions: &'a [u64],
         record_time: Option<u64>,
     ) -> Self {
@@ -729,12 +725,39 @@ impl<'a> ExactRecallInputs<'a> {
         self
     }
 
-    /// Reads salience as of `now_unix_nanos`. Without a read time, each hit's
-    /// salience is read at its anchor, undecayed.
+    /// Judges claim currency and record visibility as of `now_unix_nanos`.
     #[must_use]
     pub fn read_at(mut self, now_unix_nanos: u64) -> Self {
         self.read_at_unix_nanos = now_unix_nanos;
         self
+    }
+
+    /// Evaluates every time-dependent score (salience decay) at
+    /// `at_unix_nanos`. Without a score time, each hit's salience is read at
+    /// its anchor, undecayed.
+    #[must_use]
+    pub fn scored_at(mut self, at_unix_nanos: u64) -> Self {
+        self.scored_at_unix_nanos = at_unix_nanos;
+        self
+    }
+
+    /// Evaluates every time-dependent score at the read's snapshot time, so a
+    /// recall is a function of its snapshot: `as_of` when the read names one,
+    /// else the commit time of the newest record the snapshot's published
+    /// head of `scope` covers. The wall clock never enters a score; every
+    /// committed write moves the score time forward and none moves it back,
+    /// and a snapshot before any record scores at zero.
+    pub fn scored_at_snapshot(
+        self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        as_of: Option<u64>,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
+        let at = match as_of {
+            Some(at) => at,
+            None => brain_metadata::space_stats::published_head_time(txn, scope)?,
+        };
+        Ok(self.scored_at(at))
     }
 
     /// Drops every hit whose salience at the read time is below `floor`, a
@@ -1452,6 +1475,7 @@ struct RecallWeigher<'a> {
     scoped: Option<&'a ScopedRead<'a>>,
     deadline: Option<Instant>,
     read_at_unix_nanos: u64,
+    scored_at_unix_nanos: u64,
     salience_floor: f32,
     #[cfg(test)]
     usage_lookups: std::cell::Cell<usize>,
@@ -1502,6 +1526,7 @@ impl<'a> RecallWeigher<'a> {
             scoped: None,
             deadline: None,
             read_at_unix_nanos: inputs.read_at_unix_nanos,
+            scored_at_unix_nanos: inputs.scored_at_unix_nanos,
             salience_floor: inputs.salience_floor,
             #[cfg(test)]
             usage_lookups: std::cell::Cell::new(0),
@@ -1531,7 +1556,7 @@ impl<'a> RecallWeigher<'a> {
                 kind,
                 row.ingested_at,
                 &usage,
-                self.read_at_unix_nanos,
+                self.scored_at_unix_nanos,
             );
             if salience_now < self.salience_floor {
                 return Ok(None);
@@ -2124,7 +2149,6 @@ pub struct ExactRecallMetrics {
     elapsed: Duration,
     observations: [Option<(Estimate, Option<OperatorMetrics>)>; ObservedOperator::ALL.len()],
     lexical: Option<RecallLaneMetrics>,
-    lexical_source: Option<&'static str>,
     statements: Vec<(&'static str, RecallLaneMetrics)>,
     statement_sources: Vec<RecallTraceStatementSource>,
     semantic: Option<RecallLaneMetrics>,
@@ -2238,9 +2262,6 @@ impl ExactRecallMetrics {
     pub fn elapsed(&self) -> Duration {
         self.elapsed
     }
-    pub fn lexical_source(&self) -> Option<&'static str> {
-        self.lexical_source
-    }
     pub fn lexical(&self) -> Option<&RecallLaneMetrics> {
         self.lexical.as_ref()
     }
@@ -2293,7 +2314,7 @@ impl ExactRecallMetrics {
 
 /// The candidates fusion produced and those weighing removed before the page
 /// limit: under the salience floor, then summaries every source of which ranks
-/// ahead. Each removal list holds at most [`TRACE_SAMPLE`] ids; the counts are
+/// ahead. Each removal list holds at most `TRACE_SAMPLE` ids; the counts are
 /// exact.
 #[derive(Default)]
 pub struct WeighingAccount {
@@ -3460,17 +3481,14 @@ impl ResidentSpaceUse {
         let started = capture_trace.then(Instant::now);
         let mut metrics = capture_trace.then(ExactRecallMetrics::default);
         let (build, request) = inputs.trace_identity.unwrap_or(("", ServerRequestId(0)));
-        let new_trace = || {
-            RecallTraceSink::for_execution(
-                capture_trace,
-                build,
-                request,
-                context,
-                inputs.trace_overlay,
-                TraceLimits::default(),
-            )
-        };
-        let mut trace = new_trace()?;
+        let mut trace = RecallTraceSink::for_execution(
+            capture_trace,
+            build,
+            request,
+            context,
+            inputs.trace_overlay,
+            TraceLimits::default(),
+        )?;
         let mut walk_outcome = None;
         let mut members = Vec::new();
         let mut hits = Vec::new();
@@ -3549,32 +3567,21 @@ impl ResidentSpaceUse {
                             && inputs.eligibility.is_some(),
                     };
                     let owner = context.scope().identity();
-                    let generation = LexicalGenerationIdentity::new(
-                        *owner.namespace().as_bytes(),
-                        *owner.space().0.as_bytes(),
-                        *owner.generation().as_bytes(),
-                    );
-                    let weighted_cue = match generation {
-                        Ok(generation)
-                            if pipeline.lexical.is_some() || !pipeline.statements.is_empty() =>
-                        {
-                            let pending = inputs.overlay.as_ref();
-                            let replacements = pending_replacements(self, &read, pending)?;
-                            weigh_cue(
-                                txn,
-                                inputs.cue,
-                                &mut keys,
-                                (self.records.namespace, owner.space(), generation),
-                                (
-                                    inputs.memory_retriever,
-                                    pending.map(|overlay| {
-                                        LexicalOverlay::new(overlay, &replacements)
-                                    }),
-                                ),
-                                || Ok(context.check()?),
-                            )?
-                        }
-                        _ => WeightedCue::unweighed(inputs.cue),
+                    let weighted_cue = if pipeline.lexical.is_some()
+                        || !pipeline.statements.is_empty()
+                    {
+                        let pending = inputs.overlay.as_ref();
+                        let replacements = pending_replacements(self, &read, pending)?;
+                        weigh_cue(
+                            txn,
+                            inputs.cue,
+                            &mut keys,
+                            (self.records.namespace, owner.space()),
+                            pending.map(|overlay| LexicalOverlay::new(overlay, &replacements)),
+                            || Ok(context.check()?),
+                        )?
+                    } else {
+                        WeightedCue::unweighed(inputs.cue)
                     };
                     if let (Some(metrics), Some(_)) = (&mut metrics, pipeline.lexical) {
                         metrics.diagnostics.lexical_terms = lexical_terms(inputs.cue)
@@ -3600,119 +3607,35 @@ impl ResidentSpaceUse {
                     if let Some(budget) = pipeline.lexical {
                         let lexical_start = tokenize_elapsed.map(|_| Instant::now());
                         let mut counters = metrics.is_some().then(LexicalCounters::default);
-                        let retriever = inputs.memory_retriever;
-                        let previous = retriever.and_then(|retriever| {
-                            let owner = read.context.scope().identity();
-                            let identity = LexicalGenerationIdentity::new(
-                                *owner.namespace().as_bytes(),
-                                *owner.space().0.as_bytes(),
-                                *owner.generation().as_bytes(),
-                            )
-                            .ok()?;
-                            retriever.previous_memory_frontier(identity)
-                        });
-                        let search = MemoryLexicalSearch::new(retriever, inputs.sessions)
+                        let scope = MemoryLexicalScope::new(inputs.sessions)
                             .with_kind(inputs.memory_kind);
-                        let search = match previous {
-                            Some(frontier) => search.with_previous(frontier),
-                            None => search,
-                        };
                         let accepts_lexical = |row: &MemoryMetadata| {
                             let pending = read.overlay.is_some_and(|overlay| {
                                 overlay.encodes.contains_key(&row.memory_id())
                             });
                             (!pending || read.pending(row).unwrap_or(false)) && accepts(row)
                         };
-                        let mut merge =
-                            |search: MemoryLexicalSearch<'_>,
-                             counters: Option<&mut LexicalCounters>,
-                             trace: Option<&mut RecallTraceSink>| {
-                                let work = MemoryLexicalWork::new(
-                                    inputs.cue,
-                                    &weighted_cue,
-                                    budget.candidates() as usize,
-                                    &accepts_lexical,
-                                    &mut keys,
-                                )
-                                .with_speakers(speakers.as_ref())
-                                .with_overlay(inputs.overlay.as_ref())
-                                .with_counters(counters);
-                                merge_memory_lexical((self, read), search, slots, work, trace)
-                            };
-                        let (ranking, provenance) =
-                            merge(search, counters.as_mut(), trace.as_mut())?.into_parts();
+                        let work = MemoryLexicalWork::new(
+                            &weighted_cue,
+                            budget.candidates() as usize,
+                            &accepts_lexical,
+                            &mut keys,
+                        )
+                        .with_speakers(speakers.as_ref())
+                        .with_overlay(inputs.overlay.as_ref())
+                        .with_counters(counters.as_mut());
+                        let ranking =
+                            rank_memory_lexical((self, read), scope, work, trace.as_mut())?;
                         context.check()?;
-                        let (ranking, provenance) = match (retriever, provenance) {
-                            (
-                                Some(retriever),
-                                MemoryLexicalProvenance::Partitioned { frontier, .. },
-                            ) if !retriever.admit_memory_frontier(
-                                brain_index::SpaceAddress::new(
-                                    self.records.namespace,
-                                    self.identity().space(),
-                                ),
-                                frontier,
-                            ) =>
-                            {
-                                drop(ranking);
-                                // Backend and clause rows describe the ranking admitted to fusion.
-                                trace = new_trace()?;
-                                if let Some(trace) = trace.as_mut() {
-                                    record_slots(trace, slots);
-                                }
-                                let native = MemoryLexicalSearch::new(None, inputs.sessions)
-                                    .with_kind(inputs.memory_kind);
-                                let (ranking, _) =
-                                    merge(native, counters.as_mut(), trace.as_mut())?.into_parts();
-                                if let (Some(trace), Some(counters)) =
-                                    (trace.as_mut(), counters.as_ref())
-                                {
-                                    trace.record(TraceRow::Lane(RecallTraceLaneBudget {
-                                        lexical_fallback: None,
-                                        lane: RecallTraceLane::MemoryLexical,
-                                        statement_bucket: None,
-                                        backend: Some(TraceReadBackend::NativePostings),
-                                        work: RecallTraceWork::PostingVisits,
-                                        ceiling: 2 * LOOKUP_STEPS,
-                                        consumed: counters.posting_entries(),
-                                        first_stop: None,
-                                    }));
-                                }
-                                (
-                                    ranking,
-                                    MemoryLexicalProvenance::Native(
-                                        MemoryLexicalFallback::Frontier(
-                                            LexicalCoverageRefusal::Regressed,
-                                        ),
-                                    ),
-                                )
-                            }
-                            (_, provenance) => (ranking, provenance),
-                        };
                         if let Some(trace) = trace.as_mut() {
-                            if let MemoryLexicalProvenance::Native(reason) = &provenance {
-                                trace.record(TraceRow::Lane(RecallTraceLaneBudget {
-                                    lane: RecallTraceLane::MemoryLexical,
-                                    statement_bucket: None,
-                                    backend: Some(TraceReadBackend::NativePostings),
-                                    lexical_fallback: Some((*reason).into()),
-                                    work: RecallTraceWork::Candidates,
-                                    ceiling: budget.candidates().min(LEXICAL_DEPTH as u64),
-                                    consumed: ranking.len() as u64,
-                                    first_stop: None,
-                                }));
-                            }
                             record_raw_ranks(
                                 trace,
                                 RecallTraceLane::MemoryLexical,
                                 &ranking,
-                                Some(&provenance),
+                                Some(TraceReadBackend::NativePostings),
                             );
                         }
                         lexical = ranking;
-                        if let Some(metrics) = &mut metrics {
-                            metrics.lexical_source = Some(memory_lexical_source(&provenance));
-                        }
                         let work = counters.map(|counters| {
                             overlay_elapsed = counters.overlay_elapsed();
                             LaneWork {
@@ -3873,6 +3796,7 @@ impl ResidentSpaceUse {
                     let mut seen_support = HashSet::new();
                     let mut statement_trace = StatementTracePairs::default();
                     let mut question_cosines: HashMap<MemoryId, f32> = HashMap::new();
+                    let mut exactly_bound: HashSet<MemoryId> = HashSet::new();
                     let mut walk_memories: Vec<MemoryId> = Vec::new();
                     let statement_start = metrics.is_some().then(Instant::now);
                     let statement_view =
@@ -3940,6 +3864,12 @@ impl ResidentSpaceUse {
                                 }
                             }
                         }
+                        if lane.evidence() == statements::AdmissionEvidence::Exact {
+                            exactly_bound.extend(matches.ranked.iter().filter_map(|item| match item.id {
+                                RankedItemId::Memory(id) => Some(id),
+                                _ => None,
+                            }));
+                        }
                         questions.add(lane.tag(), matches.take_questions());
                         for (memory, statements) in matches.take_support() {
                             by_memory.entry(memory).or_default().extend(
@@ -3991,6 +3921,7 @@ impl ResidentSpaceUse {
                             _ => None,
                         })
                         .collect();
+                    exactly_bound.extend(structured.iter().copied());
                     if let Some(end) = retrieval_end.as_deref_mut() {
                         *end = Some(Instant::now());
                     }
@@ -4053,6 +3984,7 @@ impl ResidentSpaceUse {
                         pipeline.fusion.candidates() as usize,
                         trace.as_mut(),
                     );
+                    let mut in_window = HashSet::new();
                     if let Some(window) = inputs.said_at_window {
                         let scope = RowScope::new(self.records.namespace, self.identity().space());
                         let overlay = inputs.overlay.as_ref();
@@ -4068,13 +4000,27 @@ impl ResidentSpaceUse {
                                 Ok(read.ranked_memory(id)?.and_then(|row| row.said_at_unix_nanos()))
                             },
                         )?;
-                        said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &inside);
                         let occurred = said_at::occurred_in_window::<QueryExecutionError>(
                             window,
                             (read.snapshot.txn, scope),
                             &ranks,
+                            |statement, memory| {
+                                let Some(recall) = admitted else { return Ok(None) };
+                                let mut budget = recall.cursor_budget(0, usize::MAX);
+                                let item = recall
+                                    .scoped()
+                                    .claim(IndexKey::Source(memory), statement, None, &mut budget)
+                                    .map_err(ResidentSpaceRecordsError::from)?;
+                                Ok(match item {
+                                    CursorItem::Claim(claim) => claim
+                                        .row()
+                                        .occurred()
+                                        .map(|occurred| occurred.start_unix_nanos()),
+                                    _ => None,
+                                })
+                            },
                         )?;
-                        said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &occurred);
+                        in_window = said_at::vote_window(&mut ranks, pipeline.rrf_k, inside, occurred);
                     }
                     if slots.time().resolved().and_then(|time| time.event_from_unix_nanos).is_some() {
                         let mut eventless = HashSet::new();
@@ -4340,7 +4286,15 @@ impl ResidentSpaceUse {
                         })
                         .take(COVERAGE_POOL)
                         .collect();
-                    let shaped = shape::shape(ranks, membership.as_ref(), &history, bound, pipeline.rrf_k);
+                    let shaped = shape::shape(
+                        ranks,
+                        membership.as_ref(),
+                        &history,
+                        bound,
+                        pipeline.rrf_k,
+                        &shape::LaneReach::new(exactly_bound),
+                        &in_window,
+                    );
                     if let Some(membership) = &membership {
                         members = membership.listings(|claim| shaped.lists(claim));
                     }
@@ -5281,30 +5235,6 @@ fn trace_text(text: &str) -> String {
     text[..end].to_owned()
 }
 
-fn memory_lexical_source(provenance: &MemoryLexicalProvenance) -> &'static str {
-    use super::postings::LexicalCoverageRefusal as Frontier;
-    use MemoryLexicalFallback as Fallback;
-
-    match provenance {
-        MemoryLexicalProvenance::Partitioned { .. } => "partitioned",
-        MemoryLexicalProvenance::Native(reason) => match reason {
-            Fallback::NoReader => "no_reader",
-            Fallback::SearchFailed => "search_failed",
-            Fallback::QueryRejected => "query_rejected",
-            Fallback::SearchTimedOut => "search_timed_out",
-            Fallback::UnprovenFrontier => "unproven_frontier",
-            Fallback::RecordsFrontierUnavailable => "records_frontier_unavailable",
-            Fallback::Frontier(Frontier::WrongGeneration) => "wrong_generation",
-            Fallback::Frontier(Frontier::AheadOfRecords) => "ahead_of_records",
-            Fallback::Frontier(Frontier::Regressed) => "regressed_frontier",
-            Fallback::MalformedHits => "malformed_hits",
-            Fallback::InconsistentCoveredHit => "inconsistent_covered_hit",
-            Fallback::ShortlistLimit => "shortlist_limit",
-            Fallback::MissingCoveredMatch => "missing_covered_match",
-        },
-    }
-}
-
 fn slot_resolution<T, U>(
     slot: &SlotResolution<T>,
     project: impl FnOnce(&T) -> U,
@@ -5396,20 +5326,13 @@ fn record_raw_ranks(
     trace: &mut RecallTraceSink,
     lane: RecallTraceLane,
     items: &[RankedItem],
-    lexical: Option<&MemoryLexicalProvenance>,
+    backend: Option<TraceReadBackend>,
 ) {
     const SAMPLE: usize = 6;
     for item in items.iter().take(SAMPLE) {
         if let RankedItemId::Memory(id) = item.id {
             trace.record(TraceRow::Rank(RecallTraceRanks {
-                backend: lexical.map(|provenance| match provenance {
-                    MemoryLexicalProvenance::Partitioned { tantivy_ranks, .. }
-                        if tantivy_ranks.contains(&item.rank) =>
-                    {
-                        TraceReadBackend::Tantivy
-                    }
-                    _ => TraceReadBackend::NativePostings,
-                }),
+                backend,
                 memory_id: id.raw(),
                 lane: Some(lane),
                 raw_rank: Some(item.rank),
@@ -7023,6 +6946,7 @@ mod weight_tests {
             let txn = self.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0)
                 .read_at(at)
+                .scored_at(at)
                 .with_salience_floor(floor);
             let keys = fixture_entity_keys();
             let scoped = self.claim_fixture(&txn, &keys, inputs.record_as_of);
@@ -7164,6 +7088,61 @@ mod weight_tests {
             items.map(|item| item.id),
             [&used, &neutral, &not_used, &wrong].map(|row| RankedItemId::Memory(row.memory_id()))
         );
+    }
+
+    /// Settles a clock-only record of `scope` at `lsn`, committed at `at`.
+    fn commit_record(space: &Space, scope: RowScope, lsn: u64, at: u64) {
+        let wtxn = space.db.write_txn().unwrap();
+        brain_metadata::space_stats::publish_clock_frame(&wtxn, scope, Lsn(lsn), at).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    fn score_time(space: &Space, as_of: Option<u64>) -> u64 {
+        let txn = space.db.read_txn().unwrap();
+        ExactRecallInputs::new("cue", None, 0.0)
+            .read_at(u64::MAX)
+            .scored_at_snapshot(&txn, space.scope, as_of)
+            .unwrap()
+            .scored_at_unix_nanos
+    }
+
+    #[test]
+    fn a_recall_scores_at_its_snapshot_head_commit_time() {
+        let space = Space::new();
+        assert_eq!(score_time(&space, None), 0, "a snapshot before any record");
+        commit_record(&space, space.scope, 1, T0);
+        // Another space's later commit is not this snapshot's time.
+        let other = RowScope::new(space.namespace, SpaceId::new());
+        commit_record(&space, other, 2, T0 + 9 * DAY);
+        // The wall clock (`read_at`) is far later; the score time is not.
+        assert_eq!(score_time(&space, None), T0);
+        assert_eq!(score_time(&space, None), T0, "repeatable");
+        let feedback = space.memory(9, 0.5);
+        space.feedback(T0 + DAY, &[(feedback.memory_id(), UsageVerdict::Used)], 3);
+        assert_eq!(score_time(&space, None), T0 + DAY, "feedback moves it");
+        // A later record committed at an earlier time never moves it back.
+        commit_record(&space, space.scope, 4, T0 + 5);
+        assert_eq!(score_time(&space, None), T0 + DAY);
+        assert_eq!(score_time(&space, Some(T0 + 5)), T0 + 5, "as of");
+
+        // Salience decays to the snapshot's time, whatever the clock says.
+        let row = space.memory(4, 0.8);
+        let txn = space.db.read_txn().unwrap();
+        let weight = |clock: u64| {
+            let inputs = ExactRecallInputs::new("cue", None, 0.0)
+                .read_at(clock)
+                .scored_at_snapshot(&txn, space.scope, None)
+                .unwrap();
+            RecallWeigher::open(&txn, space.scope, &inputs)
+                .unwrap()
+                .weigh(&row, false)
+                .unwrap()
+                .unwrap()
+                .salience_now()
+        };
+        let at_snapshot = weight(T0 + DAY);
+        assert_eq!(weight(T0 + 400 * DAY), at_snapshot);
+        assert!(at_snapshot < 0.8, "a day of decay to the snapshot's time");
     }
 
     #[test]

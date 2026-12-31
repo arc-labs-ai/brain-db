@@ -11,7 +11,8 @@ use brain_index::RankedItem;
 use brain_metadata::{entity_questions, DerivedDocumentKind};
 
 use super::statement_lanes::{
-    DerivedStatementHit, StatementLaneProbe, StatementScoreQuery, StatementScorer,
+    AdmissionEvidence, DerivedStatementHit, StatementLaneProbe, StatementScoreQuery,
+    StatementScorer,
 };
 use super::{QueryExecutionError, ResidentSpaceRecordsError};
 use crate::plan::recall::{RecallSlots, SlotResolution, StatementBucket};
@@ -25,6 +26,12 @@ pub const QUESTION_SUBJECT_LANE: &str = "hype_subject";
 pub struct QuestionSubjectScorer;
 
 impl StatementScorer for QuestionSubjectScorer {
+    /// Each candidate answers a question that asks about an entity the cue's
+    /// subjects resolve to.
+    fn evidence(&self) -> AdmissionEvidence {
+        AdmissionEvidence::Exact
+    }
+
     fn score(
         &self,
         _query: &mut StatementScoreQuery<'_, '_>,

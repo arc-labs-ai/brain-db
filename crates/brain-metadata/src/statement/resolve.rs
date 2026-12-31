@@ -515,7 +515,7 @@ fn run_hand_overs<H: Refinement>(
 /// recorded prior only while it is still open: a claim or a contest an
 /// operation moved since the merge is that operation's, and restoring over it
 /// would undo a correction. Every entry a fold added is removed from the
-/// claim it was folded into (see [`unfold_evidence`]).
+/// claim it was folded into.
 pub fn cell_resettle_revert(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,

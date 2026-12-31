@@ -52,7 +52,6 @@
 
 use brain_core::{EvidenceEntry, EvidenceOverflowId};
 
-use crate::tables::entity::EntityMetadata;
 use crate::tables::statement::{EvidenceEntryRow, StatementMetadata};
 
 // ---------------------------------------------------------------------------
@@ -81,22 +80,56 @@ pub enum PhaseBodyError {
 // Create bodies — alias the existing row types.
 // ---------------------------------------------------------------------------
 
-/// `EntityCreate` (0x10) body: the identity row plus the mention that
-/// created it. Recovery replays it via `entity_put`, which re-seals the
-/// spelling under the writing subject's data key.
+/// `EntityCreate` (0x10) body: the entity's id, scope and type, plus the
+/// mention that created it. It carries no name tag: recovery replays it via
+/// `entity_put`, which computes the tag under the tag generation the store
+/// holds at the record's position and re-seals the spelling under the
+/// writing subject's data key.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityCreateBody {
-    /// The identity row: id, scope, type, name tag, `kb_ref`.
-    pub row: EntityMetadata,
+    entity_id: [u8; 16],
+    namespace_id: u32,
+    space_id: [u8; 16],
+    entity_type_id: u32,
     /// The mention the create recorded.
     pub mention: MentionBody,
 }
 
 impl EntityCreateBody {
+    /// The create of `entity`, of type `entity_type`, in `scope`, first
+    /// named by `mention`.
+    #[must_use]
+    pub fn new(
+        entity: brain_core::EntityId,
+        scope: crate::tables::scope::RowScope,
+        entity_type: brain_core::EntityTypeId,
+        mention: MentionBody,
+    ) -> Self {
+        Self {
+            entity_id: entity.to_bytes(),
+            namespace_id: scope.namespace_id,
+            space_id: scope.space_id_bytes,
+            entity_type_id: entity_type.raw(),
+            mention,
+        }
+    }
+
+    /// The created entity.
+    #[must_use]
+    pub fn entity_id(&self) -> brain_core::EntityId {
+        brain_core::EntityId::from_bytes(self.entity_id)
+    }
+
+    /// The created entity's type.
+    #[must_use]
+    pub fn entity_type(&self) -> brain_core::EntityTypeId {
+        brain_core::EntityTypeId::from(self.entity_type_id)
+    }
+
     /// The tenant the create ran under.
     #[must_use]
     pub fn scope(&self) -> crate::tables::scope::RowScope {
-        self.row.scope()
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
     }
 }
 
@@ -809,10 +842,13 @@ mod tests {
         // A create replay has to re-seal the spelling, and the identity
         // row has no name to take it from — so the body carries the
         // mention or the replay renders an unnamed entity.
-        let body = EntityCreateBody {
-            row: sample_entity_metadata(),
-            mention: sample_mention_body(),
-        };
+        let row = sample_entity_metadata();
+        let body = EntityCreateBody::new(
+            row.entity_id(),
+            row.scope(),
+            row.entity_type(),
+            sample_mention_body(),
+        );
         let bytes = encode_entity_create(&body);
         let got = decode_entity_create(&bytes).unwrap();
         assert_eq!(got, body);
@@ -821,7 +857,9 @@ mod tests {
             got.mention.recorded_at_unix_nanos,
             1_700_000_000_000_000_000
         );
-        assert_eq!(got.row.name_tag, [0x5Au8; 32]);
+        assert_eq!(got.entity_id(), row.entity_id());
+        assert_eq!(got.scope(), row.scope());
+        assert_eq!(got.entity_type(), row.entity_type());
     }
 
     #[test]
@@ -1220,10 +1258,13 @@ mod tests {
 
     #[test]
     fn entity_create_body_decodes_from_misaligned_slice() {
-        let body = EntityCreateBody {
-            row: sample_entity_metadata(),
-            mention: sample_mention_body(),
-        };
+        let row = sample_entity_metadata();
+        let body = EntityCreateBody::new(
+            row.entity_id(),
+            row.scope(),
+            row.entity_type(),
+            sample_mention_body(),
+        );
         let bytes = encode_entity_create(&body);
         let got = decode_from_misaligned(&bytes, decode_entity_create);
         assert_eq!(got, body);

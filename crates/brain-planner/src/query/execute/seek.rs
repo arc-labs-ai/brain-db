@@ -3,12 +3,11 @@ use std::ops::Bound;
 
 use brain_core::{time::Span, EntityId, MemoryId, StatementId};
 use brain_metadata::query_access::{
-    CandidateRefusal, CitationVisit, CursorItem, IndexKey, ReadAdmission, ReadBudget, ReadWork,
-    ScopedRead, ScopedReadError, VisibleClaim, VisibleEntity,
+    CandidateRefusal, CitationVisit, CursorItem, IndexKey, ReadBudget, ReadWork, ScopedRead,
+    ScopedReadError, VisibleClaim, VisibleEntity,
 };
 use brain_metadata::{VersionId, VersionRow};
 
-use crate::executor::RecordsPhaseSnapshot;
 use crate::query::{
     Estimate, FrontierReservation, IdentityType, PhysicalRow, PhysicalRowPlan, QueryScope,
     QueryStop, ReadSource, RelationOccurrence, RowAccessCatalog, RowContract, RowIdentity,
@@ -55,25 +54,6 @@ impl AdmittedRow<'_> {
 }
 
 impl<'pin> ScopedSeek<'pin> {
-    pub fn open(
-        phase: &'pin RecordsPhaseSnapshot<'_>,
-        recorded_at: Option<u64>,
-        valid_at: Option<u64>,
-        admission: ReadAdmission<'pin>,
-    ) -> Result<Self, QueryFault> {
-        let read = ScopedRead::open(
-            phase.transaction(),
-            phase.scope(),
-            recorded_at,
-            valid_at,
-            admission,
-        )?;
-        Ok(Self::new(
-            read,
-            QueryScope::from_authorized(phase.identity()),
-        ))
-    }
-
     pub fn new(read: ScopedRead<'pin>, scope: QueryScope) -> Self {
         Self { read, scope }
     }

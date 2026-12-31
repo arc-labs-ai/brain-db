@@ -22,6 +22,7 @@ use super::{
     SpaceDerivationInvalid,
 };
 use crate::tables::{entity_mention::SubjectDataKeys, scope::RowScope};
+use crate::StatementWriteTransaction;
 use brain_core::nodes::assertion_derivation::{
     AnsweredQuestion, MAX_ANSWERED_QUESTIONS, MAX_CONTRAST_QUESTIONS,
 };
@@ -588,6 +589,27 @@ pub fn replace_hype_questions(
     Ok(documents)
 }
 
+/// Replaces the source's questions with `questions` in a records commit
+/// ([`replace_hype_questions`]) and files their terms as a term source of
+/// that commit: the source's document holds them while it is active.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_answered_questions(
+    txn: &StatementWriteTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    source: MemoryId,
+    text: &str,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+    questions: &[HypeQuestion],
+) -> Result<Vec<DerivedSearchDocument>, SpaceDerivationError> {
+    let documents =
+        replace_hype_questions(txn, identity, scope, source, text, subject, keys, questions)?;
+    #[cfg(target_os = "linux")]
+    txn.file_answered_questions(scope, source, questions.iter().map(HypeQuestion::text))?;
+    Ok(documents)
+}
+
 /// Erases the source's question vector rows and entity edges and returns the
 /// questions' document ids.
 pub fn erase_hype_questions(
@@ -599,6 +621,7 @@ pub fn erase_hype_questions(
         return Ok(Vec::new());
     }
     unlink_source(txn, scope, source)?;
+    crate::tables::lexical_postings::erase_answered_question_terms(txn, source)?;
     txn.open_table(HYPE_CONTRASTS)?
         .remove(contrast_key(scope, source))?;
     let mut table = txn.open_table(HYPE_QUESTIONS)?;
@@ -658,6 +681,41 @@ pub fn source_hype_questions(
         }
     }
     Ok(questions)
+}
+
+/// The texts of the source's stored questions in document-id order, whether
+/// or not the source is live. A question whose keys are gone is left out.
+pub fn stored_hype_question_texts(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    source: MemoryId,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Vec<String>, SpaceDerivationError> {
+    if source.namespace() != scope.namespace() {
+        return Ok(Vec::new());
+    }
+    let table = match txn.open_table(HYPE_QUESTIONS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut texts = Vec::with_capacity(MAX_ANSWERED_QUESTIONS);
+    for row in table
+        .range(source_range(scope, source))?
+        .take(MAX_ANSWERED_QUESTIONS)
+    {
+        let id = StatementId::from_bytes(row?.0.value().3);
+        match super::documents::read_stored_search_document(
+            txn, identity, scope, source, id, subject, keys,
+        ) {
+            Ok(Some(document)) => texts.push(document.text().to_owned()),
+            Ok(None) | Err(SpaceDerivationError::Seal(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(texts)
 }
 
 /// One stored question of `source` with its ordinal among the source's

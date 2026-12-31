@@ -372,11 +372,7 @@ pub fn commit_space_claim(
             Some(keys),
         )?;
     }
-    {
-        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-        let current = table.get(&())?.map_or(0, |value| value.value());
-        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
-    }
+    crate::records_frontier::advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(outcome)
 }
@@ -1079,11 +1075,12 @@ mod tests {
             let (_dir, db, identity, namespace, scope, evidence) = fixture(Some(likes_predicate()));
             let claim = claim_with(identity, namespace, evidence, object, writer());
             let sid = claim.statement_id;
+            let at = crate::test_support::next_wal_position(&db, scope);
             let wtxn = db.statement_write_txn().unwrap();
             let receipt = commit_space_claim(
                 wtxn,
                 &claim,
-                Lsn(2),
+                at,
                 &crate::tables::entity_mention::fixture_entity_keys(),
             )
             .unwrap()

@@ -1236,6 +1236,14 @@ fn subscription_frame_is_eos(frame: &Frame) -> bool {
     !support_harness::is_subscription_opener(frame) && frame.header.flags_u8() & FLAG_EOS != 0
 }
 
+/// The longest one paused reader waits for an owner lane. Past its minimum
+/// the owner's pool adds a lane only once the queued job has waited longer
+/// than the pool's measured job run time, which the writes before the pause
+/// can stretch to several seconds.
+const OWNER_LANE_GROWTH: Duration = Duration::from_secs(60);
+
+/// Occupy every lane the owner's blocking pool can run with a read that
+/// holds its lane until released.
 async fn pause_owner_blocking_workers(
     server: &Server,
     space: [u8; 16],
@@ -1266,7 +1274,7 @@ async fn pause_owner_blocking_workers(
                 .await
                 .expect("owner read");
         });
-        tokio::time::timeout(Duration::from_secs(5), ready)
+        tokio::time::timeout(OWNER_LANE_GROWTH, ready)
             .await
             .expect("owner worker admission")
             .expect("owner worker started");

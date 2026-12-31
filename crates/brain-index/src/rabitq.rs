@@ -46,8 +46,8 @@ const ROTATION_ROUNDS: usize = 3;
 pub const BOUND_EPSILON0: f32 = 1.9;
 
 /// One 4-bit FastScan shuffle step covers 32 codes in two 16-entry lanes.
-/// See André et al., VLDB'15, §4 (https://vldb.org/pvldb/vol9/p288-andre.pdf)
-/// and RaBitQ §3.3.2 (https://arxiv.org/abs/2405.12497).
+/// See André et al., VLDB'15, §4 (<https://vldb.org/pvldb/vol9/p288-andre.pdf>)
+/// and RaBitQ §3.3.2 (<https://arxiv.org/abs/2405.12497>).
 pub const BLOCK_CODES: usize = 32;
 
 /// Query resolution from RaBitQ §3.3.1 (https://arxiv.org/abs/2405.12497)
@@ -747,7 +747,7 @@ impl<'q> ListQuery<'q> {
     /// with standard deviation delta/√12 under the uniform rounding-error
     /// model. The weighted sum has standard deviation ‖ȳ‖·delta/√12 under
     /// independent lane errors. Multiplying by ε₀ uses the code interval's
-    /// confidence scale (RaBitQ §3.3, https://arxiv.org/abs/2405.12497).
+    /// confidence scale (RaBitQ §3.3, <https://arxiv.org/abs/2405.12497>).
     /// Dividing by ‖ȳ‖·r_q·alignment gives the inner-product half-width
     /// ε₀·delta/(√12·r_q·alignment), added to the code's half-width.
     pub fn score(&self, code: &CodeView<'_>) -> DistanceBounds {

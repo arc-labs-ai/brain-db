@@ -117,7 +117,8 @@ fn populate(ctx: &ExecutorContext, graph: &mut HnswIndex, published: usize) {
             space,
             subject: None,
         };
-        let crypto = FrameCrypto::new(RowScope::new(NS, space), tenant.subject_keys().unwrap());
+        let keys = tenant.subject_keys(RowScope::new(NS, space)).unwrap();
+        let crypto = FrameCrypto::new(RowScope::new(NS, space), &*keys);
         let mut frames = FrameAppender::open(paths.space(space), space, "memory_embedding")
             .expect("frame appender");
         let mut named_rows = 0;

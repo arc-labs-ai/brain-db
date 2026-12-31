@@ -26,6 +26,10 @@
 //! held back at the shard rather than growing the pool or the queue.
 //!
 //! A job that panics re-raises the panic where its result is awaited.
+//!
+//! Dropping a pool never blocks its owner: the lanes finish the jobs already
+//! queued on their own. [`close`] and [`Pool::close`] wait for the lanes, up
+//! to the deadline their caller gives.
 
 #![allow(clippy::module_name_repetitions, clippy::missing_panics_doc)]
 
@@ -34,13 +38,13 @@ mod meter;
 mod pool;
 mod task;
 
-pub use pool::{Pool, PoolStats};
+pub use pool::{Drained, Pool, PoolStats};
 pub use task::Blocking;
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 
 thread_local! {
-    static POOL: OnceCell<Pool> = const { OnceCell::new() };
+    static POOL: RefCell<Option<Pool>> = const { RefCell::new(None) };
 }
 
 /// Run `job` on the calling thread's pool and resolve to what it returns.
@@ -54,17 +58,36 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    POOL.with(|pool| pool.get_or_init(Pool::for_current_thread).spawn(job))
+    POOL.with(|pool| {
+        pool.borrow_mut()
+            .get_or_insert_with(Pool::for_current_thread)
+            .spawn(job)
+    })
 }
 
 /// Give the calling thread `pool` for every offload it makes. Refused, and
 /// `pool` handed back, once the thread has a pool.
 pub fn install(pool: Pool) -> Result<(), Pool> {
-    POOL.with(|held| held.set(pool))
+    POOL.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_some() {
+            return Err(pool);
+        }
+        *held = Some(pool);
+        Ok(())
+    })
+}
+
+/// Close the calling thread's pool, waiting at most `deadline` for its lanes
+/// ([`Pool::close`]), and say how it ended; `None` when the thread has no
+/// pool. An offload after the close builds a new pool.
+pub fn close(deadline: std::time::Duration) -> Option<Drained> {
+    let pool = POOL.with(|held| held.borrow_mut().take())?;
+    Some(pool.close(deadline))
 }
 
 /// The calling thread's pool, if it has offloaded anything.
 #[must_use]
 pub fn stats() -> Option<PoolStats> {
-    POOL.with(|pool| pool.get().map(Pool::stats))
+    POOL.with(|pool| pool.borrow().as_ref().map(Pool::stats))
 }

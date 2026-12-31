@@ -331,6 +331,19 @@ impl EdgeKey {
         kind.encode_into(&mut out);
         out
     }
+
+    /// Inclusive bounds of every key `(from, kind, to, *)`. The disambiguator
+    /// is the last key component and the kind encoding is prefix-free, so the
+    /// range holds exactly the edges of `kind` from `from` to `to`.
+    #[must_use]
+    pub fn pair_range(from: NodeRef, kind: EdgeKindRef, to: NodeRef) -> (Vec<u8>, Vec<u8>) {
+        let mut low = Self::from_kind_prefix(from, kind);
+        low.extend_from_slice(&to.to_bytes());
+        let mut high = low.clone();
+        low.extend_from_slice(&ZERO_DISAMBIGUATOR);
+        high.extend_from_slice(&[0xFF; DISAMBIGUATOR_LEN]);
+        (low, high)
+    }
 }
 
 /// The forward and reverse index keys for one logical edge row.

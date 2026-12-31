@@ -25,13 +25,14 @@ use brain_metadata::{
     memory_frames::{append_memory_frame, append_memory_frame_at},
     tables::{
         edge::{client_edge_data, link, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE},
-        memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE},
+        memory::{MemoryMetadata, MemorySubject, MemoryVersion, MEMORIES_TABLE},
         memory_payload::{seal, MemoryKeying, MemoryPayloadClass},
         text::TEXTS_TABLE,
     },
     GenerationKeyState, GenerationReadKeys, GenerationRootKeys, InMemoryEntityKeys, MetadataDb,
     PublishedSpaceRecords, RowScope, SpacePlacements, SpaceProvisionOutcome,
-    SpacePublicationContinuation, StagedSpaceRegistration, SubjectDataKeys,
+    SpacePublicationContinuation, StagedSpaceRegistration, StatementWriteTransaction,
+    SubjectDataKeys,
 };
 use brain_ops::{test_support, OpsContext, RequestCaller};
 use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceRecords};
@@ -39,7 +40,9 @@ use brain_storage::{layout::SpacePaths, SpaceGenerationPaths};
 use redb::ReadableTable;
 
 pub const NAMESPACE_NAME: &str = "fixture";
-const SUBJECT: [u8; 16] = [0x51; 16];
+/// The subject every fixture memory belongs to; the generation holds its
+/// payload key, so rows sealed for it open under [`PublishedSpace::read_keys`].
+pub const SUBJECT: [u8; 16] = [0x51; 16];
 
 pub struct PublishedSpace {
     namespace: NamespaceId,
@@ -58,9 +61,6 @@ struct FixtureSpace {
     paths: SpaceGenerationPaths,
     semantic: Arc<GenerationRetriever>,
 }
-
-/// The record LSN fixture assertion sets are filed at.
-const ASSERTION_LSN: u64 = 1_000;
 
 pub struct MemorySeed<'a> {
     pub text: &'a str,
@@ -87,16 +87,26 @@ impl GenerationKeyReader for FixtureCustody {
             .payload_ring(ring, names, binding, subject)
     }
 
+    fn root_generation(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+    ) -> Result<u32, KeystoreError> {
+        self.0.read().unwrap().root_generation(ring, names, binding)
+    }
+
     fn name_tag_mac_key(
         &self,
         ring: &KeyRing,
         names: &GenerationKeyNames,
         binding: GenerationBindingId,
+        generation: u32,
     ) -> Result<NameTagMacKey, KeystoreError> {
         self.0
             .read()
             .unwrap()
-            .name_tag_mac_key(ring, names, binding)
+            .name_tag_mac_key(ring, names, binding, generation)
     }
 }
 
@@ -276,7 +286,7 @@ impl PublishedSpace {
 
     /// File `assertion` as `memory`'s admitted write-time assertion over its
     /// whole `text`, sealed for the memory's own subject under the
-    /// generation's keys.
+    /// generation's keys, at the next WAL position, which it takes.
     pub fn seed_assertion(
         &self,
         space: SpaceId,
@@ -284,18 +294,14 @@ impl PublishedSpace {
         text: &str,
         assertion: &brain_metadata::test_support::FixtureAssertion<'_>,
     ) {
-        let db = self.reasoning_db(space);
-        let txn = db.statement_write_txn().unwrap();
-        brain_metadata::test_support::put_fixture_assertion(
-            &txn,
+        brain_metadata::test_support::file_fixture_assertion(
+            &self.reasoning_db(space),
             self.read_keys(space).as_ref(),
             self.read_keys(space).identity(),
             memory,
             text,
             assertion,
-            ASSERTION_LSN,
         );
-        txn.commit().unwrap();
     }
 
     pub fn payload_key_loader(
@@ -336,7 +342,9 @@ impl PublishedSpace {
         self.namespace
     }
 
-    /// Seed the generation before its first resident read.
+    /// Seed the generation before its first resident read. Every seeded
+    /// memory is published at the next WAL position, as the shard's writer
+    /// publishes an admitted write; reads see only published versions.
     pub fn seed_memory(
         &self,
         space: SpaceId,
@@ -422,10 +430,9 @@ impl PublishedSpace {
             &seed,
         );
         let db = redb::Database::open(entry.paths.records()).unwrap();
-        let txn = db.begin_write().unwrap();
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .insert(id.to_be_bytes(), &row)
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        txn.begin_fixture_graph(scope);
+        MemoryVersion::write_head(&txn, &mut txn.open_table(MEMORIES_TABLE).unwrap(), &row)
             .unwrap();
         let fixture_keys = entry.semantic.keys.read().unwrap();
         let keys: &dyn SubjectDataKeys = match &entry.semantic.read_keys {
@@ -441,7 +448,7 @@ impl PublishedSpace {
         if seed.file_text {
             file_cue(&txn, scope, &row, keys, seed.text);
         }
-        txn.commit().unwrap();
+        txn.commit_fixture_graph(scope, 1, keys);
         id
     }
 
@@ -461,7 +468,9 @@ impl PublishedSpace {
             &txn,
             RowScope::new(self.namespace, space),
             &row,
-            tenant.subject_keys().unwrap(),
+            &*tenant
+                .subject_keys(RowScope::new(self.namespace, space))
+                .unwrap(),
             seed.text,
         );
         txn.commit().unwrap();
@@ -619,8 +628,8 @@ impl SemanticRetriever for GenerationRetriever {
     }
 }
 
-/// Commit `document` as the exact space's schema in its records store, so the
-/// claims a fixture writes name declared predicates.
+/// Commit `document` as the exact space's schema in its records store at the
+/// next WAL position, so the claims a fixture writes name declared predicates.
 pub fn declare_space_schema(
     records: &redb::Database,
     identity: brain_storage::SpaceIdentity,
@@ -642,10 +651,9 @@ pub fn declare_space_schema(
         at_unix_nanos: 1,
     };
     let request = SpaceSchemaRequest::new(origin, SpaceSchemaMode::Merge(decls), 1).unwrap();
-    commit_space_schema(
-        brain_metadata::StatementWriteTransaction::begin(records, None).unwrap(),
-        &request,
-        brain_storage::wal::Lsn(1),
-    )
-    .unwrap();
+    let txn = brain_metadata::StatementWriteTransaction::begin(records, None).unwrap();
+    let position = txn
+        .next_fixture_position(brain_metadata::RowScope::new(namespace, identity.space()))
+        .unwrap();
+    commit_space_schema(txn, &request, position).unwrap();
 }

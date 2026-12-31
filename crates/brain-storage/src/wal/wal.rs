@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 
+use crate::durable_lsn::{durable, DurableLsn};
 use crate::recovery::WalTail;
 use crate::wal::group_commit::{AppendHandle, CommitError, GroupCommitter, WalFault};
 use crate::wal::kinds::WalRecordKind;
@@ -478,13 +479,13 @@ impl Enqueued {
         &self.lsns
     }
 
-    /// Await every record's flush; the LSNs in input order once all of them
-    /// are on stable storage.
-    pub async fn durable(self) -> Result<Vec<Lsn>, WalError> {
+    /// Await every record's flush; the durable positions in input order once
+    /// all of them are on stable storage.
+    pub async fn durable(self) -> Result<Vec<DurableLsn>, WalError> {
         for handle in self.handles {
             handle.wait().await?;
         }
-        Ok(self.lsns)
+        Ok(self.lsns.into_iter().map(durable).collect())
     }
 }
 
@@ -626,7 +627,8 @@ impl Wal {
     /// their durability. Returns the assigned LSNs in input order. See
     /// [`Self::enqueue_many`].
     pub async fn append_many(&self, records: Vec<WalRecord>) -> Result<Vec<Lsn>, WalError> {
-        self.enqueue_many(records).await?.durable().await
+        let durable = self.enqueue_many(records).await?.durable().await?;
+        Ok(durable.into_iter().map(DurableLsn::lsn).collect())
     }
 
     /// Assign the next LSNs to `records`, in input order, and hand them to
@@ -1283,8 +1285,11 @@ mod tests {
             assert_eq!(first.lsns(), [Lsn(1), Lsn(2)]);
             assert_eq!(second.lsns(), [Lsn(3)]);
             let flushes_before = crate::wal::segment::FLUSH_DURABLE_CALLS.with(|c| c.get());
-            assert_eq!(second.durable().await.unwrap(), vec![Lsn(3)]);
-            assert_eq!(first.durable().await.unwrap(), vec![Lsn(1), Lsn(2)]);
+            assert_eq!(second.durable().await.unwrap(), vec![durable(Lsn(3))]);
+            assert_eq!(
+                first.durable().await.unwrap(),
+                vec![durable(Lsn(1)), durable(Lsn(2))]
+            );
             let flushes =
                 crate::wal::segment::FLUSH_DURABLE_CALLS.with(|c| c.get()) - flushes_before;
             assert_eq!(flushes, 1, "both batches reached one flush");

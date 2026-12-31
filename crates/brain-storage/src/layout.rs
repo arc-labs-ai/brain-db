@@ -20,9 +20,8 @@
 //!   ns/<uuid>/metadata.redb       (typed-graph — file, per namespace)
 //!   ns/<uuid>/aids.cache          (typed-graph — file, per namespace)
 //!   ns/<uuid>/llm_credentials.redb  (per namespace — its sealed provider keys)
-//!   ns/<uuid>/keystore/entity.keystore  (per namespace — the entity key tree)
 //!   ns/<uuid>/keystore/spaces.keystore  (per namespace — exact-generation custody)
-//!   ns/<uuid>/keystore/registry-spaces.keystore  (per namespace — registry space keys)
+//!   ns/<uuid>/keystore/registry-spaces.keystore  (per namespace — one key tree per created space)
 //!   ns/<uuid>/spaces/<space>/tip        (per space — published segment watermark)
 //!   ns/<uuid>/spaces/<space>/vectors/   (per space — sealed vector segments)
 //!   ns/<uuid>/spaces/<space>/derived/memory_text.tantivy/  (per space — BM25 over memory text)
@@ -152,7 +151,6 @@ pub fn captured_as(relative: &Path) -> Option<CapturedAs> {
             InPlaceStore
         }
         SPACE_TIP_FILE
-        | ENTITY_KEYSTORE_FILE
         | SPACES_KEYSTORE_FILE
         | REGISTRY_SPACES_KEYSTORE_FILE
         | NAMESPACE_CATALOG_FILE
@@ -171,7 +169,7 @@ pub fn captured_as(relative: &Path) -> Option<CapturedAs> {
                 || name.starts_with(".namespaces.catalog.")
                 || (relative.parent().and_then(Path::file_name)
                     == Some(OsStr::new(KEYSTORE_DIR))
-                    && ["entity.tmp", "spaces.tmp", "registry-spaces.tmp"].contains(&name))) =>
+                    && ["spaces.tmp", "registry-spaces.tmp"].contains(&name))) =>
         {
             Excluded("unpublished atomic replacement")
         }
@@ -330,10 +328,6 @@ pub const LLM_CREDENTIALS_DB_FILE: &str = "llm_credentials.redb";
 /// address, so a namespace is one self-contained directory: nothing about
 /// reaching its key material depends on what the namespace is called.
 pub const KEYSTORE_DIR: &str = "keystore"; // protocol-token: directory name of Brain's data layout
-
-/// `keystore/entity.keystore` — the entity graph's key tree for one
-/// namespace, under the reserved entity scope.
-pub const ENTITY_KEYSTORE_FILE: &str = "entity.keystore";
 
 /// `keystore/spaces.keystore` — exact-generation custody for one namespace.
 pub const SPACES_KEYSTORE_FILE: &str = "spaces.keystore";
@@ -556,12 +550,6 @@ impl NamespacePaths {
     /// The directory holding this namespace's key material.
     pub fn keystore_dir(&self) -> PathBuf {
         self.root.join(KEYSTORE_DIR)
-    }
-
-    #[must_use]
-    /// The entity graph's key tree for this namespace.
-    pub fn entity_keystore(&self) -> PathBuf {
-        self.keystore_dir().join(ENTITY_KEYSTORE_FILE)
     }
 
     #[must_use]
@@ -874,7 +862,6 @@ mod tests {
             p.aids_cache(),
             p.space(space()).memory_text_tantivy(),
             p.space(space()).statements_tantivy(),
-            p.entity_keystore(),
             p.spaces_keystore(),
             p.registry_spaces_keystore(),
             p.llm_credentials_db(),
@@ -885,9 +872,7 @@ mod tests {
                 path.display(),
             );
         }
-        assert_ne!(p.entity_keystore(), p.spaces_keystore());
         assert_ne!(p.registry_spaces_keystore(), p.spaces_keystore());
-        assert_ne!(p.registry_spaces_keystore(), p.entity_keystore());
     }
 
     /// The directory name does not move when the namespace is renamed: it is
@@ -933,7 +918,7 @@ mod tests {
             b.root().file_name(),
             "two tenants interned as id 1 on two shards share no directory name",
         );
-        assert_ne!(a.entity_keystore(), b.entity_keystore());
+        assert_ne!(a.registry_spaces_keystore(), b.registry_spaces_keystore());
     }
 
     #[test]
@@ -948,7 +933,7 @@ mod tests {
             one.entity_hnsw(),
             one.statement_hnsw(),
             one.llm_cache_db(),
-            one.entity_keystore(),
+            one.registry_spaces_keystore(),
             one.spaces_keystore(),
             one.llm_credentials_db(),
         ];
@@ -960,7 +945,7 @@ mod tests {
             two.entity_hnsw(),
             two.statement_hnsw(),
             two.llm_cache_db(),
-            two.entity_keystore(),
+            two.registry_spaces_keystore(),
             two.spaces_keystore(),
             two.llm_credentials_db(),
         ];
@@ -986,7 +971,7 @@ mod tests {
         assert!(!p.entity_hnsw().exists());
         assert!(!p.statement_hnsw().exists());
         assert!(!p.llm_cache_db().exists());
-        assert!(!p.entity_keystore().exists());
+        assert!(!p.registry_spaces_keystore().exists());
         assert!(!p.spaces_keystore().exists());
     }
 

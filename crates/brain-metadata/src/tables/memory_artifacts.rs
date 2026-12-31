@@ -93,7 +93,7 @@ pub enum ArtifactSectionData {
     Questions(Vec<ArtifactQuestion>),
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ArtifactQuestion {
     pub ordinal: u32,
     pub text: String,
@@ -121,7 +121,7 @@ impl ArtifactQuestionAnswer {
     }
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactQuestionSource {
     Hyde,

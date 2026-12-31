@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use brain_core::nodes::{DeclaredAgent, ReferenceLabel};
 use brain_core::{ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatementId};
 use brain_metadata::attribution::{
@@ -2700,7 +2702,7 @@ fn read_in(memories: &[MemoryId], evidence: &[(MemoryId, ReadEvidence)]) -> Vec<
 
 #[test]
 fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_memory_off_it() {
-    use super::super::shape::{shape, BoundAnswer, RecallShape};
+    use super::super::shape::{shape, BoundAnswer, LaneReach, RecallShape};
     let single = BoundAnswer::Lookup { answered: false };
     // Clinical note: "When did Neria start metformin?" over a visit note
     // and "Someone started metformin". Infrastructure: "When did
@@ -2747,7 +2749,15 @@ fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_mem
         let elements = role(&[holder], &[thing], Some(relation));
         let memories = [next_memory(), next_memory()];
         let evidence = [(memories[0], top), (memories[1], generic)];
-        let shaped = shape(one_standing_out(&memories), None, &[], single, DEFAULT_K);
+        let shaped = shape(
+            one_standing_out(&memories),
+            None,
+            &[],
+            single,
+            DEFAULT_K,
+            &LaneReach::default(),
+            &HashSet::new(),
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Single);
         assert_eq!(shaped.admitted()[..2], memories);
 
@@ -2777,7 +2787,7 @@ fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_mem
 
 #[test]
 fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
-    use super::super::shape::{shape, BoundAnswer, RecallShape};
+    use super::super::shape::{shape, BoundAnswer, LaneReach, RecallShape};
     // Pet adoption: "Did Alice adopt the dog?" over "Alice adopted the dog"
     // and "Alice never adopted the dog". Clinical: "Did Neria start
     // metformin?" over "Neria started metformin" and "Neria never started
@@ -2821,6 +2831,8 @@ fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
             &[],
             BoundAnswer::Open,
             DEFAULT_K,
+            &LaneReach::default(),
+            &HashSet::new(),
         );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(shaped.admitted(), memories);

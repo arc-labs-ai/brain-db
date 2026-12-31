@@ -175,8 +175,19 @@ fn destroy_subject_keys(
         .unwrap()
 }
 
+/// Boot the shard over the fixture's WAL and shut it down. The fixture's
+/// tombstones date from [`ERASED_AT_UNIX_NANOS`]; the boot's forget grace
+/// outlasts them, so what the boot leaves is its replay's state and not a
+/// later reclamation's.
 fn boot(fixture: &Fixture) {
-    let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+    let grace = brain_metadata::cascade::ForgetGrace::new(std::time::Duration::from_secs(
+        100 * 365 * 24 * 3600,
+    ))
+    .unwrap();
+    let config = fixture
+        .spawn_config(Arc::new(ReadEmbedder))
+        .with_forget_grace(grace);
+    let (handle, joiner) = spawn_shard(0, config)
         .unwrap_or_else(|error| panic!("erased-subject replay refused the boot: {error}"));
     drop(handle);
     joiner.join().unwrap();

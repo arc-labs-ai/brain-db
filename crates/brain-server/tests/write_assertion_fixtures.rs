@@ -66,8 +66,12 @@ const PRIMARY: Space = Space::new("clinic", "assertions");
 const SIBLING: Space = Space::new(PRIMARY.namespace, "system-only");
 const ALIASES: Space = Space::new(PRIMARY.namespace, "aliases");
 const OWNER: &str = "fixture-owner";
-/// The system relation type an open fact between two entities projects.
+/// The relation type the fixture script names an open fact's relations by;
+/// the script lists only the declared relations by their own type.
 const OPEN_RELATION: &str = "brain:related_to";
+/// Stands for the relation type of a relation an assertion's sense projects,
+/// `brain:predicate_<id>` of the canonical predicate the fact is filed under.
+const SENSE_RELATION: &str = "sense";
 const SCORE: f32 = 0.95;
 
 #[derive(Deserialize)]
@@ -163,6 +167,9 @@ enum QuantitySurface {
 struct Case {
     oracle: Value,
     script: Script,
+    /// The referent label key of each detected selector: the kind the
+    /// scripted composer names that referent with.
+    kinds: BTreeMap<String, String>,
 }
 
 impl Case {
@@ -332,6 +339,7 @@ fn bundle() -> (BTreeMap<String, Case>, Value, String) {
         .chain(controls.iter())
         .map(|oracle| {
             let id = string(&oracle["id"]);
+            let referents = referent_keys(&bundle.user_schema);
             let mut authored = oracle.clone();
             if let Some(metadata) = sidecar["source_metadata"].get(id) {
                 authored["source_metadata"] = metadata.clone();
@@ -340,11 +348,19 @@ fn bundle() -> (BTreeMap<String, Case>, Value, String) {
                 .native
                 .remove(id)
                 .unwrap_or_else(|| panic!("missing script for {id}"));
+            let kinds = script
+                .findings
+                .iter()
+                .filter_map(|(prompt, selector)| {
+                    Some((selector.clone(), referents.get(prompt)?.clone()))
+                })
+                .collect();
             (
                 id.to_owned(),
                 Case {
                     oracle: authored,
                     script,
+                    kinds,
                 },
             )
         })
@@ -416,11 +432,47 @@ fn finding(prompt: &Value, reference: Span, group: Option<&str>) -> Option<u32> 
         .map(|entry| decode(&entry["span_id"]))
 }
 
-fn compose_slot(_prompt: &Value, text: &str, Slot(kind, selector, proposed_type): &Slot) -> Value {
+/// Each referent label prompt of the system schema and `user_schema` with
+/// its key, without the schema namespace.
+fn referent_keys(user_schema: &str) -> BTreeMap<String, String> {
+    use brain_protocol::schema::{LabelGroupKind, SchemaItem};
+    let system = brain_metadata::system_schema::system_declarations().unwrap();
+    let user = brain_protocol::schema::parse_schema(user_schema).unwrap();
+    system
+        .schema()
+        .as_schema()
+        .items
+        .iter()
+        .chain(&user.items)
+        .filter_map(|item| match item {
+            SchemaItem::DetectionLabelGroup(group) if group.kind == LabelGroupKind::Entity => {
+                Some(&group.labels)
+            }
+            _ => None,
+        })
+        .flatten()
+        .map(|label| {
+            let key = label.key.rsplit(':').next().unwrap_or(&label.key);
+            (label.prompt.clone(), key.to_owned())
+        })
+        .collect()
+}
+
+/// A filler value as the composer writes it: a detected referent is named
+/// with the kind of its detection label, since a detection label alone is
+/// never a kind.
+fn compose_slot(
+    kinds: &BTreeMap<String, String>,
+    text: &str,
+    Slot(kind, selector, proposed_type): &Slot,
+) -> Value {
     match kind {
         ValueKind::Entity => {
             let quote = span(text, selector).slice(text).unwrap();
-            json!({"entity": {"quote": quote}})
+            match kinds.get(selector) {
+                Some(kind) => json!({"entity": {"quote": quote, "kind": kind}}),
+                None => json!({"entity": {"quote": quote}}),
+            }
         }
         ValueKind::Literal => {
             let citation = span(text, selector);
@@ -432,9 +484,8 @@ fn compose_slot(_prompt: &Value, text: &str, Slot(kind, selector, proposed_type)
     }
 }
 
-fn compose_filler(prompt: &Value, text: &str, filler: &Filler) -> Value {
-    let mut value =
-        json!({"slot": filler.slot, "value": compose_slot(prompt, text, &filler.value)});
+fn compose_filler(kinds: &BTreeMap<String, String>, text: &str, filler: &Filler) -> Value {
+    let mut value = json!({"slot": filler.slot, "value": compose_slot(kinds, text, &filler.value)});
     if let Some(label) = &filler.label {
         value["label"] = json!(label);
     }
@@ -451,15 +502,15 @@ fn compose(case: &Case, prompt: &Value) -> Value {
             |key| json!({"declared": declaration(prompt, key)["id"]}),
         );
         let mut circumstances: Vec<_> = row.circumstances.iter()
-            .map(|filler| compose_filler(prompt, text, filler)).collect();
+            .map(|filler| compose_filler(&case.kinds, text, filler)).collect();
         let mut roles: Vec<_> = row.roles.iter()
-            .map(|filler| compose_filler(prompt, text, filler)).collect();
+            .map(|filler| compose_filler(&case.kinds, text, filler)).collect();
         for quantity in &row.quantities {
             let typed = quantity.typed();
             if let (Some((slot, label)), QuantitySurface::Quote { quote, .. }) =
                 (&quantity.role, &quantity.surface)
             {
-                let mut filler = compose_filler(prompt, text, &Filler {
+                let mut filler = compose_filler(&case.kinds, text, &Filler {
                     slot: slot.clone(),
                     value: Slot(ValueKind::Literal, quote.clone(), None),
                     label: label.clone(),
@@ -487,7 +538,7 @@ fn compose(case: &Case, prompt: &Value) -> Value {
             circumstances.push(json!({"slot": "time", "value": {"time": time}}));
         }
         let attribution: Vec<_> = row.attribution.iter().map(|slot| {
-            let value = compose_slot(prompt, text, slot);
+            let value = compose_slot(&case.kinds, text, slot);
             let entity = &value["entity"];
             let (agent, citation) = if let Some(role) = entity.get("source_role") {
                 (role.clone(), Value::Null)
@@ -1355,9 +1406,22 @@ fn floor_identifier(surface: &str) -> bool {
     word.chars().any(char::is_alphabetic) && word.chars().any(char::is_numeric) && !unit_shaped
 }
 
-/// A projected relation: its type, endpoint names and, for a labelled
-/// `brain:related_to`, the role tag and name of its target.
+/// A projected relation: its type ([`SENSE_RELATION`] for a sense's
+/// relation), endpoint names and, for a sense's relation, the role tag and
+/// name of its target.
 type ProjectedRelation = (String, String, String, Option<(u8, Option<String>)>);
+
+/// Whether `edge` is a relation an assertion's sense projects: typed
+/// `brain:predicate_<id>` by the canonical predicate its label carries.
+fn is_sense_relation(edge: &RelationView) -> bool {
+    edge.identity
+        .open_label
+        .as_ref()
+        .and_then(|label| label.predicate)
+        .is_some_and(|predicate| {
+            edge.identity.relation_type == format!("brain:predicate_{}", predicate.raw())
+        })
+}
 
 async fn verify_relations(
     client: &mut Client,
@@ -1375,12 +1439,12 @@ async fn verify_relations(
         })
         .collect();
     let memory = view.memory_id;
-    // A declared relation the script names keeps its type and pair; every
-    // other entity link of a fact's entity subject (an entity filler of a
-    // participant slot, a labelled qualifier naming a role or the location,
-    // named by its label or bound schema role) projects one `brain:related_to` relation
-    // labelled with that role. `brain:related_to` is symmetric, so listing
-    // from both endpoints meets one relation twice: relations are a set.
+    // A declared relation the script names keeps its type and pair. Every
+    // other pair of a fact's entity fillers (an entity of any role or
+    // circumstance; a known name merely mentioned inside the quote is a
+    // mention, never a link) projects one relation of the fact's sense,
+    // directed from the filler first by structural slot and then by source
+    // position, and labelled with the target's slot and role name.
     let mut expected: BTreeSet<ProjectedRelation> = case
         .script
         .relations
@@ -1392,25 +1456,12 @@ async fn verify_relations(
         if row.nested {
             continue;
         }
-        let Some(from) = row.roles().iter().find_map(|filler| match &filler.value {
-            AssertionValueView::Entity { id, .. } if filler.slot == StructuralSlot::Subject => {
-                Some(*id)
-            }
-            _ => None,
-        }) else {
-            continue;
-        };
-        let from_name = entity(client, scope, from).await.canonical_name.unwrap();
-        for filler in row.roles().iter().chain(row.circumstances()) {
-            let (AssertionValueView::Entity { id: to, .. }, Some(slot)) = (
-                &filler.value,
-                GenericRelationSlot::from_structural_slot(filler.slot),
-            ) else {
+        let mut bindings = Vec::new();
+        for (position, filler) in row.roles().iter().chain(row.circumstances()).enumerate() {
+            let AssertionValueView::Entity { id, .. } = &filler.value else {
                 continue;
             };
-            // A known name merely mentioned inside the quote is a mention,
-            // never a link.
-            if *to == from || filler.label.as_deref() == Some("referent") {
+            if filler.label.as_deref() == Some("referent") {
                 continue;
             }
             let name = filler
@@ -1418,21 +1469,31 @@ async fn verify_relations(
                 .as_deref()
                 .or(filler.schema_role.as_deref())
                 .map(str::to_owned);
-            let to_name = entity(client, scope, *to).await.canonical_name.unwrap();
-            let governed = case
-                .script
-                .relations
-                .iter()
-                .any(|(kind, a, b)| kind != OPEN_RELATION && (a, b) == (&from_name, &to_name));
-            if governed {
-                continue;
+            let slot = GenericRelationSlot::of_binding(filler.slot);
+            bindings.push((filler.slot as u8, position, *id, (slot.tag(), name)));
+        }
+        bindings.sort_by_key(|(slot, position, ..)| (*slot, *position));
+        for (index, (_, _, from, _)) in bindings.iter().enumerate() {
+            for (_, _, to, role) in &bindings[index + 1..] {
+                if to == from {
+                    continue;
+                }
+                let from_name = entity(client, scope, *from).await.canonical_name.unwrap();
+                let to_name = entity(client, scope, *to).await.canonical_name.unwrap();
+                let governed = case.script.relations.iter().any(|(kind, a, b)| {
+                    kind != OPEN_RELATION
+                        && ((a, b) == (&from_name, &to_name) || (a, b) == (&to_name, &from_name))
+                });
+                if governed {
+                    continue;
+                }
+                expected.insert((
+                    SENSE_RELATION.to_owned(),
+                    from_name,
+                    to_name,
+                    Some(role.clone()),
+                ));
             }
-            expected.insert((
-                OPEN_RELATION.to_owned(),
-                from_name.clone(),
-                to_name,
-                Some((slot.tag(), name)),
-            ));
         }
     }
     let mut actual = BTreeSet::new();
@@ -1454,7 +1515,7 @@ async fn verify_relations(
             panic!("RELATION_LIST_FROM: {reply:?}");
         };
         assert!(page.is_final && page.next_cursor.is_empty());
-        for edge in page.items {
+        for mut edge in page.items {
             if !edge
                 .identity
                 .evidence
@@ -1464,15 +1525,13 @@ async fn verify_relations(
             {
                 continue;
             }
-            let role = if edge.identity.relation_type == OPEN_RELATION {
-                let label = edge
+            let role = if is_sense_relation(&edge) {
+                edge.identity.relation_type = SENSE_RELATION.to_owned();
+                let role = edge
                     .identity
                     .open_label
                     .as_ref()
-                    .expect("labelled related_to");
-                let role = label
-                    .role
-                    .as_ref()
+                    .and_then(|label| label.role.as_ref())
                     .expect("a projected edge names its role");
                 Some((role.slot().tag(), role.name().map(str::to_owned)))
             } else {
@@ -1906,12 +1965,12 @@ async fn user_schema_preserves_declared_clinical_assertions() {
     }
     let from = entity_role(row, StructuralSlot::Subject);
     let to = entity_role(row, StructuralSlot::Recipient);
-    // The declared relation; the subject's other links are labelled
-    // `brain:related_to` relations.
+    // The declared relation; the subject's other links are relations of the
+    // fact's sense, which carry the sense's predicate on their label.
     let edges = relations_from(&mut client, PRIMARY, from).await;
     let declared: Vec<_> = edges
         .iter()
-        .filter(|edge| edge.identity.relation_type != OPEN_RELATION)
+        .filter(|edge| !is_sense_relation(edge))
         .collect();
     let [edge] = declared.as_slice() else {
         panic!("declared projection: {edges:?}");

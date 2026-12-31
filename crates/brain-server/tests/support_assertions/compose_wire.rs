@@ -44,13 +44,14 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
     if prompt["followup"] == true {
         return json!({"assertions": []});
     }
-    let (names, candidates): (Vec<_>, Vec<_>) = candidates
+    let (mut names, candidates): (Vec<_>, Vec<_>) = candidates
         .into_iter()
         .partition(|row| row.get("name").is_some() && row.get("quote").is_none());
     let text = prompt["utterance"].as_str().unwrap_or_default();
     let creator = prompt["source"]["creator"]
         .as_str()
         .unwrap_or("unknown creator");
+    let mut circumstance_names = Vec::new();
     let assertions: Vec<_> = candidates.into_iter().map(|row| {
         if !row.is_object() || row.get("quote").is_some() {
             return row;
@@ -84,6 +85,13 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
                     "approximate": source["approximate"].as_bool().unwrap_or(false),
                 });
             } else if let (Some(kind), Some(mut value)) = (slot["slot"].as_str(), surface(prompt, text, &slot["value"])) {
+                // A circumstance carries its words and part; the referent it
+                // names is listed among the memory's names with its kind.
+                if let Some(fields) = value.as_object_mut() {
+                    if let (Some(name), Some(referent)) = (fields.remove("name"), fields.remove("kind")) {
+                        circumstance_names.push(json!({"name": name, "kind": referent}));
+                    }
+                }
                 value["kind"] = json!(kind);
                 circumstances.push(value);
                 let quantity = &slot["value"]["quantity"];
@@ -124,6 +132,7 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
             "basis": basis, "links": links, "value_time": null,
         })
     }).collect();
+    names.extend(circumstance_names);
     json!({"assertions": assertions, "names": names})
 }
 
@@ -152,7 +161,18 @@ fn surface(prompt: &Value, text: &str, slot: &Value) -> Option<Value> {
                 .as_str()
                 .map(|name| json!({"value": name}));
         }
-        return reference_text(prompt, text, entity).map(|name| json!({"quote": name}));
+        // A referent is named with the kind the fixture gives it, as the
+        // composer names every referent it can place: the entity's own kind,
+        // else the kind scripted for its detected name.
+        return reference_text(prompt, text, entity).map(|name| {
+            match entity["kind"]
+                .as_str()
+                .or_else(|| prompt["kinds"][name].as_str())
+            {
+                Some(kind) => json!({"quote": name, "name": name, "kind": kind}),
+                None => json!({"quote": name}),
+            }
+        });
     }
     if let Some(literal) = slot.get("literal") {
         let mut surface = reference_text(prompt, text, &literal["citation"])

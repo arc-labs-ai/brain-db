@@ -104,7 +104,9 @@ fn memories_search_ports_count_sparse_candidates() {
         let identity = PublishedSpaceRecords::read_snapshot_owner(&snapshot)
             .unwrap()
             .unwrap();
-        let query = memory_candidate_query(Some("The Ada Lovelace"), None, Some(entity)).unwrap();
+        // A literal matches a creator name under its folded spelling (case and
+        // spacing), with the words of the name kept as written.
+        let query = memory_candidate_query(Some("ADA  lovelace"), None, Some(entity)).unwrap();
         let candidates =
             MemoryCandidateReader::open(&snapshot, identity, scope, Some(keys), &query).unwrap();
 

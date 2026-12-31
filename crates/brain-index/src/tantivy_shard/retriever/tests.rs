@@ -9,11 +9,12 @@ use tempfile::TempDir;
 
 use super::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
-    RankedItemId, StatementTail, TantivyLexicalRetriever,
+    RankedItemId, TantivyLexicalRetriever,
 };
 use crate::tantivy_shard::{
     LexicalDirs, LexicalIndexes, LexicalScope, SpaceAddress, SpaceLexical, TestDirs,
 };
+use crate::tantivy_shard::{PinnedStatementTail, StatementTail};
 use crate::LexicalGenerationIdentity;
 
 /// The namespace these tests read and write.
@@ -1374,16 +1375,17 @@ fn home_with_withdrawals() -> (
 fn a_read_racing_its_own_generations_withdrawal_reopens_and_answers() {
     let (_dir, indexes, dirs, retriever, identity) = home_with_withdrawals();
     dirs.arm(1);
+    let tail = latest(&retriever, identity);
+    assert_eq!(dirs.remaining(), 0, "the withdrawal fired during the read");
     let hits = retriever
         .retrieve_facts(
             SpaceAddress::new(NS, home()),
             identity,
             &term_query("paris"),
-            &StatementTail::default(),
+            &tail,
             &LexicalRetrieverConfig::default(),
         )
         .expect("the read reopens after the withdrawal");
-    assert_eq!(dirs.remaining(), 0, "the withdrawal fired during the read");
     assert_eq!(hits.len(), 1);
     assert!(indexes.is_resident(SpaceAddress::new(NS, home())));
 }
@@ -1394,13 +1396,9 @@ fn a_read_racing_its_own_generations_withdrawal_reopens_and_answers() {
 fn a_read_withdrawn_on_every_open_answers_withdrawn_after_bounded_opens() {
     let (_dir, indexes, dirs, retriever, identity) = home_with_withdrawals();
     dirs.arm(10);
-    let refused = retriever.retrieve_facts(
-        SpaceAddress::new(NS, home()),
-        identity,
-        &term_query("paris"),
-        &StatementTail::default(),
-        &LexicalRetrieverConfig::default(),
-    );
+    let refused = retriever
+        .published_statements(SpaceAddress::new(NS, home()), identity, &mut || {})
+        .map(|_| ());
     assert!(
         matches!(
             refused,
@@ -1410,143 +1408,6 @@ fn a_read_withdrawn_on_every_open_answers_withdrawn_after_bounded_opens() {
     );
     assert_eq!(dirs.remaining(), 7, "exactly three opens were attempted");
     assert!(!indexes.is_resident(SpaceAddress::new(NS, home())));
-}
-
-/// Index memory documents `(id, body)` in one commit, with no merge, the way
-/// the memory indexer files a batch: one document per memory.
-fn commit_memory_bodies(shard: &SpaceLexical, deletes: &[MemoryId], bodies: &[(MemoryId, String)]) {
-    let schema = shard.memory_text.index.schema();
-    let id_field = schema.get_field("memory_id").unwrap();
-    let text_field = schema.get_field("text").unwrap();
-    let session_field = schema.get_field("session").unwrap();
-    let mut writer: tantivy::IndexWriter<TantivyDocument> = shard
-        .memory_text
-        .index
-        .writer_with_num_threads(1, 50_000_000)
-        .expect("writer");
-    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
-    for id in deletes {
-        writer.delete_term(Term::from_field_bytes(id_field, &id.raw().to_be_bytes()));
-    }
-    for (id, body) in bodies {
-        let mut doc = TantivyDocument::default();
-        doc.add_bytes(id_field, &id.raw().to_be_bytes());
-        doc.add_text(text_field, body);
-        doc.add_u64(session_field, 0);
-        writer.add_document(doc).expect("add doc");
-    }
-    writer.commit().expect("commit");
-    shard.memory_text.bump_commit_generation();
-}
-
-fn memory_holders(
-    retriever: &TantivyLexicalRetriever,
-    shard: &SpaceLexical,
-    terms: &[&str],
-) -> Vec<u64> {
-    let terms: Vec<String> = terms.iter().map(|term| (*term).to_owned()).collect();
-    retriever
-        .memory_term_holders(
-            SpaceAddress::new(NS, home()),
-            shard.memory_text.identity(),
-            &terms,
-        )
-        .expect("memory term holders")
-}
-
-/// Clinical, logistics and lab notes: a memory holds a word its text or one
-/// of its answered questions holds, once however often its document repeats
-/// it, so "which" asked three times by the clinical note counts once; a word
-/// no memory document holds has no holder.
-#[test]
-fn a_term_is_held_once_by_each_memory_whose_document_holds_it() {
-    let (_dir, shard, retriever) = fresh();
-    let clinical = MemoryId::pack(0, 1, 0);
-    let logistics = MemoryId::pack(0, 2, 0);
-    let lab = MemoryId::pack(0, 3, 0);
-    commit_memory_bodies(
-        &shard,
-        &[],
-        &[
-            (
-                clinical,
-                "Started amlodipine.\nwhich dose was started\nwhich symptom was reported\nwhich reading was taken".into(),
-            ),
-            (logistics, "Sensor T-12 reads 37 degrees.\nwhich warehouse holds sensor".into()),
-            (lab, "Anna leitet das Labor.\nwer leitet das labor".into()),
-        ],
-    );
-    assert_eq!(
-        memory_holders(&retriever, &shard, &["was", "which", "labor", "absent"]),
-        [1, 2, 1, 0],
-    );
-}
-
-/// Freight routing: a memory whose document was replaced or removed holds
-/// only the words of its live document.
-#[test]
-fn a_replaced_or_removed_memory_document_holds_no_term_of_its_old_text() {
-    let (_dir, shard, retriever) = fresh();
-    let kept = MemoryId::pack(0, 1, 0);
-    let rewritten = MemoryId::pack(0, 2, 0);
-    let removed = MemoryId::pack(0, 3, 0);
-    commit_memory_bodies(
-        &shard,
-        &[],
-        &[
-            (kept, "who rolled back the deploy".into()),
-            (rewritten, "who routed the parcel".into()),
-            (removed, "who signed the lease".into()),
-        ],
-    );
-    assert_eq!(
-        memory_holders(&retriever, &shard, &["who", "parcel"]),
-        [3, 1]
-    );
-    commit_memory_bodies(
-        &shard,
-        &[rewritten, removed],
-        &[(rewritten, "the manifest names the dock".into())],
-    );
-    assert_eq!(
-        memory_holders(&retriever, &shard, &["who", "parcel", "dock"]),
-        [1, 0, 1],
-    );
-}
-
-/// Sensor logs: counting the memories that hold a word reads each segment's
-/// document frequency and no postings while no document was deleted, so the
-/// work is the same for ten times as many holding memories; a segment
-/// holding a deleted document is the only one whose postings are read.
-#[test]
-fn counting_holders_reads_no_live_documents_postings_as_memories_grow_tenfold() {
-    let (_dir, shard, _retriever) = fresh();
-    let schema = shard.memory_text.index.schema();
-    let term = Term::from_field_text(schema.get_field("text").unwrap(), "sensor");
-    let note = |slot: u64| {
-        (
-            MemoryId::pack(0, slot, 0),
-            format!("sensor {slot} read high"),
-        )
-    };
-    let count = |shard: &SpaceLexical| {
-        let searcher = shard.memory_text.index.reader().unwrap().searcher();
-        super::live_holders(&searcher, &term).unwrap()
-    };
-
-    let first: Vec<_> = (1..=40).map(note).collect();
-    commit_memory_bodies(&shard, &[], &first);
-    let small = count(&shard);
-    assert_eq!((small.held, small.postings_read), (40, 0));
-
-    let more: Vec<_> = (41..=400).map(note).collect();
-    commit_memory_bodies(&shard, &[], &more);
-    let large = count(&shard);
-    assert_eq!((large.held, large.postings_read), (400, 0));
-
-    commit_memory_bodies(&shard, &[MemoryId::pack(0, 1, 0)], &[]);
-    let deleted = count(&shard);
-    assert_eq!((deleted.held, deleted.postings_read), (399, 40));
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,7 +1548,7 @@ fn search_overlay(
     identity: LexicalGenerationIdentity,
     query: &LexicalQuery,
     kinds: &[super::LexicalDocumentKind],
-    tail: &StatementTail,
+    tail: &PinnedStatementTail,
     config: &LexicalRetrieverConfig,
 ) -> (StatementHits, StatementHits) {
     let space = SpaceAddress::new(NS, home());
@@ -1715,6 +1576,27 @@ fn search_overlay(
             })
             .collect(),
     )
+}
+
+/// `tail` pinned beside the statement documents published in the home
+/// space when a records snapshot opens now.
+fn pin(
+    retriever: &TantivyLexicalRetriever,
+    identity: LexicalGenerationIdentity,
+    tail: StatementTail,
+) -> PinnedStatementTail {
+    let published = retriever
+        .published_statements(SpaceAddress::new(NS, home()), identity, &mut || {})
+        .unwrap();
+    tail.with_published(published).unwrap()
+}
+
+/// The empty tail of a records snapshot opened now.
+fn latest(
+    retriever: &TantivyLexicalRetriever,
+    identity: LexicalGenerationIdentity,
+) -> PinnedStatementTail {
+    pin(retriever, identity, StatementTail::default())
 }
 
 #[test]
@@ -1756,6 +1638,7 @@ fn a_tail_is_searched_when_the_generation_has_no_published_index() {
     };
     let kinds = &DERIVED_KINDS[..1];
     let config = LexicalRetrieverConfig::default();
+    let tail = pin(&retriever, identity, tail);
     let actual = search_overlay(&retriever, identity, &query, kinds, &tail, &config);
     assert!(!path.exists());
     for hits in [&actual.0, &actual.1] {
@@ -1769,7 +1652,7 @@ fn a_tail_is_searched_when_the_generation_has_no_published_index() {
         identity,
         &query,
         kinds,
-        &StatementTail::default(),
+        &latest(&retriever, identity),
         &config,
     );
     assert_eq!(actual, published);
@@ -1793,16 +1676,6 @@ fn a_tail_for_another_generation_is_refused() {
         ],
     );
     let tail_id = StatementId::from([2; 16]);
-    let tail = StatementTail::new(
-        other,
-        vec![
-            overlay_fact(2, tail_source, text, StatementKind::Fact, 1),
-            overlay_derived(2, tail_source, text, DERIVED_KINDS[0], 1),
-        ],
-        [tail_source].into(),
-        [tail_id].into(),
-    )
-    .unwrap();
     let query = term_query(text);
     let config = LexicalRetrieverConfig::default();
     let (facts, derived) = search_overlay(
@@ -1810,13 +1683,33 @@ fn a_tail_for_another_generation_is_refused() {
         identity,
         &query,
         &DERIVED_KINDS,
-        &StatementTail::default(),
+        &latest(&retriever, identity),
         &config,
     );
     for hits in [facts, derived] {
         assert!(matches!(hits.as_slice(), [(id, 1, _)] if *id == StatementId::from([1; 16])));
     }
 
+    let current = retriever
+        .published_statements(space, identity, &mut || {})
+        .unwrap();
+    let other_tail = || {
+        StatementTail::new(
+            other,
+            vec![
+                overlay_fact(2, tail_source, text, StatementKind::Fact, 1),
+                overlay_derived(2, tail_source, text, DERIVED_KINDS[0], 1),
+            ],
+            [tail_source].into(),
+            [tail_id].into(),
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        other_tail().with_published(current),
+        Err(crate::StatementTailError::OtherGeneration)
+    ));
+    let tail = pin(&retriever, other, other_tail());
     let is_mismatch = |error| {
         matches!(error, LexicalError::Internal(message)
             if message == "statement tail belongs to a different generation")
@@ -1851,6 +1744,7 @@ fn a_tail_document_is_found_before_it_is_published() {
         [id].into(),
     )
     .unwrap();
+    let tail = pin(&retriever, shard.statements.identity(), tail);
     let (facts, derived) = search_overlay(
         &retriever,
         shard.statements.identity(),
@@ -1892,6 +1786,7 @@ fn a_shadowed_published_document_is_never_returned_beside_its_tail_rewrite() {
         [id].into(),
     )
     .unwrap();
+    let tail = pin(&retriever, shard.statements.identity(), tail);
     let config = LexicalRetrieverConfig::default();
     for term in ["resilient", "indigo"] {
         let (facts, derived) = search_overlay(
@@ -1923,7 +1818,7 @@ fn a_shadowed_published_document_is_never_returned_beside_its_tail_rewrite() {
 }
 
 #[test]
-fn an_empty_tail_answers_exactly_as_the_index_alone() {
+fn an_empty_tail_ranks_equal_statement_scores_by_document_id() {
     let (_dir, shard, retriever) = fresh();
     let source = MemoryId::pack(0, 1, 0);
     let text = "orchard";
@@ -1946,24 +1841,16 @@ fn an_empty_tail_answers_exactly_as_the_index_alone() {
         shard.statements.identity(),
         &query,
         &DERIVED_KINDS,
-        &StatementTail::default(),
+        &latest(&retriever, shard.statements.identity()),
         &config,
     );
-    let index_alone = retriever
-        .retrieve(NS, &[home()], &query, LexicalScope::StatementText, &config)
-        .unwrap();
     assert_eq!(facts.len(), 1);
-    assert_eq!(RankedItemId::Statement(facts[0].0), index_alone[0].id);
-    assert_eq!(
-        (facts[0].1, facts[0].2),
-        (index_alone[0].rank, index_alone[0].score)
-    );
-    // A score tie at the cutoff on the empty path follows the index's document order.
-    assert_eq!(facts[0].0, StatementId::from([2; 16]));
+    assert_eq!((facts[0].0, facts[0].1), (StatementId::from([1; 16]), 1));
+    assert!(facts[0].2 > 0.0);
     assert_eq!(derived.len(), 1);
     assert_eq!(
         (derived[0].0, derived[0].1),
-        (StatementId::from([2; 16]), 1)
+        (StatementId::from([1; 16]), 1)
     );
 }
 
@@ -2068,6 +1955,8 @@ mod statement_overlay_properties {
                 .collect();
             let identity = live.statements.identity();
             let tail = StatementTail::new(identity, documents.clone(), removed_sources, shadowed_facts).unwrap();
+            let pending = !tail.is_empty();
+            let tail = pin(&retriever, identity, tail);
             let query = LexicalQuery {
                 terms: query_words.map(word).into(),
                 filters: LexicalFilters {
@@ -2084,10 +1973,10 @@ mod statement_overlay_properties {
             commit_statements(&live, deletes, documents);
             let reference_config = LexicalRetrieverConfig { top_k: reference_limit, ..config };
             let (expected_facts, expected_derived) = search_overlay(
-                &retriever, identity, &query, &kinds, &StatementTail::default(), &reference_config,
+                &retriever, identity, &query, &kinds, &latest(&retriever, identity), &reference_config,
             );
             for (actual, mut expected) in [(facts, expected_facts), (derived, expected_derived)] {
-                if !tail.is_empty() {
+                if pending {
                     expected.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
                 }
                 expected.truncate(top_k);
@@ -2121,6 +2010,7 @@ fn a_tied_shortlist_prefers_lower_ids_across_both_searchers() {
         [StatementId::from([1; 16])].into(),
     )
     .unwrap();
+    let tail = pin(&retriever, shard.statements.identity(), tail);
     let config = LexicalRetrieverConfig {
         top_k: 2,
         ..Default::default()
@@ -2177,7 +2067,7 @@ fn a_derived_search_returns_exactly_the_asked_kinds_and_its_filter_names_at_most
                 shard.statements.identity(),
                 &term_query("outage"),
                 kinds,
-                &StatementTail::default(),
+                &latest(&retriever, shard.statements.identity()),
                 &LexicalRetrieverConfig::default(),
             )
             .unwrap()
@@ -2221,5 +2111,228 @@ fn a_derived_search_returns_exactly_the_asked_kinds_and_its_filter_names_at_most
             usize::from(asked.len() < DERIVED_KINDS.len()),
             "{asked:?}"
         );
+    }
+}
+
+/// The derived document key `overlay_derived` writes for `id`.
+fn derived_key(id: u8, source: MemoryId, kind: super::LexicalDocumentKind) -> [u8; 33] {
+    let mut key = [id; 33];
+    key[0] = kind as u8;
+    key[1..17].copy_from_slice(&source.to_be_bytes());
+    key
+}
+
+/// The empty tail of a records snapshot opened now, carrying the statement
+/// documents published when it opened.
+fn snapshot_tail(retriever: &TantivyLexicalRetriever, shard: &SpaceLexical) -> PinnedStatementTail {
+    let mut opened = 0;
+    let published = retriever
+        .published_statements(
+            SpaceAddress::new(NS, home()),
+            shard.statements.identity(),
+            &mut || opened += 1,
+        )
+        .unwrap();
+    assert_eq!(opened, 1, "the snapshot opens exactly once");
+    StatementTail::default().with_published(published).unwrap()
+}
+
+/// A recall's statement lanes rank exactly the statement documents its
+/// snapshot holds. A publication after the snapshot opened — facts added that
+/// lower a shared term's weight enough to push a snapshot fact out of the
+/// candidates, or a fact of the snapshot removed — changes neither lane's ids,
+/// ranks nor scores, though the same search over the latest publication does.
+#[test]
+fn a_publication_after_the_snapshot_opened_never_changes_its_statement_ranking() {
+    let (_dir, shard, retriever) = fresh();
+    let identity = shard.statements.identity();
+    let source = MemoryId::pack(0, 1, 0);
+    let kind = DERIVED_KINDS[0];
+    publish_statements(
+        &shard,
+        vec![
+            overlay_fact(1, source, "harbor ferry", StatementKind::Fact, 1),
+            overlay_fact(2, source, "harbor", StatementKind::Fact, 1),
+            overlay_fact(3, source, "ferry", StatementKind::Fact, 1),
+            overlay_fact(4, source, "orchard", StatementKind::Fact, 1),
+            overlay_derived(1, source, "harbor ferry", kind, 1),
+            overlay_derived(2, source, "harbor", kind, 1),
+            overlay_derived(3, source, "ferry", kind, 1),
+            overlay_derived(4, source, "orchard", kind, 1),
+        ],
+    );
+    let query = LexicalQuery {
+        terms: vec!["harbor".into(), "ferry".into()],
+        ..Default::default()
+    };
+    let config = LexicalRetrieverConfig {
+        top_k: 2,
+        ..Default::default()
+    };
+    let search = |tail: &PinnedStatementTail| {
+        search_overlay(&retriever, identity, &query, &DERIVED_KINDS, tail, &config)
+    };
+    let at_latest = || search(&latest(&retriever, identity));
+    let ids = |hits: &StatementHits| hits.iter().map(|hit| hit.0).collect::<Vec<_>>();
+
+    let before_addition = snapshot_tail(&retriever, &shard);
+    let expected = search(&before_addition);
+    let both = [StatementId::from([1; 16]), StatementId::from([2; 16])];
+    assert_eq!(
+        (ids(&expected.0), ids(&expected.1)),
+        (both.to_vec(), both.to_vec())
+    );
+
+    let later = MemoryId::pack(0, 2, 0);
+    publish_statements(
+        &shard,
+        (5..9)
+            .flat_map(|id| {
+                [
+                    overlay_fact(id, later, "harbor", StatementKind::Fact, 1),
+                    overlay_derived(id, later, "harbor", kind, 1),
+                ]
+            })
+            .collect(),
+    );
+    let pushed_out = [StatementId::from([1; 16]), StatementId::from([3; 16])];
+    let added = at_latest();
+    assert_eq!(
+        (ids(&added.0), ids(&added.1)),
+        (pushed_out.to_vec(), pushed_out.to_vec())
+    );
+    assert_eq!(search(&before_addition), expected);
+
+    let before_removal = snapshot_tail(&retriever, &shard);
+    let expected = search(&before_removal);
+    assert_eq!(expected, added);
+    let schema = shard.statements.index.schema();
+    commit_statements(
+        &shard,
+        [
+            Term::from_field_bytes(schema.get_field("statement_id").unwrap(), &[3; 16]),
+            Term::from_field_bytes(
+                schema.get_field("derived_document_id").unwrap(),
+                &derived_key(3, source, kind),
+            ),
+        ],
+        Vec::new(),
+    );
+    let removed = at_latest();
+    assert!(!ids(&removed.0).contains(&StatementId::from([3; 16])));
+    assert!(!ids(&removed.1).contains(&StatementId::from([3; 16])));
+    assert_eq!(search(&before_removal), expected);
+}
+
+/// A statement publication is acknowledged only after a records snapshot
+/// opening against its index has opened, and a commit that lands while the
+/// snapshot opens is not among the documents pinned beside it.
+#[test]
+fn a_publication_waits_for_an_opening_snapshot_and_is_not_pinned_beside_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_dir, shard, retriever) = fresh();
+    let identity = shard.statements.identity();
+    let source = MemoryId::pack(0, 1, 0);
+    publish_statements(
+        &shard,
+        vec![overlay_fact(1, source, "harbor", StatementKind::Fact, 1)],
+    );
+    let opened = AtomicBool::new(false);
+    let published = std::thread::scope(|scope| {
+        let mut acknowledgement = None;
+        let published = retriever
+            .published_statements(SpaceAddress::new(NS, home()), identity, &mut || {
+                publish_statements(
+                    &shard,
+                    vec![overlay_fact(2, source, "harbor", StatementKind::Fact, 1)],
+                );
+                acknowledgement = Some(scope.spawn(|| {
+                    shard.statements.await_held_publications();
+                    opened.load(Ordering::SeqCst)
+                }));
+                // The publication is blocked on the gate this open holds.
+                while shard.statements.awaiting_publications() == 0 {
+                    std::thread::yield_now();
+                }
+                opened.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert!(
+            acknowledgement.unwrap().join().unwrap(),
+            "the publication was acknowledged before the snapshot opened"
+        );
+        published
+    });
+    let tail = StatementTail::default().with_published(published).unwrap();
+    let config = LexicalRetrieverConfig::default();
+    let (pinned, _) = search_overlay(
+        &retriever,
+        identity,
+        &term_query("harbor"),
+        &DERIVED_KINDS,
+        &tail,
+        &config,
+    );
+    assert_eq!(
+        pinned.iter().map(|hit| hit.0).collect::<Vec<_>>(),
+        [StatementId::from([1; 16])]
+    );
+    let (current, _) = search_overlay(
+        &retriever,
+        identity,
+        &term_query("harbor"),
+        &DERIVED_KINDS,
+        &latest(&retriever, identity),
+        &config,
+    );
+    assert_eq!(current.len(), 2);
+}
+
+/// A statement's score counts each query term it holds once: repeating a
+/// term in a fact or a derived document never raises its score above a
+/// document holding the term once, and equal scores rank by id.
+#[test]
+fn a_term_repeated_in_a_statement_does_not_raise_its_score() {
+    let (_dir, shard, retriever) = fresh();
+    let source = MemoryId::pack(0, 1, 0);
+    let kind = DERIVED_KINDS[0];
+    publish_statements(
+        &shard,
+        vec![
+            overlay_fact(
+                2,
+                source,
+                "harbor harbor harbor harbor",
+                StatementKind::Fact,
+                1,
+            ),
+            overlay_fact(1, source, "harbor", StatementKind::Fact, 1),
+            overlay_fact(3, source, "orchard", StatementKind::Fact, 1),
+            overlay_derived(2, source, "harbor harbor harbor harbor", kind, 1),
+            overlay_derived(1, source, "harbor", kind, 1),
+            overlay_derived(3, source, "orchard", kind, 1),
+        ],
+    );
+    let (facts, derived) = search_overlay(
+        &retriever,
+        shard.statements.identity(),
+        &term_query("harbor"),
+        &DERIVED_KINDS,
+        &latest(&retriever, shard.statements.identity()),
+        &LexicalRetrieverConfig::default(),
+    );
+    for hits in [facts, derived] {
+        assert_eq!(
+            hits.iter()
+                .map(|&(id, rank, _)| (id, rank))
+                .collect::<Vec<_>>(),
+            [
+                (StatementId::from([1; 16]), 1),
+                (StatementId::from([2; 16]), 2)
+            ]
+        );
+        assert!(hits[0].2 > 0.0);
+        assert_eq!(hits[0].2.to_bits(), hits[1].2.to_bits());
     }
 }

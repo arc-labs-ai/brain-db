@@ -16,12 +16,11 @@ pub use budget::{
     OperatorMetrics, QueryBudget, QueryBudgetError, QueryStop, WorkBudget,
 };
 pub use execute::{
-    attach_reach, claim_at_version, entity_occurrences, execute_rows, fuse_admitted,
-    present_alternatives, present_row_plan, present_rows, read_error, source_at_version,
-    validate_scoped_witness, AdmittedRow, Completion, EventAdjacency, PagePosition, ProjectedRow,
-    PullError, PulledRow, QueryFault, Reach, ReachAdmission, ReadGrant, ReadRequest, RowCursor,
-    RowPull, RowSource, RowStep, ScopedCandidate, ScopedProjection, ScopedRowSource, ScopedSeek,
-    SeekEnd, SeekObservation,
+    attach_reach, claim_at_version, execute_rows, fuse_admitted, present_alternatives,
+    present_row_plan, present_rows, read_error, source_at_version, validate_scoped_witness,
+    AdmittedRow, Completion, PagePosition, ProjectedRow, PullError, PulledRow, QueryFault, Reach,
+    ReachAdmission, ReadGrant, ReadRequest, RowCursor, RowPull, RowSource, RowStep,
+    ScopedCandidate, ScopedProjection, ScopedRowSource, ScopedSeek, SeekEnd, SeekObservation,
 };
 pub use execute::{
     execute_required_rows, refuse_required_rows, ApproximateCoverage, Approximation,

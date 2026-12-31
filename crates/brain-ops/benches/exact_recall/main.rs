@@ -1,5 +1,8 @@
 //! Exact-space RECALL on the production resident path over a seeded generation.
 //!
+//! Every arm runs at each row count. The lexical and hybrid arms run twice:
+//! with the cue term in 4% of rows and in 50% of rows.
+//!
 //! Flags: `--rows 1000,10000` (row counts) and `--samples N` (RECALLs per arm).
 //! Cargo's own flags (`--bench`) and unknown arguments are ignored.
 
@@ -22,13 +25,15 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use brain_ops::handlers::recall::ResidentRecall;
-    use brain_ops::test_support::keyed_ops_context_for_tests;
+    use brain_ops::test_support::{
+        keyed_ops_context_for_tests, lexical_dirs_for_tests, reindex_memory_lexical_for_tests,
+    };
     use brain_ops::RequestCaller;
     use brain_planner::executor::QueryDeadline;
     use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame, RecallTraceLane};
     use brain_protocol::RetrieverNameWire;
 
-    use crate::fixture::{unit_vector, SeededSpace, CUE, SUBJECT_NAME};
+    use crate::fixture::{unit_vector, CueShare, SeededSpace, CUE, SUBJECT_NAME};
     use crate::probes::{ArmReport, Latencies, Memory, SyscallTally, ThreadIo, TracedLanes};
 
     const DEFAULT_ROWS: [u64; 3] = [1_000, 10_000, 100_000];
@@ -184,20 +189,37 @@ mod linux {
     }
 
     impl Mode {
-        fn name(self) -> &'static str {
-            match self {
-                Self::LexicalWarm => "lexical-warm",
-                Self::LexicalCold => "lexical-cold",
-                Self::Hybrid => "hybrid",
-                Self::Structured => "structured",
+        /// The arm's label; the 50% share is suffixed `-half`.
+        fn name(self, share: CueShare) -> &'static str {
+            match (self, share) {
+                (Self::LexicalWarm, CueShare::Sparse) => "lexical-warm",
+                (Self::LexicalWarm, CueShare::Half) => "lexical-warm-half",
+                (Self::LexicalCold, CueShare::Sparse) => "lexical-cold",
+                (Self::LexicalCold, CueShare::Half) => "lexical-cold-half",
+                (Self::Hybrid, CueShare::Sparse) => "hybrid",
+                (Self::Hybrid, CueShare::Half) => "hybrid-half",
+                (Self::Structured, _) => "structured",
             }
         }
     }
 
-    fn context(available: bool) -> (tempfile::TempDir, brain_ops::test_support::KeyedOpsFixture) {
+    /// An ops context whose lexical index reads `space`'s generation through
+    /// the catalog that names its namespace, rebuilt from the generation's
+    /// records so it covers every row committed so far, as a caught-up text
+    /// indexer leaves it.
+    fn context(
+        available: bool,
+        space: &SeededSpace,
+    ) -> (tempfile::TempDir, brain_ops::test_support::KeyedOpsFixture) {
         let root = tempfile::tempdir().unwrap();
-        let fixture =
+        let mut fixture =
             keyed_ops_context_for_tests(Arc::new(BenchEmbedder { available }), root.path());
+        let dirs = lexical_dirs_for_tests(
+            Arc::clone(space.catalog()),
+            [(space.namespace(), Arc::clone(space.read_keys()))],
+        );
+        let retriever = reindex_memory_lexical_for_tests(dirs, &space.read(), space.read_keys());
+        fixture.ctx = fixture.ctx.with_lexical_retriever(retriever);
         (root, fixture)
     }
 
@@ -234,7 +256,7 @@ mod linux {
     /// asserted non-empty, then one traced RECALL for the lane work. A cold arm commits one
     /// new ENCODE before every RECALL, timed or not.
     fn run_arm(mode: Mode, space: &SeededSpace, samples: usize) {
-        let (_root, fixture) = context(mode == Mode::Hybrid);
+        let (_root, fixture) = context(mode == Mode::Hybrid, space);
         let caller = caller(space);
         let operation = space.write();
         let reader = space.read();
@@ -247,7 +269,7 @@ mod linux {
             assert!(
                 !response.memories.is_empty(),
                 "{} at {} rows returned no hits",
-                mode.name(),
+                mode.name(space.share()),
                 space.rows()
             );
             response
@@ -271,7 +293,7 @@ mod linux {
             assert!(
                 !response.memories.is_empty(),
                 "{} at {} rows returned no hits",
-                mode.name(),
+                mode.name(space.share()),
                 space.rows()
             );
         }
@@ -294,7 +316,7 @@ mod linux {
             );
         }
         let report = ArmReport {
-            arm: mode.name(),
+            arm: mode.name(space.share()),
             rows: space.rows(),
             cue_rows: space.cue_rows(),
             text_bytes: space.text_bytes(),
@@ -354,13 +376,15 @@ mod linux {
     pub fn run() {
         let args = parse_args();
         for rows in args.rows {
-            let lexical = SeededSpace::build(rows, false);
-            run_arm(Mode::LexicalWarm, &lexical, args.samples);
-            run_arm(Mode::LexicalCold, &lexical, args.samples.min(COLD_SAMPLES));
-            drop(lexical);
-            let hybrid = SeededSpace::build(rows, true);
-            run_arm(Mode::Hybrid, &hybrid, args.samples);
-            drop(hybrid);
+            for share in [CueShare::Sparse, CueShare::Half] {
+                let lexical = SeededSpace::build(rows, false, share);
+                run_arm(Mode::LexicalWarm, &lexical, args.samples);
+                run_arm(Mode::LexicalCold, &lexical, args.samples.min(COLD_SAMPLES));
+                drop(lexical);
+                let hybrid = SeededSpace::build(rows, true, share);
+                run_arm(Mode::Hybrid, &hybrid, args.samples);
+                drop(hybrid);
+            }
             let structured = SeededSpace::build_structured(rows);
             run_arm(Mode::Structured, &structured, args.samples);
         }

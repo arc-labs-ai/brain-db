@@ -44,6 +44,7 @@ use super::key_words::{
     take_anchored_holders, words_of, MovedWords, StatedBy, Words,
 };
 use super::ops::{entity_identity_get_inside_wtxn, EntityOpError};
+use super::rotation::TagSnapshot;
 use crate::open_reference::{OpenReferenceKey, ReferenceKeyKind};
 use crate::tables::entity::{
     DescriptionWordsKey, EntityStanding, KeyWords, KeyWordsUse, ENTITY_DESCRIPTION_ANCHORS_TABLE,
@@ -129,7 +130,8 @@ pub fn describe_entity(
     anchor: Option<EntityId>,
     stated: StatedBy,
 ) -> Result<Option<(OpenReferenceKey, bool)>, EntityOpError> {
-    let Some(tag) = description_tag(keys, words, anchor)? else {
+    let generation = wtxn.tag_generation(scope)?;
+    let Some(tag) = description_tag(keys, generation, words, anchor)? else {
         return Ok(None);
     };
     keep_words(
@@ -148,7 +150,8 @@ pub fn describe_entity(
     )?;
     let unanchored = match anchor {
         None => tag,
-        Some(_) => description_tag(keys, words, None)?.ok_or(EntityOpError::MentionIndexCorrupt)?,
+        Some(_) => description_tag(keys, generation, words, None)?
+            .ok_or(EntityOpError::MentionIndexCorrupt)?,
     };
     let key = OpenReferenceKey::of_tag(ReferenceKeyKind::Description, tag);
     let held = hold_description(wtxn, scope, entity, key, unanchored)?;
@@ -215,15 +218,20 @@ pub fn words_tag(
     if row.anchor().is_none() {
         return Ok(Some(tag));
     }
-    let keys = wtxn.entity_keys()?;
-    let text = match open_words(keys, scope, row) {
+    let keys = wtxn.entity_keys(scope)?;
+    let text = match open_words(&*keys, scope, row) {
         Ok(text) => text,
         Err(EntityOpError::Key(MentionKeyError::NoSubjectKey | MentionKeyError::NoSpaceKey)) => {
             return Ok(None)
         }
         Err(error) => return Err(error),
     };
-    Ok(description_tag(keys, &text, None)?)
+    Ok(description_tag(
+        &*keys,
+        wtxn.tag_generation(scope)?,
+        &text,
+        None,
+    )?)
 }
 
 /// Re-anchors every description scoped to `merged` to `survivor`, once
@@ -252,9 +260,9 @@ pub fn reanchor_descriptions(
             if row.anchor() != Some(merged) {
                 continue;
             }
-            let keys = wtxn.entity_keys()?;
+            let keys = wtxn.entity_keys(scope)?;
             if let MovedWords::Moved(now) =
-                reanchor_words(wtxn, keys, scope, holder, tag, &row, survivor)?
+                reanchor_words(wtxn, &*keys, scope, holder, tag, &row, survivor)?
             {
                 moved.push(rekey_holder(wtxn, scope, holder, tag, now)?);
             }
@@ -284,8 +292,8 @@ pub fn return_descriptions(
             if row.anchor() != Some(survivor) || row.reanchored_from() != Some(merged) {
                 continue;
             }
-            let keys = wtxn.entity_keys()?;
-            if let MovedWords::Moved(now) = return_words(wtxn, keys, scope, holder, tag, &row)? {
+            let keys = wtxn.entity_keys(scope)?;
+            if let MovedWords::Moved(now) = return_words(wtxn, &*keys, scope, holder, tag, &row)? {
                 returned.push(rekey_holder(wtxn, scope, holder, tag, now)?);
             }
         }

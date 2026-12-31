@@ -547,7 +547,7 @@ pub enum ConsolidationSources {
 }
 
 /// The state of `sources` in the generation `txn` holds. Reads each source's
-/// row and at most [`INCOMING_READ_CAP`] of its incoming `DerivedFrom` edges.
+/// row and at most `INCOMING_READ_CAP` of its incoming `DerivedFrom` edges.
 pub fn check_consolidation_sources(
     txn: &WriteTransaction,
     scope: RowScope,

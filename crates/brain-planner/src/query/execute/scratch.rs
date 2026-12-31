@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::mem::{self, size_of};
 use std::ops::{Deref, DerefMut};
+use std::sync::OnceLock;
 
 use super::{FrontierReservation, QueryStop, WorkBudget};
 
@@ -178,11 +178,24 @@ struct Entry<T> {
     value: T,
 }
 
+/// The key every hash table in this process hashes rows under: drawn once
+/// from the operating system's randomness on first use, never exposed, and
+/// the same for every read the process serves.
+fn process_key() -> &'static RandomState {
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    KEY.get_or_init(RandomState::new)
+}
+
 /// Hash chains preserve every physical row, including equal-key duplicates.
+/// The work a probe charges is a function of the rows and the process's key:
+/// the same read under the same grant stops, or completes, at the same point
+/// on every execution in the process. Every chain step is charged, so rows
+/// crafted to collide can only make that read stop incomplete, never run
+/// unbounded.
 pub struct Table<T> {
     heads: Scratch<usize>,
     entries: Scratch<Entry<T>>,
-    hash: RandomState,
+    key: &'static RandomState,
 }
 
 impl<T> Default for Table<T> {
@@ -190,18 +203,18 @@ impl<T> Default for Table<T> {
         Self {
             heads: Scratch::default(),
             entries: Scratch::default(),
-            hash: RandomState::new(),
+            key: process_key(),
         }
     }
 }
 
 impl<T> Table<T> {
     pub fn hash(&self, values: impl IntoIterator<Item = impl Hash>) -> u64 {
-        let mut hash = self.hash.build_hasher();
+        let mut hasher = self.key.build_hasher();
         for value in values {
-            value.hash(&mut hash);
+            value.hash(&mut hasher);
         }
-        hash.finish()
+        std::hash::Hasher::finish(&hasher)
     }
 
     pub fn head(&self, hash: u64) -> usize {

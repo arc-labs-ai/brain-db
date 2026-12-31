@@ -164,7 +164,8 @@ mod tests {
             .expect("metadata")
             .with_entity_keys(Arc::new(fixture_entity_keys()));
         let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::from([7; 16]));
-        let keys = db.entity_keys().expect("entity keys");
+        let keys = db.entity_keys(scope).expect("entity keys");
+        let keys = &*keys;
         let entity = EntityId::new();
         let wtxn = db.write_txn().expect("write txn");
         let entity_type = entity_type_intern(
@@ -206,7 +207,8 @@ mod tests {
         wtxn.commit().expect("commit");
 
         let rtxn = db.read_txn().expect("read txn");
-        let keys = db.entity_keys().expect("entity keys");
+        let keys = db.entity_keys(scope).expect("entity keys");
+        let keys = &*keys;
         assert_eq!(
             render_subject(
                 &rtxn,

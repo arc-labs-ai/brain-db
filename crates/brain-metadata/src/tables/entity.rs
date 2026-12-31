@@ -1286,7 +1286,7 @@ mod tests {
 
     fn tag(name: &str) -> NameTag {
         InMemoryEntityKeys::new([5u8; KEY_LEN])
-            .name_tag(EntityTypeId::from(1), name)
+            .name_tag(crate::TagGeneration::FIRST, EntityTypeId::from(1), name)
             .unwrap()
     }
 

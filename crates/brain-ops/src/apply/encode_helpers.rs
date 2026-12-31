@@ -185,7 +185,8 @@ pub async fn fetch_extractor_context(
     // Each neighbour's text is sealed under its own subject's data key, so
     // the fetch needs the key source. A store with none supplies no neighbour
     // context rather than quietly supplying none of it.
-    let texts = TextReader::open(&rtxn, store.subject_keys(), scope)
+    let keys = store.subject_keys(scope);
+    let texts = TextReader::open(&rtxn, keys.as_deref().map(|keys| keys as _), scope)
         .map_err(|e| ExtractorContextError::Metadata(format!("open texts: {e}")))?;
 
     let mut neighbors: Vec<NeighborMemory> = Vec::with_capacity(config.top_m);
@@ -389,7 +390,7 @@ mod tests {
         // comes from the store the read will use.
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            store.subject_keys(),
+            store.subject_keys(scope).as_deref().map(|keys| keys as _),
             id,
             text.as_bytes(),
         )

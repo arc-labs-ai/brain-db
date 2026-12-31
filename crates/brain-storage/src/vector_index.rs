@@ -703,7 +703,9 @@ fn create_dir_durable(path: &Path) -> io::Result<()> {
     sync_directory(parent)
 }
 
-#[cfg(test)]
+// Every test here opens a vector index store, which syncs its directories;
+// Miri does not model fsync on a directory.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::frames::{FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
@@ -911,7 +913,6 @@ mod tests {
         ));
     }
 
-    #[cfg(not(miri))]
     #[test]
     fn a_chunk_read_through_its_extent_is_checked_against_its_pointer() {
         use crate::page_source::{PageFile, PageSource};
@@ -1122,7 +1123,6 @@ mod tests {
         assert!(!fixture.paths.memory_ivf_chunk_segment(a.segment()).exists());
     }
 
-    #[cfg(not(miri))]
     #[test]
     fn loading_reads_the_base_and_its_deltas_in_one_batch() {
         use crate::page_source::{PageFile, PageSource};
@@ -1236,7 +1236,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(miri))]
     fn crash_store(root: &Path) -> (SpacePaths, IndexBinding) {
         let space = brain_core::SpaceId(uuid::Uuid::from_bytes([1; 16]));
         let identity = SpaceIdentity::new(
@@ -1252,12 +1251,9 @@ mod tests {
         )
     }
 
-    #[cfg(not(miri))]
     const DELTA_CRASH_ROOT: &str = "BRAIN_VECTOR_DELTA_CRASH_ROOT";
-    #[cfg(not(miri))]
     const DELTA_CRASH_STEP: &str = "BRAIN_VECTOR_DELTA_CRASH_STEP";
 
-    #[cfg(not(miri))]
     #[test]
     #[ignore = "spawned by the manifest recovery test"]
     fn publish_delta_until_killed() {
@@ -1295,7 +1291,6 @@ mod tests {
         panic!("publisher passed {cut:?} without stopping");
     }
 
-    #[cfg(not(miri))]
     #[test]
     fn vector_manifest_recovery_after_a_killed_delta_publisher() {
         use std::os::unix::process::ExitStatusExt;

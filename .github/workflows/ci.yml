@@ -31,16 +31,40 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Archives are read by the same nextest version that wrote them.
+  NEXTEST_VERSION: 0.9.154
 
 jobs:
-  build-and-test:
-    name: Build & test
+  # The test shards' layout comes from one table, .github/scripts/test-shards.sh.
+  # `check` fails unless every lib, bin and test target of every workspace
+  # member is in exactly one group, before anything is built.
+  plan:
+    name: Plan test shards
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+      - name: Every test target is in exactly one shard group
+        run: .github/scripts/test-shards.sh check
+      - id: shards
+        name: Shard matrix
+        run: echo "matrix=$(.github/scripts/test-shards.sh matrix)" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     env:
       # Use the Ubuntu 26 compatibility compiler only for C sources; assembly
       # sources must not receive the Linux header injection.
       CC: ${{ github.workspace }}/.github/scripts/cc-ubuntu26
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
@@ -58,49 +82,184 @@ jobs:
       - name: Lockfile agrees with the manifest
         run: cargo metadata --locked --format-version 1 > /dev/null
 
-      - name: Build (workspace)
-        run: cargo build --workspace --all-targets
-
-      # Run tests only (--lib --bins --tests), NOT benches: criterion bench
-      # harnesses reject `--test-threads` and are operator-run perf tools, not
-      # CI gates (they stay compile-checked by the build step's --all-targets).
-      # Sequential link (`-j 1`) — the release-shaped link graph OOMs the 7 GB
-      # runner when N test binaries link in parallel. `--test-threads=1` keeps
-      # RUNTIME memory bounded: brain-server integration tests each spin up a
-      # shard + load the embedding model, and running them in parallel within a
-      # binary SIGKILLs the runner. `--no-fail-fast` so one crate's red test
-      # doesn't mask regressions elsewhere.
-      - name: Test (workspace, sequential link)
-        run: cargo test --workspace --lib --bins --tests --no-fail-fast -j 1 -- --test-threads=1
-
-      - name: Doc tests
-        run: cargo test --workspace --doc
-
       - name: Clippy
-        run: cargo clippy --workspace --tests --all-features -- -D warnings
+        run: cargo clippy --workspace --tests --all-features --locked -- -D warnings
 
+      # Criterion benches and examples are operator-run tools, not CI gates;
+      # they stay compile-checked here.
+      - name: Compile check (benches and examples)
+        run: cargo check --workspace --benches --examples --locked
+
+  docs:
+    name: Cargo doc
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      CC: ${{ github.workspace }}/.github/scripts/cc-ubuntu26
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
       - name: Cargo doc (warnings as errors)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --no-deps --locked
 
-      # Smoke-asserts the shipped binaries link in release mode. Catches
-      # regressions where a debug-only path masks a release-only failure
-      # (LTO / codegen-units=1 / panic=abort interactions).
+  # nextest does not run doc tests; they run here for every library of the
+  # workspace.
+  doctests:
+    name: Doc tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      CC: ${{ github.workspace }}/.github/scripts/cc-ubuntu26
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - name: Doc tests
+        run: cargo test --workspace --doc --locked
+
+  # Smoke-asserts the shipped binaries link in release mode. Catches
+  # regressions where a debug-only path masks a release-only failure
+  # (LTO / codegen-units=1 / panic=abort interactions).
+  release-smoke:
+    name: Release build smoke
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CC: ${{ github.workspace }}/.github/scripts/cc-ubuntu26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
       - name: Release build smoke (brain-server)
-        run: cargo build --release --bin brain-server
+        run: cargo build --release --bin brain-server --locked
+
+  # Builds every test binary once and archives each shard group's binaries
+  # with cargo-nextest; the test jobs run those archives without compiling.
+  build-tests:
+    name: Build tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CC: ${{ github.workspace }}/.github/scripts/cc-ubuntu26
+      # Test binaries carry no debug info (no .debug_* sections), so every test
+      # binary of the workspace fits the runner's disk and the archives stay
+      # small. A failing test still reports its name and panic message.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      # The hosted image ships toolchains this job never uses; removing them
+      # leaves room for the workspace's target directory and the archives.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/local/share/powershell /usr/share/swift
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+
+      # The test selection `cargo test --lib --bins --tests` runs: criterion
+      # bench harnesses are not test harnesses and are left out.
+      - name: Build and archive the test binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/archives"
+          for group in $(.github/scripts/test-shards.sh groups); do
+            cargo nextest archive --workspace --lib --bins --tests --locked \
+              -E "$(.github/scripts/test-shards.sh filter "$group")" \
+              --archive-file "$RUNNER_TEMP/archives/nextest-$group.tar.zst"
+          done
+          ls -l "$RUNNER_TEMP/archives"
+          df -h /
+
+      - name: Every test binary is in exactly one archive
+        run: .github/scripts/test-shards.sh check-archives "$RUNNER_TEMP/archives"
+
+      # One artifact per group of test-shards.sh, named by its file
+      # (nextest-<group>.tar.zst) and kept for one day; each test job downloads
+      # only its own group's. A group without an upload fails its test jobs.
+      - name: Upload the server archive
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/archives/nextest-server.tar.zst
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload the rest archive
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/archives/nextest-rest.tar.zst
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+
+  # One job per hash partition of a group's archive: nextest assigns each test
+  # to exactly one partition from its binary and name. The `ci` profile of
+  # .config/nextest.toml runs brain-server's tests one at a time, because each
+  # boots a shard and parallel ones exhaust the runner's memory.
+  test:
+    name: Test (${{ matrix.group }} ${{ matrix.partition }}/${{ matrix.total }})
+    needs: [plan, build-tests]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      # The tests read the source tree at the path they were built from.
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: Download the ${{ matrix.group }} archive
+        uses: actions/download-artifact@v8
+        with:
+          name: nextest-${{ matrix.group }}.tar.zst
+          path: ${{ runner.temp }}
+      # Extracting into the workspace puts every binary at the path the build
+      # job gave it, which `env!("CARGO_BIN_EXE_*")` names at compile time.
+      - name: Test
+        env:
+          GROUP: ${{ matrix.group }}
+          PARTITION: hash:${{ matrix.partition }}/${{ matrix.total }}
+        run: |
+          cargo nextest run --profile ci \
+            --archive-file "$RUNNER_TEMP/nextest-$GROUP.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" \
+            --partition "$PARTITION"
+
+  # The required check: passes only when every build and test job passed.
+  build-and-test:
+    name: Build & test
+    if: always()
+    needs: [plan, lint, docs, doctests, release-smoke, build-tests, test]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Every build and test job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
 
   miri:
     name: Miri (storage layer)
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
-      # The byte-logic tests miri DOES run (slot/payload) use proptest, which
-      # calls getcwd for its failure-persistence file; default miri isolation
-      # blocks that. Disable isolation so getcwd/fs/timers work — miri still
-      # checks UB. The mmap/WAL modules miri genuinely can't model stay gated
-      # behind #[cfg(all(test, not(miri)))].
-      MIRIFLAGS: -Zmiri-disable-isolation
       CC: ${{ github.workspace }}/.github/scripts/cc-ubuntu26
     steps:
       - uses: actions/checkout@v7
@@ -109,11 +268,11 @@ jobs:
           toolchain: nightly
           components: miri
       - name: Miri test
-        # --lib only: miri checks the unsafe byte-logic units (slot/record/
-        # payload layout + CRC). The integration tests (tests/*.rs) drive real
-        # arena/WAL file I/O (mmap, fallocate) that miri cannot model; they're
-        # covered by the normal Test job.
-        run: cargo +nightly miri test -p brain-storage --lib
+        # Runs the tests of every brain-storage module whose unsafe Miri can
+        # interpret. The script classifies each file containing unsafe code and
+        # fails when one is unclassified; file-I/O unsafe (mmap, openat, fsync)
+        # is tested natively in Build & test.
+        run: .github/scripts/miri-storage.sh
 
   audit:
     name: cargo audit

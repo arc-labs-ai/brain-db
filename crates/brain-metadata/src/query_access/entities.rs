@@ -314,13 +314,16 @@ impl ScopedRead<'_> {
                     let Some(keys) = self.admission.names else {
                         return Ok(false);
                     };
-                    keys.name_tag(kind, &normalize_name(payload.spelling()))? == tag
+                    let generation = self.tag_generation()?;
+                    keys.name_tag(generation, kind, &normalize_name(payload.spelling()))? == tag
                 }
                 Some(EntityBinding::SubjectName(tag)) => {
                     let Some(keys) = self.admission.names else {
                         return Ok(false);
                     };
-                    subject_name_tag_normalized(keys, &fold_name(payload.spelling()))? == Some(tag)
+                    let generation = self.tag_generation()?;
+                    subject_name_tag_normalized(keys, generation, &fold_name(payload.spelling()))?
+                        == Some(tag)
                 }
             };
             if !matches {

@@ -12,7 +12,7 @@ use crate::assertion_ports::{OwnerRefusal, PreparedAssertionSet};
 use crate::entity::ops::{kind_qualified_tag, name_tag_of, EntityOpError};
 use crate::entity::partial_names::name_words;
 use crate::schema::predicate::OpenPredicateName;
-use crate::tables::entity_mention::{EntityKeys, NameTag};
+use crate::tables::entity_mention::{EntityKeys, NameTag, TagGeneration};
 
 use super::assertion_projection::{
     decode_assertion_effects, EntityCreation, ProjectedPredicate, ProjectedRelation,
@@ -62,13 +62,14 @@ pub fn spelling_keys(entity_type: EntityTypeId, tag: NameTag) -> [ConflictKey; 2
 /// part-of-name lookup compares it ([`name_words`]).
 pub fn word_keys(
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     entity_type: EntityTypeId,
     spelling: &str,
 ) -> Result<Vec<ConflictKey>, EntityOpError> {
     name_words(spelling)
         .iter()
         .map(|word| {
-            let tag = keys.name_tag(entity_type, word)?;
+            let tag = keys.name_tag(generation, entity_type, word)?;
             Ok(digest(
                 ConflictKind::Word,
                 &[&entity_type.raw().to_le_bytes(), &tag],
@@ -82,10 +83,11 @@ pub fn word_keys(
 /// name reads it, so two memories staging names that fold alike conflict.
 pub fn fold_key(
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     entity_type: EntityTypeId,
     folded: &FoldedName,
 ) -> Result<ConflictKey, EntityOpError> {
-    let tag = keys.name_tag(entity_type, &folded.preimage())?;
+    let tag = keys.name_tag(generation, entity_type, &folded.preimage())?;
     Ok(digest(
         ConflictKind::Word,
         &[&entity_type.raw().to_le_bytes(), &tag],
@@ -189,13 +191,13 @@ pub fn result_keys(
         }
         for mention in &effects.mentions {
             if let Some(creation) = &mention.creation {
-                creation_keys(&mut set, keys, creation)?;
+                creation_keys(&mut set, keys, prepared.tag_generation(), creation)?;
             }
         }
     }
     for participant in &effects.participants {
         if let Some(creation) = &participant.creation {
-            creation_keys(&mut set, keys, creation)?;
+            creation_keys(&mut set, keys, prepared.tag_generation(), creation)?;
         }
     }
     Ok(set.finish())
@@ -205,18 +207,25 @@ pub fn result_keys(
 fn creation_keys(
     set: &mut ConflictKeySet,
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     creation: &EntityCreation,
 ) -> Result<(), EntityOpError> {
     let tag = match &creation.qualified_by {
-        Some(kind) => kind_qualified_tag(keys, creation.entity_type, &creation.spelling, kind)?,
-        None => name_tag_of(keys, creation.entity_type, &creation.spelling)?,
+        Some(kind) => kind_qualified_tag(
+            keys,
+            generation,
+            creation.entity_type,
+            &creation.spelling,
+            kind,
+        )?,
+        None => name_tag_of(keys, generation, creation.entity_type, &creation.spelling)?,
     };
     set.write(name_key(creation.entity_type, tag));
-    for key in word_keys(keys, creation.entity_type, &creation.spelling)? {
+    for key in word_keys(keys, generation, creation.entity_type, &creation.spelling)? {
         set.write(key);
     }
     if let Some(folded) = FoldedName::of(&creation.spelling) {
-        set.write(fold_key(keys, creation.entity_type, &folded)?);
+        set.write(fold_key(keys, generation, creation.entity_type, &folded)?);
     }
     Ok(())
 }

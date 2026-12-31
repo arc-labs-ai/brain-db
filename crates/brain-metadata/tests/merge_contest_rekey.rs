@@ -30,6 +30,7 @@ use brain_metadata::tables::contradiction::{
     contest_index_key, contradiction_outcome, ContradictionAudit,
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use redb::ReadableTable;
 
@@ -57,7 +58,7 @@ fn put_entity(db: &MetadataDb, id: EntityId, name: &str) {
         normalize_name(name),
         T0,
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -69,7 +70,7 @@ fn put_entity(db: &MetadataDb, id: EntityId, name: &str) {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 }
 
 /// A single-valued `Fact` predicate nobody declared volatile: two differing
@@ -127,10 +128,10 @@ fn contest_the_cell(
 ) -> (StatementId, StatementId) {
     let first = claim(StatementId::new(), subject, predicate, values.0, 1);
     let second = claim(StatementId::new(), subject, predicate, values.1, 2);
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), at + 1);
     statement_create(&wtxn, scope(), SessionId::NONE, &first, at).unwrap();
     statement_create(&wtxn, scope(), SessionId::NONE, &second, at + 1).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     (first.id, second.id)
 }
 

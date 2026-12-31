@@ -362,7 +362,11 @@ fn a_call_the_provider_will_not_serve_fails_the_composition_as_a_provider_failur
         ] {
             let shown = format!("{refusal:?}");
             let error = compose(text, vec![Err(refusal)]).expect_err(&shown);
-            assert_eq!(error.reason(), ComposeFailure::Provider, "{text} / {shown}");
+            assert_eq!(
+                error.reason(),
+                ComposeFailure::ProviderRefused,
+                "{text} / {shown}"
+            );
         }
     }
 }

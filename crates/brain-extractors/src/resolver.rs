@@ -99,6 +99,7 @@ use brain_metadata::entity::ops::{
     MERGE_REDIRECT_MAX_HOPS,
 };
 use brain_metadata::entity::review::{enqueue_merge_proposal, MergeReviewError};
+use brain_metadata::entity::rotation::TagSnapshot;
 use brain_metadata::entity::trigram::{
     bounded_candidates_wtxn, TrigramBounds, TrigramCandidates, TrigramOpError,
 };
@@ -442,7 +443,7 @@ fn lookup_name_tag_wtxn(
     type_id: EntityTypeId,
     candidate: &str,
 ) -> Result<Option<EntityId>, ResolverError> {
-    let tag = name_tag_of(ctx.keys, type_id, candidate)?;
+    let tag = name_tag_of(ctx.keys, wtxn.tag_generation(scope)?, type_id, candidate)?;
     let t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let bytes: Option<[u8; 16]> = t
         .get(&(scope.namespace_id, scope.space_id_bytes, type_id.raw(), tag))?
@@ -461,7 +462,7 @@ fn lookup_alias_tag_wtxn(
     type_id: EntityTypeId,
     candidate: &str,
 ) -> Result<Vec<EntityId>, ResolverError> {
-    let tag = name_tag_of(ctx.keys, type_id, candidate)?;
+    let tag = name_tag_of(ctx.keys, wtxn.tag_generation(scope)?, type_id, candidate)?;
     let t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
     let lo = (
         scope.namespace_id,

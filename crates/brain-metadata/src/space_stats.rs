@@ -32,10 +32,10 @@ pub use facet_changes::{
     FacetChange,
 };
 pub use graph_rows::{
-    materialize_statement_rows, statement_snapshot, GraphRowTable, OpenStatementRows,
-    ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,
-    StatementIndexMaintainer, StatementMaintainers, StatementRowWriter, StatementWriteTransaction,
-    UndecodableObject,
+    materialize_statement_rows, publish_clock_frame, published_head_time, statement_snapshot,
+    GraphRowTable, OpenStatementRows, ResidentStatementChanges, ResidentStatementIndexMaintainer,
+    StatementChange, StatementIndexMaintainer, StatementMaintainers, StatementRowWriter,
+    StatementWriteTransaction, UndecodableObject,
 };
 pub use header::{ControlState, SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
 pub use image::{

@@ -323,13 +323,51 @@ struct EmbeddingRow {
 }
 
 /// How one row's lanes arrived.
-#[derive(Deserialize, Debug)]
-#[serde(untagged)]
+///
+/// Decoded straight from the JSON token: a string is the packed form, an
+/// array is the lanes; anything else is refused.
+#[derive(Debug)]
 enum RowPayload {
     /// Base64 of the row's raw four-byte little-endian floats.
     Packed(String),
     /// The row's lanes as decimal JSON.
     Lanes(Vec<f32>),
+}
+
+impl<'de> Deserialize<'de> for RowPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RowPayloadVisitor)
+    }
+}
+
+/// The most lanes reserved up front from a sequence's own length hint.
+const MAX_PREALLOCATED_LANES: usize = 4096;
+
+struct RowPayloadVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RowPayloadVisitor {
+    type Value = RowPayload;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a base64 string or an array of floats")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, encoded: &str) -> Result<RowPayload, E> {
+        Ok(RowPayload::Packed(encoded.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, encoded: String) -> Result<RowPayload, E> {
+        Ok(RowPayload::Packed(encoded))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<RowPayload, A::Error> {
+        let mut lanes =
+            Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOCATED_LANES));
+        while let Some(lane) = seq.next_element::<f32>()? {
+            lanes.push(lane);
+        }
+        Ok(RowPayload::Lanes(lanes))
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +522,20 @@ mod tests {
         .expect("a body");
         let decimal = client().decode(&body).expect("array decode");
         assert_eq!(decimal, packed);
+    }
+
+    /// Both encodings decode from the provider's own bytes, whatever number
+    /// representation the JSON parser is built with: decimal lanes in
+    /// integer, fractional and exponent form, and a packed row.
+    #[test]
+    fn a_response_mixing_decimal_and_packed_rows_decodes_both() {
+        let packed = encode_row(&[0.25, -1.5, 3.0]);
+        let body = format!(
+            r#"{{"data":[{{"index":1,"embedding":"{packed}"}},{{"index":0,"embedding":[1,-0.5,2.5e-1]}}],"usage":{{"prompt_tokens":4}}}}"#
+        );
+        let (rows, tokens) = client().decode_metered(body.as_bytes()).expect("decode");
+        assert_eq!(rows, vec![vec![1.0, -0.5, 0.25], vec![0.25, -1.5, 3.0]]);
+        assert_eq!(tokens, Some(4));
     }
 
     /// The lanes are returned as served. The width a deployment can store is

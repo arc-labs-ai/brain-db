@@ -104,6 +104,25 @@ fn spawn_encode(
     glommio::spawn_local(owner.clone().persist_encode(caller, intent))
 }
 
+/// ENCODE memory `slot` into `identity` for a caller whose deadline is
+/// `deadline`, running beside the test.
+fn spawn_encode_until(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    identity: SpaceIdentity,
+    slot: u64,
+    deadline: Instant,
+) -> glommio::Task<Result<SpaceEncodeReceipt, OpError>> {
+    let caller = full_caller(identity);
+    let request = RequestId::from([slot as u8; 16]);
+    let intent = fixture.intent(identity, &caller, slot, request, 11);
+    glommio::spawn_local(
+        owner
+            .clone()
+            .persist_encode_until(caller, intent, Some(deadline)),
+    )
+}
+
 /// ENCODE memory `slot` into `identity` as a write that may share the
 /// pipeline with the writes in flight.
 fn spawn_pipelined_encode(
@@ -501,7 +520,10 @@ fn an_exhausted_write_budget_answers_backpressure_with_retry_after() {
         // The second write waited behind the held first past the lane's
         // limit and never runs. A write waiting for room is admitted once
         // the first is answered, and the refused writes left nothing behind.
-        let waiting = spawn_encode(&fixture, &owner, a, 5);
+        // Its caller's deadline outlasts the first write's apply however
+        // slowly the shard runs, so it is still waiting when room frees.
+        let waiting =
+            spawn_encode_until(&fixture, &owner, a, 5, Instant::now() + 10 * ANSWER_WITHIN);
         deliver(message, &owner, Lsn(1));
         assert_eq!(first.await.unwrap().lsn(), Lsn(1));
         assert!(matches!(

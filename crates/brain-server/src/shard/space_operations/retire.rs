@@ -190,7 +190,7 @@ impl SpaceOperations {
         let started = Instant::now();
         let outcome = self.wal.append(staged.order.wal_record()).await;
         slot.lane().record_append(started.elapsed());
-        self.hold_after_sync(&outcome).await;
+        self.hold_after_sync(outcome.as_ref().ok().copied()).await;
         #[cfg(feature = "wal-crash-test-hooks")]
         if outcome.is_ok() {
             crash::stop_if_requested(&self.stores, staged.order.identity(), crash::SYNCED);

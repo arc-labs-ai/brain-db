@@ -555,8 +555,17 @@ fn memories_backfill_audited_rerun() {
         for (id, force_rerun) in ids(1).take(2).zip([false, true]) {
             let metadata = &fixture.owner.records[0];
             let txn = metadata.write_txn().unwrap();
-            put_text_self_scoped(&txn, metadata.subject_keys(), id, b"operator rerun fixture")
-                .unwrap();
+            let scope = brain_metadata::tables::memory_payload::keying_of_row_in_write(&txn, id)
+                .unwrap()
+                .scope();
+            let keys = metadata.subject_keys(scope);
+            put_text_self_scoped(
+                &txn,
+                keys.as_deref().map(|keys| keys as _),
+                id,
+                b"operator rerun fixture",
+            )
+            .unwrap();
             let original_audit_time = 1;
             record_extracted(
                 &txn,

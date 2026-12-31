@@ -255,6 +255,7 @@ async fn history(writer: &mut Client, memory_id: u128) -> Vec<MemoryHistoryKind>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_events_filtered_resume_and_lifecycle() {
+    support_harness::install_multi_namespace_bounds();
     timeout(DEADLINE, async {
         let data = tempfile::tempdir().expect("fixture directory");
         let server = start_with_real_keystore_drain_disabled(data.path()).await;
@@ -334,6 +335,7 @@ async fn memories_events_filtered_resume_and_lifecycle() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_events_reextract_notice() {
+    support_harness::install_multi_namespace_bounds();
     timeout(DEADLINE, async {
         let data = tempfile::tempdir().expect("fixture directory");
         let server = start_with_real_keystore_drain_disabled(data.path()).await;
@@ -403,6 +405,7 @@ async fn memories_events_reextract_notice() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_events_overflow_refetch() {
+    support_harness::install_multi_namespace_bounds();
     timeout(DEADLINE, async {
         let data = tempfile::tempdir().expect("fixture directory");
         let server = start_with_real_keystore(data.path()).await;
@@ -503,6 +506,7 @@ async fn memories_events_overflow_refetch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_events_unfiltered_unknown_memory() {
+    support_harness::install_multi_namespace_bounds();
     timeout(DEADLINE, async {
         let data = tempfile::tempdir().expect("fixture directory");
         let server = start_with_real_keystore_drain_disabled(data.path()).await;
@@ -675,9 +679,9 @@ async fn native_event_continuations_keep_existing_scope_and_errors() {
     };
     use brain_protocol::{ErrorCodeWire, SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest};
 
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated event storage");
     let (provider, script) = support_occurrence::provider().await;
-    support_harness::install_multi_namespace_bounds();
     // Leave time for a local publish and transaction round trips before an idle expiry.
     let idle = Duration::from_secs(5);
     let space = support_occurrence::SPACE;

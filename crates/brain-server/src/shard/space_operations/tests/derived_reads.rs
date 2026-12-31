@@ -86,6 +86,8 @@ fn link_ports_plan_commit_and_clear_within_one_space() {
         encode(&fixture, &owner, &drain, 2, 2).await;
         // The sibling's memory holds the same subject, model and vector.
         encode_in(&fixture, &owner, &drain, fixture.sibling, 3, 3).await;
+        let first_key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        assert!(terms_cover_records(&owner, first_key).await);
 
         let targets = owner.clone().link_targets(limit()).await.unwrap();
         assert_eq!(targets.len(), 2, "{targets:?}");
@@ -147,6 +149,10 @@ fn link_ports_plan_commit_and_clear_within_one_space() {
             panic!("the revision stayed current");
         };
         assert_eq!(applied.settlements().len(), 2);
+        assert!(
+            terms_cover_records(&owner, first_key).await,
+            "a link commit keeps the term rows covering the records"
+        );
         assert!(owner
             .clone()
             .link_sources(first, limit())
@@ -484,7 +490,10 @@ fn warm_memory_index_transition_only_for_retiring_writes() {
                 let message = drain.recv_async().await.unwrap();
                 assert_eq!(message.records.len(), 1);
                 assert_eq!(message.records[0].kind, WalRecordKind::SpaceTransaction);
-                message.reply.send(Ok(vec![Lsn::ZERO])).unwrap();
+                message
+                    .reply
+                    .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn::ZERO)]))
+                    .unwrap();
             };
             let result = async {
                 match operation {
@@ -555,6 +564,8 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
         let message = drain.recv_async().await.unwrap();
         deliver(message, &owner, Lsn(3));
         derive.await.unwrap();
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        assert!(terms_cover_records(&owner, key).await);
         assert_eq!(
             owner.clone().entity_vector_targets(limit()).await.unwrap(),
             [first]
@@ -596,9 +607,12 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
         let message = drain.recv_async().await.unwrap();
         deliver(message, &owner, Lsn(4));
         assert_eq!(store.await.unwrap(), 1);
+        assert!(
+            terms_cover_records(&owner, key).await,
+            "an entity vector commit keeps the term rows covering the records"
+        );
 
         // The stored vector is in the generation's warm entity index.
-        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
         let published = owner
             .published(key, JobClass::Foreground, None)
             .await

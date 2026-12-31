@@ -91,7 +91,7 @@ use tracing::{debug, warn, Instrument as _};
 
 use super::dispatch::{LiveRevocation, LiveRevocationError};
 use crate::connection::{
-    JournalMemory, OutgoingFrame, SubscriptionJournalPage, SubscriptionOwnerLease,
+    ConnectionTasks, JournalMemory, OutgoingFrame, SubscriptionJournalPage, SubscriptionOwnerLease,
 };
 use crate::shard::{ShardFeedItem, ShardHandle};
 
@@ -184,6 +184,8 @@ pub struct SubscriptionRegistry {
     metrics: SubscriptionMetrics,
     /// Per-connection cap on pending and active subscriptions.
     max_streams: usize,
+    /// The listener's task set every delivery task joins.
+    tasks: ConnectionTasks,
 }
 
 /// Outcome of setting up event delivery on a reserved stream.
@@ -236,8 +238,8 @@ impl Drop for SubscriptionSlot {
 }
 
 impl SubscriptionRegistry {
-    pub fn new(hub: ShardEventHub, max_streams: usize) -> Self {
-        Self::with_metrics(hub, SubscriptionMetrics::default(), max_streams)
+    pub fn new(hub: ShardEventHub, max_streams: usize, tasks: ConnectionTasks) -> Self {
+        Self::with_metrics(hub, SubscriptionMetrics::default(), max_streams, tasks)
     }
 
     /// Share subscription counters with the admin exposition path.
@@ -245,6 +247,7 @@ impl SubscriptionRegistry {
         hub: ShardEventHub,
         metrics: SubscriptionMetrics,
         max_streams: usize,
+        tasks: ConnectionTasks,
     ) -> Self {
         Self {
             hub,
@@ -253,6 +256,7 @@ impl SubscriptionRegistry {
             })),
             max_streams: max_streams.max(1),
             metrics,
+            tasks,
         }
     }
 
@@ -358,7 +362,7 @@ impl SubscriptionRegistry {
             page_limit: (req.max_inflight as usize).min(PAGE_LIMIT),
             metrics: self.metrics.clone(),
         };
-        tokio::spawn(delivery.run(opening).in_current_span());
+        self.tasks.spawn(delivery.run(opening).in_current_span());
         Ok(SubscriptionSetup::Started)
     }
 
@@ -1219,7 +1223,7 @@ mod slot_reclaim_tests {
             panic!("expected two history notices");
         };
         let (hub, _) = test_hub();
-        let registry = SubscriptionRegistry::new(hub, 1);
+        let registry = SubscriptionRegistry::new(hub, 1, ConnectionTasks::new());
         let mut filter = ParsedFilter::default();
         let cursor = |item: JournalItem| SubscriptionCursor {
             generation: [4; 16],
@@ -1279,10 +1283,11 @@ mod slot_reclaim_tests {
         let db = redb::Database::builder()
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .unwrap();
-        let txn = db.begin_write().unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let memory_id = MemoryId::pack(7, 1, 1);
-        test_support::admit_pending_write(&txn, memory_id, 1, 0);
-        test_support::write_memory(&txn, RowScope::from_bytes(7, [2; 16]), memory_id).unwrap();
+        let scope = RowScope::from_bytes(7, [2; 16]);
+        test_support::admit_pending_write_at_next_position(&txn, scope, memory_id, 0);
+        test_support::write_memory(&txn, scope, memory_id).unwrap();
         test_support::hard_forget_memory(&txn, memory_id);
         let changes: [_; 4] = std::array::from_fn(|_| HistoryEvent {
             change: HistoryChange::Restored,
@@ -1319,7 +1324,7 @@ mod slot_reclaim_tests {
         );
 
         let (hub, _) = test_hub();
-        let registry = SubscriptionRegistry::new(hub, 1);
+        let registry = SubscriptionRegistry::new(hub, 1, ConnectionTasks::new());
         for filtered in [false, true] {
             let mut filter = ParsedFilter::default();
             if filtered {
@@ -1403,7 +1408,7 @@ mod slot_reclaim_tests {
     #[test]
     fn subscription_space_refusal_leaves_an_unscoped_reservation_intact() {
         let (hub, _event_tx) = test_hub();
-        let registry = SubscriptionRegistry::new(hub, 1);
+        let registry = SubscriptionRegistry::new(hub, 1, ConnectionTasks::new());
         let slot = registry.reserve(7, SpaceId::NIL).expect("reserve stream");
         let cancellation = slot.cancellation();
 
@@ -1426,7 +1431,7 @@ mod slot_reclaim_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn natural_exit_frees_slot() {
         let (hub, event_tx) = test_hub();
-        let registry = SubscriptionRegistry::new(hub, 4);
+        let registry = SubscriptionRegistry::new(hub, 4, ConnectionTasks::new());
 
         let (frame_tx, frame_rx) = flume::bounded(16);
         // Model a disconnected client: nothing will ever read frames,
@@ -1455,7 +1460,7 @@ mod slot_reclaim_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stream_id_reusable_after_natural_exit() {
         let (hub, event_tx) = test_hub();
-        let registry = SubscriptionRegistry::new(hub, 4);
+        let registry = SubscriptionRegistry::new(hub, 4, ConnectionTasks::new());
 
         let (frame_tx, frame_rx) = flume::bounded(16);
         drop(frame_rx);
@@ -1483,7 +1488,7 @@ mod slot_reclaim_tests {
     async fn churn_does_not_exhaust_cap() {
         let (hub, event_tx) = test_hub();
         let max = 3;
-        let registry = SubscriptionRegistry::new(hub, max);
+        let registry = SubscriptionRegistry::new(hub, max, ConnectionTasks::new());
 
         for id in 0..(max as u32 * 3) {
             let (frame_tx, frame_rx) = flume::bounded(16);

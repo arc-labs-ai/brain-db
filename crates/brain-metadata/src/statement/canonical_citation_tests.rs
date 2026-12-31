@@ -46,7 +46,7 @@ fn entity_statement_row() -> (StatementMetadata, MemoryId) {
     (row, source)
 }
 
-fn eligible(row: &StatementMetadata, source: MemoryId, as_of: Option<u64>) -> bool {
+fn eligible(row: &StatementMetadata, source: MemoryId) -> bool {
     let root = tempfile::tempdir().unwrap();
     let db = MetadataDb::open(root.path().join("records.redb")).unwrap();
     let txn = db.write_txn().unwrap();
@@ -73,11 +73,7 @@ fn eligible(row: &StatementMetadata, source: MemoryId, as_of: Option<u64>) -> bo
     txn.commit().unwrap();
     let txn = db.read_txn().unwrap();
     let memories = txn.open_table(MEMORIES_TABLE).unwrap();
-    let current = match as_of {
-        Some(at) => super::StatementEligibility::at(row, scope, at).is_some(),
-        None => super::has_no_withdrawal(row),
-    };
-    current && statement_has_live_citation(row, scope, &memories).unwrap()
+    super::has_no_withdrawal(row) && statement_has_live_citation(row, scope, &memories).unwrap()
 }
 
 type WithdrawalCase = (&'static str, fn(&mut StatementMetadata));
@@ -95,7 +91,7 @@ fn withdrawal_cases() -> [WithdrawalCase; 3] {
 #[test]
 fn projects_entity_with_one_local_citation() {
     let (row, expected) = entity_statement_row();
-    assert!(eligible(&row, expected, None));
+    assert!(eligible(&row, expected));
 }
 
 #[test]
@@ -104,7 +100,7 @@ fn rejects_withdrawn_rows_without_invalidation_time() {
         let (mut row, source) = entity_statement_row();
         withdraw(&mut row);
         row.record_invalidated_at_unix_nanos = None;
-        assert!(!eligible(&row, source, None), "{case}");
+        assert!(!eligible(&row, source), "{case}");
     }
 }
 
@@ -114,7 +110,7 @@ fn rejects_withdrawn_rows_with_invalidation_time() {
         let (mut row, source) = entity_statement_row();
         withdraw(&mut row);
         row.record_invalidated_at_unix_nanos = Some(EXTRACTED_AT + 1);
-        assert!(!eligible(&row, source, None), "{case}");
+        assert!(!eligible(&row, source), "{case}");
     }
 }
 
@@ -123,7 +119,7 @@ fn projects_checked_citation_with_contributor_overflow() {
     let (mut row, expected) = entity_statement_row();
     row.evidence_inline.clear();
     row.evidence_overflow_id_bytes = Some([4; 16]);
-    assert!(eligible(&row, expected, None));
+    assert!(eligible(&row, expected));
 }
 
 #[test]
@@ -132,13 +128,13 @@ fn projects_first_checked_source_with_two_contributors() {
     let mut second = row.evidence_inline[0].clone();
     second.memory_id_bytes = MemoryId::pack(NAMESPACE, 12, 0).to_be_bytes();
     row.evidence_inline.push(second);
-    assert!(eligible(&row, expected, None));
+    assert!(eligible(&row, expected));
 }
 
 #[test]
 fn rejects_cross_namespace_citation() {
     let (row, _) = entity_statement_row();
-    assert!(!eligible(&row, MemoryId::pack(NAMESPACE + 1, 11, 0), None));
+    assert!(!eligible(&row, MemoryId::pack(NAMESPACE + 1, 11, 0)));
 }
 
 #[test]
@@ -146,5 +142,5 @@ fn rejects_non_entity_subject() {
     let (mut row, source) = entity_statement_row();
     row.subject_kind = subject_kind_byte::MEMORY;
     row.subject_entity_bytes = source.to_be_bytes();
-    assert!(!eligible(&row, source, None));
+    assert!(!eligible(&row, source));
 }

@@ -232,7 +232,10 @@ impl Probe {
             super::super::super::WalReplyDisposition::for_records(&message.records).complete(
                 &self.owner.watermark,
                 message.reply,
-                Ok(lsns),
+                Ok(lsns
+                    .into_iter()
+                    .map(brain_storage::wal::DurableLsn::fixture)
+                    .collect()),
             );
         }
         let mut samples = Vec::new();

@@ -477,12 +477,23 @@ mod tests {
         }
     }
 
+    /// Artifacts whose graph holds nodes and an edge between them.
+    fn graph_bundle() -> crate::ArtifactBundle {
+        crate::ArtifactBundle::of_outputs(brain_protocol::envelope::response::EncodeStageArtifact {
+            graph: Some(crate::test_support::graph_with_nodes_and_edges()),
+            ..Default::default()
+        })
+    }
+
     fn seed_artifact(db: &MetadataDb, id: MemoryId) {
         use crate::tables::memory_payload as payload;
         let wtxn = db.write_txn().unwrap();
         let keying = payload::keying_of_row_in_write(&wtxn, id).unwrap();
-        let keys = db.subject_keys();
-        payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}").unwrap();
+        let keys = db.subject_keys(keying.scope());
+        let keys = keys
+            .as_deref()
+            .map(|keys| keys as &dyn crate::SubjectDataKeys);
+        payload::put_artifacts_keyed(&wtxn, keys, &keying, id, graph_bundle()).unwrap();
         crate::memory_frames::append_memory_frame(db, &wtxn, id, &[0.25; brain_core::VECTOR_DIM])
             .unwrap();
         wtxn.commit().unwrap();
@@ -1428,6 +1439,50 @@ mod tests {
             .is_none());
     }
 
+    /// Reclaiming one memory removes every section of its graph-bearing
+    /// artifacts and leaves another memory's graph, node ids and edge
+    /// endpoints included, reading back equal.
+    #[test]
+    fn reclaim_removes_its_graph_artifacts_and_keeps_another_memorys_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let victim_encode = sample_encode(1, 1);
+        let victim = victim_encode.memory_id;
+        let mut keeper_encode = sample_encode(2, 1);
+        keeper_encode.request_id = rid(2);
+        let keeper = keeper_encode.memory_id;
+        db.apply(1, TS, &WalPayload::Encode(victim_encode)).unwrap();
+        db.apply(2, TS + 1, &WalPayload::Encode(keeper_encode))
+            .unwrap();
+        seed_artifact(&db, victim);
+        seed_artifact(&db, keeper);
+
+        reclaim(&db, 3, victim);
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(!memory_payload::artifact_sections_present(
+            &rtxn.open_table(ARTIFACT_SECTIONS_TABLE).unwrap(),
+            victim
+        )
+        .unwrap());
+        let kept = crate::ArtifactReader::open(
+            &rtxn,
+            db.subject_keys(RowScope::from_bytes(1, aid(1).into()))
+                .as_deref()
+                .map(|keys| keys as _),
+            RowScope::from_bytes(1, aid(1).into()),
+        )
+        .unwrap()
+        .bundle(keeper)
+        .unwrap()
+        .expect("the other memory keeps its artifacts");
+        assert_eq!(kept, graph_bundle());
+        assert_eq!(
+            kept.graph(),
+            Some(&crate::test_support::graph_with_nodes_and_edges())
+        );
+    }
+
     #[test]
     fn reclaim_takes_the_adjacent_edges_evidence_and_undo_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -1508,10 +1563,12 @@ mod tests {
         let keying = crate::tables::memory_payload::keying_of_row_in_write(&txn, victim).unwrap();
         crate::tables::memory_payload::put_artifacts_keyed(
             &txn,
-            db.subject_keys(),
+            db.subject_keys(keying.scope())
+                .as_deref()
+                .map(|keys| keys as _),
             &keying,
             victim,
-            b"{}",
+            graph_bundle(),
         )
         .unwrap();
         let frames = pin.generation().frame_paths().unwrap();

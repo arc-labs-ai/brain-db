@@ -26,7 +26,9 @@ use brain_metadata::tables::edge::{
 use brain_metadata::tables::entity_mention::{
     fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
 };
-use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{
+    memory_scope_index_put, MemoryMetadata, MemoryVersion, MEMORIES_TABLE,
+};
 use brain_metadata::{InMemoryEntityKeys, RowScope, SpacePlacements};
 use brain_ops::{NativeSpaceRead, OpError};
 use brain_protocol::envelope::request::RequestBody;
@@ -261,6 +263,9 @@ fn seed() -> Seeded {
     let db = records(&fixture, space);
     let txn = StatementWriteTransaction::begin(&db, None).unwrap();
     let scope = RowScope::new(fixture.namespace(), space);
+    // One graph member published at the next WAL position: reads see only
+    // published versions.
+    txn.begin_fixture_graph(scope);
     let keys = fixture_entity_keys();
     let priya = EntityId::from_bytes([1; 16]);
     let clinic = EntityId::from_bytes([2; 16]);
@@ -316,9 +321,7 @@ fn seed() -> Seeded {
             4,
             1,
         );
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .insert(id.to_be_bytes(), &row)
+        MemoryVersion::write_head(&txn, &mut txn.open_table(MEMORIES_TABLE).unwrap(), &row)
             .unwrap();
         memory_scope_index_put(
             &txn,
@@ -347,7 +350,7 @@ fn seed() -> Seeded {
             .unwrap();
         }
     }
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, 1, &keys);
     Seeded {
         fixture,
         priya,

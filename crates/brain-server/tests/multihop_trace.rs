@@ -989,7 +989,12 @@ fn aggregate_trace_budget(identity: &RecallTraceIdentity) {
 fn occurrence_candidates(evidence: &str) -> JsonValue {
     let roles: Vec<_> = NAMES
         .iter()
-        .map(|name| json!({"role": "participant", "quote": name, "description": null}))
+        .map(|name| {
+            json!({
+                "role": "participant", "quote": name, "description": null,
+                "name": name, "kind": "person",
+            })
+        })
         .collect();
     let mut occurrence = json!({
         "id": null, "quote": evidence,

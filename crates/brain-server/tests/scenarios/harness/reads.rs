@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use brain_core::nodes::assertion_derivation::OpenedRole;
+use brain_core::nodes::assertion_derivation::{ComposeFailure, OpenedRole};
 use brain_core::nodes::Polarity;
 use brain_metadata::open_reference::{OpenReferenceKey, OpenReferences};
 use brain_metadata::tables::entity::{ENTITIES_TABLE, ENTITY_DESCRIPTION_KEYS_TABLE};
@@ -239,13 +239,15 @@ fn described_on(
         Err(error) => panic!("open the description keys: {error}"),
     };
     let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    let generation = brain_metadata::entity::rotation::TagSnapshot::tag_generation(txn, scope)
+        .expect("read the space's tag generation");
     let mut found = BTreeSet::new();
     let anchors = std::iter::once(None).chain(
         live.iter()
             .map(|anchor| Some(brain_core::EntityId::from_bytes(*anchor))),
     );
     for anchor in anchors {
-        let Some(key) = OpenReferenceKey::anchored_description(keys, words, anchor)
+        let Some(key) = OpenReferenceKey::anchored_description(keys, generation, words, anchor)
             .expect("the space key is loaded")
         else {
             return found;
@@ -603,6 +605,16 @@ impl Lab {
                 opened.rows().iter().map(|row| row.0.clone()).collect()
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// The composition failure the receipt of `memory` keeps, when its
+    /// compose stage failed.
+    pub async fn compose_failure(&mut self, memory: u128) -> Option<ComposeFailure> {
+        let view = self.inspected(SPACE, memory).await?;
+        match view.receipt?.compose {
+            ComposeReceiptView::Failed(failure) => Some(failure),
+            _ => None,
         }
     }
 

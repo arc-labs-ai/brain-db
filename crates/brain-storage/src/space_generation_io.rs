@@ -900,7 +900,9 @@ fn unlink_at(parent: &Directory, name: &OsStr, directory: bool) -> io::Result<()
     }
 }
 
-#[cfg(test)]
+// Every test stages or opens a generation through non-blocking `openat`,
+// which Miri does not model.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::{NamespacePaths, NamespaceUuid};

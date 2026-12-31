@@ -90,12 +90,6 @@ impl Oracle {
         assert_eq!(hits.len(), candidates.len(), "one hit per logical document");
         (frontier.unwrap(), candidates)
     }
-
-    fn holders(&self, terms: &[String]) -> Vec<u64> {
-        self.retriever
-            .memory_term_holders(self.lexical.space, self.lexical.identity(), terms)
-            .unwrap()
-    }
 }
 
 async fn snapshot(
@@ -182,7 +176,8 @@ async fn assert_recall_membership(oracle: &Oracle, owner: &DocumentOwner, fixtur
         .chain(lexical_terms("unlisted"))
         .collect();
     let analyzed: Vec<_> = analyzed.into_iter().collect();
-    for (term, holders) in analyzed.iter().zip(oracle.holders(&analyzed)) {
+    for term in &analyzed {
+        let holders = memberships.iter().filter(|(_, held)| held == term).count() as u64;
         assert_eq!(terms.document_frequency(term).unwrap(), holders, "{term}");
         let inverted = terms
             .memories(term)
@@ -271,7 +266,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
     #[test]
-    fn covered_memory_candidates_and_cue_holders_agree_with_tantivy_through_fact_and_memory_lifecycles(
+    fn covered_candidates_agree_with_tantivy_and_cue_holders_count_the_memory_documents_through_lifecycles(
         first_evidence in 1_u8..(1 << MEMORIES),
         other_evidence in 1_u8..(1 << MEMORIES),
         replacement_evidence in 1_u8..(1 << MEMORIES),

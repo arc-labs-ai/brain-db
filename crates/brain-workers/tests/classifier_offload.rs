@@ -203,8 +203,14 @@ fn cancel_flag_stops_call_and_drain_returns() {
         let schema = active_schema();
         let input = detect_input(&schema, "Alice", Instant::now() + Duration::from_secs(5));
         let request = GroupedClassifyRequest::new(&input, None).unwrap();
-        let prediction =
-            offload.predict_grouped(Arc::new(WindowedModel { entered }), request, cancel.clone());
+        // The prediction runs as its caller's task does: polled from the
+        // start, so it is admitted and enters the classifier.
+        let prediction = glommio::spawn_local(offload.predict_grouped(
+            Arc::new(WindowedModel { entered }),
+            request,
+            cancel.clone(),
+        ))
+        .detach();
         glommio::timer::timeout(Duration::from_secs(1), async {
             running.recv_async().await.unwrap();
             Ok(())
@@ -219,7 +225,10 @@ fn cancel_flag_stops_call_and_drain_returns() {
         })
         .await
         .expect("the admitted classifier call must stop when cancelled");
-        let outcome = prediction.await.unwrap();
+        let outcome = prediction
+            .await
+            .expect("the prediction task completes")
+            .unwrap();
         assert!(matches!(outcome, GroupedClassifyOutcome::Deferred(_)));
     });
 }

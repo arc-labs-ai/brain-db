@@ -1907,6 +1907,189 @@ fn a_yearless_date_takes_the_nearest_year_on_the_side_its_modality_allows() {
     assert_eq!(YearSide::for_modality(Modality::Possible), None);
 }
 
+#[test]
+fn an_unplaced_day_is_valid_and_stays_unresolved_without_a_reference() {
+    // Ward rota "physio on Tuesday", lease "rent due on the 15th", maintenance "Friday at
+    // 10:00", payroll "around the 1st": one day in some week or month, never bounded.
+    for value in [
+        "XXXX-WXX-2",
+        "XXXX-WXX-7",
+        "XXXX-WXX-5T10:00",
+        "XXXX-WXX-5?",
+        "XXXX-WXX-5~",
+        "XXXX-XX-15",
+        "XXXX-XX-31",
+        "XXXX-XX-15T09:30",
+        "XXXX-XX-01~",
+    ] {
+        let time = uncited_time(value).unwrap_or_else(|error| panic!("{value}: {error}"));
+        let bounds = time.resolve(|_| None);
+        assert_eq!(bounds.start(), AssertionTimeBound::Unresolved, "{value}");
+        assert_eq!(bounds.end(), AssertionTimeBound::Unresolved, "{value}");
+    }
+}
+
+/// Values that look like an unplaced day but state a week, a sign, or a weekday or day of the
+/// month no calendar has.
+const NOT_UNPLACED_DAYS: [&str; 12] = [
+    "XXXX-W05-2",
+    "XXXX-WXX-0",
+    "XXXX-WXX-8",
+    "XXXX-WXX-55",
+    "XXXX-wXX-2",
+    "XXXX-WX-2",
+    "-XXXX-WXX-2",
+    "XXXX-XX-00",
+    "XXXX-XX-32",
+    "XXXX-XX-5",
+    "XXXX-WXX-5T25:00",
+    "XXXX-XX-15T10:61",
+];
+
+#[test]
+fn a_stated_week_a_sign_or_a_day_no_calendar_has_is_no_unplaced_day() {
+    for value in NOT_UNPLACED_DAYS {
+        assert!(uncited_time(value).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn a_weekday_keeps_its_clock_and_qualifier_when_dated_on_its_modality_side() {
+    use brain_core::nodes::{weekday_from_reference, year_from_reference, YearSide};
+
+    // Written Friday 2026-12-18 at noon.
+    let reference = TimePoint::Civil(CivilDateTime::new(2026, 12, 18, 12, 0, 0, 0).unwrap());
+    for (value, side, expected) in [
+        // Maintenance log "the pump was serviced on Friday at 10:00": the Friday before.
+        ("XXXX-WXX-5T10:00", YearSide::NotAfter, "2026-12-11T10:00"),
+        // Clinical note "she fell on Friday, I think".
+        ("XXXX-WXX-5?", YearSide::NotAfter, "2026-12-11?"),
+        ("XXXX-WXX-5T10:00~", YearSide::NotAfter, "2026-12-11T10:00~"),
+        // Logistics "the truck is booked for Monday at 07:30": the coming Monday.
+        ("XXXX-WXX-1T07:30", YearSide::NotBefore, "2026-12-21T07:30"),
+        ("XXXX-WXX-1%", YearSide::NotBefore, "2026-12-21%"),
+    ] {
+        let dated = weekday_from_reference(value, reference, None, side);
+        assert_eq!(dated.as_deref(), Some(expected), "{value} {side:?}");
+        assert!(uncited_time(expected).is_ok(), "{expected}");
+        assert_eq!(year_from_reference(value, reference, None, side), None);
+    }
+    // The yearless equivalent carries its clock and qualifier the same way.
+    assert_eq!(
+        year_from_reference("XXXX-12-11T10:00", reference, None, YearSide::NotAfter).as_deref(),
+        Some("2026-12-11T10:00?")
+    );
+    // A day of the month and anything that is not an unplaced day is never dated.
+    for value in NOT_UNPLACED_DAYS
+        .iter()
+        .copied()
+        .chain(["XXXX-XX-15", "XXXX-03-03"])
+    {
+        assert_eq!(
+            weekday_from_reference(value, reference, None, YearSide::NotAfter),
+            None,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn every_reader_of_an_unplaced_day_agrees_on_what_is_one() {
+    use brain_core::nodes::{weekday_from_reference, year_from_reference, YearSide};
+    use brain_core::time::{RecurrenceRule, UnplacedDate, UnplacedTime};
+
+    let reference = TimePoint::Civil(CivilDateTime::new(2026, 12, 18, 12, 0, 0, 0).unwrap());
+    // (value, the rule it repeats by, whether a weekday reference reads it, whether a
+    // yearless reference reads it).
+    for (value, rule, weekday, yearless) in [
+        ("XXXX-WXX-2", Some("FREQ=WEEKLY;BYDAY=TU"), true, false),
+        (
+            "XXXX-WXX-5T10:00",
+            Some("FREQ=WEEKLY;BYDAY=FR"),
+            true,
+            false,
+        ),
+        ("XXXX-WXX-5?", Some("FREQ=WEEKLY;BYDAY=FR"), true, false),
+        (
+            "XXXX-XX-15",
+            Some("FREQ=MONTHLY;BYMONTHDAY=15"),
+            false,
+            false,
+        ),
+        (
+            "XXXX-XX-15T09:30~",
+            Some("FREQ=MONTHLY;BYMONTHDAY=15"),
+            false,
+            false,
+        ),
+        (
+            "XXXX-03-03",
+            Some("FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=3"),
+            false,
+            true,
+        ),
+        (
+            "XXXX-03-03T10:15%",
+            Some("FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=3"),
+            false,
+            true,
+        ),
+        ("XXXX-03", Some("FREQ=YEARLY;BYMONTH=3"), false, true),
+        ("XXXX-W05-2", None, false, false),
+        ("XXXX-WXX-0", None, false, false),
+        ("XXXX-WXX-8", None, false, false),
+        ("XXXX-wXX-2", None, false, false),
+        ("XXXX-WX-2", None, false, false),
+        ("-XXXX-WXX-2", None, false, false),
+        ("XXXX-XX-00", None, false, false),
+        ("XXXX-XX-32", None, false, false),
+        ("XXXX-02-30", None, false, false),
+        ("XXXX-03T10:00", None, false, false),
+        ("XXXX-WXX-5T25:00", None, false, false),
+        ("XXXX-03-03T10:61", None, false, false),
+        ("2026-12-15", None, false, false),
+    ] {
+        let parsed = UnplacedTime::parse(value);
+        assert_eq!(parsed.is_some(), rule.is_some(), "{value}");
+        assert_eq!(
+            RecurrenceRule::from_unspecified(value)
+                .map(|rule| rule.to_string())
+                .as_deref(),
+            rule,
+            "{value}"
+        );
+        assert_eq!(
+            weekday_from_reference(value, reference, None, YearSide::NotAfter).is_some(),
+            weekday,
+            "{value}"
+        );
+        assert_eq!(
+            parsed.is_some_and(|time| matches!(time.date(), UnplacedDate::Weekday(_))),
+            weekday,
+            "{value}"
+        );
+        assert_eq!(
+            year_from_reference(value, reference, None, YearSide::NotAfter).is_some(),
+            yearless,
+            "{value}"
+        );
+        // An unplaced day is an assertion time that is never bounded; a single value every
+        // reader refuses is no assertion time either.
+        let time = uncited_time(value);
+        match rule {
+            Some(_) => assert_eq!(
+                time.unwrap().resolve(|_| None).start(),
+                AssertionTimeBound::Unresolved,
+                "{value}"
+            ),
+            None if value.starts_with('X') || value.starts_with('-') => {
+                assert!(time.is_err(), "{value}");
+            }
+            None => {}
+        }
+    }
+}
+
 /// A state dated only by a calendar period ("as of today", "in March") holds
 /// from that period on; its validity ends only where the expression states an
 /// end: an interval with a dated end, or an anchor that bounds it from above.

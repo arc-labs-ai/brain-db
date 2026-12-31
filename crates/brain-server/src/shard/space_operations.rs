@@ -34,7 +34,7 @@ use brain_ops::index::text_indexer::statement::{
     StatementPublicationError, StatementTextBatch, TrackedPublication,
 };
 use brain_ops::index::text_indexer::{project_lexical_subject, LexicalChange, LexicalUpdates};
-use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
+use brain_ops::writer::{ChannelWalSink, WalSinkError};
 use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
 #[cfg(test)]
@@ -48,7 +48,7 @@ use brain_protocol::{
     TxnBeginResponse, SPACE_LIST_MAX_LIMIT, SPACE_LIST_MAX_SCAN,
 };
 use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
-use brain_storage::wal::Lsn;
+use brain_storage::wal::{DurableLsn, Lsn};
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::DerivationMemberOutcome;
 use parking_lot::Mutex;
@@ -90,6 +90,7 @@ mod flow;
 mod history_expiry;
 mod hype_entities;
 mod ivf_files;
+mod key_rotation;
 mod lexical_publisher;
 mod maintenance_refusal;
 mod memory_ann_build;
@@ -131,6 +132,9 @@ pub use erasure::{
     SubjectEraseError, SubjectErasure,
 };
 use errors::{owner_faulted, space_retiring, unavailable, use_refusal};
+pub use key_rotation::{
+    logged_rotation, settle_opened_generation, GenerationKeyCustody, KeyRotation,
+};
 pub use payload_keys::PayloadKeys;
 #[cfg(test)]
 use reads::RecallCancellation;
@@ -222,6 +226,10 @@ pub struct SpaceOperations {
     wal_sync_marker: Option<PathBuf>,
     #[cfg(test)]
     stops_before_lexical_publication: bool,
+    /// Lexical publication steps the lane refuses as expired before running
+    /// them, as a lane queued past their deadline refuses them.
+    #[cfg(test)]
+    expired_lexical_steps: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     stops_before_statement_visibility_ack: bool,
     /// Ends every disk probe's share once its chunk round is read.
@@ -560,6 +568,8 @@ impl SpaceOperations {
             wal_sync_marker: None,
             #[cfg(test)]
             stops_before_lexical_publication: false,
+            #[cfg(test)]
+            expired_lexical_steps: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             stops_before_statement_visibility_ack: false,
             #[cfg(test)]
@@ -1394,6 +1404,9 @@ impl SpaceOperations {
             LaneJob::Write(group) => self.run_write(key, slot, group).await,
             LaneJob::Retire(retire) => self.run_retire(key, slot, retire).await,
             LaneJob::Stats(step) => step.run(slot).await,
+            LaneJob::Lexical(step) if self.expires_lexical_step() => step.refuse(
+                OpError::Overloaded("lexical publication step expired in its lane".into()),
+            ),
             LaneJob::Lexical(step) => step.run(self, key, slot).await,
             LaneJob::TermSummary(step) => step.run(self, slot).await,
             LaneJob::DiskIvf(step) => step.run(self, slot).await,
@@ -1497,7 +1510,7 @@ impl SpaceOperations {
     ) {
         let (records, mut members) = logged_writes(writes);
         let started = Instant::now();
-        let logged = self.wal.append_many(records).await;
+        let logged = self.wal.append_durable(records).await;
         let durable_at = Instant::now();
         slot.lane()
             .record_append(durable_at.saturating_duration_since(started));
@@ -1507,7 +1520,8 @@ impl SpaceOperations {
             member.durable(durable_at);
         }
         if let Some(first) = members.first() {
-            self.hold_after_sync(&first.outcome).await;
+            self.hold_after_sync(first.outcome.as_ref().ok().map(|lsn| lsn.lsn()))
+                .await;
         }
         let stages: Vec<_> = members
             .iter()
@@ -1682,7 +1696,8 @@ impl SpaceOperations {
             );
             match pending {
                 PendingWrite::Derivations(pending, reply) => {
-                    let (effect, result, clock) = pending.finish(&ctx, outcome);
+                    let (effect, result, clock) =
+                        pending.finish(&ctx, outcome.map(DurableLsn::lsn));
                     (effect, AppliedReply::Derivations(reply, result, clock))
                 }
                 pending => {
@@ -2205,16 +2220,14 @@ impl SpaceOperations {
                 Ok(())
             }
             Err(PublicationFailure::Deferred(error)) => {
-                self.lexical_publisher
-                    .awaits_indexer(published.identity(), key);
                 tracing::debug!(
                     namespace = key.namespace().raw(),
                     space = %key.space().0,
                     changes = members.len(),
                     %error,
                     "statement lexical publication deferred; its changes stay pending, with no \
-                     attempt consumed, until the statement indexer's next announcement or the \
-                     space's next admission",
+                     attempt consumed, until the publication's retry time, the statement \
+                     indexer's next announcement or the space's next admission",
                 );
                 Err(PublicationFailure::Deferred(error))
             }
@@ -2258,7 +2271,7 @@ impl SpaceOperations {
         let outcomes = match recorded {
             Ok(outcomes) => outcomes,
             Err(record_error) => {
-                self.lexical_publisher.awaits_indexer(identity, key);
+                self.lexical_publisher.attempt_failed(identity, key, 0);
                 tracing::warn!(
                     namespace = key.namespace().raw(),
                     space = %key.space().0,
@@ -2266,8 +2279,8 @@ impl SpaceOperations {
                     %error,
                     %record_error,
                     "statement lexical publication failed and the failure could not be recorded; \
-                     its changes stay pending for the statement indexer's next announcement or \
-                     the space's next admission",
+                     its changes stay pending for the retry backoff, the statement indexer's next \
+                     announcement or the space's next admission",
                 );
                 return;
             }
@@ -2291,7 +2304,8 @@ impl SpaceOperations {
             }
         }
         if summary.retrying > 0 {
-            self.lexical_publisher.awaits_indexer(identity, key);
+            self.lexical_publisher
+                .attempt_failed(identity, key, summary.attempt);
         }
         summary.log(key, error);
         if abandoned.changes > 0 {
@@ -2316,6 +2330,23 @@ impl SpaceOperations {
 
     #[cfg(not(test))]
     fn stops_before_lexical_publication(&self) -> bool {
+        false
+    }
+
+    /// Whether the lane refuses this lexical publication step as expired.
+    #[cfg(test)]
+    fn expires_lexical_step(&self) -> bool {
+        self.expired_lexical_steps
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+    }
+
+    #[cfg(not(test))]
+    fn expires_lexical_step(&self) -> bool {
         false
     }
 
@@ -2460,7 +2491,7 @@ impl SpaceOperations {
         key: SlotKey,
         ctx: &LaneCtx<'_>,
         pending: PendingWrite,
-        outcome: Result<Lsn, WalSinkError>,
+        outcome: Result<DurableLsn, WalSinkError>,
     ) -> (Effect, writes::Answer) {
         let (effect, answer) = writes::finish(ctx, pending, outcome).into_parts();
         if let Effect::Applied { lexical, .. } = &effect {
@@ -2483,9 +2514,9 @@ impl SpaceOperations {
 
     /// Under the crash-test hooks, a configured marker records a synced
     /// LSN and the write never settles, as if the process died after sync.
-    async fn hold_after_sync(&self, outcome: &Result<Lsn, WalSinkError>) {
+    async fn hold_after_sync(&self, synced: Option<Lsn>) {
         #[cfg(feature = "wal-crash-test-hooks")]
-        if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, outcome) {
+        if let (Some(marker), Some(lsn)) = (&self.wal_sync_marker, synced) {
             std::fs::write(marker, lsn.raw().to_string())
                 .expect("write post-sync crash-test marker");
             loop {
@@ -2493,7 +2524,7 @@ impl SpaceOperations {
             }
         }
         #[cfg(not(feature = "wal-crash-test-hooks"))]
-        let _ = outcome;
+        let _ = synced;
     }
 }
 
@@ -2600,7 +2631,7 @@ struct LoggedWrite {
     pending: PendingWrite,
     notifications: writes::LaneNotifications,
     derivation_record: Option<DerivationRecord>,
-    outcome: Result<Lsn, WalSinkError>,
+    outcome: Result<DurableLsn, WalSinkError>,
 }
 
 impl LoggedWrite {
@@ -2635,7 +2666,7 @@ impl TryFrom<LoggedWrite> for SyncedEncode {
             } if pending.predecessor().is_none() => Ok(Self {
                 pending,
                 reply,
-                lsn,
+                lsn: lsn.lsn(),
                 notifications,
                 derivation_record,
             }),
@@ -2709,9 +2740,9 @@ fn logged_writes(
 
 /// Each logged write's disposition: its own LSN, or the append's failure.
 fn member_outcomes(
-    logged: Result<Vec<Lsn>, WalSinkError>,
+    logged: Result<Vec<DurableLsn>, WalSinkError>,
     members: usize,
-) -> Vec<Result<Lsn, WalSinkError>> {
+) -> Vec<Result<DurableLsn, WalSinkError>> {
     match logged {
         Ok(lsns) if lsns.len() == members => lsns.into_iter().map(Ok).collect(),
         Ok(lsns) => (0..members)
@@ -2837,8 +2868,8 @@ impl LexicalFailureSummary {
             max_attempts = MAX_LEXICAL_PUBLICATION_ATTEMPTS,
             %error,
             "statement lexical publication failed; retrying changes are published again after \
-             the statement indexer's next announcement or the space's next admission, a halted \
-             change halts its write",
+             the retry backoff, the statement indexer's next announcement or the space's next \
+             admission, a halted change halts its write",
         );
     }
 }

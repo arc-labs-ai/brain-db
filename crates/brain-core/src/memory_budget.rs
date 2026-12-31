@@ -13,10 +13,20 @@
 //! A ceiling the machine would not report is [`Ceiling::Unsensed`]: every
 //! reservation is granted and counted, because there is nothing to refuse
 //! against, and the ledger still says what was promised.
+//!
+//! A consumer that would rather wait than be refused queues with
+//! [`MemoryBudget::reserve_queued`]: queued reservations are granted in
+//! arrival order as dropped grants return their bytes, the queue holds at most
+//! the waiters its caller allows, and a reservation dropped before it is
+//! granted leaves the queue and the ledger as they were.
 
-use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::pin::Pin;
+use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 
 /// Everything that reserves bytes against the [`MemoryBudget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -176,12 +186,72 @@ impl CacheRefusal {
     }
 }
 
+/// A queued reservation the budget refused before it waited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum QueueRefusal {
+    /// The queue already holds as many waiters as the caller allows.
+    #[error("{consumer} reservation queue holds its limit of {waiters} waiters")]
+    Full {
+        consumer: CacheConsumer,
+        waiters: NonZeroUsize,
+    },
+    /// The reservation exceeds the whole ceiling, so no release can grant it.
+    #[error(transparent)]
+    ExceedsCeiling(#[from] CacheRefusal),
+}
+
+/// One queued reservation, in arrival order.
+#[derive(Debug)]
+struct Waiter {
+    ticket: u64,
+    waker: Option<Waker>,
+}
+
+#[derive(Debug, Default)]
+struct WaitQueue {
+    waiters: VecDeque<Waiter>,
+    next_ticket: u64,
+}
+
+impl WaitQueue {
+    /// The waker of the waiter at the head, the only one that may reserve
+    /// next. The caller wakes it after releasing the queue's lock.
+    fn head_waker(&mut self) -> Option<Waker> {
+        self.waiters.front_mut().and_then(|head| head.waker.take())
+    }
+}
+
 #[derive(Debug)]
 struct Ledger {
     ceiling: Ceiling,
     reserved: AtomicU64,
     by_consumer: [AtomicU64; CacheConsumer::ALL.len()],
+    /// Queued reservations; `waiting` mirrors its length so a dropped grant
+    /// takes the lock only when someone waits.
+    queue: Mutex<WaitQueue>,
+    waiting: AtomicUsize,
     _parent_grant: Option<CacheGrant>,
+}
+
+impl Ledger {
+    fn queue(&self) -> MutexGuard<'_, WaitQueue> {
+        // The queue holds no invariant a panicking holder could break
+        // halfway: every critical section is a push, a pop or a removal.
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wake the head waiter after bytes returned to the ledger.
+    fn released(&self) {
+        // Pairs with the fence in `QueuedReservation::poll`: either this load
+        // sees the waiter, or the waiter's reservation sees the returned bytes.
+        fence(Ordering::SeqCst);
+        if self.waiting.load(Ordering::Relaxed) > 0 {
+            let waker = self.queue().head_waker();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
 }
 
 /// The process's memory budget. Cloning shares the one ledger.
@@ -204,6 +274,8 @@ impl MemoryBudget {
                 _parent_grant: parent_grant,
                 reserved: AtomicU64::new(0),
                 by_consumer: std::array::from_fn(|_| AtomicU64::new(0)),
+                queue: Mutex::new(WaitQueue::default()),
+                waiting: AtomicUsize::new(0),
             }),
         }
     }
@@ -221,32 +293,73 @@ impl MemoryBudget {
     /// sensed ceiling, or past `u64::MAX`. A refused reservation changes
     /// nothing.
     pub fn reserve(&self, consumer: CacheConsumer, bytes: u64) -> Result<CacheGrant, CacheRefusal> {
+        reserve_on(&self.ledger, consumer, bytes)
+    }
+
+    /// Reserve `bytes` for `consumer`, waiting behind earlier queued
+    /// reservations until released bytes cover it.
+    ///
+    /// Queued reservations are granted in arrival order: only the head of the
+    /// queue reserves, and a reservation that fits while others wait still
+    /// queues behind them. The returned future resolves to the grant; dropping
+    /// it before then leaves the queue and reserves nothing. Waiting takes no
+    /// thread: the future is woken by the drop that returns the bytes.
+    /// [`Self::reserve`] does not queue and may take bytes ahead of waiters.
+    ///
+    /// # Errors
+    /// [`QueueRefusal::Full`] when `max_waiters` reservations already wait;
+    /// [`QueueRefusal::ExceedsCeiling`] when `bytes` exceeds the whole sensed
+    /// ceiling. A refusal changes nothing.
+    pub fn reserve_queued(
+        &self,
+        consumer: CacheConsumer,
+        bytes: u64,
+        max_waiters: NonZeroUsize,
+    ) -> Result<QueuedReservation, QueueRefusal> {
         let limit = self.ledger.ceiling.bytes().unwrap_or(u64::MAX);
-        let mut reserved = self.ledger.reserved.load(Ordering::Acquire);
-        loop {
-            let Some(total) = reserved.checked_add(bytes).filter(|total| *total <= limit) else {
-                return Err(CacheRefusal {
+        if bytes > limit {
+            return Err(QueueRefusal::ExceedsCeiling(CacheRefusal {
+                consumer,
+                requested: bytes,
+                available: limit.saturating_sub(self.reserved_bytes()),
+            }));
+        }
+        let mut queue = self.ledger.queue();
+        if queue.waiters.is_empty() {
+            if let Ok(grant) = reserve_on(&self.ledger, consumer, bytes) {
+                return Ok(QueuedReservation {
+                    ledger: Arc::clone(&self.ledger),
                     consumer,
-                    requested: bytes,
-                    available: limit.saturating_sub(reserved),
+                    bytes,
+                    state: Queued::Granted(grant),
                 });
-            };
-            match self.ledger.reserved.compare_exchange_weak(
-                reserved,
-                total,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => reserved = current,
             }
         }
-        self.ledger.by_consumer[consumer.slot()].fetch_add(bytes, Ordering::AcqRel);
-        Ok(CacheGrant {
+        if queue.waiters.len() >= max_waiters.get() {
+            return Err(QueueRefusal::Full {
+                consumer,
+                waiters: max_waiters,
+            });
+        }
+        let ticket = queue.next_ticket;
+        queue.next_ticket += 1;
+        queue.waiters.push_back(Waiter {
+            ticket,
+            waker: None,
+        });
+        self.ledger.waiting.fetch_add(1, Ordering::Relaxed);
+        Ok(QueuedReservation {
             ledger: Arc::clone(&self.ledger),
             consumer,
             bytes,
+            state: Queued::Waiting(ticket),
         })
+    }
+
+    /// Reservations queued and not yet granted.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.ledger.waiting.load(Ordering::Relaxed)
     }
 
     /// Reserve a fixed envelope whose grants keep the parent reservation alive.
@@ -333,6 +446,39 @@ impl MemoryBudget {
     }
 }
 
+fn reserve_on(
+    ledger: &Arc<Ledger>,
+    consumer: CacheConsumer,
+    bytes: u64,
+) -> Result<CacheGrant, CacheRefusal> {
+    let limit = ledger.ceiling.bytes().unwrap_or(u64::MAX);
+    let mut reserved = ledger.reserved.load(Ordering::Acquire);
+    loop {
+        let Some(total) = reserved.checked_add(bytes).filter(|total| *total <= limit) else {
+            return Err(CacheRefusal {
+                consumer,
+                requested: bytes,
+                available: limit.saturating_sub(reserved),
+            });
+        };
+        match ledger.reserved.compare_exchange_weak(
+            reserved,
+            total,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(current) => reserved = current,
+        }
+    }
+    ledger.by_consumer[consumer.slot()].fetch_add(bytes, Ordering::AcqRel);
+    Ok(CacheGrant {
+        ledger: Arc::clone(ledger),
+        consumer,
+        bytes,
+    })
+}
+
 /// Bytes one consumer holds against the [`MemoryBudget`]; returned on drop.
 #[derive(Debug)]
 #[must_use = "a grant returns its bytes to the budget the moment it is dropped"]
@@ -360,6 +506,89 @@ impl Drop for CacheGrant {
     fn drop(&mut self) {
         self.ledger.by_consumer[self.consumer.slot()].fetch_sub(self.bytes, Ordering::AcqRel);
         self.ledger.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.ledger.released();
+    }
+}
+
+#[derive(Debug)]
+enum Queued {
+    /// Granted, not yet handed to the caller.
+    Granted(CacheGrant),
+    /// Waiting in the queue under this ticket.
+    Waiting(u64),
+    /// Handed to the caller.
+    Done,
+}
+
+/// A reservation waiting its turn in a [`MemoryBudget`]'s queue; resolves to
+/// the [`CacheGrant`]. Dropped before it resolves, it leaves the queue and
+/// holds nothing.
+#[derive(Debug)]
+#[must_use = "a queued reservation waits only while it is polled, and leaves the queue when dropped"]
+pub struct QueuedReservation {
+    ledger: Arc<Ledger>,
+    consumer: CacheConsumer,
+    bytes: u64,
+    state: Queued,
+}
+
+impl Future for QueuedReservation {
+    type Output = CacheGrant;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<CacheGrant> {
+        let this = self.get_mut();
+        let ticket = match std::mem::replace(&mut this.state, Queued::Done) {
+            Queued::Granted(grant) => return Poll::Ready(grant),
+            Queued::Done => panic!("QueuedReservation polled after it resolved"),
+            Queued::Waiting(ticket) => ticket,
+        };
+        let mut queue = this.ledger.queue();
+        if queue.waiters.front().map(|head| head.ticket) == Some(ticket) {
+            // Pairs with the fence in `Ledger::released`.
+            fence(Ordering::SeqCst);
+            if let Ok(grant) = reserve_on(&this.ledger, this.consumer, this.bytes) {
+                queue.waiters.pop_front();
+                this.ledger.waiting.fetch_sub(1, Ordering::Relaxed);
+                // The next waiter may fit in what remains.
+                let next = queue.head_waker();
+                drop(queue);
+                if let Some(next) = next {
+                    next.wake();
+                }
+                return Poll::Ready(grant);
+            }
+        }
+        if let Some(waiter) = queue.waiters.iter_mut().find(|w| w.ticket == ticket) {
+            match &mut waiter.waker {
+                Some(waker) => waker.clone_from(cx.waker()),
+                slot => *slot = Some(cx.waker().clone()),
+            }
+        }
+        this.state = Queued::Waiting(ticket);
+        Poll::Pending
+    }
+}
+
+impl Drop for QueuedReservation {
+    fn drop(&mut self) {
+        let Queued::Waiting(ticket) = self.state else {
+            return;
+        };
+        let mut queue = self.ledger.queue();
+        let Some(position) = queue.waiters.iter().position(|w| w.ticket == ticket) else {
+            return;
+        };
+        queue.waiters.remove(position);
+        self.ledger.waiting.fetch_sub(1, Ordering::Relaxed);
+        let next = if position == 0 {
+            queue.head_waker()
+        } else {
+            None
+        };
+        drop(queue);
+        if let Some(next) = next {
+            next.wake();
+        }
     }
 }
 
@@ -525,5 +754,212 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), (1000 / 7) * 7);
         drop(granted);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    mod queued {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+        use std::task::Wake;
+
+        const SLOT: u64 = 10;
+        const C: CacheConsumer = CacheConsumer::SpacePublicationPageCaches;
+
+        fn limit(waiters: usize) -> NonZeroUsize {
+            NonZeroUsize::new(waiters).expect("positive")
+        }
+
+        #[derive(Default)]
+        struct Flag(AtomicBool);
+
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Flag {
+            fn woken(&self) -> bool {
+                self.0.swap(false, Ordering::SeqCst)
+            }
+        }
+
+        fn poll(reservation: &mut QueuedReservation, flag: &Arc<Flag>) -> Option<CacheGrant> {
+            let waker = Waker::from(Arc::clone(flag));
+            match Pin::new(reservation).poll(&mut Context::from_waker(&waker)) {
+                Poll::Ready(grant) => Some(grant),
+                Poll::Pending => None,
+            }
+        }
+
+        struct Unpark(std::thread::Thread);
+
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        fn block_on(mut reservation: QueuedReservation) -> CacheGrant {
+            let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+            let mut cx = Context::from_waker(&waker);
+            loop {
+                if let Poll::Ready(grant) = Pin::new(&mut reservation).poll(&mut cx) {
+                    return grant;
+                }
+                std::thread::park();
+            }
+        }
+
+        #[test]
+        fn a_free_slot_is_granted_without_waiting() {
+            let budget = sensed(2 * SLOT);
+            let mut reservation = budget.reserve_queued(C, SLOT, limit(1)).expect("queued");
+            let flag = Arc::new(Flag::default());
+            let grant = poll(&mut reservation, &flag).expect("granted at once");
+            assert_eq!(grant.bytes(), SLOT);
+            assert_eq!(budget.waiting(), 0);
+            assert_eq!(budget.reserved_by(C), SLOT);
+        }
+
+        #[test]
+        fn a_waiter_proceeds_as_soon_as_a_grant_is_released() {
+            let budget = sensed(SLOT);
+            let held = budget.reserve(C, SLOT).expect("fills the envelope");
+            let flag = Arc::new(Flag::default());
+            let mut waiting = budget.reserve_queued(C, SLOT, limit(4)).expect("queued");
+            assert!(poll(&mut waiting, &flag).is_none());
+            assert_eq!(budget.waiting(), 1);
+            assert_eq!(budget.reserved_by(C), SLOT);
+            drop(held);
+            assert!(flag.woken(), "the release wakes the head waiter");
+            let grant = poll(&mut waiting, &flag).expect("granted after the release");
+            assert_eq!(grant.bytes(), SLOT);
+            assert_eq!(budget.waiting(), 0);
+            assert_eq!(budget.reserved_by(C), SLOT);
+        }
+
+        #[test]
+        fn waiters_are_granted_in_arrival_order() {
+            let budget = sensed(SLOT);
+            let held = budget.reserve(C, SLOT).expect("fills the envelope");
+            let flags: Vec<_> = (0..3).map(|_| Arc::new(Flag::default())).collect();
+            let mut waiters: Vec<_> = (0..3)
+                .map(|_| budget.reserve_queued(C, SLOT, limit(3)).expect("queued"))
+                .collect();
+            for (waiter, flag) in waiters.iter_mut().zip(&flags).rev() {
+                assert!(poll(waiter, flag).is_none());
+            }
+            let mut grant = held;
+            for index in 0..3 {
+                // A later waiter polled first still waits behind the head.
+                for later in index + 1..3 {
+                    assert!(poll(&mut waiters[later], &flags[later]).is_none());
+                }
+                drop(grant);
+                assert!(flags[index].woken(), "waiter {index} is the head");
+                grant = poll(&mut waiters[index], &flags[index]).expect("head is granted");
+                assert_eq!(budget.reserved_by(C), SLOT);
+            }
+            assert_eq!(budget.waiting(), 0);
+        }
+
+        #[test]
+        fn a_fresh_reservation_queues_behind_waiters_even_when_bytes_are_free() {
+            let budget = sensed(SLOT);
+            let held = budget.reserve(C, SLOT).expect("fills the envelope");
+            let head_flag = Arc::new(Flag::default());
+            let mut head = budget.reserve_queued(C, SLOT, limit(2)).expect("queued");
+            assert!(poll(&mut head, &head_flag).is_none());
+            drop(held);
+            let late_flag = Arc::new(Flag::default());
+            let mut late = budget.reserve_queued(C, SLOT, limit(2)).expect("queued");
+            assert!(poll(&mut late, &late_flag).is_none(), "no barging");
+            let grant = poll(&mut head, &head_flag).expect("the head takes the slot");
+            drop(grant);
+            assert!(late_flag.woken());
+            assert!(poll(&mut late, &late_flag).is_some());
+        }
+
+        #[test]
+        fn a_dropped_waiter_leaves_the_queue_and_reserves_nothing() {
+            let budget = sensed(SLOT);
+            let held = budget.reserve(C, SLOT).expect("fills the envelope");
+            let head_flag = Arc::new(Flag::default());
+            let next_flag = Arc::new(Flag::default());
+            let mut head = budget.reserve_queued(C, SLOT, limit(2)).expect("queued");
+            let mut next = budget.reserve_queued(C, SLOT, limit(2)).expect("queued");
+            assert!(poll(&mut head, &head_flag).is_none());
+            assert!(poll(&mut next, &next_flag).is_none());
+            drop(head);
+            assert!(next_flag.woken(), "the next waiter becomes the head");
+            assert_eq!(budget.waiting(), 1);
+            assert_eq!(budget.reserved_by(C), SLOT);
+            drop(next);
+            assert_eq!(budget.waiting(), 0);
+            assert_eq!(budget.reserved_by(C), SLOT);
+            drop(held);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+
+        #[test]
+        fn waiters_past_the_bound_are_refused_with_their_cause() {
+            let budget = sensed(SLOT);
+            let _held = budget.reserve(C, SLOT).expect("fills the envelope");
+            let _waiters: Vec<_> = (0..2)
+                .map(|_| budget.reserve_queued(C, SLOT, limit(2)).expect("queued"))
+                .collect();
+            let refusal = budget
+                .reserve_queued(C, SLOT, limit(2))
+                .expect_err("the queue is full");
+            assert_eq!(
+                refusal,
+                QueueRefusal::Full {
+                    consumer: C,
+                    waiters: limit(2)
+                }
+            );
+            assert_eq!(budget.waiting(), 2);
+            assert_eq!(budget.reserved_by(C), SLOT);
+        }
+
+        #[test]
+        fn a_reservation_larger_than_the_ceiling_is_refused_rather_than_queued() {
+            let budget = sensed(SLOT);
+            let refusal = budget
+                .reserve_queued(C, SLOT + 1, limit(1))
+                .expect_err("no release can grant it");
+            assert!(matches!(
+                refusal,
+                QueueRefusal::ExceedsCeiling(cause) if cause.requested() == SLOT + 1
+            ));
+            assert_eq!(budget.waiting(), 0);
+        }
+
+        #[test]
+        fn concurrent_queued_reservations_never_exceed_the_ceiling() {
+            const SLOTS: u64 = 3;
+            const THREADS: usize = 8;
+            const ROUNDS: usize = 200;
+            let budget = sensed(SLOTS * SLOT);
+            let peak = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        for _ in 0..ROUNDS {
+                            let reservation = budget
+                                .reserve_queued(C, SLOT, limit(THREADS))
+                                .expect("every thread fits the queue");
+                            let grant = block_on(reservation);
+                            peak.fetch_max(budget.reserved_by(C), Ordering::SeqCst);
+                            std::thread::yield_now();
+                            drop(grant);
+                        }
+                    });
+                }
+            });
+            assert!(peak.load(Ordering::SeqCst) <= SLOTS * SLOT);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(budget.waiting(), 0);
+        }
     }
 }

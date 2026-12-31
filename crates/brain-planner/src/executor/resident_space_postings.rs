@@ -1,20 +1,20 @@
 //! Lexical candidates read from the RECALL's own snapshot of the generation's
 //! postings tables.
 
-use std::cell::Cell;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_index::{
-    tantivy_shard::{tokenizer::lexical_terms, LexicalFrontier, SpeakerCue},
-    LexicalGenerationIdentity, RankedItem,
+    tantivy_shard::{tokenizer::lexical_terms, SpeakerCue},
+    RankedItem,
 };
+use brain_metadata::tables::lexical_postings::GenerationTermReader;
 use brain_metadata::tables::lexical_postings::{
     has_speaker_postings, require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
 };
 use brain_metadata::{
     lexical_key, AnalyzerFingerprint, LexicalAnalyzer, LexicalPostingsError, LexicalTermKey,
-    PostingsReader, TermDigest,
+    PostingsReader, RowScope, TermDigest,
 };
 
 use super::exact_recall::{ranked, RecallTxnOverlay};
@@ -146,87 +146,6 @@ impl PredicateWork {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LexicalCoverageRefusal {
-    WrongGeneration,
-    AheadOfRecords,
-    Regressed,
-}
-
-#[derive(Clone, Copy)]
-pub struct CheckedLexicalFrontier(LexicalFrontier);
-
-impl CheckedLexicalFrontier {
-    pub fn check(
-        frontier: LexicalFrontier,
-        identity: LexicalGenerationIdentity,
-        pinned_lsn: u64,
-        previous: Option<LexicalFrontier>,
-    ) -> Result<Self, LexicalCoverageRefusal> {
-        if frontier.identity() != identity {
-            return Err(LexicalCoverageRefusal::WrongGeneration);
-        }
-        let through = frontier
-            .through_for(identity, pinned_lsn)
-            .ok_or(LexicalCoverageRefusal::AheadOfRecords)?;
-        if previous
-            .filter(|previous| previous.identity() == identity)
-            .is_some_and(|previous| through < previous.through_lsn())
-        {
-            return Err(LexicalCoverageRefusal::Regressed);
-        }
-        Ok(Self(frontier))
-    }
-
-    pub const fn frontier(self) -> LexicalFrontier {
-        self.0
-    }
-
-    pub fn covers(self, row: &MemoryMetadata) -> bool {
-        (1..=self.0.through_lsn()).contains(&row.encoded_at_lsn)
-    }
-}
-
-pub struct LexicalCoverage<'a> {
-    frontier: CheckedLexicalFrontier,
-    covered_hits: &'a HashSet<MemoryId>,
-    missing_match: Cell<bool>,
-}
-
-impl<'a> LexicalCoverage<'a> {
-    /// `covered_hits` are the search's hits whose rows `frontier` covers in
-    /// the recall's snapshot.
-    pub fn new(frontier: CheckedLexicalFrontier, covered_hits: &'a HashSet<MemoryId>) -> Self {
-        Self {
-            frontier,
-            covered_hits,
-            missing_match: Cell::new(false),
-        }
-    }
-
-    pub fn missed_match(&self) -> bool {
-        self.missing_match.get()
-    }
-
-    /// Whether the search already answered for `id`: it returned `id` and the
-    /// frontier covers its row, so the postings traversal neither ranks it nor
-    /// reads its row again.
-    fn answered(&self, id: MemoryId) -> bool {
-        self.covered_hits.contains(&id)
-    }
-
-    fn excludes(&self, row: &MemoryMetadata) -> bool {
-        if self.frontier.covers(row) {
-            // A covered current match must be present in the complete shortlist.
-            if !self.answered(row.memory_id()) {
-                self.missing_match.set(true);
-            }
-            return true;
-        }
-        false
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct LexicalOverlay<'a> {
     pending: &'a RecallTxnOverlay,
@@ -262,7 +181,6 @@ pub struct LexicalTraversal<'a, C> {
     counters: Option<&'a mut LexicalCounters>,
     overlay: Option<LexicalOverlay<'a>>,
     speakers: Option<&'a SpeakerCue>,
-    coverage: Option<&'a LexicalCoverage<'a>>,
 }
 
 impl<'a, C> LexicalTraversal<'a, C> {
@@ -273,7 +191,6 @@ impl<'a, C> LexicalTraversal<'a, C> {
             counters: None,
             overlay: None,
             speakers: None,
-            coverage: None,
         }
     }
 
@@ -290,10 +207,6 @@ impl<'a, C> LexicalTraversal<'a, C> {
 
     pub fn with_lexical_overlay(self, overlay: Option<LexicalOverlay<'a>>) -> Self {
         Self { overlay, ..self }
-    }
-
-    pub fn with_coverage(self, coverage: Option<&'a LexicalCoverage<'a>>) -> Self {
-        Self { coverage, ..self }
     }
 
     pub fn with_counters(self, counters: &'a mut LexicalCounters) -> Self {
@@ -323,7 +236,6 @@ impl ResidentSpaceUse {
             mut counters,
             overlay,
             speakers,
-            coverage,
         } = traversal;
         checkpoint()?;
         if terms.is_empty() {
@@ -476,9 +388,7 @@ impl ResidentSpaceUse {
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries = work.posting_entries.saturating_add(1);
                 }
-                if overlay.is_some_and(|overlay| overlay.shadows(id))
-                    || coverage.is_some_and(|coverage| coverage.answered(id))
-                {
+                if overlay.is_some_and(|overlay| overlay.shadows(id)) {
                     continue;
                 }
                 let Some(row) = memory(id)? else {
@@ -488,7 +398,7 @@ impl ResidentSpaceUse {
                     Some(work) => work.predicate.evaluate(|| accepts(&row)),
                     None => accepts(&row),
                 };
-                if accepted && !coverage.is_some_and(|coverage| coverage.excludes(&row)) {
+                if accepted {
                     // A lane holding twice its budget keeps only its best
                     // before it admits another memory.
                     if matches.len() >= candidate_ceiling.saturating_mul(2).max(1)
@@ -720,14 +630,26 @@ fn open_lexical_lane<K: SubjectDataKeys>(
     })
 }
 
-/// The number of memories the generation's postings index, and for each of
-/// `terms` (analyzed) the number of those memories whose text holds it, read
-/// under the generation's term key. `None` when the space key or the term key
-/// does not open, a refusal the lexical lane reports itself when it runs.
-/// The memory count and, per term of `terms`, how many memories hold it in
-/// their text postings, as the recall's transaction sees them: `overlay`'s
-/// pending encodes are counted and the memories it forgets or rewrites are
-/// not. `None` when the space's term key does not open.
+/// How many memories hold each term of a cue, as one recall's transaction
+/// sees them.
+pub struct CueTermCounts {
+    /// The memories the postings index, `overlay`'s pending encodes counted
+    /// and the memories it forgets or rewrites not.
+    pub memories: u64,
+    /// Per term, the memories whose text holds it.
+    pub text: Vec<u64>,
+    /// Per term, the memories whose document (text, attachment descriptions
+    /// and answered questions) or live facts' derived texts hold it, as the
+    /// generation's term rows count them; `None` when those rows do not
+    /// cover the transaction's records.
+    pub derived: Option<Vec<u64>>,
+}
+
+/// Counts `terms` (analyzed) in the recall's transaction under the
+/// generation's term key: the text postings with `overlay`'s pending writes
+/// applied, and the generation's term rows when they cover the transaction's
+/// records. `None` when the space key or the term key does not open, a
+/// refusal the lexical lane reports itself when it runs.
 pub fn cue_term_postings<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>(
     source: &redb::ReadTransaction,
     terms: &[String],
@@ -735,7 +657,7 @@ pub fn cue_term_postings<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>
     (namespace_id, space): (u32, SpaceId),
     overlay: Option<LexicalOverlay<'_>>,
     checkpoint: impl FnMut() -> Result<(), E>,
-) -> Result<Option<(u64, Vec<u64>)>, E> {
+) -> Result<Option<CueTermCounts>, E> {
     let Ok(space_keys) = keys(None) else {
         return Ok(None);
     };
@@ -748,6 +670,21 @@ pub fn cue_term_postings<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>
         }
         Err(_) => return Ok(None),
     };
+    let derived = GenerationTermReader::at_records_frontier(
+        source,
+        RowScope::from_bytes(namespace_id, space.into()),
+        &space_keys,
+        ProcessLexicalAnalyzer.fingerprint(),
+    )
+    .map_err(ResidentSpaceRecordsError::from)?
+    .map(|reader| {
+        terms
+            .iter()
+            .map(|term| reader.document_frequency(term))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .transpose()
+    .map_err(ResidentSpaceRecordsError::from)?;
     let postings = PostingsReader::open(source).map_err(ResidentSpaceRecordsError::from)?;
     let corpus = postings
         .corpus(source)
@@ -758,17 +695,25 @@ pub fn cue_term_postings<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>
         .collect::<Result<Vec<_>, _>>()
         .map_err(ResidentSpaceRecordsError::from)?;
     let Some(overlay) = overlay else {
-        return Ok(Some((corpus.stats().documents(), committed)));
+        return Ok(Some(CueTermCounts {
+            memories: corpus.stats().documents(),
+            text: committed,
+            derived,
+        }));
     };
     let wanted: HashSet<String> = terms.iter().cloned().collect();
     let view = OverlayCorpus::read(source, &corpus, overlay, Some(&key), &wanted, checkpoint)?;
-    let held = terms
+    let text = terms
         .iter()
         .zip(committed)
         .map(|(term, df)| view.document_frequency(term, Some(&key.digest(term)), df))
         .collect::<Result<Vec<_>, _>>()
         .map_err(ResidentSpaceRecordsError::from)?;
-    Ok(Some((view.stats.documents(), held)))
+    Ok(Some(CueTermCounts {
+        memories: view.stats.documents(),
+        text,
+        derived,
+    }))
 }
 
 #[cfg(test)]

@@ -594,8 +594,11 @@ impl<'a> MemoryFrameReader<'a> {
                     || current.subject() != checked_subject
                     || !self
                         .db
-                        .subject_keys()
-                        .is_some_and(|keys| key_held(keys, checked_subject))
+                        .subject_keys(RowScope::from_bytes(
+                            current.namespace_id,
+                            current.space_id_bytes,
+                        ))
+                        .is_some_and(|keys| key_held(&*keys, checked_subject))
                 {
                     return result.map_err(|error| error.into_error().into());
                 }
@@ -625,11 +628,11 @@ impl<'a> MemoryFrameReader<'a> {
         }
         let keys = self
             .db
-            .subject_keys()
+            .subject_keys(RowScope::from_bytes(row.namespace_id, row.space_id_bytes))
             .ok_or(MemoryPayloadError::Unreadable)?;
-        self.read_frame(row, pointer, keys, context)
+        self.read_frame(row, pointer, &*keys, context)
             .map_err(|error| {
-                if key_held(keys, subject) {
+                if key_held(&*keys, subject) {
                     RebuildFrameError::VerifiedBinding(error)
                 } else {
                     RebuildFrameError::UnverifiedBinding(error)
@@ -723,8 +726,16 @@ pub fn append_memory_frame(
 ) -> Result<(), MemoryPayloadError> {
     let row = frame_row_in_write(wtxn, id)?;
     let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
-    let keys = db.subject_keys();
-    append_memory_frame_row(wtxn, paths(db, scope), scope, keys, &row, id, vector)
+    let keys = db.subject_keys(scope);
+    append_memory_frame_row(
+        wtxn,
+        paths(db, scope),
+        scope,
+        keys.as_deref().map(|keys| keys as _),
+        &row,
+        id,
+        vector,
+    )
 }
 
 /// Append through an already held physical location and explicit scoped keys.
@@ -1248,7 +1259,8 @@ mod tests {
         let next_vector = [8.0; VECTOR_DIM];
         let body =
             brain_storage::frames::encode_body(&[(row.memory_id().raw(), next_vector)]).unwrap();
-        let crypto = FrameCrypto::new(scope, db.subject_keys().unwrap());
+        let held = db.subject_keys(scope).unwrap();
+        let crypto = FrameCrypto::new(scope, &*held);
         let (nonce, sealed) = crypto
             .seal(
                 FrameKey {
@@ -1358,7 +1370,8 @@ mod tests {
         let body =
             brain_storage::frames::encode_body(&[(row.memory_id().raw(), next_vector)]).unwrap();
         let next_sequence = old.segment + 1;
-        let crypto = FrameCrypto::new(scope, db.subject_keys().unwrap());
+        let held = db.subject_keys(scope).unwrap();
+        let crypto = FrameCrypto::new(scope, &*held);
         let (nonce, sealed) = crypto
             .seal(
                 FrameKey {
@@ -1406,7 +1419,8 @@ mod tests {
             .unwrap()
             .with_entity_keys(keys.clone());
         let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
-        let crypto = FrameCrypto::new(scope, db.subject_keys().unwrap());
+        let held = db.subject_keys(scope).unwrap();
+        let crypto = FrameCrypto::new(scope, &*held);
         let key = FrameKey {
             space: scope.space(),
             subject: Some(FIXTURE_SUBJECT),
@@ -1476,7 +1490,7 @@ mod tests {
             let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
             for (row, vector) in rows.iter().chain(rows.iter()) {
                 assert_eq!(
-                    reader.read(row, db.subject_keys().unwrap()).unwrap(),
+                    reader.read(row, &*db.subject_keys(scope).unwrap()).unwrap(),
                     Some(*vector)
                 );
             }
@@ -1498,7 +1512,7 @@ mod tests {
         let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, budget);
         for (row, vector) in &rows {
             assert_eq!(
-                reader.read(row, db.subject_keys().unwrap()).unwrap(),
+                reader.read(row, &*db.subject_keys(scope).unwrap()).unwrap(),
                 Some(*vector)
             );
             assert!(reader.cached_bytes() <= budget);
@@ -1516,7 +1530,7 @@ mod tests {
         let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, DECODED_ROW_BYTES);
         for (row, vector) in rows.iter().chain(rows.iter()) {
             assert_eq!(
-                reader.read(row, db.subject_keys().unwrap()).unwrap(),
+                reader.read(row, &*db.subject_keys(scope).unwrap()).unwrap(),
                 Some(*vector)
             );
         }
@@ -1534,19 +1548,21 @@ mod tests {
         let mut scan = handles.scan();
         let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
         assert_eq!(
-            reader.read(&rows[0].0, db.subject_keys().unwrap()).unwrap(),
+            reader
+                .read(&rows[0].0, &*db.subject_keys(scope).unwrap())
+                .unwrap(),
             Some(rows[0].1)
         );
         assert!(keys.destroy_subject(FIXTURE_SUBJECT));
         assert_eq!(
-            reader.read(&rows[1].0, db.subject_keys().unwrap()),
+            reader.read(&rows[1].0, &*db.subject_keys(scope).unwrap()),
             Err(MemoryPayloadError::NoSubjectKey)
         );
         assert_eq!(reader.decodes(), 1);
         drop(reader);
         let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
         assert_eq!(
-            reader.read(&rows[0].0, db.subject_keys().unwrap()),
+            reader.read(&rows[0].0, &*db.subject_keys(scope).unwrap()),
             Err(MemoryPayloadError::NoSubjectKey)
         );
         assert_eq!(reader.decodes(), 0);
@@ -1565,7 +1581,9 @@ mod tests {
         let mut scan = handles.scan();
         let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
         assert_eq!(
-            reader.read(&rows[0].0, db.subject_keys().unwrap()).unwrap(),
+            reader
+                .read(&rows[0].0, &*db.subject_keys(scope).unwrap())
+                .unwrap(),
             Some(rows[0].1)
         );
         assert_eq!(reader.decodes(), 1);
@@ -1579,7 +1597,9 @@ mod tests {
         );
         assert_eq!((reader.decodes(), reader.hits()), (1, 0));
         assert_eq!(
-            reader.read(&rows[2].0, db.subject_keys().unwrap()).unwrap(),
+            reader
+                .read(&rows[2].0, &*db.subject_keys(scope).unwrap())
+                .unwrap(),
             Some(rows[2].1)
         );
         assert_eq!(reader.hits(), 1);
@@ -1606,11 +1626,13 @@ mod tests {
         let mut scan = handles.scan();
         let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
         assert_eq!(
-            reader.read(&rows[1].0, db.subject_keys().unwrap()),
+            reader.read(&rows[1].0, &*db.subject_keys(scope).unwrap()),
             Err(expected)
         );
         assert_eq!(
-            reader.read(&rows[0].0, db.subject_keys().unwrap()).unwrap(),
+            reader
+                .read(&rows[0].0, &*db.subject_keys(scope).unwrap())
+                .unwrap(),
             Some(rows[0].1)
         );
         assert_eq!(reader.cached_bytes(), DECODED_ROW_BYTES);

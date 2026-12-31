@@ -67,9 +67,10 @@ fn put_entities(db: &crate::MetadataDb, entity_type: &str, names: &[&str]) -> Ve
 
 /// Holds `entity` under the description `words`.
 fn describe(db: &crate::MetadataDb, entity: EntityId, words: &str) {
-    let key = OpenReferenceKey::description(&fixture_entity_keys(), words)
-        .unwrap()
-        .unwrap();
+    let key =
+        OpenReferenceKey::description(&fixture_entity_keys(), crate::TagGeneration::FIRST, words)
+            .unwrap()
+            .unwrap();
     let txn = db.write_txn().unwrap();
     hold_description(&txn, scope(), entity, key, key.tag()).unwrap();
     txn.commit().unwrap();

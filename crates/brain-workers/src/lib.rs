@@ -33,6 +33,8 @@ pub mod derivation_probe;
 pub mod error;
 pub mod metrics;
 pub mod scheduler;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub mod test_support;
 pub mod worker;
 pub mod workers;

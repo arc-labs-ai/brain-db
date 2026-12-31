@@ -50,6 +50,7 @@ use super::ops::{
     entity_identity_get_inside_wtxn, entity_record_resolved_alias, name_tag_of, require_live,
     EntityOpError, MentionOrder, MentionWrite,
 };
+use super::rotation::TagSnapshot;
 use super::subject_names::{subject_name_tag, subject_name_tag_normalized, SUBJECT_NAMES_TABLE};
 use crate::tables::entity::{StatedAlias, StatedAliasKey, ENTITY_STATED_ALIASES_TABLE};
 use crate::tables::entity_mention::{
@@ -113,7 +114,7 @@ pub fn stated_rows(
     scope: RowScope,
     folded: &str,
 ) -> Result<Option<Vec<StatedRow>>, EntityOpError> {
-    let Some(tag) = subject_name_tag_normalized(keys, folded)? else {
+    let Some(tag) = subject_name_tag_normalized(keys, rtxn.tag_generation(scope)?, folded)? else {
         return Ok(Some(Vec::new()));
     };
     let table = match rtxn.open_table(ENTITY_STATED_ALIASES_TABLE) {
@@ -198,7 +199,7 @@ pub fn stated_holder(
     scope: RowScope,
     spelling: &str,
 ) -> Result<StatedHolder, EntityOpError> {
-    let Some(tag) = subject_name_tag(keys, spelling)? else {
+    let Some(tag) = subject_name_tag(keys, wtxn.tag_generation(scope)?, spelling)? else {
         return Ok(StatedHolder::Absent);
     };
     stated_holder_of_tag(wtxn, scope, tag)
@@ -247,10 +248,11 @@ pub fn record_stated_alias(
         entity_identity_get_inside_wtxn(txn, entity)?.ok_or(EntityOpError::NotFound(entity))?;
     require_live(&row)?;
     let spelling = mention.payload.spelling();
-    if name_tag_of(keys, row.entity_type(), spelling)? == row.name_tag {
+    let generation = txn.tag_generation(row.scope())?;
+    if name_tag_of(keys, generation, row.entity_type(), spelling)? == row.name_tag {
         return Ok(false);
     }
-    let Some(tag) = subject_name_tag(keys, spelling)? else {
+    let Some(tag) = subject_name_tag(keys, generation, spelling)? else {
         return Ok(false);
     };
     let scope = row.scope();
@@ -395,6 +397,7 @@ pub fn rekey_space_stated_aliases(
     scope: RowScope,
 ) -> Result<usize, EntityOpError> {
     let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    let generation = wtxn.tag_generation(scope)?;
     let mut stored = Vec::new();
     {
         let mut table = wtxn.open_table(ENTITY_STATED_ALIASES_TABLE)?;
@@ -416,7 +419,7 @@ pub fn rekey_space_stated_aliases(
             )) => continue,
             Err(error) => return Err(error),
         };
-        let Some(tag) = subject_name_tag(keys, &spelling)? else {
+        let Some(tag) = subject_name_tag(keys, generation, &spelling)? else {
             return Err(EntityOpError::MentionIndexCorrupt);
         };
         table.insert((ns, space, tag, entity.to_bytes()), row)?;

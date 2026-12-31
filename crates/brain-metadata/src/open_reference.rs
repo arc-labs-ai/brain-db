@@ -34,7 +34,9 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::entity::ops::{MAX_ENTITY_MENTIONS, MERGE_FAN_IN_MAX};
 use crate::entity::subject_names::subject_name_tag;
-use crate::tables::entity_mention::{MentionKeyError, NameTag, NameTagKey, NAME_TAG_LEN};
+use crate::tables::entity_mention::{
+    MentionKeyError, NameTag, NameTagKey, TagGeneration, NAME_TAG_LEN,
+};
 use crate::tables::open_reference::{
     OpenReferenceAmbiguityRow, OpenReferenceByEntityRow, OpenReferenceKeyRow,
     OPEN_REFERENCE_AMBIGUITY_TABLE, OPEN_REFERENCE_KEYS_BY_ENTITY_TABLE, OPEN_REFERENCE_KEYS_TABLE,
@@ -96,15 +98,17 @@ pub struct OpenReferenceKey {
 }
 
 impl OpenReferenceKey {
-    /// The name key of `spelling`, or `None` when it folds to nothing.
+    /// The name key of `spelling` under tag generation `generation`, or
+    /// `None` when it folds to nothing.
     ///
     /// # Errors
     /// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed.
     pub fn name(
         keys: &(impl NameTagKey + ?Sized),
+        generation: TagGeneration,
         spelling: &str,
     ) -> Result<Option<Self>, MentionKeyError> {
-        Self::tagged(ReferenceKeyKind::Name, keys, spelling)
+        Self::tagged(ReferenceKeyKind::Name, keys, generation, spelling)
     }
 
     /// The description key of `words`, or `None` when they fold to nothing.
@@ -113,9 +117,10 @@ impl OpenReferenceKey {
     /// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed.
     pub fn description(
         keys: &(impl NameTagKey + ?Sized),
+        generation: TagGeneration,
         words: &str,
     ) -> Result<Option<Self>, MentionKeyError> {
-        Self::tagged(ReferenceKeyKind::Description, keys, words)
+        Self::tagged(ReferenceKeyKind::Description, keys, generation, words)
     }
 
     /// The description key of `words` scoped to `anchor` (the entity whose
@@ -126,14 +131,17 @@ impl OpenReferenceKey {
     /// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed.
     pub fn anchored_description(
         keys: &(impl NameTagKey + ?Sized),
+        generation: TagGeneration,
         words: &str,
         anchor: Option<EntityId>,
     ) -> Result<Option<Self>, MentionKeyError> {
         Ok(
-            crate::entity::key_words::description_tag(keys, words, anchor)?.map(|tag| Self {
-                kind: ReferenceKeyKind::Description,
-                tag,
-            }),
+            crate::entity::key_words::description_tag(keys, generation, words, anchor)?.map(
+                |tag| Self {
+                    kind: ReferenceKeyKind::Description,
+                    tag,
+                },
+            ),
         )
     }
 
@@ -148,9 +156,10 @@ impl OpenReferenceKey {
     fn tagged(
         kind: ReferenceKeyKind,
         keys: &(impl NameTagKey + ?Sized),
+        generation: TagGeneration,
         text: &str,
     ) -> Result<Option<Self>, MentionKeyError> {
-        Ok(subject_name_tag(keys, text)?.map(|tag| Self { kind, tag }))
+        Ok(subject_name_tag(keys, generation, text)?.map(|tag| Self { kind, tag }))
     }
 
     #[must_use]

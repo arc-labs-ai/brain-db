@@ -1043,8 +1043,10 @@ mod linux_main {
             //   - public → `/healthz` + `/readyz` + `/metrics`, on
             //     `metrics_addr`
             //   - admin  → `/v1/*`, on `admin_addr`
-            // Both share the same ShutdownSignal so a single ctrl-c brings
-            // them down together.
+            // Each stops on its own signal, fired after the data listener
+            // has drained, so shutdown mirrors boot: data, admin, metrics.
+            let (stop_metrics, metrics_signal) = crate::connection::ShutdownSignal::channel();
+            let (stop_admin, admin_signal) = crate::connection::ShutdownSignal::channel();
             let admin_state = Arc::new(
                 crate::admin::AdminState::new(
                     topology.shards.clone(),
@@ -1062,7 +1064,7 @@ mod linux_main {
             let public = crate::admin::AdminServer::public(
                 cfg.server.metrics_addr,
                 admin_state.clone(),
-                signal.clone(),
+                metrics_signal,
             );
             if shutdown.is_requested() {
                 return (ExitCode::SUCCESS, Some(progress.current()));
@@ -1079,11 +1081,8 @@ mod linux_main {
                 }
             };
 
-            let admin = crate::admin::AdminServer::admin(
-                cfg.server.admin_addr,
-                admin_state,
-                signal.clone(),
-            );
+            let admin =
+                crate::admin::AdminServer::admin(cfg.server.admin_addr, admin_state, admin_signal);
             let (admin_addr, admin_handle) = match admin.bind().await {
                 Ok(bound) => {
                     let addr = bound.local_addr();
@@ -1097,7 +1096,6 @@ mod linux_main {
             };
 
             let data_tls = tls.is_some();
-            let connection_budget = limits.shutdown_budget();
             let listener = ConnectionListener::new(
                 cfg.server.listen_addr,
                 tls,
@@ -1115,10 +1113,9 @@ mod linux_main {
                 }
             };
             let data_addr = bound.local_addr();
-            let connection_gate = bound.connection_gate();
             tracing::info!(role = "data", addr = %data_addr, tls = data_tls, "listener bound");
 
-            // The native accept loop must finish before the connection drain begins.
+            // The data listener returns once every connection task has ended.
             let listener_handle = tokio::spawn(tracing::Instrument::in_current_span(async move {
                 bound.serve().await
             }));
@@ -1140,10 +1137,7 @@ mod linux_main {
             // Without a signal, shutdown timing starts when the data listener ends.
             let _ = shutdown.started_at();
             let serve_rc = match listener_result {
-                Ok(Ok(addr)) => {
-                    tracing::debug!(addr = %addr, "connection listener drained");
-                    ExitCode::SUCCESS
-                }
+                Ok(Ok(_addr)) => ExitCode::SUCCESS,
                 Ok(Err(e)) => {
                     tracing::error!(error = %e, "connection listener failed");
                     ExitCode::FAILURE
@@ -1154,19 +1148,20 @@ mod linux_main {
                 }
             };
 
-            let (_connections, admin_rc, public_rc) = tokio::join!(
-                crate::shutdown::drain_connections(&connection_gate, connection_budget),
-                drain_http_listener(
-                    "admin server",
-                    admin_handle,
-                    std::time::Duration::from_secs(2),
-                ),
-                drain_http_listener(
-                    "metrics server",
-                    public_handle,
-                    std::time::Duration::from_secs(2),
-                ),
-            );
+            stop_admin.signal();
+            let admin_rc = drain_http_listener(
+                "admin server",
+                admin_handle,
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+            stop_metrics.signal();
+            let public_rc = drain_http_listener(
+                "metrics server",
+                public_handle,
+                std::time::Duration::from_secs(2),
+            )
+            .await;
 
             let rc = [serve_rc, admin_rc, public_rc]
                 .into_iter()

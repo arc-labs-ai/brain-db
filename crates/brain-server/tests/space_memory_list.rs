@@ -303,6 +303,7 @@ fn ids(items: &[MemoryListItem]) -> Vec<u128> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_list_pages_the_exact_generation() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -419,6 +420,7 @@ async fn memory_list_pages_the_exact_generation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_list_row_projection() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -488,6 +490,7 @@ async fn memories_list_row_projection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_list_refuses_a_space_that_was_never_created() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -524,6 +527,7 @@ async fn memory_list_refuses_a_space_that_was_never_created() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_list_scoped_filters_cursor_and_budget() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;

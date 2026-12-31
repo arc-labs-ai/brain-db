@@ -497,7 +497,8 @@ fn split_queued(
 }
 
 /// The record entry of one embedded entity: its vector under the tag of the
-/// spelling it embeds.
+/// spelling it embeds. A generation's read keys serve the first tag
+/// generation only, so the tag is computed under it.
 fn vector_entry(
     keys: &brain_metadata::GenerationReadKeys,
     model_fp: [u8; 16],
@@ -505,6 +506,7 @@ fn vector_entry(
 ) -> Result<EntityVectorEntry, SpaceDerivationPortError> {
     let request = EmbedRequest::new(
         keys,
+        brain_metadata::TagGeneration::FIRST,
         vector.entity(),
         vector.spelling().to_owned(),
         vector.sealed_under(),

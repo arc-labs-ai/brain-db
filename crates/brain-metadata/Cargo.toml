@@ -11,6 +11,8 @@ description = "Metadata store (redb) and graph storage for Brain."
 [features]
 lexical-projection-work = []
 test-hooks = []
+# Fixture publishers integration tests write the graph through.
+test-support = ["brain-storage/test-support"]
 
 [dependencies]
 ciborium.workspace = true
@@ -50,6 +52,8 @@ rust-stemmers = { workspace = true }
 uuid.workspace = true
 
 [dev-dependencies]
+# Integration tests publish graph fixtures through `test_support`.
+brain-metadata = { path = ".", features = ["test-support"] }
 # The page-cache test reads redb's eviction counters to prove the size this
 # crate configures is the one redb enforces. The counters are feature-gated
 # and cost atomics on every cache operation, so they are enabled for the test

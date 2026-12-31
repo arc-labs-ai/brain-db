@@ -13,7 +13,8 @@ use brain_crypto::sealed::{generate_lexical_file_id, DerivedLexicalFile, Derived
 use brain_crypto::{
     Binding, CryptoError, Destroyed, GenerationBindingId, GenerationInputError, GenerationKeyNames,
     GenerationKeyReader, GenerationKeystore, GenerationProbe, GenerationRootProof, KeyId, KeyRing,
-    KeystoreError, LogSigner, NameTagMacKey, SealedSecret, Tombstone, WriteOnceReplica,
+    KeystoreError, LogSigner, NameTagMacKey, RotationCompletion, RotationId, RotationTagKeys,
+    SealedSecret, StagedRotation, Tombstone, WriteOnceReplica,
 };
 use brain_storage::SpaceIdentity;
 use zeroize::Zeroizing;
@@ -21,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::row_aad::RowBinding;
 use crate::tables::entity_mention::{
     name_tag_with, MentionKeyError, NameTag, NameTagKey, RowAad, SubjectDataKeys, SubjectId,
-    SubjectKeyState,
+    SubjectKeyState, TagGeneration,
 };
 
 /// Payload keys one [`GenerationEntityKeys`] holds at once; the oldest is
@@ -309,21 +310,94 @@ impl<'a, R: WriteOnceReplica> GenerationRootKeys<'a, R> {
     }
 
     /// The entity key source for this exact root binding. Name tags are keyed
-    /// by the generation root; payload keys are opened only when they already
-    /// exist, so reading through this source never mints a key.
+    /// by the root generation the caller's snapshot records; payload keys are
+    /// opened only when they already exist, so reading through this source
+    /// never mints a key.
     pub fn entity_keys(
         &self,
         binding: GenerationBindingId,
     ) -> Result<GenerationEntityKeys<'_, 'a, R>, GenerationKeyError> {
-        let name_tag = self
+        let generation = self
             .custody
-            .name_tag_mac_key(self.ring, self.scope.names(), binding)?;
+            .root_generation(self.ring, self.scope.names(), binding)?;
+        let key =
+            self.custody
+                .name_tag_mac_key(self.ring, self.scope.names(), binding, generation)?;
+        let mut tags = TagKeys::default();
+        tags.insert(generation, key);
         Ok(GenerationEntityKeys {
             root: self,
             binding,
-            name_tag,
+            tags: RefCell::new(tags),
             payloads: RefCell::new(VecDeque::with_capacity(ENTITY_KEY_CACHE)),
         })
+    }
+
+    /// The root generation, after proving the root live under `binding`.
+    pub fn root_generation(&self, binding: GenerationBindingId) -> Result<u32, GenerationKeyError> {
+        Ok(self
+            .custody
+            .root_generation(self.ring, self.scope.names(), binding)?)
+    }
+
+    /// Stage the root's next generation. The root stays on its active
+    /// generation, and every payload key beneath it keeps opening, until the
+    /// rotation completes.
+    ///
+    /// # Errors
+    /// [`KeystoreError::RotationPending`] while a rotation is staged.
+    pub fn stage_rotation(&mut self) -> Result<StagedRotation, GenerationKeyError> {
+        Ok(self
+            .custody
+            .stage_root_rotation(self.ring, self.scope.names())?)
+    }
+
+    /// The root's staged rotation, if one is not complete.
+    #[must_use]
+    pub fn staged_rotation(&self) -> Option<StagedRotation> {
+        self.custody.staged_root_rotation(self.scope.names())
+    }
+
+    /// The active and the staged name-tag MAC keys of `rotation`.
+    pub fn rotation_tag_keys(
+        &self,
+        rotation: RotationId,
+        to_generation: u32,
+    ) -> Result<RotationTagKeys, GenerationKeyError> {
+        Ok(self.custody.root_rotation_tag_keys(
+            self.ring,
+            self.scope.names(),
+            rotation,
+            to_generation,
+        )?)
+    }
+
+    /// Activate `rotation`: the root moves to `to_generation`, and every
+    /// payload key beneath it is rewrapped under the new generation with its
+    /// material unchanged, so every sealed payload opens as before.
+    pub fn complete_rotation(
+        &mut self,
+        rotation: RotationId,
+        to_generation: u32,
+    ) -> Result<RotationCompletion, GenerationKeyError> {
+        Ok(self.custody.complete_root_rotation(
+            self.ring,
+            self.scope.names(),
+            rotation,
+            to_generation,
+        )?)
+    }
+
+    /// Drop `rotation` if it is staged. Returns whether it was.
+    pub fn abandon_rotation(&mut self, rotation: RotationId) -> Result<bool, GenerationKeyError> {
+        Ok(self
+            .custody
+            .abandon_root_rotation(self.scope.names(), rotation)?)
+    }
+
+    /// Stop serving the root generation the last activation retired.
+    pub fn drop_retired_generation(&mut self) {
+        self.custody.drop_retired_root(self.scope.names());
     }
 
     /// Admit the space-wide key under the exact live root for registration.
@@ -598,8 +672,66 @@ impl SubjectDataKeys for GenerationPayloadKey {
 pub struct GenerationEntityKeys<'k, 'a, R: WriteOnceReplica> {
     root: &'k GenerationRootKeys<'a, R>,
     binding: GenerationBindingId,
-    name_tag: NameTagMacKey,
+    tags: RefCell<TagKeys>,
     payloads: RefCell<VecDeque<GenerationPayloadKey>>,
+}
+
+/// The name-tag MAC keys of at most [`TagKeys::CAPACITY`] root generations:
+/// the active one and the one a rotation stages or just retired. The oldest
+/// is evicted first.
+#[derive(Default)]
+struct TagKeys {
+    keys: Vec<(u32, NameTagMacKey)>,
+}
+
+impl TagKeys {
+    const CAPACITY: usize = 2;
+
+    fn tag(
+        &self,
+        generation: TagGeneration,
+        entity_type: EntityTypeId,
+        normalized_name: &str,
+    ) -> Option<NameTag> {
+        self.keys
+            .iter()
+            .find(|(held, _)| *held == generation.get())
+            .map(|(_, key)| name_tag_with(key.as_bytes(), entity_type, normalized_name))
+    }
+
+    fn insert(&mut self, generation: u32, key: NameTagMacKey) {
+        if self.keys.iter().any(|(held, _)| *held == generation) {
+            return;
+        }
+        if self.keys.len() == Self::CAPACITY {
+            let oldest = self
+                .keys
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (held, _))| *held)
+                .map_or(0, |(index, _)| index);
+            self.keys.swap_remove(oldest);
+        }
+        self.keys.push((generation, key));
+    }
+
+    /// Keep only generations `from` and later.
+    fn retain_from(&mut self, from: u32) {
+        self.keys.retain(|(held, _)| *held >= from);
+    }
+}
+
+/// A root generation custody does not serve is a tag nothing computes; any
+/// other refusal means the root itself is gone.
+fn tag_key_refusal(error: &KeystoreError) -> MentionKeyError {
+    match error {
+        KeystoreError::TagGenerationUnavailable { generation, .. } => {
+            MentionKeyError::TagGenerationUnavailable {
+                generation: *generation,
+            }
+        }
+        _ => MentionKeyError::NoSpaceKey,
+    }
 }
 
 impl<R: WriteOnceReplica> GenerationEntityKeys<'_, '_, R> {
@@ -628,17 +760,34 @@ impl<R: WriteOnceReplica> GenerationEntityKeys<'_, '_, R> {
     }
 }
 
+/// A tag under the root generation the caller's snapshot records.
 impl<R: WriteOnceReplica> NameTagKey for GenerationEntityKeys<'_, '_, R> {
     fn name_tag(
         &self,
+        generation: TagGeneration,
         entity_type: EntityTypeId,
         normalized_name: &str,
     ) -> Result<NameTag, MentionKeyError> {
-        Ok(name_tag_with(
-            self.name_tag.as_bytes(),
-            entity_type,
-            normalized_name,
-        ))
+        if let Some(tag) = self
+            .tags
+            .borrow()
+            .tag(generation, entity_type, normalized_name)
+        {
+            return Ok(tag);
+        }
+        let key = self
+            .root
+            .custody
+            .name_tag_mac_key(
+                self.root.ring,
+                self.root.scope.names(),
+                self.binding,
+                generation.get(),
+            )
+            .map_err(|error| tag_key_refusal(&error))?;
+        let tag = name_tag_with(key.as_bytes(), entity_type, normalized_name);
+        self.tags.borrow_mut().insert(generation.get(), key);
+        Ok(tag)
     }
 }
 
@@ -722,7 +871,7 @@ pub struct GenerationReadKeys {
     binding: GenerationBindingId,
     ring: Arc<KeyRing>,
     custody: Arc<dyn GenerationKeyReader + Send + Sync>,
-    name_tag: NameTagMacKey,
+    tags: parking_lot::RwLock<TagKeys>,
     payloads: parking_lot::Mutex<ReadKeyCache>,
 }
 
@@ -764,13 +913,16 @@ impl GenerationReadKeys {
         cache: NonZeroUsize,
     ) -> Result<Self, GenerationKeyError> {
         let scope = GenerationKeyScope::new(identity)?;
-        let name_tag = custody.name_tag_mac_key(&ring, scope.names(), binding)?;
+        let generation = custody.root_generation(&ring, scope.names(), binding)?;
+        let key = custody.name_tag_mac_key(&ring, scope.names(), binding, generation)?;
+        let mut tags = TagKeys::default();
+        tags.insert(generation, key);
         Ok(Self {
             scope,
             binding,
             ring,
             custody,
-            name_tag,
+            tags: parking_lot::RwLock::new(tags),
             payloads: parking_lot::Mutex::new(ReadKeyCache {
                 capacity: cache,
                 keys: VecDeque::with_capacity(cache.get()),
@@ -830,6 +982,13 @@ impl GenerationReadKeys {
         Ok(cache.insert(key))
     }
 
+    /// Stop holding the tag key of every root generation before `from`, as
+    /// custody stops serving it: a later tag of such a generation goes to
+    /// custody, which refuses it once the generation is retired for good.
+    pub fn retain_tag_generations(&self, from: u32) {
+        self.tags.write().retain_from(from);
+    }
+
     /// A generation-local fence for scoped reads that retain decrypted values.
     #[must_use]
     pub fn custody_revision(&self) -> impl Copy + Eq {
@@ -872,17 +1031,34 @@ impl std::fmt::Debug for GenerationReadKeys {
     }
 }
 
+/// A tag under the root generation the caller's snapshot records. Custody
+/// is consulted only for a generation not yet held, outside the lock.
 impl NameTagKey for GenerationReadKeys {
     fn name_tag(
         &self,
+        generation: TagGeneration,
         entity_type: EntityTypeId,
         normalized_name: &str,
     ) -> Result<NameTag, MentionKeyError> {
-        Ok(name_tag_with(
-            self.name_tag.as_bytes(),
-            entity_type,
-            normalized_name,
-        ))
+        if let Some(tag) = self
+            .tags
+            .read()
+            .tag(generation, entity_type, normalized_name)
+        {
+            return Ok(tag);
+        }
+        let key = self
+            .custody
+            .name_tag_mac_key(
+                &self.ring,
+                self.scope.names(),
+                self.binding,
+                generation.get(),
+            )
+            .map_err(|error| tag_key_refusal(&error))?;
+        let tag = name_tag_with(key.as_bytes(), entity_type, normalized_name);
+        self.tags.write().insert(generation.get(), key);
+        Ok(tag)
     }
 }
 
@@ -1024,8 +1200,12 @@ mod tests {
     ) -> NameTag {
         let root = GenerationRootKeys::new(identity, custody, ring).unwrap();
         let keys = root.entity_keys(binding).unwrap();
-        keys.name_tag(EntityTypeId::from(1), "alice johnson")
-            .unwrap()
+        keys.name_tag(
+            crate::TagGeneration::FIRST,
+            EntityTypeId::from(1),
+            "alice johnson",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1179,6 +1359,76 @@ mod tests {
     }
 
     #[test]
+    fn read_keys_tag_under_each_root_generation_a_rotation_leaves_served() {
+        let f = Fixture::new();
+        let custody = Arc::new(SharedCustody(parking_lot::RwLock::new(f.create())));
+        let ring = Arc::new(f.ring);
+        let binding = mint(&mut custody.0.write(), &ring, identity(3));
+        let sealed = GenerationRootKeys::new(identity(3), &mut custody.0.write(), &ring)
+            .unwrap()
+            .admit_payload_key(binding, Some(subject(7)))
+            .unwrap()
+            .seal_subject_payload(subject(7), &aad(), b"alice")
+            .unwrap();
+        let open = || {
+            GenerationReadKeys::open(
+                identity(3),
+                binding,
+                Arc::clone(&ring),
+                Arc::clone(&custody) as Arc<dyn GenerationKeyReader + Send + Sync>,
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap()
+        };
+        let tag = |keys: &GenerationReadKeys, generation: u32| {
+            keys.name_tag(
+                TagGeneration::from_keystore(generation),
+                EntityTypeId::from(1),
+                "alice johnson",
+            )
+        };
+        let before = open();
+        let first = tag(&before, 1).unwrap();
+        assert!(matches!(
+            tag(&before, 2),
+            Err(MentionKeyError::TagGenerationUnavailable { generation: 2 })
+        ));
+        let staged = GenerationRootKeys::new(identity(3), &mut custody.0.write(), &ring)
+            .unwrap()
+            .stage_rotation()
+            .unwrap();
+        let second = tag(&before, 2).unwrap();
+        assert_ne!(first, second);
+        let mut held = custody.0.write();
+        let mut root = GenerationRootKeys::new(identity(3), &mut held, &ring).unwrap();
+        root.complete_rotation(staged.rotation, staged.to_generation)
+            .unwrap();
+        assert_eq!(root.root_generation(binding).unwrap(), 2);
+        drop(root);
+        drop(held);
+        let after = open();
+        assert_eq!(tag(&after, 2).unwrap(), second);
+        assert_eq!(tag(&after, 1).unwrap(), first);
+        GenerationRootKeys::new(identity(3), &mut custody.0.write(), &ring)
+            .unwrap()
+            .drop_retired_generation();
+        assert!(matches!(
+            tag(&open(), 1),
+            Err(MentionKeyError::TagGenerationUnavailable { generation: 1 })
+        ));
+        before.retain_tag_generations(2);
+        assert!(tag(&before, 1).is_err());
+        assert_eq!(tag(&before, 2).unwrap(), second);
+        assert_eq!(
+            open()
+                .open_subject_payload(subject(7), &aad(), &sealed)
+                .unwrap()
+                .as_slice(),
+            b"alice"
+        );
+    }
+
+    #[test]
     fn read_keys_open_what_the_custody_path_opens() {
         let f = Fixture::new();
         let mut custody = f.create();
@@ -1196,7 +1446,11 @@ mod tests {
             .unwrap();
         let owner = root.entity_keys(binding).unwrap();
         let owner_tag = owner
-            .name_tag(EntityTypeId::from(1), "alice johnson")
+            .name_tag(
+                crate::TagGeneration::FIRST,
+                EntityTypeId::from(1),
+                "alice johnson",
+            )
             .unwrap();
         let owner_sealed = owner
             .seal_subject_payload(subject(7), &aad(), b"bob")
@@ -1214,7 +1468,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             reader
-                .name_tag(EntityTypeId::from(1), "alice johnson")
+                .name_tag(
+                    crate::TagGeneration::FIRST,
+                    EntityTypeId::from(1),
+                    "alice johnson"
+                )
                 .unwrap(),
             owner_tag
         );
@@ -1375,13 +1633,25 @@ mod tests {
             self.0.read().payload_ring(ring, names, binding, subject)
         }
 
+        fn root_generation(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+        ) -> Result<u32, KeystoreError> {
+            self.0.read().root_generation(ring, names, binding)
+        }
+
         fn name_tag_mac_key(
             &self,
             ring: &KeyRing,
             names: &GenerationKeyNames,
             binding: GenerationBindingId,
+            generation: u32,
         ) -> Result<NameTagMacKey, KeystoreError> {
-            self.0.read().name_tag_mac_key(ring, names, binding)
+            self.0
+                .read()
+                .name_tag_mac_key(ring, names, binding, generation)
         }
     }
 
@@ -1408,13 +1678,24 @@ mod tests {
             opened
         }
 
+        fn root_generation(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+        ) -> Result<u32, KeystoreError> {
+            self.inner.root_generation(ring, names, binding)
+        }
+
         fn name_tag_mac_key(
             &self,
             ring: &KeyRing,
             names: &GenerationKeyNames,
             binding: GenerationBindingId,
+            generation: u32,
         ) -> Result<NameTagMacKey, KeystoreError> {
-            self.inner.name_tag_mac_key(ring, names, binding)
+            self.inner
+                .name_tag_mac_key(ring, names, binding, generation)
         }
     }
 

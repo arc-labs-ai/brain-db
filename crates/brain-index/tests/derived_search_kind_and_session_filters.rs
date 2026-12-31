@@ -139,15 +139,15 @@ fn search(
         top_k: 64,
         ..Default::default()
     };
+    let identity = lexical.statements.identity();
+    let published = retriever
+        .published_statements(space(), identity, &mut || {})
+        .expect("pin the published statements");
+    let tail = StatementTail::default()
+        .with_published(published)
+        .expect("an empty tail pins beside any generation");
     retriever
-        .retrieve_derived_statements(
-            space(),
-            lexical.statements.identity(),
-            &query,
-            kinds,
-            &StatementTail::default(),
-            &config,
-        )
+        .retrieve_derived_statements(space(), identity, &query, kinds, &tail, &config)
         .expect("derived search")
         .into_iter()
         .map(|hit| {

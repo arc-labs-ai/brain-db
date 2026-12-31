@@ -11,6 +11,7 @@ use brain_core::nodes::assertion_derivation::{
     AssertionId, AssertionSetRows, ComposeDisposition, ComposeReceiptRow, ComposeRows,
     DerivationGeneration, DerivationKey, DerivationReceipt, DetectFindings, DetectedSpan,
     DetectionLabelId, DowngradeReason, SchemaGenerationId, SlotDowngrade, SpanId, StageState,
+    MAX_RECEIPT_LISTED_ROWS,
 };
 use brain_core::nodes::relation::RelationQualification;
 use brain_core::nodes::statement::EvidenceSpan;
@@ -910,7 +911,7 @@ fn seed_event_assertions(
             .filter_map(EventPosting::assertion_time)
             .find(|packed| packed.assertion_id(memory).unwrap() == id)
             .expect("posting for assertion");
-        assert_eq!(packed.as_bytes().len(), 56);
+        assert_eq!(packed.as_bytes().len(), 76);
         assert_eq!(packed.event_time().unwrap().unwrap().bounds, expected);
     }
     ids
@@ -1271,7 +1272,7 @@ fn packed_time_keeps_open_bounds_and_civil_precision() {
             .unwrap();
             let set = AssertionSetRows::new(key, 1, schema, vec![assertion], receipt).unwrap();
             let packed = EventPostingTime::new(set.rows().next().unwrap(), expected).unwrap();
-            assert_eq!(packed.as_bytes().len(), 56);
+            assert_eq!(packed.as_bytes().len(), 76);
             let decoded = EventPostingTime::from_bytes(*packed.as_bytes()).unwrap();
             assert_eq!(decoded.assertion_id(memory).unwrap(), id);
             let decoded = decoded.event_time().unwrap();
@@ -1750,17 +1751,21 @@ async fn read_inspect_page(
     inspected.assertion_inspect.expect("settled inspection")
 }
 
+/// Collects one page of a collection until its cursor ends; a finished collection
+/// is not collected again.
 fn collect_page<T>(
     values: &mut Vec<u32>,
+    done: &mut bool,
     page: &InspectPage<T>,
     value: impl Fn(&T) -> u32,
 ) -> Option<InspectCursor> {
-    if values.len() == page.total() as usize {
+    if *done {
         return None;
     }
     assert!((1..=11).contains(&page.rows().len()));
     values.extend(page.rows().iter().map(value));
-    assert_eq!(page.next().is_none(), values.len() == page.total() as usize);
+    assert!(values.len() <= page.total() as usize);
+    *done = page.next().is_none();
     page.next()
 }
 
@@ -1779,6 +1784,8 @@ async fn inspect_pages_every_sealed_collection_once_in_ordinal_order() {
     let mut cursors = InspectCursors::default();
     let [mut assertions, mut findings, mut used, mut unused, mut compose, mut admit, mut downgrades, mut diagnostics] =
         std::array::from_fn(|_| Vec::new());
+    let mut done = [false; 8];
+    let mut diagnosed_total = None;
     for _ in 0..count * 2 {
         let view = read_inspect_page(
             &mut client,
@@ -1807,17 +1814,22 @@ async fn inspect_pages_every_sealed_collection_once_in_ordinal_order() {
         else {
             panic!("missing admission: {receipt:?}");
         };
+        diagnosed_total = Some(diagnosed.total());
         cursors = InspectCursors {
-            assertions: collect_page(&mut assertions, &view.assertions, |row| {
+            assertions: collect_page(&mut assertions, &mut done[0], &view.assertions, |row| {
                 row.assertion_id.ordinal()
             }),
-            detect_findings: collect_page(&mut findings, detected, |row| row.id),
-            compose_used: collect_page(&mut used, used_page, |row| *row),
-            compose_unused: collect_page(&mut unused, unused_page, |row| *row),
-            compose_outcomes: collect_page(&mut compose, composed, |row| row.ordinal),
-            admit_outcomes: collect_page(&mut admit, admitted, |row| row.ordinal),
-            admit_downgrades: collect_page(&mut downgrades, downgraded, |row| row.ordinal),
-            admit_diagnostics: collect_page(&mut diagnostics, diagnosed, |row| row.0.ordinal),
+            detect_findings: collect_page(&mut findings, &mut done[1], detected, |row| row.id),
+            compose_used: collect_page(&mut used, &mut done[2], used_page, |row| *row),
+            compose_unused: collect_page(&mut unused, &mut done[3], unused_page, |row| *row),
+            compose_outcomes: collect_page(&mut compose, &mut done[4], composed, |row| row.ordinal),
+            admit_outcomes: collect_page(&mut admit, &mut done[5], admitted, |row| row.ordinal),
+            admit_downgrades: collect_page(&mut downgrades, &mut done[6], downgraded, |row| {
+                row.ordinal
+            }),
+            admit_diagnostics: collect_page(&mut diagnostics, &mut done[7], diagnosed, |row| {
+                row.0.ordinal
+            }),
         };
         if cursors.is_empty() {
             break;
@@ -1825,9 +1837,19 @@ async fn inspect_pages_every_sealed_collection_once_in_ordinal_order() {
     }
     assert!(cursors.is_empty());
     let ordinals = ids.iter().map(|id| id.ordinal()).collect::<Vec<_>>();
-    for rows in [assertions, compose, admit, downgrades, diagnostics] {
-        assert_eq!(rows, ordinals);
+    for (collection, rows) in [
+        ("assertions", assertions),
+        ("compose outcomes", compose),
+        ("admit outcomes", admit),
+        ("downgrades", downgrades),
+    ] {
+        assert_eq!(rows, ordinals, "{collection}");
     }
+    // A receipt stores only its first listed rows of admission diagnostics;
+    // each of them pages once, in ordinal order.
+    assert!(ordinals.len() > MAX_RECEIPT_LISTED_ROWS);
+    assert_eq!(diagnostics, ordinals[..MAX_RECEIPT_LISTED_ROWS]);
+    assert_eq!(diagnosed_total, Some(count));
     assert_eq!(findings, (0..count * 2).collect::<Vec<_>>());
     assert_eq!(used, (0..count).collect::<Vec<_>>());
     assert_eq!(unused, (count..count * 2).collect::<Vec<_>>());

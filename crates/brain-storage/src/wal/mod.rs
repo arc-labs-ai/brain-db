@@ -25,7 +25,7 @@ pub use payload::{
 };
 pub use reader::{DecodeFailure, SegmentInfo, SurvivorScan, WalReadError, WalReader};
 pub use record::{
-    DecodeOutcome, Lsn, WalRecord, WalRecordError, FOOTER_LEN, HEADER_LEN, MAX_PAYLOAD,
+    DecodeOutcome, DurableLsn, Lsn, WalRecord, WalRecordError, FOOTER_LEN, HEADER_LEN, MAX_PAYLOAD,
 };
 pub use repair::{
     plan_wal_repair, repair_wal, SegmentDiscard, WalRepairError, WalRepairOutcome, WalRepairPlan,

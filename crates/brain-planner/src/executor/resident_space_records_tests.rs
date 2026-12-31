@@ -931,3 +931,114 @@ fn a_future_accelerator_cannot_supply_historical_membership() {
         .unwrap()
         .is_none());
 }
+
+mod inspection {
+    use brain_metadata::tables::memory_artifacts::{ArtifactSection, ARTIFACT_SECTIONS_TABLE};
+    use brain_metadata::tables::memory_payload::put_artifacts_self_scoped;
+    use brain_metadata::test_support::graph_with_nodes_and_edges;
+    use brain_metadata::{ArtifactBundle, MemoryPayload, SpacePlacements};
+    use brain_protocol::envelope::response::EncodeStageArtifact;
+    use brain_storage::NamespacePaths;
+
+    use super::*;
+    use crate::executor::resident_space_vectors::fixture::{axis, id, keys, Generation, Memory};
+
+    /// Seal `written` as memory 1's artifacts in its resident generation and
+    /// then hand the artifact table to `tamper` in the same transaction.
+    fn seal_artifacts(
+        records: &ResidentSpaceRecords,
+        dir: &tempfile::TempDir,
+        written: ArtifactBundle,
+        tamper: impl FnOnce(&mut redb::Table<[u8; 17], MemoryPayload>),
+    ) {
+        let identity = records.identity();
+        let namespace = NamespacePaths::at(dir.path(), identity.namespace());
+        let control = MetadataDb::open(namespace.metadata_db()).unwrap();
+        let placement = SpacePlacements::new(control.db(), identity.namespace(), NonZeroU64::MIN)
+            .unwrap()
+            .lookup(identity.space())
+            .unwrap()
+            .unwrap();
+        let writer = records.try_write(identity).unwrap();
+        writer
+            .resident()
+            .commit_usage(placement, std::convert::identity, |txn| {
+                put_artifacts_self_scoped(&txn, Some(&keys()), id(1), written)?;
+                tamper(&mut txn.open_table(ARTIFACT_SECTIONS_TABLE).unwrap());
+                txn.commit().map_err(MetadataDbError::from)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn graph_bundle() -> ArtifactBundle {
+        ArtifactBundle::of_outputs(EncodeStageArtifact {
+            graph: Some(graph_with_nodes_and_edges()),
+            ..EncodeStageArtifact::default()
+        })
+    }
+
+    /// A resident inspection reads a memory's artifacts as the typed bundle
+    /// that was written: its graph's nodes and edges, ids included, equal.
+    #[test]
+    fn a_resident_inspection_reads_a_graph_artifact_with_nodes_equal() {
+        let (records, dir) = Generation::resident(&[Memory::new(1, axis(0))], "river");
+        let identity = records.identity();
+        let written = graph_bundle();
+        seal_artifacts(&records, &dir, written.clone(), |_| {});
+
+        let (text, _, artifact, _, _) = records
+            .try_read(identity)
+            .unwrap()
+            .inspect_memory(id(1), NonZeroUsize::MIN, |_| Ok(keys()))
+            .unwrap()
+            .expect("the memory is resident")
+            .into_parts();
+        assert_eq!(text, "river");
+        let artifact = artifact.expect("the memory's artifacts are present");
+        assert_eq!(artifact, written);
+        assert_eq!(artifact.graph(), Some(&graph_with_nodes_and_edges()));
+    }
+
+    /// A resident inspection whose graph section no longer opens is refused
+    /// as unreadable — never answered as a memory with no artifacts.
+    #[test]
+    fn a_resident_inspection_of_an_unreadable_artifact_is_refused() {
+        let (records, dir) = Generation::resident(&[Memory::new(1, axis(0))], "river");
+        let identity = records.identity();
+        seal_artifacts(&records, &dir, graph_bundle(), |table| {
+            let key = ArtifactSection::Graph.key(id(1));
+            let truncated = match table
+                .get(key)
+                .unwrap()
+                .expect("the graph section is stored")
+                .value()
+            {
+                MemoryPayload::Subject(mut sealed) => {
+                    sealed.ciphertext.truncate(sealed.ciphertext.len() / 2);
+                    MemoryPayload::Subject(sealed)
+                }
+                MemoryPayload::Space(mut sealed) => {
+                    sealed.ciphertext.truncate(sealed.ciphertext.len() / 2);
+                    MemoryPayload::Space(sealed)
+                }
+            };
+            table.insert(key, truncated).unwrap();
+        });
+
+        let inspection =
+            records
+                .try_read(identity)
+                .unwrap()
+                .inspect_memory(id(1), NonZeroUsize::MIN, |_| Ok(keys()));
+        assert!(
+            matches!(
+                inspection,
+                Err(ResidentSpaceRecordsError::Payload(
+                    MemoryPayloadError::Unreadable
+                ))
+            ),
+            "an unreadable graph section refuses the inspection"
+        );
+    }
+}

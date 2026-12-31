@@ -1780,6 +1780,10 @@ mod space_encode_commit {
     }
 
     impl Fixture {
+        fn scope(&self) -> RowScope {
+            RowScope::new(NAMESPACE, self.pin.identity().space())
+        }
+
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let catalog =
@@ -1901,7 +1905,10 @@ mod space_encode_commit {
             let space = self.pin.identity().space();
             let id = MemoryId::pack(NAMESPACE.raw(), slot, 1);
             let scope = RowScope::new(NAMESPACE, space);
-            let keys = self.db.subject_keys();
+            let keys = self.db.subject_keys(scope);
+            let keys = keys
+                .as_deref()
+                .map(|keys| keys as &dyn crate::SubjectDataKeys);
             let sealed =
                 seal_encode_payloads(keys, scope, id, None, text, &[0.25; VECTOR_DIM]).unwrap();
             let source = SourceContext::new(
@@ -1967,14 +1974,14 @@ mod space_encode_commit {
             lsn: Lsn,
             transaction: &SpaceTransactionPayload,
         ) -> Result<Vec<crate::SpaceEncodeReceipt>, MetadataSinkError> {
-            let keys = self.db.subject_keys().unwrap();
+            let keys = self.db.subject_keys(self.scope()).unwrap();
             self.pin.commit_space_transaction_with_keys(
                 &self.db,
                 NAMESPACE,
                 self.active,
                 lsn,
                 transaction,
-                keys,
+                &*keys,
             )
         }
 
@@ -2042,7 +2049,11 @@ mod space_encode_commit {
                 fixture.active,
                 request,
                 schema,
-                fixture.db.subject_keys(),
+                fixture
+                    .db
+                    .subject_keys(fixture.scope())
+                    .as_deref()
+                    .map(|keys| keys as _),
             )
             .map(|hit| hit.map(|hit| *hit.receipt()))
     }
@@ -2472,7 +2483,7 @@ mod space_encode_commit {
                     &txn,
                     NAMESPACE,
                     &row,
-                    fixture.db.subject_keys().unwrap(),
+                    &*fixture.db.subject_keys(fixture.scope()).unwrap(),
                 )
                 .unwrap(),
                 Some([0.25; VECTOR_DIM])
@@ -3478,15 +3489,15 @@ mod space_encode_commit {
             transaction: &SpaceTransactionPayload,
             analyzer: &dyn LexicalAnalyzer,
         ) -> Result<Vec<crate::SpaceEncodeReceipt>, MetadataSinkError> {
-            let keys = self.db.subject_keys().unwrap();
-            let lexical = LexicalIndexing::new(analyzer, keys);
+            let keys = self.db.subject_keys(self.scope()).unwrap();
+            let lexical = LexicalIndexing::new(analyzer, &*keys);
             self.pin.commit_space_transaction_indexed(
                 &self.db,
                 NAMESPACE,
                 self.active,
                 lsn,
                 transaction,
-                keys,
+                &*keys,
                 Some(&lexical),
             )
         }
@@ -3574,7 +3585,10 @@ mod space_encode_commit {
             let txn = self.db.read_txn().unwrap();
             let key = crate::lexical_key(
                 &txn,
-                self.db.subject_keys(),
+                self.db
+                    .subject_keys(self.scope())
+                    .as_deref()
+                    .map(|keys| keys as _),
                 NAMESPACE.raw(),
                 self.pin.identity().space(),
             )
@@ -3595,10 +3609,13 @@ mod space_encode_commit {
         let stamp = || postings::analyzer_fingerprint(&fixture.db.read_txn().unwrap()).unwrap();
         assert_eq!(stamp(), None);
 
-        let refile = LexicalIndexing::new(&analyzer, fixture.db.subject_keys().unwrap())
-            .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
-            .unwrap()
-            .unwrap();
+        let refile = LexicalIndexing::new(
+            &analyzer,
+            &*fixture.db.subject_keys(fixture.scope()).unwrap(),
+        )
+        .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
+        .unwrap()
+        .unwrap();
         assert_eq!(refile.documents(), 0);
         assert_eq!(stamp(), Some(analyzer.fingerprint()));
 
@@ -3622,7 +3639,8 @@ mod space_encode_commit {
             .commit_indexed_transaction(LSN, &fixture.encode_group(90, &[body]), &analyzer)
             .unwrap();
         let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
-        let lexical = LexicalIndexing::new(&analyzer, fixture.db.subject_keys().unwrap());
+        let keys = fixture.db.subject_keys(fixture.scope()).unwrap();
+        let lexical = LexicalIndexing::new(&analyzer, &*keys);
         lexical
             .reconcile_generation_terms(&fixture.db, scope, CACHE)
             .unwrap();
@@ -3704,10 +3722,13 @@ mod space_encode_commit {
             .unwrap();
         assert_eq!(stamp(), None);
 
-        let summary = LexicalIndexing::new(&WordAnalyzer, fixture.db.subject_keys().unwrap())
-            .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
-            .unwrap()
-            .unwrap();
+        let summary = LexicalIndexing::new(
+            &WordAnalyzer,
+            &*fixture.db.subject_keys(fixture.scope()).unwrap(),
+        )
+        .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
+        .unwrap()
+        .unwrap();
         assert_eq!(summary.previous(), None);
         assert_eq!(summary.documents(), 2);
         assert_eq!(stamp(), Some(WordAnalyzer.fingerprint()));
@@ -3735,9 +3756,12 @@ mod space_encode_commit {
 
             let analyzer = WholeTextAnalyzer(AtomicU64::new(0));
             let reconcile = |fixture: &Fixture| {
-                LexicalIndexing::new(&analyzer, fixture.db.subject_keys().unwrap())
-                    .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
-                    .unwrap();
+                LexicalIndexing::new(
+                    &analyzer,
+                    &*fixture.db.subject_keys(fixture.scope()).unwrap(),
+                )
+                .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
+                .unwrap();
             };
             reconcile(&fixture);
             assert_eq!(analyzer.0.load(Ordering::Relaxed), documents);
@@ -3801,8 +3825,8 @@ mod space_encode_commit {
         let body = fixture.body_at(0, 84, "solo term");
         let record =
             SpaceEncodePayload::new(fixture.pin.identity(), request(), body.clone()).unwrap();
-        let keys = fixture.db.subject_keys().unwrap();
-        let lexical = LexicalIndexing::new(&analyzer, keys);
+        let keys = fixture.db.subject_keys(fixture.scope()).unwrap();
+        let lexical = LexicalIndexing::new(&analyzer, &*keys);
         for _ in 0..2 {
             fixture
                 .pin
@@ -3812,7 +3836,7 @@ mod space_encode_commit {
                     fixture.active,
                     LSN,
                     &record,
-                    keys,
+                    &*keys,
                     Some(&lexical),
                 )
                 .unwrap();
@@ -3925,7 +3949,7 @@ mod space_encode_commit {
         let read = fixture.db.read_txn().unwrap();
         let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
         let records = MetadataDb::generation_records(&read, scope);
-        let keys = fixture.db.subject_keys().unwrap();
+        let keys = fixture.db.subject_keys(scope).unwrap();
         let initial_at = encode.committed_at_unix_nanos();
         let forgotten_at = forget.committed_at_unix_nanos();
         let restored_at = restore.committed_at_unix_nanos();
@@ -3939,7 +3963,7 @@ mod space_encode_commit {
         ] {
             assert_eq!(
                 records
-                    .memory_version(memory, Some(cutoff), keys, |_| true)
+                    .memory_version(memory, Some(cutoff), &*keys, |_| true)
                     .unwrap()
                     .is_some(),
                 visible
@@ -3959,7 +3983,7 @@ mod space_encode_commit {
             (LSN.next().raw(), 0)
         );
         assert!(records
-            .memory_version(memory, Some(initial_at), keys, |_| false)
+            .memory_version(memory, Some(initial_at), &*keys, |_| false)
             .unwrap()
             .is_none());
     }

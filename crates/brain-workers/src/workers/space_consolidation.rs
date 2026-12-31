@@ -38,7 +38,7 @@
 //!
 //! A failed commit leaves the queue rows and the hint in place, and the space
 //! is retried after its backoff. A namespace with no LLM credential is not a
-//! fault: its space is retried after [`NO_CREDENTIAL_RETRY_MS`]. The hint is
+//! fault: its space is retried after `NO_CREDENTIAL_RETRY_MS`. The hint is
 //! cleared only when a load finds the queue empty.
 //!
 //! # Failures
@@ -185,7 +185,7 @@ pub enum ConsolidationFacts {
 ///
 /// Each memory's read is bounded: its `SimilarTo` edges up to the degree cap
 /// (the edge is symmetric, so every peer is an outgoing row), and at most
-/// [`INCOMING_READ_CAP`] incoming `DerivedFrom` edges. A memory with more
+/// `INCOMING_READ_CAP` incoming `DerivedFrom` edges. A memory with more
 /// incoming `DerivedFrom` edges than that is read as ineligible.
 pub struct ConsolidationReader<'t> {
     txn: &'t ReadTransaction,

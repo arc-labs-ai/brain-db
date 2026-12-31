@@ -192,7 +192,8 @@ pub async fn composer() -> Provider {
 }
 
 /// One fact quoting the whole memory or, past [`WHOLE_MEMORY_QUOTE_BYTES`],
-/// the stretch from the first detected name to the last. The first name is
+/// the stretch from the first detected name to the last. Each name is a
+/// person the role names with the system `person` kind. The first name is
 /// its subject; its object is the second name or, for a single name, the
 /// words after it; further names are participants. A name that recurs in the
 /// quote is left out, since its quote would be ambiguous.
@@ -242,7 +243,7 @@ fn fact(quote: &str, names: &[&str], remainder: Option<&str>, date: Option<(&str
                 1 => "object",
                 _ => "participant",
             };
-            json!({"role": role, "quote": name, "description": null})
+            json!({"role": role, "quote": name, "description": null, "name": name, "kind": "person"})
         })
         .collect();
     if let ([_], Some(remainder)) = (names, remainder) {

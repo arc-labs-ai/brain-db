@@ -623,8 +623,8 @@ impl RelatedPage {
 /// Every group lists each related memory once. A shared group places a memory
 /// at its strongest anchor (descending strength, ascending memory id, then
 /// ascending anchor id) and names every anchor it shares in `via`; it counts
-/// distinct listed memories exactly up to [`RELATED_COUNT_SCAN`] evidence
-/// pairs, and a link group up to [`RELATED_COUNT_SCAN`] peers. The cursor
+/// distinct listed memories exactly up to `RELATED_COUNT_SCAN` evidence
+/// pairs, and a link group up to `RELATED_COUNT_SCAN` peers. The cursor
 /// retains the anchor id even when the group does not display it.
 pub fn related_page<E>(
     txn: &ReadTransaction,

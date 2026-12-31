@@ -104,7 +104,7 @@ async fn a_holding_violating_the_declared_range_files_no_holding_and_keeps_its_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_person_words_with_no_declared_speaker_bind_no_one_and_file_a_statement_about_the_words(
 ) {
-    let mut lab = Lab::boot(Setup::default()).await;
+    let mut lab = Lab::boot(Setup::default().alone()).await;
     let before = lab.metric(REFUSED, "check=\"unbound\"").await;
     let written = lab
         .write(

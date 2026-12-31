@@ -311,7 +311,8 @@ fn search_batch(
 /// sources are read; the warm index searches run with them released.
 ///
 /// # Errors
-/// As [`with_vector_snapshot_then_rows`] and [`plan_space_links`].
+/// When the space's vector snapshot or rows cannot be read, and as
+/// [`plan_space_links`].
 pub fn propose_space_links(
     read: &ResidentSpaceRead,
     keys: &dyn SubjectDataKeys,

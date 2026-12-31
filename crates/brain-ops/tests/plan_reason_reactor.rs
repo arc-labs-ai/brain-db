@@ -121,9 +121,10 @@ mod plan_reason_space {
 use plan_reason_space::{PlanReasonSpace, CUE, VECTOR};
 
 const FALLBACK: Duration = Duration::from_millis(500);
-const RECALL_LIMIT: Duration = Duration::from_millis(100);
+/// When a std thread opens a gate no sibling task opened, so a reactor the
+/// embed blocked still finishes the test, as a failure.
+const HANG_GUARD: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(5);
-const PATIENCE: Duration = Duration::from_secs(2);
 const REASON_CUE: &str = "the release is blocked";
 /// A wall budget the gated embed never exhausts.
 const ROOMY_WALL_MS: u32 = 5_000;
@@ -187,9 +188,14 @@ impl Gate {
 
     /// Opens the gate from a std thread after `FALLBACK`.
     fn open_after_fallback(self: &Arc<Self>) {
+        self.open_after(FALLBACK);
+    }
+
+    /// Opens the gate from a std thread after `delay`.
+    fn open_after(self: &Arc<Self>, delay: Duration) {
         let gate = Arc::clone(self);
         std::thread::spawn(move || {
-            std::thread::sleep(FALLBACK);
+            std::thread::sleep(delay);
             gate.open();
         });
     }
@@ -299,34 +305,27 @@ impl Dispatcher for SleepingDispatcher {
 // Sibling tasks on the same executor.
 // ---------------------------------------------------------------------------
 
-async fn assert_recall_while_parked(
-    fixture: Rc<PlanReasonSpace>,
-    gate: Arc<Gate>,
-    started: Instant,
-) {
-    while !gate.was_polled() && started.elapsed() < PATIENCE {
+/// The sibling RECALL runs to completion while the handler's embed stays
+/// parked, and only then releases the embed. The gate opens before RECALL
+/// completes only when the hang guard opened it, which is the failure: the
+/// sibling could not run while the embed waited.
+async fn assert_recall_while_parked(fixture: Rc<PlanReasonSpace>, gate: Arc<Gate>) {
+    while !gate.was_polled() && !gate.is_open() {
         glommio::timer::sleep(TICK).await;
     }
     assert!(gate.is_parked(), "provider was not parked before RECALL");
-    let recall_started = Instant::now();
     fixture.assert_resident_recall().await;
-    let elapsed = recall_started.elapsed();
-    assert!(elapsed < RECALL_LIMIT, "parked RECALL took {elapsed:?}");
     assert!(gate.is_parked(), "provider resumed before RECALL completed");
+    gate.open();
 }
 
+/// Starts the sibling RECALL. The gate opens once that RECALL completes, or
+/// at the hang guard if the sibling never runs.
 fn start_recall_sibling(fixture: &Rc<PlanReasonSpace>, gate: &Arc<Gate>) -> glommio::Task<()> {
+    gate.open_after(HANG_GUARD);
     glommio::spawn_local(
-        assert_recall_while_parked(Rc::clone(fixture), Arc::clone(gate), Instant::now())
-            .in_current_span(),
+        assert_recall_while_parked(Rc::clone(fixture), Arc::clone(gate)).in_current_span(),
     )
-}
-
-async fn calibrate_recall(fixture: &PlanReasonSpace) {
-    let started = Instant::now();
-    fixture.assert_resident_recall().await;
-    let elapsed = started.elapsed();
-    assert!(elapsed < RECALL_LIMIT, "unparked RECALL took {elapsed:?}");
 }
 
 /// Counts the glommio timer ticks that land while `parked()` holds, until
@@ -518,9 +517,9 @@ fn text_plan_parked_embed_lets_a_sibling_task_run() {
         let fixture = Rc::new(PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(
             &gate,
         )))));
-        calibrate_recall(&fixture).await;
+        // The fixture's resident read answers before any embed parks.
+        fixture.assert_resident_recall().await;
         let sibling = start_recall_sibling(&fixture, &gate);
-        gate.open_after_fallback();
 
         let outcome = handle_plan(text_plan(ROOMY_WALL_MS), fixture.context())
             .await
@@ -538,9 +537,9 @@ fn text_reason_parked_embed_lets_a_sibling_task_run() {
         let fixture = Rc::new(PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(
             &gate,
         )))));
-        calibrate_recall(&fixture).await;
+        // The fixture's resident read answers before any embed parks.
+        fixture.assert_resident_recall().await;
         let sibling = start_recall_sibling(&fixture, &gate);
-        gate.open_after_fallback();
 
         let outcome = fixture
             .reason(text_reason(ROOMY_WALL_MS), fixture.context())

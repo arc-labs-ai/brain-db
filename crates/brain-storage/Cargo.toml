@@ -10,6 +10,8 @@ description = "Memory-mapped vector arena and write-ahead log for Brain."
 
 [features]
 telemetry = []
+# A fixture's stand-in for the WAL's durability receipt.
+test-support = []
 
 [dependencies]
 arc-swap.workspace = true

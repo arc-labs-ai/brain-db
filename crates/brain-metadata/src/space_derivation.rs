@@ -38,11 +38,13 @@ use crate::entity::ops::{
     entity_canonical_name_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
     entity_resolve_or_create, name_tag_of, normalize_name, EntityOpError, MentionWrite,
 };
+use crate::entity::rotation::TagSnapshot;
 use crate::entity::types::declared_entity_type_lookup;
 use crate::extraction::queue::{
     detection_catch_up_pending_in_txn, extraction_queue_remove, mark_detection_catch_up,
     ExtractionQueueError,
 };
+use crate::records_frontier::advance_next_lsn;
 use crate::relation::ops::{
     relation_create_with_supersession, RelationOpError, RelationPredecessor,
 };
@@ -81,7 +83,7 @@ use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{ENTITIES_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE};
 use crate::tables::entity_mention::{
     AttributeIntent, EntityKeys, MentionKeyError, MentionPayload, MentionSeal, NameTag, RowAad,
-    SubjectDataKeys, SubjectId,
+    SubjectDataKeys, SubjectId, TagGeneration,
 };
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -124,8 +126,8 @@ pub use documents::{
     DerivedDocumentPath, DerivedSearchDocument,
 };
 pub use hype::{
-    hype_question_count, hype_vector_page, source_hype_question, source_hype_questions, HypeCursor,
-    HypeQuestion, HypeVector, HypeVectorPage, HypeVectorRow,
+    hype_question_count, hype_vector_page, publish_answered_questions, source_hype_question,
+    source_hype_questions, HypeCursor, HypeQuestion, HypeVector, HypeVectorPage, HypeVectorRow,
 };
 pub use hype_graph::{
     cited_entity_names, entity_questions, source_question_entities, QuestionPosting,
@@ -1161,40 +1163,29 @@ enum FailureDisposition {
 }
 
 impl FailedDerivation {
-    /// The settlement cause the failed stage reports: a provider that refused
-    /// to serve the call is a permanent provider failure, unusable output is
-    /// invalid data, and a stage that ran out of time or deferred past its
-    /// last attempt exhausted its retries.
+    /// The settlement cause the failed stage reports, named by the stage
+    /// failure's `FailureClass`: a provider refusal is a permanent provider
+    /// failure and input that cannot be derived is invalid data. Any other
+    /// failure was retried until the write's attempt budget was spent, so it
+    /// settles as retries exhausted; the receipt keeps the last failure's
+    /// stage and reason.
     fn failure_cause(&self) -> FailureCause {
-        use brain_core::nodes::assertion_derivation::{
-            AdmitFailure, ComposeFailure, DetectFailure,
-        };
+        use brain_core::nodes::assertion_derivation::FailureClass;
 
-        if let StageState::Failed(failure) = self.receipt.compose() {
-            return match failure {
-                ComposeFailure::Provider => FailureCause::PermanentProviderFailure,
-                ComposeFailure::InvalidOutput
-                | ComposeFailure::LimitExceeded
-                | ComposeFailure::Declined => FailureCause::InvalidData,
-                ComposeFailure::Deferred
-                | ComposeFailure::Deadline
-                | ComposeFailure::Unavailable => FailureCause::RetryExhausted,
-            };
-        }
-        if let StageState::Failed(failure) = self.receipt.admit() {
-            return match failure {
-                AdmitFailure::StaleAttempt | AdmitFailure::OwnerRefused => {
-                    FailureCause::InvalidData
-                }
-                AdmitFailure::Deferred | AdmitFailure::Deadline => FailureCause::RetryExhausted,
-            };
-        }
-        match self.receipt.detect() {
-            StageState::Failed(DetectFailure::Provider) => FailureCause::PermanentProviderFailure,
-            StageState::Failed(DetectFailure::InvalidOutput | DetectFailure::LimitExceeded) => {
-                FailureCause::InvalidData
-            }
-            _ => FailureCause::RetryExhausted,
+        let class = match (
+            self.receipt.compose(),
+            self.receipt.admit(),
+            self.receipt.detect(),
+        ) {
+            (StageState::Failed(failure), _, _) => failure.class(),
+            (_, StageState::Failed(failure), _) => failure.class(),
+            (_, _, StageState::Failed(failure)) => failure.class(),
+            _ => FailureClass::Retryable,
+        };
+        match class {
+            FailureClass::ProviderRefused => FailureCause::PermanentProviderFailure,
+            FailureClass::InvalidInput => FailureCause::InvalidData,
+            FailureClass::Deferred | FailureClass::Retryable => FailureCause::RetryExhausted,
         }
     }
 }
@@ -1673,14 +1664,13 @@ impl SpaceDerivation {
             };
             decode_receipt(stored.value(), identity, key)?
         };
-        let digest = sealed_body_digest(
-            identity,
-            namespace,
-            origin,
-            subject,
-            entry.stamp(),
-            &plain,
+        let generation = txn
+            .tag_generation(RowScope::new(namespace, identity.space()))
+            .map_err(EntityOpError::from)?;
+        let digest = keyed_digest(
+            &body_preimage(identity, namespace, origin, subject, entry.stamp(), &plain),
             keys,
+            generation,
         )?;
         if receipt.lsn != lsn || receipt.namespace != namespace || receipt.body_digest != digest {
             return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
@@ -2104,14 +2094,6 @@ pub fn commit_space_derivation(
 ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
     let mut applied = commit_space_derivations(txn, std::slice::from_ref(derivation), keys, lsn)?;
     Ok(applied.pop().expect("one derivation was committed"))
-}
-
-/// Moves the generation's next LSN past `lsn`; it never moves back.
-fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceDerivationError> {
-    let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-    let current = table.get(&())?.map_or(0, |value| value.value());
-    table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
-    Ok(())
 }
 
 /// Writes the derived graph, the extraction queue row removal and the receipt
@@ -2612,7 +2594,8 @@ fn apply_space_derivation_member(
         return Err(SpaceDerivationError::MissingLsn);
     }
     let scope = derivation.scope();
-    let digest = body_digest(derivation, keys)?;
+    let generation = txn.tag_generation(scope).map_err(EntityOpError::from)?;
+    let digest = body_digest(derivation, keys, generation)?;
     let mut receipt = SpaceDerivationReceipt {
         identity: derivation.identity,
         namespace: derivation.namespace,
@@ -2764,9 +2747,6 @@ fn apply_space_derivation_member(
                 };
                 return settled(outcome);
             }
-            if detection_catch_up_pending_in_txn(txn, memory)? {
-                return Err(OwnerRefusal::ReservationExpired.into());
-            }
             if let StageState::Completed(findings) = failed.receipt.detect() {
                 for finding in findings.as_slice() {
                     finding
@@ -2826,9 +2806,6 @@ fn apply_space_derivation_member(
                 return Err(OwnerRefusal::WrongScope.into());
             }
             receipt.stale = source.is_none();
-            if !receipt.stale && detection_catch_up_pending_in_txn(txn, memory_id)? {
-                return Err(OwnerRefusal::ReservationExpired.into());
-            }
             if let Some(stored) = stored_derivation_receipt(txn, derivation)? {
                 if stored.body_digest == digest {
                     return settled(SpaceDerivationOutcome::ExactRepeat(stored));
@@ -3598,7 +3575,12 @@ fn tag_holder(
         txn,
         scope,
         entity_type,
-        name_tag_of(keys, entity_type, spelling)?,
+        name_tag_of(
+            keys,
+            txn.tag_generation(scope).map_err(EntityOpError::from)?,
+            entity_type,
+            spelling,
+        )?,
     )
 }
 
@@ -3988,32 +3970,37 @@ fn body_aad(identity: SpaceIdentity, origin: DerivationOrigin) -> RowAad {
     RowAad::new(identity.namespace().to_string(), row, BODY_PURPOSE)
 }
 
-/// A digest of the whole record keyed by the generation's name-tag key, so it
-/// confirms no guessed content to a reader without that key.
+/// A digest of the whole record keyed by the space's name-tag key in tag
+/// generation `generation`, so it confirms no guessed content to a reader
+/// without that key.
 fn body_digest(
     derivation: &SpaceDerivation,
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
 ) -> Result<[u8; 32], SpaceDerivationError> {
-    sealed_body_digest(
-        derivation.identity,
-        derivation.namespace,
-        derivation.origin,
-        derivation.subject,
-        derivation.stamp,
-        &encode_body(derivation.session, &derivation.body)?,
+    keyed_digest(
+        &body_preimage(
+            derivation.identity,
+            derivation.namespace,
+            derivation.origin,
+            derivation.subject,
+            derivation.stamp,
+            &encode_body(derivation.session, &derivation.body)?,
+        ),
         keys,
+        generation,
     )
 }
 
-fn sealed_body_digest(
+/// The record's digest preimage: everything a receipt vouches for.
+fn body_preimage(
     identity: SpaceIdentity,
     namespace: NamespaceId,
     origin: DerivationOrigin,
     subject: Option<SubjectId>,
     stamp: DerivationStamp,
     body: &[u8],
-    keys: &dyn EntityKeys,
-) -> Result<[u8; 32], SpaceDerivationError> {
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DIGEST_DOMAIN);
     hasher.update(identity.namespace().as_bytes());
@@ -4036,7 +4023,17 @@ fn sealed_body_digest(
     hasher.update(body);
     let mut preimage = String::from("space-derivation:");
     push_hex(&mut preimage, hasher.finalize().as_bytes());
-    keys.name_tag(DIGEST_TAG_TYPE, &preimage)
+    preimage
+}
+
+/// `preimage` keyed by the space's name-tag key in tag generation
+/// `generation`.
+fn keyed_digest(
+    preimage: &str,
+    keys: &dyn EntityKeys,
+    generation: TagGeneration,
+) -> Result<[u8; 32], SpaceDerivationError> {
+    keys.name_tag(generation, DIGEST_TAG_TYPE, preimage)
         .map_err(SpaceDerivationError::Seal)
 }
 
@@ -4603,17 +4600,14 @@ mod tests {
             disposition: FailureDisposition::Terminal,
         };
         assert_eq!(
-            failed(ComposeFailure::Provider).failure_cause(),
+            failed(ComposeFailure::ProviderRefused).failure_cause(),
             FailureCause::PermanentProviderFailure
         );
-        for unusable in [
-            ComposeFailure::InvalidOutput,
-            ComposeFailure::LimitExceeded,
-            ComposeFailure::Declined,
-        ] {
+        for unusable in [ComposeFailure::LimitExceeded, ComposeFailure::Declined] {
             assert_eq!(failed(unusable).failure_cause(), FailureCause::InvalidData);
         }
         for unfinished in [
+            ComposeFailure::InvalidOutput,
             ComposeFailure::Deferred,
             ComposeFailure::Deadline,
             ComposeFailure::Unavailable,
@@ -7455,6 +7449,7 @@ mod tests {
     mod derived_texts;
     mod described_subjects;
     mod description_identity;
+    mod detection_catch_up;
     mod entity_support;
     mod event_occurrences;
     mod followup_window;

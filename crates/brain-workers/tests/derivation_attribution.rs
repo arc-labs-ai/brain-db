@@ -516,9 +516,15 @@ fn enqueue(fx: &Fixture, id: MemoryId, text: &str, queue_it: bool) {
         let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
         t.insert(&id.to_be_bytes(), &row).unwrap();
     }
+    let scope = brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
+        .unwrap()
+        .scope();
     brain_metadata::tables::memory_payload::put_text_self_scoped(
         &wtxn,
-        fx.metadata.subject_keys(),
+        fx.metadata
+            .subject_keys(scope)
+            .as_deref()
+            .map(|keys| keys as _),
         id,
         text.as_bytes(),
     )

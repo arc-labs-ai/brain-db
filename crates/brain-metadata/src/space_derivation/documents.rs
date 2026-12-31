@@ -199,7 +199,23 @@ pub fn read_derived_search_document(
     subject: Option<SubjectId>,
     keys: &dyn SubjectDataKeys,
 ) -> Result<Option<DerivedSearchDocument>, SpaceDerivationError> {
-    if identity.space() != scope.space() || !scoped_live_source(txn, scope, source, subject)? {
+    if !scoped_live_source(txn, scope, source, subject)? {
+        return Ok(None);
+    }
+    read_stored_search_document(txn, identity, scope, source, id, subject, keys)
+}
+
+/// Loads a stored document of `source` whether or not the source is live.
+pub fn read_stored_search_document(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    source: MemoryId,
+    id: StatementId,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Option<DerivedSearchDocument>, SpaceDerivationError> {
+    if identity.space() != scope.space() || source.namespace() != scope.namespace() {
         return Ok(None);
     }
     let table = match txn.open_table(DOCUMENTS) {

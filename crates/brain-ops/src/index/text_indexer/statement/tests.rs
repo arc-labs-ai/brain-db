@@ -746,6 +746,90 @@ fn memory_shutdown_flush_commits_once_idle_statement_writers_yield() {
     })
 }
 
+/// A tracked statement publication is acknowledged only after every records
+/// snapshot opening against its index has opened: while a guard from
+/// `hold_publications` is held, the committed publication waits on the gate
+/// unacknowledged, and it is acknowledged once the guard drops.
+#[test]
+fn a_tracked_publication_is_acknowledged_only_after_held_publications_are_released() {
+    run_in_glommio(|| async {
+        use brain_index::LexicalDirs as _;
+
+        let (_dir, dirs, indexes, handle) = fresh_shard_with_dirs();
+        let (dispatcher, task) = spawn_drain(
+            indexes.clone(),
+            CommitPolicy::new(1, Duration::from_secs(60)),
+        );
+        let identity = dirs
+            .generation(home())
+            .expect("resolve the home generation")
+            .expect("registered home space");
+        let document = CanonicalFactDocument {
+            scope: RowScope::new(NS, home_space()),
+            document: SpaceStatementDocument {
+                space: home_space(),
+                id: StatementId::from([7u8; 16]),
+                subject_name: "Ines".into(),
+                predicate_id: 1,
+                predicate_name: "restores".into(),
+                object_text: "harpsichords".into(),
+                kind: StatementKind::Fact,
+                confidence: 0.8,
+                extracted_at_unix_ms: 0,
+                session_id: 0,
+            },
+            sources: Vec::new(),
+        };
+
+        // A snapshot opening on another thread holds publications until released.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (holding, held) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let handle = handle.clone();
+            move || {
+                let _held = handle.hold_publications();
+                holding.send(()).expect("the test awaits the guard");
+                released.recv().ok();
+            }
+        });
+        held.recv().expect("the holder takes the guard");
+        let publication = dispatcher
+            .dispatch_tracked_documents(
+                home(),
+                identity,
+                super::StatementTextBatch::new(vec![document], Vec::new()),
+            )
+            .await
+            .expect("the indexer takes the publication");
+        let awaiting =
+            wait_for_count(|| handle.awaiting_publications(), 1, Duration::from_secs(5)).await;
+        assert_eq!(
+            awaiting, 1,
+            "the publication never reached the publication gate"
+        );
+        assert!(
+            publication.0.is_empty(),
+            "the publication was acknowledged while a snapshot held publications",
+        );
+
+        release.send(()).expect("the holder waits for release");
+        holder.join().expect("the holder releases the guard");
+        glommio::timer::timeout(Duration::from_secs(5), async {
+            Ok(publication.searchable().await)
+        })
+        .await
+        .expect("the publication is acknowledged once the guard drops")
+        .expect("the acknowledged publication is searchable");
+        assert_eq!(
+            count_hits_on_field(&handle.index, "object_text", "harpsichords"),
+            1
+        );
+
+        drop(dispatcher);
+        task.await;
+    })
+}
+
 /// Shard placement that withdraws the home generation from the registry
 /// while an open of the home space is admitting its scopes, the window
 /// between an open's start and its insert.
@@ -940,13 +1024,25 @@ mod entity_name_pages {
             self.0.read().payload_ring(ring, names, binding, subject)
         }
 
+        fn root_generation(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+        ) -> Result<u32, KeystoreError> {
+            self.0.read().root_generation(ring, names, binding)
+        }
+
         fn name_tag_mac_key(
             &self,
             ring: &KeyRing,
             names: &GenerationKeyNames,
             binding: GenerationBindingId,
+            generation: u32,
         ) -> Result<NameTagMacKey, KeystoreError> {
-            self.0.read().name_tag_mac_key(ring, names, binding)
+            self.0
+                .read()
+                .name_tag_mac_key(ring, names, binding, generation)
         }
     }
 

@@ -11,9 +11,10 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
 use crate::claim_version_postings::ClaimPostings;
+use crate::entity::rotation::TagSnapshot;
 use crate::tables::entity::{EntityMetadata, EntityVersion, ENTITIES_TABLE};
 use crate::tables::entity_mention::MentionKeyError;
-use crate::tables::entity_mention::{EntityKeys, NameTag};
+use crate::tables::entity_mention::{EntityKeys, NameTag, TagGeneration};
 use crate::tables::memory::{decode_memory_row, MemoryMetadata, MemoryVersion, RAW_MEMORIES_TABLE};
 use crate::tables::relation::{RelationMetadata, RelationVersion};
 use crate::tables::statement::{StatementVersion, StatementVersionError};
@@ -340,7 +341,14 @@ impl<'pin> ScopedRead<'pin> {
         Ok(read)
     }
 
-    #[must_use]
+    /// The generation this snapshot keys the space's tags under.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub fn tag_generation(&self) -> Result<TagGeneration, redb::TableError> {
+        self.txn.tag_generation(self.scope())
+    }
+
     pub const fn scope(&self) -> RowScope {
         self.coordinates().scope()
     }

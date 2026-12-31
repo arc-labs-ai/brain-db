@@ -55,7 +55,7 @@ use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedFuture, VECTOR_DIM};
 use brain_llm::embedding::{
     ApiDispatcher, EmbedTransport, OpenAiEmbeddings, ReqwestTransport, VectorSpaceIdentity,
 };
-use brain_llm::{EmbedEndpoint, EndpointError};
+use brain_llm::{EgressPolicy, EmbedEndpoint, EndpointError};
 use brain_metadata::llm_credential::{CredentialStatus, LlmCredentialAccess};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::SPACE_BASE;
@@ -235,6 +235,9 @@ pub struct StoreTenantEmbedderResolver {
     bound_identity: VectorSpaceIdentity,
     /// The fingerprint every dispatcher handed out by this resolver reports.
     shard_embedding_model_fp: [u8; 16],
+    /// The deployment's egress policy: a dispatcher is built only for an
+    /// endpoint it admits.
+    egress: EgressPolicy,
     /// At most one dispatcher per namespace and credential scope, bounded.
     dispatchers: Mutex<DispatcherLru>,
 }
@@ -309,7 +312,8 @@ impl std::fmt::Debug for StoreTenantEmbedderResolver {
 impl StoreTenantEmbedderResolver {
     /// Creates a resolver bound to the shard's embedding fingerprint and
     /// vector space that keeps at most `dispatcher_capacity` built
-    /// dispatchers.
+    /// dispatchers, and builds a dispatcher only for an endpoint `egress`
+    /// admits.
     #[must_use]
     pub fn new(
         credentials: Arc<LlmCredentialAccess>,
@@ -317,12 +321,14 @@ impl StoreTenantEmbedderResolver {
         bound_identity: VectorSpaceIdentity,
         shard_embedding_model_fp: [u8; 16],
         dispatcher_capacity: NonZeroUsize,
+        egress: EgressPolicy,
     ) -> Self {
         Self {
             credentials,
             transports,
             bound_identity,
             shard_embedding_model_fp,
+            egress,
             dispatchers: Mutex::new(DispatcherLru::new(dispatcher_capacity)),
         }
     }
@@ -339,7 +345,8 @@ impl StoreTenantEmbedderResolver {
         if status.kind != ProviderKind::OpenAi {
             return Err(Error::UnsupportedProvider);
         }
-        let endpoint = EmbedEndpoint::new(
+        let endpoint = EmbedEndpoint::over(
+            self.egress,
             &status.provider,
             &status.base_url,
             &status.model,
@@ -740,6 +747,7 @@ mod tests {
             bound_identity(),
             SHARD_FP,
             DEFAULT_TENANT_DISPATCHERS,
+            EgressPolicy::Hosted,
         )
     }
 
@@ -1038,6 +1046,7 @@ mod tests {
             bound_identity(),
             SHARD_FP,
             DEFAULT_TENANT_DISPATCHERS,
+            EgressPolicy::Hosted,
         );
         assert!(matches!(
             resolver.embedder_for(NS, SPACE_BASE),
@@ -1045,7 +1054,8 @@ mod tests {
         ));
     }
 
-    /// A cleartext public endpoint is not an endpoint a client may be built for.
+    /// Under the hosted egress policy a cleartext public endpoint is not an
+    /// endpoint a client may be built for.
     #[test]
     fn an_endpoint_no_credential_may_be_sent_to_is_invalid() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1066,6 +1076,32 @@ mod tests {
             ))
         ));
         assert!(transport.keys().is_empty());
+    }
+
+    /// The resolver checks endpoints under the policy it was built with: the
+    /// development policy admits the cleartext endpoint the hosted one refuses.
+    #[test]
+    fn a_development_deployment_admits_a_cleartext_endpoint() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            "http://embed.acme.example/v1",
+            "sk-tenant-embedding",
+            NOW,
+        );
+        let transport = ScriptedTransport::new();
+        let resolver = StoreTenantEmbedderResolver::new(
+            access,
+            Arc::new(OnePool(transport.clone())),
+            bound_identity(),
+            SHARD_FP,
+            DEFAULT_TENANT_DISPATCHERS,
+            EgressPolicy::Development,
+        );
+        assert!(matches!(resolver.embedder_for(NS, SPACE_BASE), Ok(Some(_))));
     }
 
     fn cached_dispatchers(resolver: &StoreTenantEmbedderResolver) -> String {
@@ -1233,6 +1269,7 @@ mod tests {
             bound_identity(),
             SHARD_FP,
             NonZeroUsize::new(dispatcher_capacity).expect("a capacity"),
+            EgressPolicy::Hosted,
         )
     }
 

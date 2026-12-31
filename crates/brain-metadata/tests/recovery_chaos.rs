@@ -85,7 +85,7 @@ impl Env {
     /// delete that coverage.
     fn open_meta(&self) -> std::sync::Arc<MetadataDb> {
         std::sync::Arc::new(
-            brain_metadata::test_support::open_fixture_store(
+            brain_metadata::test_support::open_unkeyed_fixture_store(
                 &self.meta_path,
                 brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
             )
@@ -661,10 +661,16 @@ fn a_boot_with_no_payload_key_copies_the_ciphertext_in_and_the_read_refuses() {
         "a record naming no subject lands under the space half of the key tree",
     );
     assert_eq!(
-        brain_metadata::TextReader::open(&rtxn, meta.subject_keys(), record_scope(byte))
-            .unwrap()
-            .get(id)
-            .err(),
+        brain_metadata::TextReader::open(
+            &rtxn,
+            meta.subject_keys(record_scope(byte))
+                .as_deref()
+                .map(|keys| keys as _),
+            record_scope(byte)
+        )
+        .unwrap()
+        .get(id)
+        .err(),
         Some(MemoryPayloadError::NoSpaceKey),
         "the read says the key that opens this is gone — not that nothing is \
          stored, which is the answer that proves nothing",
@@ -676,10 +682,16 @@ fn a_boot_with_no_payload_key_copies_the_ciphertext_in_and_the_read_refuses() {
         "replay cannot create a frame under a destroyed key"
     );
     assert!(
-        !brain_metadata::ArtifactReader::open(&rtxn, meta.subject_keys(), record_scope(byte))
-            .unwrap()
-            .present(id)
-            .unwrap(),
+        !brain_metadata::ArtifactReader::open(
+            &rtxn,
+            meta.subject_keys(record_scope(byte))
+                .as_deref()
+                .map(|keys| keys as _),
+            record_scope(byte)
+        )
+        .unwrap()
+        .present(id)
+        .unwrap(),
         "replay cannot seal the artifact record under a destroyed key",
     );
 }

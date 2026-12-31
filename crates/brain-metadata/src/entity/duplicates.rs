@@ -41,6 +41,7 @@ use super::ops::{
     entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_views, normalize_name,
     rendered_name_from, resolve_survivor, EntityOpError, MentionResidency, MERGE_REDIRECT_MAX_HOPS,
 };
+use super::rotation::TagSnapshot;
 use super::subject_names::{
     subject_name_tag, subject_name_tag_normalized, SubjectNameKey, SUBJECT_NAMES_TABLE,
 };
@@ -706,7 +707,7 @@ pub fn park_reference_proposal(
 /// review-queue proposal ([`proposal_tier::REFERENCE`]) when those words make
 /// one entity a reference to another:
 ///
-/// - `cited` does not hold `entity`'s name ([`spells_own_name`]): the words
+/// - `cited` does not hold `entity`'s name: the words
 ///   refer to it by other words. They are recorded in
 ///   [`REFERENCE_SURFACES_TABLE`], and each live entity whose spelling is the
 ///   words or a run that ends them, and whose name that spelling holds, is proposed
@@ -739,6 +740,7 @@ pub fn propose_reference_merges(
         return Ok(0);
     }
     let scope = row.scope();
+    let generation = wtxn.tag_generation(scope)?;
     let name_of = |id| entity_canonical_name_inside_wtxn(wtxn, keys, id);
     let Some(name) = name_of(entity)? else {
         return Ok(0);
@@ -747,7 +749,7 @@ pub fn propose_reference_merges(
     if spells_own_name(cited, &name) {
         let mut referenced: Vec<EntityId> = Vec::new();
         for words in [cited, name.as_str()] {
-            let Some(tag) = subject_name_tag(keys, words)? else {
+            let Some(tag) = subject_name_tag(keys, generation, words)? else {
                 continue;
             };
             for other in holders_of(wtxn, REFERENCE_SURFACES_TABLE, scope, tag)?.unwrap_or_default()
@@ -771,7 +773,7 @@ pub fn propose_reference_merges(
     let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
     let mut named: Vec<EntityId> = Vec::new();
     for run in word_runs(cited) {
-        let Some(tag) = subject_name_tag_normalized(keys, &run)? else {
+        let Some(tag) = subject_name_tag_normalized(keys, generation, &run)? else {
             continue;
         };
         wtxn.open_table(REFERENCE_SURFACES_TABLE)?

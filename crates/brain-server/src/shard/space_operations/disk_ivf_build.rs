@@ -168,7 +168,10 @@ impl BuildOutcome {
 
 impl SpaceOperations {
     /// Finish the swept generation's IVF erasure even if the request
-    /// waiting on the result disconnects.
+    /// waiting on the result disconnects. The retirement completes the
+    /// operator's erasure, so it is admitted as foreground work in admission
+    /// order: it waits for the shard's write budget until its deadline and
+    /// never for the lane's background seat, which derivation work fills.
     pub async fn retire_disk_ivf_erasure(
         self: &Arc<Self>,
         key: SlotKey,
@@ -194,7 +197,7 @@ impl SpaceOperations {
             .acquire()
             .await
             .map_err(unavailable)?;
-        let published = self.published(key, JobClass::Background, None).await?;
+        let published = self.published(key, JobClass::Foreground, None).await?;
         if published.identity() != identity {
             return Err(unavailable(BuildFailure::Withdrawn));
         }
@@ -212,7 +215,7 @@ impl SpaceOperations {
             action: PublicationAction::Retirement { epoch, reply },
             span: tracing::Span::current(),
         };
-        self.enqueue(key, LaneJob::DiskIvf(step), JobClass::Background, None)
+        self.enqueue(key, LaneJob::DiskIvf(step), JobClass::Foreground, None)
             .await?
             .answer(answer)
             .await
@@ -272,6 +275,7 @@ impl SpaceOperations {
                         key,
                         Arc::downgrade(vectors),
                         Box::new(PreparedPublication::Recover { store, view }),
+                        JobClass::Foreground,
                     )
                     .await?;
                     continue;
@@ -281,7 +285,15 @@ impl SpaceOperations {
                     if let Some(hook) = &self.disk_ivf_publication_hook {
                         hook.pause(PublicationPoint::Prepared).await;
                     }
-                    match publish_on_lane(self, key, Arc::downgrade(vectors), prepared).await {
+                    match publish_on_lane(
+                        self,
+                        key,
+                        Arc::downgrade(vectors),
+                        prepared,
+                        JobClass::Foreground,
+                    )
+                    .await
+                    {
                         Ok((view, _)) => (view, paths),
                         Err(BuildFailure::Publish(MemoryIvfError::ErasureEpochChanged {
                             ..
@@ -415,7 +427,7 @@ async fn run_build(
     let offered = match prepared {
         Ok(PreparedIndex::Current(view)) => Ok((*view, None)),
         Ok(PreparedIndex::NeedsLane(prepared)) => {
-            publish_on_lane(&owner, key, vectors.clone(), prepared).await
+            publish_on_lane(&owner, key, vectors.clone(), prepared, JobClass::Background).await
         }
         Err(error) => Err(error),
     };
@@ -913,11 +925,15 @@ pub struct DiskIvfPublication {
     span: tracing::Span,
 }
 
+/// Publish `prepared` as a job on the lane of `key`, admitted as `class`:
+/// a base build is background work, the replacement an erasure publishes is
+/// foreground work of the erasure's caller.
 async fn publish_on_lane(
     owner: &Arc<SpaceOperations>,
     key: SlotKey,
     generation: Weak<ResidentSpaceVectors>,
     prepared: Box<PreparedPublication>,
+    class: JobClass,
 ) -> PublishedView {
     let (reply, answer) = LaneReply::channel();
     let step = DiskIvfPublication {
@@ -926,7 +942,7 @@ async fn publish_on_lane(
         span: tracing::Span::current(),
     };
     owner
-        .enqueue(key, LaneJob::DiskIvf(step), JobClass::Background, None)
+        .enqueue(key, LaneJob::DiskIvf(step), class, None)
         .await?
         .answer(answer)
         .await

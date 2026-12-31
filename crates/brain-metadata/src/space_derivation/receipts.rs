@@ -66,26 +66,42 @@ pub fn project_stage_receipt(
 }
 
 /// Collection selection for a projection of one decoded receipt.
+///
+/// Every collection reaches [`Self::counted`] with the number of rows the receipt
+/// counted, which for a collection listed only in part exceeds the listed rows.
 pub trait ReceiptProjection {
     type Rows<T>;
     type Error;
 
+    /// The projection of `rows`, the listed rows of a collection holding `total` rows.
+    fn counted<T, U: serde::Serialize>(
+        &mut self,
+        collection: InspectCollection,
+        rows: &[T],
+        total: u32,
+        project: impl FnMut(&T) -> U,
+    ) -> Result<Self::Rows<U>, Self::Error>;
+
+    /// The projection of a collection the receipt lists whole.
     fn rows<T, U: serde::Serialize>(
         &mut self,
         collection: InspectCollection,
         rows: &[T],
         project: impl FnMut(&T) -> U,
-    ) -> Result<Self::Rows<U>, Self::Error>;
+    ) -> Result<Self::Rows<U>, Self::Error> {
+        let total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        self.counted(collection, rows, total, project)
+    }
 
-    /// The projection of a collection the receipt lists only in part, by
-    /// default the listed rows alone.
+    /// The projection of a collection the receipt lists only in part; its total is
+    /// [`Listed::total`], counting the rows past the listed ones.
     fn listed<T, U: serde::Serialize>(
         &mut self,
         collection: InspectCollection,
         rows: &Listed<T>,
         project: impl FnMut(&T) -> U,
     ) -> Result<Self::Rows<U>, Self::Error> {
-        self.rows(collection, rows.as_slice(), project)
+        self.counted(collection, rows.as_slice(), rows.total(), project)
     }
 }
 
@@ -179,24 +195,35 @@ impl ReceiptProjection for ReceiptPrefix {
     type Rows<T> = ReceiptRows<T>;
     type Error = AssertionReadError;
 
-    fn rows<T, U: serde::Serialize>(
+    fn counted<T, U: serde::Serialize>(
         &mut self,
         _collection: InspectCollection,
         rows: &[T],
+        total: u32,
         project: impl FnMut(&T) -> U,
     ) -> Result<ReceiptRows<U>, AssertionReadError> {
         let returned = rows.iter().take(self.0.min(DERIVATION_RECEIPT_MAX_ROWS));
-        ReceiptRows::new(returned.map(project).collect(), rows.len() as u32)
+        ReceiptRows::new(returned.map(project).collect(), total)
     }
+}
 
-    /// Reports every row the receipt counted, listed or not.
-    fn listed<T, U: serde::Serialize>(
-        &mut self,
-        _collection: InspectCollection,
-        rows: &Listed<T>,
-        project: impl FnMut(&T) -> U,
-    ) -> Result<ReceiptRows<U>, AssertionReadError> {
-        let returned = rows.iter().take(self.0.min(DERIVATION_RECEIPT_MAX_ROWS));
-        ReceiptRows::new(returned.map(project).collect(), rows.total())
+#[cfg(test)]
+mod tests {
+    use brain_core::nodes::assertion_derivation::MAX_RECEIPT_LISTED_ROWS;
+
+    use super::*;
+
+    #[test]
+    fn listed_receipt_rows_stop_at_the_listed_cap_and_report_every_counted_row() {
+        let counted = MAX_RECEIPT_LISTED_ROWS as u32 + 8;
+        let listed = Listed::keep((0..counted).collect(), "admission diagnostics").unwrap();
+        let rows = ReceiptPrefix(usize::MAX)
+            .listed(InspectCollection::AdmitDiagnostics, &listed, |row| *row)
+            .unwrap();
+        assert_eq!(rows.total(), counted);
+        assert_eq!(
+            rows.rows(),
+            (0..MAX_RECEIPT_LISTED_ROWS as u32).collect::<Vec<_>>()
+        );
     }
 }

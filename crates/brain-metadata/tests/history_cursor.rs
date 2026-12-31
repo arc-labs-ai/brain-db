@@ -6,6 +6,7 @@ use brain_core::{
 use brain_metadata::entity::merge::{merge_entity, unmerge_entity, MergeActor};
 use brain_metadata::extractor::sweep::{reclaim_retracted_statements, sweep_superseded_statements};
 use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::{
     entity_put_named, normalize_name, predicate_intern, statement_create, statement_history,
     statement_history_page, statement_retract, statement_supersede, statement_tombstone, DeclScope,
@@ -56,9 +57,9 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
 }
 
 fn put_entity_with_id(db: &MetadataDb, id: EntityId, name: &str) {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     put_entity_in(&wtxn, id, name);
-    wtxn.commit().unwrap();
+    wtxn.publish();
 }
 
 fn root_claim(subject: EntityId, predicate: PredicateId, object: StatementObject) -> Statement {
@@ -80,9 +81,9 @@ fn root_claim(subject: EntityId, predicate: PredicateId, object: StatementObject
 }
 
 fn create_claim(db: &MetadataDb, s: &Statement, at: u64) -> StatementId {
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), at);
     let id = statement_create(&wtxn, scope(), SessionId::NONE, s, at).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -133,7 +134,7 @@ fn create_chain(db: &MetadataDb, subject: EntityId) -> [StatementId; 3] {
     };
     let first = create_claim(db, &claim("Paris", T0), T0);
     let supersede = |previous, value, at| {
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, scope(), at);
         let id = statement_supersede(
             &wtxn,
             scope(),
@@ -143,7 +144,7 @@ fn create_chain(db: &MetadataDb, subject: EntityId) -> [StatementId; 3] {
             at,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     };
     let second = supersede(first, "Lyon", T0 + SECOND);
@@ -205,9 +206,9 @@ fn history_cursor_names_the_last_visible_statement() {
     let (_dir, db) = open_db();
     let subject = put_entity(&db, "Subject");
     let [first, second, third] = create_chain(&db, subject);
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&db, scope(), T0 + 3 * SECOND);
     statement_tombstone(&wtxn, first, TombstoneReason::UserRequest, T0 + 3 * SECOND).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
 
     let rtxn = db.read_txn().unwrap();
     let one = StatementHistoryPage::read(&rtxn, scope(), first, None, 1, false).unwrap();

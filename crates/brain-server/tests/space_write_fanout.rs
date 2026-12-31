@@ -53,7 +53,8 @@ mod support_harness;
 use support_harness::start_with_real_keystore_with_dispatcher_drain_disabled;
 
 const FLAG_EOS: u8 = 1 << 7;
-/// Writes one connection keeps in flight; below every connection's request cap.
+/// Writes one connection keeps in flight at most; a connection never keeps
+/// more than the server admits on one connection.
 const STREAMS_PER_CONNECTION: usize = 8;
 /// Connections one test client opens; the server's per-peer cap is 64.
 const MAX_CONNECTIONS: usize = 64;
@@ -71,6 +72,15 @@ const TURN_BYTES: usize = 1_600;
 /// One embedding provider round trip.
 const PROVIDER_ROUND_TRIP: Duration = Duration::from_millis(40);
 const LIST_PAGE: u32 = 100;
+
+/// Writes one connection keeps in flight: [`STREAMS_PER_CONNECTION`], or
+/// fewer when the server admits fewer concurrent requests per connection on
+/// this machine.
+fn streams_per_connection() -> usize {
+    STREAMS_PER_CONNECTION
+        .min(brain_core::bounds::active().max_dispatched_requests)
+        .max(1)
+}
 
 // ---------------------------------------------------------------------------
 // Embedding provider
@@ -198,6 +208,8 @@ struct Conn {
     outgoing: flume::Sender<Vec<u8>>,
     pending: Pending,
     next_stream: Arc<AtomicU64>,
+    /// One permit per request in flight on this connection.
+    streams: Arc<tokio::sync::Semaphore>,
 }
 
 impl Conn {
@@ -226,10 +238,16 @@ impl Conn {
             outgoing,
             pending,
             next_stream: Arc::new(AtomicU64::new(1)),
+            streams: Arc::new(tokio::sync::Semaphore::new(streams_per_connection())),
         }
     }
 
     async fn call(&self, request: &RequestBody) -> Answer {
+        let _stream = self
+            .streams
+            .acquire()
+            .await
+            .expect("the connection's stream permits stay open");
         let stream_id =
             u32::try_from(self.next_stream.fetch_add(2, Ordering::Relaxed)).expect("stream id");
         let (reply, answer) = flume::bounded(1);
@@ -375,7 +393,7 @@ async fn fan_out(conns: &[Conn], round: &str, width: usize) -> (Vec<Acked>, Dura
 
 async fn connections(server: &support_harness::Server, width: usize) -> Vec<Conn> {
     let count = width
-        .div_ceil(STREAMS_PER_CONNECTION)
+        .div_ceil(streams_per_connection())
         .clamp(1, MAX_CONNECTIONS);
     let mut conns = Vec::with_capacity(count);
     for _ in 0..count {
@@ -483,7 +501,7 @@ async fn writes_to_two_spaces_of_one_shard_share_syncs() {
             brain_metadata::api_keys::bits::FULL | brain_metadata::api_keys::bits::RESOLVE,
         );
         let mut conns = Vec::new();
-        for _ in 0..WIDTH.div_ceil(STREAMS_PER_CONNECTION) {
+        for _ in 0..WIDTH.div_ceil(streams_per_connection()) {
             conns.push(Conn::open_as(&server, &token).await);
         }
         create_space(&conns[0]).await;
@@ -695,7 +713,7 @@ mod crash {
         )
         .await;
         let mut conns = Vec::new();
-        for _ in 0..ACKED_WIDTH.div_ceil(STREAMS_PER_CONNECTION) {
+        for _ in 0..ACKED_WIDTH.div_ceil(streams_per_connection()) {
             conns.push(open_space(&server).await);
         }
         let (acked_tx, acked_rx) = flume::unbounded::<u128>();

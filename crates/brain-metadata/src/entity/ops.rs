@@ -72,14 +72,15 @@ use crate::tables::entity_mention::{
     EntityMentionRow, MentionAad, MentionByMemoryKey, MentionBySessionKey, MentionBySubjectKey,
     MentionCitation, MentionCitationKey, MentionCitationRow, MentionIdentity, MentionKey,
     MentionKeyError, MentionPayload, MentionSequence, MentionSighting, MentionStorageError,
-    NameTag, SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
-    ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE,
-    ENTITY_MENTION_CITATIONS_TABLE,
+    NameTag, SubjectId, TagGeneration, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+    ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 
 use super::duplicates::{merge_proposal_put, MergeProposal, ProposalRule, SCORE_SCALE};
+use super::rotation::TagSnapshot;
 use super::subject_names::{subject_name_tag, SUBJECT_NAMES_TABLE};
 use crate::tables::scope::RowScope;
 
@@ -224,17 +225,19 @@ pub fn normalize_name(s: &str) -> String {
     fold_name(s)
 }
 
-/// The name tag of a raw (un-normalised) spelling under `entity_type`.
+/// The name tag of a raw (un-normalised) spelling under `entity_type`, in
+/// tag generation `generation`.
 ///
 /// # Errors
 /// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed —
 /// after a space or namespace purge no tag is computable at all.
 pub fn name_tag_of(
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     entity_type: EntityTypeId,
     spelling: &str,
 ) -> Result<NameTag, EntityOpError> {
-    Ok(keys.name_tag(entity_type, &normalize_name(spelling))?)
+    Ok(keys.name_tag(generation, entity_type, &normalize_name(spelling))?)
 }
 
 // ---------------------------------------------------------------------------
@@ -434,11 +437,12 @@ fn record_confirmed_alias(
     let row = read_entity_inside_wtxn(txn, entity)?.ok_or(EntityOpError::NotFound(entity))?;
     require_live(&row)?;
     let spelling = mention.payload.spelling();
-    if name_tag_of(keys, row.entity_type(), spelling)? == row.name_tag {
+    let generation = txn.tag_generation(row.scope())?;
+    if name_tag_of(keys, generation, row.entity_type(), spelling)? == row.name_tag {
         return Ok(false);
     }
     let scope = row.scope();
-    let Some(tag) = subject_name_tag(keys, spelling)? else {
+    let Some(tag) = subject_name_tag(keys, generation, spelling)? else {
         return Ok(false);
     };
     let mut collisions = HashSet::new();
@@ -672,7 +676,11 @@ fn index_spelling(
     if !row.names_by_spelling() {
         return Ok(());
     }
-    let tag = keys.name_tag(row.entity_type(), &normalize_name(spelling))?;
+    let tag = keys.name_tag(
+        wtxn.tag_generation(scope)?,
+        row.entity_type(),
+        &normalize_name(spelling),
+    )?;
     if tag != row.name_tag {
         put_alias_binding(
             wtxn,
@@ -729,7 +737,12 @@ pub fn entity_answers_to(
     spelling: &str,
 ) -> Result<bool, EntityOpError> {
     let row = entity_identity_get(rtxn, entity_id)?.ok_or(EntityOpError::NotFound(entity_id))?;
-    let tag = name_tag_of(keys, row.entity_type(), spelling)?;
+    let tag = name_tag_of(
+        keys,
+        rtxn.tag_generation(row.scope())?,
+        row.entity_type(),
+        spelling,
+    )?;
     if tag == row.name_tag {
         return Ok(true);
     }
@@ -1636,7 +1649,7 @@ pub fn entity_lookup_by_name_tag(
     type_id: EntityTypeId,
     candidate: &str,
 ) -> Result<Option<EntityId>, EntityOpError> {
-    let tag = name_tag_of(keys, type_id, candidate)?;
+    let tag = name_tag_of(keys, rtxn.tag_generation(scope)?, type_id, candidate)?;
     let t = rtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let bytes: Option<[u8; 16]> = t
         .get(&(scope.namespace_id, scope.space_id_bytes, type_id.raw(), tag))?
@@ -1722,7 +1735,7 @@ pub fn entity_lookup_by_alias(
     type_id: EntityTypeId,
     candidate: &str,
 ) -> Result<Vec<EntityId>, EntityOpError> {
-    let tag = name_tag_of(keys, type_id, candidate)?;
+    let tag = name_tag_of(keys, rtxn.tag_generation(scope)?, type_id, candidate)?;
     let t = rtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
     let lo = (
         scope.namespace_id,
@@ -1940,10 +1953,11 @@ pub fn entity_resolve_canonical_all_types_wtxn(
         }
         v
     };
+    let generation = wtxn.tag_generation(scope)?;
     let tag_t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let mut out: Vec<EntityId> = Vec::new();
     for tid in type_ids {
-        let tag = keys.name_tag(EntityTypeId::from(tid), &normalized)?;
+        let tag = keys.name_tag(generation, EntityTypeId::from(tid), &normalized)?;
         if let Some(g) = tag_t.get(&(scope.namespace_id, scope.space_id_bytes, tid, tag))? {
             let id = EntityId::from(g.value());
             if !out.contains(&id) {
@@ -2159,7 +2173,7 @@ pub fn entity_list_page(
 /// O(N) over the primary table.
 pub fn entity_iter_all_live(
     rtxn: &ReadTransaction,
-    keys: &dyn EntityKeys,
+    keys: &dyn crate::EntityKeySource,
 ) -> Result<Vec<(EntityId, String)>, EntityOpError> {
     Ok(entity_iter_all_live_with_vectors(rtxn, keys)?
         .into_iter()
@@ -2183,7 +2197,7 @@ pub type EntityGcCandidate = (EntityId, RowScope, Option<u64>);
 /// is acceptable.
 pub fn entity_iter_live_for_gc(
     rtxn: &ReadTransaction,
-    keys: &dyn EntityKeys,
+    keys: &dyn crate::EntityKeySource,
 ) -> Result<Vec<EntityGcCandidate>, EntityOpError> {
     let t = rtxn.open_table(ENTITIES_TABLE)?;
     let mut ids = Vec::new();
@@ -2195,12 +2209,43 @@ pub fn entity_iter_live_for_gc(
         }
         ids.push((m.entity_id(), m.scope()));
     }
+    let mut space_keys = ScopeKeys::new(keys);
     let mut out = Vec::with_capacity(ids.len());
     for (id, scope) in ids {
-        let first = entity_rendered_name(rtxn, keys, id)?.map(|n| n.first_recorded_at_unix_nanos);
+        let first = entity_rendered_name(rtxn, space_keys.get(scope)?, id)?
+            .map(|n| n.first_recorded_at_unix_nanos);
         out.push((id, scope, first));
     }
     Ok(out)
+}
+
+/// Each space's entity keys, resolved once per scan.
+///
+/// Entity rows are keyed by entity id, not by space, so a whole-store scan
+/// meets a space's rows in no particular order; every entity is read under
+/// its own space's keys.
+struct ScopeKeys<'s> {
+    source: &'s dyn crate::EntityKeySource,
+    held: std::collections::HashMap<RowScope, crate::SpaceEntityKeys>,
+}
+
+impl<'s> ScopeKeys<'s> {
+    fn new(source: &'s dyn crate::EntityKeySource) -> Self {
+        Self {
+            source,
+            held: std::collections::HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, scope: RowScope) -> Result<&dyn EntityKeys, EntityOpError> {
+        let keys = match self.held.entry(scope) {
+            std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(self.source.space_keys(scope)?)
+            }
+        };
+        Ok(&**keys)
+    }
 }
 
 /// Count inbound references to `entity_id` within `scope`, returning as
@@ -2433,26 +2478,28 @@ pub type EntityRebuildRow = (EntityId, String, Option<[f32; VECTOR_DIM]>);
 /// entity HNSW from durable vectors.
 pub fn entity_iter_all_live_with_vectors(
     rtxn: &ReadTransaction,
-    keys: &dyn EntityKeys,
+    keys: &dyn crate::EntityKeySource,
 ) -> Result<Vec<EntityRebuildRow>, EntityOpError> {
-    let mut ids: Vec<[u8; 16]> = Vec::new();
+    let mut ids: Vec<([u8; 16], RowScope)> = Vec::new();
     {
         let entities = rtxn.open_table(ENTITIES_TABLE)?;
         for entry in entities.iter()? {
             let (k, v) = entry?;
-            if v.value().flags & flags::TOMBSTONED != 0 {
+            let row = v.value();
+            if row.flags & flags::TOMBSTONED != 0 {
                 continue;
             }
-            ids.push(k.value());
+            ids.push((k.value(), row.scope()));
         }
     }
     let vectors = rtxn.open_table(ENTITY_VECTORS_TABLE)?;
+    let mut space_keys = ScopeKeys::new(keys);
     let mut out = Vec::with_capacity(ids.len());
-    for id_bytes in ids {
+    for (id_bytes, scope) in ids {
         let id = EntityId::from(id_bytes);
         let vector = vectors.get(&id_bytes)?.map(|g| bytes_to_vector(&g.value()));
-        let name =
-            entity_rendered_name(rtxn, keys, id)?.map_or_else(String::new, |n| n.canonical_name);
+        let name = entity_rendered_name(rtxn, space_keys.get(scope)?, id)?
+            .map_or_else(String::new, |n| n.canonical_name);
         out.push((id, name, vector));
     }
     Ok(out)
@@ -2539,7 +2586,12 @@ pub fn put_assertion_entity_ordered(
     if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
         require_entity_type_exists(wtxn, entity_type)?;
     }
-    let tag = name_tag_of(keys, entity_type, &mention.payload.spelling)?;
+    let tag = name_tag_of(
+        keys,
+        wtxn.tag_generation(scope)?,
+        entity_type,
+        &mention.payload.spelling,
+    )?;
     put_tagged_identity(
         wtxn,
         keys,
@@ -2576,7 +2628,13 @@ pub fn put_kind_qualified_entity(
     if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
         require_entity_type_exists(wtxn, entity_type)?;
     }
-    let tag = kind_qualified_tag(keys, entity_type, &mention.payload.spelling, kind)?;
+    let tag = kind_qualified_tag(
+        keys,
+        wtxn.tag_generation(scope)?,
+        entity_type,
+        &mention.payload.spelling,
+        kind,
+    )?;
     put_tagged_identity(
         wtxn,
         keys,
@@ -2622,6 +2680,7 @@ pub fn put_open_entity_ordered(
         OpenIdentity::Described => IdentityShape::Described,
     };
     let tag = keys.name_tag(
+        wtxn.tag_generation(scope)?,
         OPEN_ASSERTION_ENTITY_TYPE,
         &super::key_words::identity_preimage(shape, key_words, anchor)?,
     )?;
@@ -2662,10 +2721,12 @@ pub fn put_open_entity_ordered(
 /// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed.
 pub fn speaker_group_tag(
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     speaker: EntityId,
     description: Option<&str>,
 ) -> Result<NameTag, EntityOpError> {
     Ok(keys.name_tag(
+        generation,
         OPEN_ASSERTION_ENTITY_TYPE,
         &super::key_words::identity_preimage(
             IdentityShape::SpeakerGroup,
@@ -2697,7 +2758,7 @@ pub fn put_speaker_group_ordered(
     mention: &MentionWrite,
     order: MentionOrder,
 ) -> Result<(), EntityOpError> {
-    let tag = speaker_group_tag(keys, speaker, description)?;
+    let tag = speaker_group_tag(keys, wtxn.tag_generation(scope)?, speaker, description)?;
     put_tagged_identity(
         wtxn,
         keys,
@@ -2799,11 +2860,13 @@ pub fn entity_mark_source_agent(
 /// same way, and apart from the same description scoped to another anchor.
 pub fn described_tag(
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     entity_type: EntityTypeId,
     words: &str,
     anchor: Option<EntityId>,
 ) -> Result<NameTag, EntityOpError> {
     Ok(keys.name_tag(
+        generation,
         entity_type,
         &super::key_words::identity_preimage(IdentityShape::Described, words, anchor)?,
     )?)
@@ -2822,11 +2885,13 @@ pub fn described_name(normalized: &str) -> String {
 /// spelling sees both entities and a lookup of either kind picks its own.
 pub fn kind_qualified_tag(
     keys: &dyn EntityKeys,
+    generation: TagGeneration,
     entity_type: EntityTypeId,
     spelling: &str,
     kind: &brain_core::EntityKind,
 ) -> Result<NameTag, EntityOpError> {
     Ok(keys.name_tag(
+        generation,
         entity_type,
         &kind_qualified_name(&normalize_name(spelling), kind.as_str()),
     )?)
@@ -2848,7 +2913,11 @@ fn put_identity(
     kind: Option<&brain_core::EntityKind>,
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
-    let tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
+    let tag = keys.name_tag(
+        wtxn.tag_generation(scope)?,
+        entity_type,
+        &normalize_name(&mention.payload.spelling),
+    )?;
     put_tagged_identity(
         wtxn,
         keys,
@@ -3083,7 +3152,7 @@ pub fn resolve_assertion_spelling<'a>(
     spelling: &'a str,
     kind: Option<&brain_core::EntityKind>,
 ) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
-    let tag = name_tag_of(keys, entity_type, spelling)?;
+    let tag = name_tag_of(keys, txn.tag_generation(scope)?, entity_type, spelling)?;
     let Some((named, own_name)) = named_by_tag(txn, scope, entity_type, tag)? else {
         return Ok(AssertionEntityResolution::Unresolved(Some(tag)));
     };
@@ -3194,7 +3263,11 @@ pub fn entity_resolve_or_create(
     mention: &MentionWrite,
 ) -> Result<EntityId, EntityOpError> {
     require_entity_type_exists(wtxn, entity_type)?;
-    let tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
+    let tag = keys.name_tag(
+        wtxn.tag_generation(scope)?,
+        entity_type,
+        &normalize_name(&mention.payload.spelling),
+    )?;
     let existing: Option<EntityId> = {
         let t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
         let found = t
@@ -3253,7 +3326,11 @@ pub fn entity_retype(
     teardown_resolver_indexes(wtxn, keys, &current)?;
 
     let new_tag = match name.as_ref() {
-        Some(n) => keys.name_tag(new_type, &normalize_name(&n.canonical_name))?,
+        Some(n) => keys.name_tag(
+            wtxn.tag_generation(scope)?,
+            new_type,
+            &normalize_name(&n.canonical_name),
+        )?,
         None => crate::tables::entity_mention::NO_NAME_TAG,
     };
     if new_tag != crate::tables::entity_mention::NO_NAME_TAG {
@@ -3373,7 +3450,11 @@ pub fn entity_rename(
     require_live(&current)?;
     let scope = current.scope();
     let entity_type = current.entity_type();
-    let new_tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
+    let new_tag = keys.name_tag(
+        wtxn.tag_generation(scope)?,
+        entity_type,
+        &normalize_name(&mention.payload.spelling),
+    )?;
     if new_tag == current.name_tag {
         return record_mention(wtxn, keys, &current, mention, MentionOrder::Arrival);
     }
@@ -3964,7 +4045,7 @@ mod tests {
         let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
         entity_put(
             &wtxn,
-            db.entity_keys().unwrap(),
+            &*db.entity_keys(test_scope()).unwrap(),
             test_scope(),
             id,
             EntityType::PERSON_ID,
@@ -4021,7 +4102,8 @@ mod tests {
             wtxn.commit().unwrap();
 
             let rtxn = db.read_txn().unwrap();
-            let keys = db.entity_keys().unwrap();
+            let keys = db.entity_keys(test_scope()).unwrap();
+            let keys = &*keys;
             assert_eq!(
                 resolve_survivor(&rtxn, keys, ids[1]).unwrap(),
                 ids[MERGE_REDIRECT_MAX_HOPS + 1]
@@ -4048,7 +4130,9 @@ mod tests {
         let survivor = put(&db, "Acme");
         merge_for_resolution(&db, source, survivor);
 
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+
+        let keys = &*keys;
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
             entity_resolve_scored(&rtxn, keys, test_scope(), "Acme Corp", 5).unwrap(),
@@ -4103,7 +4187,8 @@ mod tests {
     fn latest_nonempty_attributes_keep_the_original_name() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+        let keys = &*keys;
         let id = put_with_attribute_update(&db, keys, FIXTURE_SUBJECT, b"B");
 
         let name = entity_rendered_name(&db.read_txn().unwrap(), keys, id)
@@ -4119,7 +4204,8 @@ mod tests {
         let render = |spellings: [&str; 2]| {
             let dir = TempDir::new().unwrap();
             let db = fresh_db(&dir);
-            let keys = db.entity_keys().unwrap();
+            let keys = db.entity_keys(test_scope()).unwrap();
+            let keys = &*keys;
             let id = EntityId::new();
             let wtxn = db.write_txn().unwrap();
             entity_put(
@@ -4182,7 +4268,8 @@ mod tests {
     fn empty_attribute_set_clears_previous_attributes() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+        let keys = &*keys;
         let id = put_with_attribute_update(&db, keys, FIXTURE_SUBJECT, b"");
 
         let name = entity_rendered_name(&db.read_txn().unwrap(), keys, id)
@@ -4279,7 +4366,7 @@ mod tests {
             let txn = db.write_txn().unwrap();
             entity_mention_record(
                 &txn,
-                db.entity_keys().unwrap(),
+                &*db.entity_keys(test_scope()).unwrap(),
                 id,
                 &mention(1, NOW + 2, spelling),
             )
@@ -4375,7 +4462,7 @@ mod tests {
             let txn = db.write_txn().unwrap();
             entity_put(
                 &txn,
-                db.entity_keys().unwrap(),
+                &*db.entity_keys(test_scope()).unwrap(),
                 test_scope(),
                 survivor,
                 EntityType::PERSON_ID,
@@ -4404,7 +4491,9 @@ mod tests {
             put(&db, "Alice");
             assert_count(&db, identity, MEMORY, 1);
 
-            let keys = db.entity_keys().unwrap();
+            let keys = db.entity_keys(test_scope()).unwrap();
+
+            let keys = &*keys;
             let txn = db.write_txn().unwrap();
             entity_forget_memory(&txn, keys, test_scope(), MEMORY).unwrap();
             txn.commit().unwrap();
@@ -4470,7 +4559,7 @@ mod tests {
             let txn = db.write_txn().unwrap();
             entity_mention_record(
                 &txn,
-                db.entity_keys().unwrap(),
+                &*db.entity_keys(test_scope()).unwrap(),
                 id,
                 &mention(2, NOW + 2, "Alice"),
             )
@@ -4692,7 +4781,8 @@ mod tests {
     fn mention_count_counts_a_repeating_memory_once() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+        let keys = &*keys;
         seed_memory(&db, 1);
         let id = EntityId::new();
         let wtxn = db.write_txn().unwrap();
@@ -4721,7 +4811,8 @@ mod tests {
     fn mention_count_ignores_writes_that_cite_no_memory() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+        let keys = &*keys;
         let id = put_with_attribute_update(&db, keys, FIXTURE_SUBJECT, b"B");
         let name = entity_rendered_name(&db.read_txn().unwrap(), keys, id)
             .unwrap()
@@ -4740,7 +4831,9 @@ mod tests {
             0
         );
 
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+
+        let keys = &*keys;
         let id = put(&db, "Priya Patel");
         let wtxn = db.write_txn().unwrap();
         for offset in 1..=2 {
@@ -4758,7 +4851,8 @@ mod tests {
     fn resolved_alias_respects_the_entity_spelling_cap() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+        let keys = &*keys;
         let id = put(&db, "Priya Patel");
         let txn = db.write_txn().unwrap();
         for offset in 1..MAX_ENTITY_MENTIONS {
@@ -4793,7 +4887,8 @@ mod tests {
     fn entity_answers_to_identity_and_indexed_alias() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let keys = db.entity_keys().unwrap();
+        let keys = db.entity_keys(test_scope()).unwrap();
+        let keys = &*keys;
         let id = put(&db, "Priya Patel");
         let wtxn = db.write_txn().unwrap();
         entity_mention_record(&wtxn, keys, id, &mention(2, NOW + 1, "P. Patel")).unwrap();
@@ -4840,12 +4935,36 @@ mod tests {
         // uniqueness constraint rests on.
         let keys = fixture_entity_keys();
         assert_eq!(
-            name_tag_of(&keys, EntityType::PERSON_ID, "  Priya   PATEL ").unwrap(),
-            name_tag_of(&keys, EntityType::PERSON_ID, "priya patel").unwrap()
+            name_tag_of(
+                &keys,
+                crate::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "  Priya   PATEL "
+            )
+            .unwrap(),
+            name_tag_of(
+                &keys,
+                crate::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "priya patel"
+            )
+            .unwrap()
         );
         assert_ne!(
-            name_tag_of(&keys, EntityType::PERSON_ID, "priya patel").unwrap(),
-            name_tag_of(&keys, EntityType::PERSON_ID, "priya pate").unwrap()
+            name_tag_of(
+                &keys,
+                crate::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "priya patel"
+            )
+            .unwrap(),
+            name_tag_of(
+                &keys,
+                crate::TagGeneration::FIRST,
+                EntityType::PERSON_ID,
+                "priya pate"
+            )
+            .unwrap()
         );
     }
 

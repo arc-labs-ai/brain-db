@@ -1140,7 +1140,11 @@ fn reload_statement_reader(
         .index
         .reader()
         .map_err(|error| error.to_string())?;
-    reader.reload().map_err(|error| error.to_string())
+    reader.reload().map_err(|error| error.to_string())?;
+    // A records snapshot opening now pinned a searcher without this commit;
+    // the publication is acknowledged, and so settled, only after it opened.
+    lexical.statements.await_held_publications();
+    Ok(())
 }
 
 /// Write the same projection used by live publication to a replacement index.
@@ -1405,11 +1409,13 @@ pub fn statement_document(
     if scope.namespace() != namespace {
         return Ok(None);
     }
-    let keys = metadata.entity_keys().map_err(|error| error.to_string())?;
+    let keys = metadata
+        .entity_keys(scope)
+        .map_err(|error| error.to_string())?;
     let memories = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|error| error.to_string())?;
-    let name = |entity| scoped_entity_name(&rtxn, scope, keys, entity);
+    let name = |entity| scoped_entity_name(&rtxn, scope, &*keys, entity);
     let fact = project_fact_row(&rtxn, scope, &name, &memories, id, &row)
         .map_err(|error| error.to_string())?;
     Ok(Some(fact.map_or_else(

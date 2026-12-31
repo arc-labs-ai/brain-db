@@ -17,6 +17,7 @@ use brain_crypto::{
     FileReplica, GenerationBindingId, GenerationKeyNames, GenerationKeyReader, GenerationKeystore,
     KeyPersistenceError, KeyRing, KeystoreError, NameTagMacKey, ReplicaError,
 };
+use brain_metadata::entity::rotation::RotationTurns;
 use brain_metadata::{GenerationKeyError, GenerationReadKeys};
 use brain_ops::OpError;
 use brain_planner::executor::context::StoreGate;
@@ -51,13 +52,25 @@ impl GenerationKeyReader for SharedKeystore {
             .payload_ring(ring, names, binding, subject)
     }
 
+    fn root_generation(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+    ) -> Result<u32, KeystoreError> {
+        self.keystore.read().root_generation(ring, names, binding)
+    }
+
     fn name_tag_mac_key(
         &self,
         ring: &KeyRing,
         names: &GenerationKeyNames,
         binding: GenerationBindingId,
+        generation: u32,
     ) -> Result<NameTagMacKey, KeystoreError> {
-        self.keystore.read().name_tag_mac_key(ring, names, binding)
+        self.keystore
+            .read()
+            .name_tag_mac_key(ring, names, binding, generation)
     }
 }
 
@@ -157,13 +170,15 @@ fn enter_lost(
     }
 }
 
-/// A shared handle onto one namespace's keystore and deployment ring.
+/// A shared handle onto one namespace's keystore and deployment ring, and
+/// the rotation turns of its spaces. Clones share all three.
 #[derive(Clone)]
 pub struct NamespaceCustody {
     namespace: NamespaceUuid,
     shared: Arc<SharedKeystore>,
     ring: Arc<KeyRing>,
     loss: Arc<LossProbe>,
+    turns: RotationTurns,
 }
 
 impl NamespaceCustody {
@@ -177,12 +192,26 @@ impl NamespaceCustody {
             }),
             ring,
             loss,
+            turns: RotationTurns::default(),
         }
     }
 
     #[must_use]
     pub fn namespace(&self) -> NamespaceUuid {
         self.namespace
+    }
+
+    /// The shard-local id of the namespace this custody keys.
+    #[must_use]
+    pub fn local_namespace(&self) -> NamespaceId {
+        self.loss.namespace
+    }
+
+    /// The rotation turns of the namespace's spaces: one holder per space
+    /// stages, applies or settles its rotation at a time.
+    #[must_use]
+    pub fn rotation_turns(&self) -> &RotationTurns {
+        &self.turns
     }
 
     /// Read keys for one generation binding. Opening derives the name-tag key,

@@ -33,8 +33,8 @@ use brain_protocol::envelope::request::{ForgetMode, RequestBody};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::ops::memory::{
     InspectReaderIndex, InspectReaderParity, InspectReaderState, MultihopRecallTrace,
-    RecallResponseFrame, RecallTraceClauseKind, RecallTraceLane, RecallTraceLexicalFallback,
-    RecallTraceWork, TracePostingField, TraceReadBackend,
+    RecallResponseFrame, RecallTraceClauseKind, RecallTraceLane, RecallTraceWork,
+    TracePostingField, TraceReadBackend,
 };
 use brain_protocol::{
     EncodeRequest, EncodeResponse, EntityCreateRequest, EntityTypeListRequest, ForgetRequest,
@@ -246,22 +246,14 @@ async fn forget(client: &mut Client, id: u128, txn_id: Option<[u8; 16]>) {
     );
 }
 
-fn assert_recall(
-    response: &RecallResponseFrame,
-    expected: &[(u128, TraceReadBackend)],
-    fallback: Option<RecallTraceLexicalFallback>,
-) -> Vec<u128> {
+/// Asserts the memory lexical lane ranked exactly `expected`, every memory
+/// scored by the snapshot's postings, and returns the lane's order.
+fn assert_recall(response: &RecallResponseFrame, expected: &[u128]) -> Vec<u128> {
     assert!(response.is_final);
     let trace = response.trace.as_ref().expect("RECALL trace");
     let detail = detail(response);
     let lanes = &detail.lanes.as_ref().expect("lane trace").rows;
-    assert_eq!(
-        lanes
-            .iter()
-            .filter_map(|row| row.lexical_fallback)
-            .collect::<Vec<_>>(),
-        fallback.into_iter().collect::<Vec<_>>(),
-    );
+    assert!(lanes.iter().all(|row| row.lexical_fallback.is_none()));
     let ranks = &detail.ranks.as_ref().expect("rank trace").rows;
     let mut ranked: Vec<_> = ranks
         .iter()
@@ -270,15 +262,10 @@ fn assert_recall(
         .collect();
     ranked.sort_unstable_by_key(|row| row.0);
     assert_eq!(ranked.len(), expected.len());
-    for (backend, count) in [NativePostings, Tantivy].map(|backend| {
-        (
-            backend,
-            expected
-                .iter()
-                .filter(|(_, source)| *source == backend)
-                .count() as u64,
-        )
-    }) {
+    for (backend, wanted) in [
+        (NativePostings, vec![expected.len() as u64]),
+        (Tantivy, Vec::new()),
+    ] {
         let observations: Vec<_> = lanes
             .iter()
             .filter(|row| {
@@ -288,11 +275,6 @@ fn assert_recall(
             })
             .map(|row| row.consumed)
             .collect();
-        let wanted = if backend == Tantivy && fallback.is_some() {
-            vec![]
-        } else {
-            vec![count]
-        };
         assert_eq!(observations, wanted, "{backend:?} candidates");
     }
     let fusion = &trace.fusion.as_ref().expect("fusion trace").items;
@@ -301,7 +283,7 @@ fn assert_recall(
         assert_eq!(rank as usize, position + 1);
         assert_eq!(ranked.iter().filter(|row| row.1 == id).count(), 1);
         assert!(
-            expected.contains(&(id, backend)),
+            expected.contains(&id) && backend == NativePostings,
             "unexpected {id:032x} from {backend:?}"
         );
         let mut records = fusion.iter().filter(|item| item.memory_id == id);
@@ -329,7 +311,7 @@ fn assert_recall(
     }
     let mut returned: Vec<_> = response.memories.iter().map(|row| row.memory_id).collect();
     returned.sort_unstable();
-    let mut expected_ids: Vec<_> = expected.iter().map(|&(id, _)| id).collect();
+    let mut expected_ids = expected.to_vec();
     expected_ids.sort_unstable();
     assert_eq!(returned, expected_ids);
     ranked.into_iter().map(|(_, id, _)| id).collect()
@@ -777,7 +759,7 @@ async fn exercise_settled_memory_lane(data: &Path) {
     wait_for_space_settlement(&mut client, other_session.lsn).await;
     wait_for_memory_frontier(&mut client, &first).await;
     let recalled = recall(&mut client, None).await;
-    assert_recall(&recalled, &[(first.memory_id, Tantivy)], None);
+    assert_recall(&recalled, &[first.memory_id]);
     assert_eq!(recalled.memories[0].ingested_at, first.ingested_at);
     drop(client);
     server.stop().await;
@@ -814,8 +796,7 @@ async fn exercise_settled_memory_lane(data: &Path) {
     drop(writer_lock);
     assert_recall(
         &recall(&mut client, None).await,
-        &[(first.memory_id, Tantivy), (recovered.memory_id, Tantivy)],
-        None,
+        &[first.memory_id, recovered.memory_id],
     );
     drop(client);
     server.stop().await;
@@ -944,8 +925,8 @@ async fn exercise_lexical_frontier(data: &Path) {
         speaker.memory_id,
         unlinked.memory_id,
     ];
-    let expected = settled.map(|id| (id, Tantivy));
-    let baseline_order = assert_recall(&baseline, &expected, None);
+    let expected = settled;
+    let baseline_order = assert_recall(&baseline, &expected);
     let frontier = detail(&baseline).identity.records_frontier;
     assert_eq!(frontier, settled_lsn);
     assert!(frontier >= unlinked.lsn);
@@ -970,7 +951,7 @@ async fn exercise_lexical_frontier(data: &Path) {
         .iter()
         .all(|row| !matches!(row.kind, RecallTraceClauseKind::Phrase { .. })));
     assert_eq!(
-        assert_recall(&recall(&mut client, None).await, &expected, None),
+        assert_recall(&recall(&mut client, None).await, &expected),
         baseline_order
     );
 
@@ -988,12 +969,12 @@ async fn exercise_lexical_frontier(data: &Path) {
         settled_reader.reader_generation_id
     );
     let mut mixed = expected.to_vec();
-    mixed.push((recent.memory_id, NativePostings));
+    mixed.push(recent.memory_id);
     let mixed_recall = recall(&mut client, None).await;
     assert!(detail(&mixed_recall).identity.records_frontier >= lagging_reader.records_frontier);
-    let mixed_order = assert_recall(&mixed_recall, &mixed, None);
+    let mixed_order = assert_recall(&mixed_recall, &mixed);
     assert_eq!(
-        assert_recall(&recall(&mut client, None).await, &mixed, None),
+        assert_recall(&recall(&mut client, None).await, &mixed),
         mixed_order
     );
 
@@ -1007,11 +988,11 @@ async fn exercise_lexical_frontier(data: &Path) {
     let overlay_expected: Vec<_> = mixed
         .iter()
         .copied()
-        .filter(|(id, _)| *id != speaker.memory_id)
-        .chain([(pending.memory_id, NativePostings)])
+        .filter(|id| *id != speaker.memory_id)
+        .chain([pending.memory_id])
         .collect();
     let overlay = recall(&mut client, Some(TXN)).await;
-    assert_recall(&overlay, &overlay_expected, None);
+    assert_recall(&overlay, &overlay_expected);
     assert_eq!(
         overlay
             .memories
@@ -1029,7 +1010,7 @@ async fn exercise_lexical_frontier(data: &Path) {
     assert_eq!(overlay_identity.transaction_id, TXN);
     assert_eq!(overlay_identity.frontier, 2);
     assert_eq!(
-        assert_recall(&recall(&mut client, None).await, &mixed, None),
+        assert_recall(&recall(&mut client, None).await, &mixed),
         mixed_order
     );
     drop(client);
@@ -1086,15 +1067,16 @@ async fn exercise_lexical_frontier(data: &Path) {
     };
 
     // A memory-text index whose coverage certifies another generation proves
-    // nothing about this one, so the space rebuilds it at open: recall answers
-    // from the rebuilt index with no fallback, and its reader covers every
-    // record the space holds.
+    // nothing about this one, so the space rebuilds it at open, and its reader
+    // covers every record the space holds.
     let (server, mut client) = start(data, BLOCKED_COMMIT_MS, &provider).await;
     let mut live: Vec<_> = settled.into_iter().chain([recent.memory_id]).collect();
-    let rebuilt_at_open: Vec<_> = live.iter().map(|&id| (id, Tantivy)).collect();
-    let rebuilt_order = assert_recall(&recall(&mut client, None).await, &rebuilt_at_open, None);
+    let rebuilt_order = assert_recall(&recall(&mut client, None).await, &live);
+    // The same records rank the same whether the memory index covers all of
+    // them or lags behind the last write.
+    assert_eq!(rebuilt_order, mixed_order);
     assert_eq!(
-        assert_recall(&recall(&mut client, None).await, &rebuilt_at_open, None),
+        assert_recall(&recall(&mut client, None).await, &live),
         rebuilt_order
     );
     let reader = reader_parity(&mut client, recent.memory_id).await;
@@ -1103,11 +1085,7 @@ async fn exercise_lexical_frontier(data: &Path) {
     forget(&mut client, speaker.memory_id, None).await;
     live.retain(|id| *id != speaker.memory_id);
     let after_delete = recall(&mut client, None).await;
-    assert_recall(
-        &after_delete,
-        &live.iter().map(|&id| (id, Tantivy)).collect::<Vec<_>>(),
-        None,
-    );
+    assert_recall(&after_delete, &live);
     let deleted_at = detail(&after_delete).identity.records_frontier;
     assert!(deleted_at > recent.lsn);
     drop(client);
@@ -1115,8 +1093,7 @@ async fn exercise_lexical_frontier(data: &Path) {
 
     std::fs::remove_dir_all(memory_path).unwrap();
     let (server, mut client) = start(data, BLOCKED_COMMIT_MS, &provider).await;
-    let rebuilt: Vec<_> = live.iter().map(|&id| (id, Tantivy)).collect();
-    assert_recall(&recall(&mut client, None).await, &rebuilt, None);
+    assert_recall(&recall(&mut client, None).await, &live);
     let reader = reader_parity(&mut client, recent.memory_id).await;
     assert_eq!(reader.state, InspectReaderState::Visible);
     assert_eq!(reader.reader_frontier, Some(deleted_at));

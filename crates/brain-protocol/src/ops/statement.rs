@@ -5,6 +5,8 @@
 //! value types. Conversion lives alongside [`StatementView`] in this
 //! module.
 
+use brain_core::nodes::assertion_derivation::AssertionId;
+
 use crate::envelope::request::WireUuid;
 use crate::ops::memory::ActAs;
 use crate::shared::enums::ClaimStateWire;
@@ -533,7 +535,7 @@ use smallvec::SmallVec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CitedAssertionTime {
     #[serde(with = "crate::ops::assertion_read::assertion_id")]
-    pub assertion_id: brain_core::nodes::assertion_derivation::AssertionId,
+    pub assertion_id: AssertionId,
     pub citation: brain_core::time::Span,
     pub time: brain_core::nodes::ProjectedAssertionTime,
     pub recorded_at_unix_nanos: u64,

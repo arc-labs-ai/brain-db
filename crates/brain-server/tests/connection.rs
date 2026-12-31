@@ -950,7 +950,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         send_request(
             &mut client,
             1,
-            RequestBody::Recall(recall_request(READ_CUE)),
+            RequestBody::Recall(recall_request(UNGATED_CUE)),
         )
         .await;
         let entered = tokio::time::timeout(timeout, worker.entered.notified()).await;

@@ -2370,12 +2370,12 @@ fn compose_outcomes_separate_a_provider_refusing_service_from_a_declined_reply()
     );
     assert_eq!(
         compose_provider_failure(LlmError::QuotaExhausted),
-        ComposeFailure::Provider
+        ComposeFailure::ProviderRefused
     );
     // A refused key can never succeed; a server error may on another attempt.
     assert_eq!(
         compose_provider_failure(LlmError::Auth { provider: "openai" }),
-        ComposeFailure::Provider
+        ComposeFailure::ProviderRefused
     );
     assert_eq!(
         compose_provider_failure(LlmError::ProviderError {
@@ -2395,7 +2395,7 @@ fn compose_outcomes_separate_a_provider_refusing_service_from_a_declined_reply()
         compose_provider_failure(LlmError::SchemaTooLarge {
             schema: "assertions".into()
         }),
-        ComposeFailure::Provider
+        ComposeFailure::ProviderRefused
     );
     billed.truncated = false;
     assert_eq!(
@@ -3049,14 +3049,34 @@ fn a_memorys_windows_compose_at_once_within_its_tenants_share_and_the_keys_waite
     use super::LlmComposer;
     use crate::framework::assertion_stages::ComposePort;
 
+    // The rule at every share a machine can resolve to: a one-call tenant,
+    // shares inside the key's waiter room, and shares past it.
+    let room = 1 + WAITERS_PER_SLOT;
+    for (share, windows) in [
+        (0, 1),
+        (1, 1),
+        (2, 2),
+        (room - 1, room - 1),
+        (room, room),
+        (room + 1, room),
+        (4 * room, room),
+    ] {
+        assert_eq!(
+            super::window_parallelism_within(share).get(),
+            windows,
+            "a tenant holding {share} calls composes {windows} windows at once"
+        );
+    }
+
+    // The composer applies the rule to its namespace's current share, which
+    // the machine's core count sizes.
     let resolver = ComposeTestResolver(Arc::new(MockClient::new("gpt-4o-mini", vec![])));
     let namespace = "window-parallelism";
     let composer = LlmComposer::new(&resolver, namespace, None);
     let share = brain_llm::providers::pool::namespace_slots(namespace).capacity();
-    assert!(share > 1, "a tenant starts with more than one call");
     assert_eq!(
-        composer.window_parallelism().get(),
-        share.min(1 + WAITERS_PER_SLOT)
+        composer.window_parallelism(),
+        super::window_parallelism_within(share)
     );
 }
 

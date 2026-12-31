@@ -929,32 +929,61 @@ async fn a_few_memory_space_matches_a_question_it_answers_and_answers_no_match_t
     judge_small_space(&[RECITAL, NOTEBOOK, STANDUP]).await;
 }
 
-/// The raw rank the memory lexical lane gave `memory`, if it ranked it.
-fn memory_lexical_rank(frame: &RecallResponseFrame, memory: u128) -> Option<u32> {
+/// The rank `lane` gave `memory` in this traced recall, if that lane ranked it.
+fn lane_rank(frame: &RecallResponseFrame, lane: RecallTraceLane, memory: u128) -> Option<u32> {
     multihop(frame)
         .and_then(|multihop| multihop.ranks.as_ref())
         .and_then(|ranks| {
             ranks.rows.iter().find_map(|row| {
-                (row.lane == Some(RecallTraceLane::MemoryLexical) && row.memory_id == memory)
+                (row.lane == Some(lane) && row.memory_id == memory)
                     .then_some(row.raw_rank)
                     .flatten()
             })
         })
 }
 
-/// A memory's lexical document carries the questions it answers: a cue
-/// sharing a word only with one of its answered questions, never with its
-/// text, finds it through the memory lexical lane once its derivation is
-/// published.
+/// Candidates the statement lexical lane read from the answered-question
+/// bucket in this traced recall.
+fn answered_question_lexical_candidates(frame: &RecallResponseFrame) -> u64 {
+    multihop(frame)
+        .and_then(|multihop| multihop.lanes.as_ref())
+        .map_or(0, |lanes| {
+            lanes
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.lane == RecallTraceLane::StatementLexical
+                        && row.statement_bucket
+                            == Some(RecallTraceStatementBucket::GeneratedQuestions)
+                        && row.work == RecallTraceWork::Candidates
+                })
+                .map(|row| row.consumed)
+                .sum()
+        })
+}
+
+/// The medication axis of [`KEYWORDS`] with the clinic memory's own word on
+/// it: the cue `antibiotic` and the clinic memory's text embed to one vector,
+/// so the semantic lane can rank the memory as well.
+const CLINIC_ON_CUE_AXIS: &[(&str, usize)] =
+    &[("antibiotic", 3), ("medication", 3), ("amoxicillin", 3)];
+
+/// A cue sharing a word only with one of a memory's answered questions, never
+/// with its text, finds that memory by a lexical match on the question: the
+/// statement lexical lane reads the cue's term from the answered-question
+/// bucket, ranks the memory first, and is among the retrievers the returned
+/// hit names, while the semantic lane, whose vectors place the memory's text
+/// on the cue's axis, ranks it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cue_worded_only_like_an_answered_question_finds_its_memory_through_the_lexical_lane() {
+async fn a_cue_worded_only_like_an_answered_question_finds_its_memory_by_a_lexical_match_on_that_question(
+) {
     support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated real-keystore data");
     let provider = composer().await;
     let server = start(
         data.path(),
         &provider,
-        KeywordDispatcher::new(KEYWORDS, MODEL),
+        KeywordDispatcher::new(CLINIC_ON_CUE_AXIS, MODEL),
     )
     .await;
     let mut client = Client::connect(&server, &[NAMESPACE]).await;
@@ -965,20 +994,54 @@ async fn a_cue_worded_only_like_an_answered_question_finds_its_memory_through_th
     encode(&mut client, &mut events, SPACE, STANDUP).await;
     drop(events);
     assert!(!CLINIC.contains("antibiotic"));
+    let stem = brain_index::lexical_terms("antibiotic").remove(0);
 
     let started = Instant::now();
-    loop {
+    let frame = loop {
         let frame = recall(&mut client, SPACE, "antibiotic").await;
-        if memory_lexical_rank(&frame, clinic) == Some(1) {
-            break;
+        if lane_rank(&frame, RecallTraceLane::StatementLexical, clinic).is_some() {
+            break frame;
         }
         assert!(
             started.elapsed() < POLL_DEADLINE,
-            "the answered question's word reaches the memory lexical lane: {:?}",
+            "the answered question's word reaches the statement lexical lane: {:?}",
             frame.trace
         );
         tokio::time::sleep(POLL_INTERVAL).await;
-    }
+    };
+    assert_eq!(
+        lane_rank(&frame, RecallTraceLane::StatementLexical, clinic),
+        Some(1),
+        "the statement lexical lane ranks the memory first: {:?}",
+        frame.trace
+    );
+    let hit = frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == clinic)
+        .unwrap_or_else(|| panic!("the memory is returned: {:?}", frame.trace));
+    assert!(
+        hit.contributing_retrievers
+            .contains(&RetrieverNameWire::Statement),
+        "the statement lexical lane contributes the returned memory: {:?}",
+        hit.contributing_retrievers
+    );
+    let trace = frame.trace.as_ref().expect("traced recall");
+    assert!(
+        trace.diagnostics.lexical_terms.contains(&stem),
+        "the cue's term {stem:?} is matched lexically: {:?}",
+        trace.diagnostics.lexical_terms
+    );
+    assert!(
+        answered_question_lexical_candidates(&frame) > 0,
+        "the statement lexical lane reads the answered-question bucket: {:?}",
+        frame.trace
+    );
+    assert!(
+        lane_rank(&frame, RecallTraceLane::Semantic, clinic).is_some(),
+        "the semantic lane could supply the memory: {:?}",
+        frame.trace
+    );
 
     drop(client);
     server.stop().await;

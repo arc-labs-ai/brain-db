@@ -178,10 +178,20 @@ fn an_erased_subject_leaves_no_term_count_behind() {
         );
 
         erase(&fixture, &owner, &drain, 3).await;
-        assert!(matches!(
-            read.records().term_summary_state(),
-            TermSummaryState::Wanted | TermSummaryState::Building
-        ));
+        // The summary is rebuilding, or its background rebuild has already
+        // counted the space without the erased subject's rows.
+        let state = read.records().term_summary_state();
+        let rows = read
+            .records()
+            .planning_stats("orchards")
+            .unwrap()
+            .lexical_estimate()
+            .current_rows();
+        assert!(
+            matches!(state, TermSummaryState::Wanted | TermSummaryState::Building)
+                || rows == Some(0),
+            "after the erasure the summary serves {rows:?} orchard rows in state {state:?}"
+        );
         ready(&owner, &read).await;
 
         let after = read.records().planning_stats("orchards").unwrap();

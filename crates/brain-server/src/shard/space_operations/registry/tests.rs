@@ -811,6 +811,50 @@ fn concurrent_first_reads_cold_open_once() {
     });
 }
 
+/// A cold open that meets its generation still charged to a slot leaving the
+/// map waits for that slot's drain and then opens the generation once; it is
+/// never refused for the other slot's charge.
+#[test]
+fn a_cold_open_waits_for_a_leaving_slot_of_its_generation_and_opens_it_once() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        let long = Duration::from_secs(10);
+        let first = registry
+            .published(key, JobClass::Foreground, within(long))
+            .await
+            .unwrap();
+        // The first half of a withdrawal: the slot leaves the map while its
+        // generation is still charged resident.
+        let leaving = registry.slots.lock().remove(&key).unwrap();
+        drop(first);
+
+        let reopen = spawn_published(&registry, key, within(long));
+        glommio::timer::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !reopen.answered.get(),
+            "an open refused or served while its generation is charged to a leaving slot"
+        );
+
+        let (ready, published) = leaving.begin_close().unwrap();
+        let records = registry.idle_records(ready, &published);
+        registry.withdraw(published);
+        {
+            let mut residency = registry.residency.lock();
+            residency.leave_ring(&key);
+            assert!(residency.begin_drain(records).is_ok());
+        }
+        registry.signal.notify();
+
+        let reopened = reopen.task.await.expect("the open waits and then succeeds");
+        assert_eq!(reopened.identity(), fixture.spaces[0]);
+        assert_eq!(summary(&registry)["cold_opens"], 2);
+        assert_eq!(summary(&registry)["ready"], 1);
+        assert!(Arc::ptr_eq(&registry.resident(key).unwrap(), &reopened));
+    });
+}
+
 #[test]
 fn a_space_that_was_never_created_leaves_no_slot() {
     let fixture = Fixture::new(1);

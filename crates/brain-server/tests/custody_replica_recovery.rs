@@ -21,7 +21,8 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest, SpaceDeleteRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    EncodeRequest, ErrorCategoryWire, ErrorCodeWire, Frame, Opcode, RecallRequest, WaitMode,
+    EncodeRequest, ErrorCategoryWire, ErrorCodeWire, Frame, Opcode, RecallRequest,
+    SpaceStatusRequest, WaitMode,
 };
 use brain_server::config::{self, KeystoreConfig};
 use brain_server::shard::keys::{self, CustodyReplica, KeystoreKeySources};
@@ -38,7 +39,7 @@ use tokio::sync::Notify;
 mod support_derived;
 mod support_harness;
 
-use support_derived::{read_one_frame, Client, Space, FLAG_EOS};
+use support_derived::{read_one_frame, Client, Space, FLAG_EOS, POLL_DEADLINE};
 use support_harness::{start_with_real_keystore, Server};
 
 const NAMESPACE: &str = "custody-recovery";
@@ -97,6 +98,29 @@ impl Native {
             matches!(&reply, ResponseBody::SpaceCreate(r) if r.created),
             "{reply:?}"
         );
+    }
+
+    /// Wait until the connection's space has no write or derivation work
+    /// outstanding.
+    async fn wait_quiescent(&mut self) {
+        tokio::time::timeout(POLL_DEADLINE, async {
+            loop {
+                let status = self
+                    .call(RequestBody::SpaceStatus(SpaceStatusRequest {
+                        act_as: None,
+                    }))
+                    .await;
+                match status {
+                    ResponseBody::SpaceStatus(status) if status.quiescent => return,
+                    ResponseBody::SpaceStatus(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    other => panic!("SPACE_STATUS failed: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the space becomes quiescent");
     }
 
     async fn call_under_pressure(&mut self, request: impl Fn() -> RequestBody) -> ResponseBody {
@@ -502,7 +526,6 @@ async fn missing_custody_replicas_fail_closed() {
         let fixture = Fixture::new().await;
         let paths = &fixture.paths;
         assert!(paths.spaces_keystore().is_file());
-        assert!(paths.entity_keystore().is_file());
         assert!(!paths.registry_spaces_keystore().try_exists().unwrap());
         if replica == CustodyReplica::RegistrySpaces {
             continue;
@@ -540,27 +563,11 @@ async fn missing_custody_replicas_fail_closed() {
 
         let runtime = Fixture::new().await;
         let path = runtime.replica(replica);
-        let (server, loss) = if replica == CustodyReplica::Entity {
-            let (server, loss) = ColdReplicaLoss::start(&runtime, replica).await;
-            let mut warmed = runtime.connect(&server).await;
-            loss.warm_and_arm(&mut warmed).await;
-            drop(warmed);
-            evict_generation(&server, "custody-entity-pressure").await;
-            (server, Some(loss))
-        } else {
-            let server = runtime.start().await;
-            fs::remove_dir_all(&path).unwrap();
-            (server, None)
-        };
+        let server = runtime.start().await;
+        fs::remove_dir_all(&path).unwrap();
         let mut client = runtime.connect(&server).await;
         let address = runtime.paths.uuid();
-        if let Some(loss) = loss {
-            assert_lost(client.call_under_pressure(encode).await, address);
-            loss.assert_fired();
-            wait_for_runtime_quarantine_warning(address).await;
-        } else {
-            assert_lost(client.call(encode()).await, address);
-        }
+        assert_lost(client.call(encode()).await, address);
         assert_runtime_quarantined(address);
         let stores = [runtime.paths.metadata_db(), runtime.paths.aids_cache()];
         let after_first = stores.each_ref().map(|path| file_stamp(path));
@@ -593,14 +600,8 @@ async fn missing_custody_replicas_fail_closed() {
         assert_write_and_recall_text(&mut client, TEXT, true).await;
         drop(client);
         server.stop().await;
-        if replica == CustodyReplica::Entity {
-            assert!(load_catalog(&runtime.data.path().join("0")).unwrap().len() > 2);
-            let restarted = runtime.start().await;
-            assert_ready(&restarted).await;
-            restarted.stop().await;
-        }
     }
-    let expected = [CustodyReplica::Spaces, CustodyReplica::Entity];
+    let expected = [CustodyReplica::Spaces];
     assert_eq!(boot_cases, expected);
     assert_eq!(
         runtime_cases
@@ -851,7 +852,8 @@ async fn assert_hot_destruction_quarantines_and_recovers() {
     // the erasure it logged.
     assert_write_and_recall(&mut client).await;
     // The failed erasure reached no space and issued no receipt; the operator
-    // runs it again once custody is restored.
+    // runs it again once custody is restored, on a quiescent namespace.
+    client.wait_quiescent().await;
     let (status, erased) = admin(
         &server,
         "/v1/erasure",
@@ -936,12 +938,7 @@ async fn genesis_reanchor_restores_writes_and_new_namespaces_create_replicas() {
     drop((client, second));
     server.stop().await;
     let paths = namespace_paths(fixture.data.path(), fresh);
-    for replica in [CustodyReplica::Spaces, CustodyReplica::Entity] {
-        assert!(
-            replica_path(fixture.data.path(), &paths, replica).is_dir(),
-            "{replica:?}"
-        );
-    }
+    assert!(replica_path(fixture.data.path(), &paths, CustodyReplica::Spaces).is_dir());
     if paths.registry_spaces_keystore().try_exists().unwrap() {
         assert!(replica_path(fixture.data.path(), &paths, CustodyReplica::RegistrySpaces).is_dir());
     }
@@ -959,6 +956,19 @@ async fn reanchor_records_signed_loss_and_preserves_earlier_receipts() {
     eraser
         .encode(erased_space, subject_name, "Private material to erase")
         .await;
+    // The erasure runs on a quiescent namespace: no derivation work holds the
+    // shard's write budget it reserves against.
+    tokio::time::timeout(POLL_DEADLINE, async {
+        while !eraser
+            .space_status(erased_space, subject_name)
+            .await
+            .quiescent
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the erased subject's space becomes quiescent");
     let subject =
         SubjectId::derive_from_string(NAMESPACE, SpaceId::from(erased_space.id()), subject_name)
             .unwrap();
@@ -1079,6 +1089,15 @@ async fn reanchor_preserves_existing_replica_and_survives_interruption() {
         reanchor(&server, namespace, "unknown", 0, true).await,
         400,
         "custody.invalid_body",
+    );
+    let entity = assert_problem(
+        reanchor(&server, namespace, "entity", 0, true).await,
+        400,
+        "custody.invalid_body",
+    );
+    assert_eq!(
+        entity["detail"], "replica must be spaces or registry-spaces",
+        "{entity}"
     );
     server.stop().await;
 
@@ -1316,7 +1335,7 @@ async fn write_held_batch(fixture: &Fixture) -> Vec<u64> {
     let mut client = fixture.connect(&server).await;
     let mut lsns = Vec::new();
     for text in HELD_TEXTS {
-        let reply = client.call(encode_text(text)).await;
+        let reply = client.call_under_pressure(|| encode_text(text)).await;
         let ResponseBody::Encode(encoded) = reply else {
             panic!(
                 "could not write crash fixture: {reply:?}; warnings: {:?}",
@@ -1756,7 +1775,27 @@ async fn quarantine_lift_reseeds_after_a_rebuild_published_mid_lift() {
 async fn assert_partial_lift() {
     let fixture = Fixture::new().await;
     let address = fixture.paths.uuid();
-    for replica in [CustodyReplica::Spaces, CustodyReplica::Entity] {
+    // A space key in the namespace's per-space custody, as a space created
+    // through the namespace registry holds one: both of the namespace's
+    // keystores then exist, and both replicas can be lost.
+    {
+        let config = KeystoreConfig {
+            dir: Some(fixture.data.path().join("keystore")),
+            replica_dir: Some(fixture.data.path().join("destruction-log")),
+            signing_seed: None,
+        };
+        let (namespace, space) = brain_metadata::registry::keys::keystore_names(
+            brain_metadata::RowScope::from_bytes(1, fixture.space),
+        );
+        let sources = keys::open(&config, fixture.data.path(), None).unwrap();
+        assert!(sources
+            .key_sources(&fixture.paths)
+            .unwrap()
+            .space
+            .mint_space_key(&namespace, &space)
+            .unwrap());
+    }
+    for replica in [CustodyReplica::Spaces, CustodyReplica::RegistrySpaces] {
         fs::remove_dir_all(fixture.replica(replica)).unwrap();
     }
     let server = fixture.start().await;
@@ -1782,7 +1821,7 @@ async fn assert_partial_lift() {
     assert_eq!(replica_bytes(&spaces), bytes);
     assert_lost(client.call(encode()).await, address);
 
-    let (status, body) = reanchor(&server, address, "entity", 0, true).await;
+    let (status, body) = reanchor(&server, address, "registry-spaces", 0, true).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["quarantine"], "lifted", "{body}");
     assert_write_and_recall(&mut client).await;

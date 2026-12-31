@@ -514,10 +514,10 @@ impl RealWriterHandle {
                             )
                         }
                     };
-                    let keys = store.subject_keys().ok_or_else(|| {
+                    let keys = store.subject_keys(scope).ok_or_else(|| {
                         WriterError::Internal("memory frame requires payload keys".into())
                     })?;
-                    let crypto = FrameCrypto::new(scope, keys);
+                    let crypto = FrameCrypto::new(scope, &*keys);
                     append_memory_frame_rows(appender, &crypto, &rows)
                 })();
                 if result.is_err() {
@@ -685,19 +685,21 @@ impl RealWriterHandle {
         // the redb transaction resolves.
         // The entity key source for this namespace's store, resolved only
         // when a phase needs it. An entity write into a space with no key
-        // source is refused here rather than half-logged: a create's WAL body
-        // carries the name tag, which only the space key computes, and the
-        // mention is sealed under the writing subject's data key. A write
-        // that names no entity needs neither and proceeds without one.
-        let knowledge_space =
-            brain_metadata::RowScope::new(write.namespace, write.space_id).is_knowledge_space();
+        // source is refused here rather than half-logged: its tags are keyed
+        // under the space key and its mention is sealed under the writing
+        // subject's data key. Every tag is computed inside the apply
+        // transaction, under the tag generation it holds, never here: a
+        // create's WAL body carries no tag. A write that names no entity
+        // needs neither and proceeds without one.
+        let write_scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+        let knowledge_space = write_scope.is_knowledge_space();
         let entity_keys = if write
             .phases
             .iter()
             .any(|phase| phase.needs_entity_keys(knowledge_space))
         {
-            match store.entity_keys() {
-                Ok(k) => Some(k as &dyn brain_metadata::tables::entity_mention::EntityKeys),
+            match store.entity_keys(write_scope) {
+                Ok(keys) => Some(keys),
                 Err(e) => {
                     record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
                     return Err(WriterError::Internal(format!("entity keys: {e}")));
@@ -706,8 +708,13 @@ impl RealWriterHandle {
         } else {
             None
         };
-        let appended = match tracing::Instrument::instrument(
-            wal_append_for_write(self, &write, started_at, entity_keys),
+        let mut appended = match tracing::Instrument::instrument(
+            wal_append_for_write(
+                self,
+                &write,
+                started_at,
+                entity_keys.as_deref().map(|k| k as _),
+            ),
             wal_span,
         )
         .await
@@ -718,6 +725,7 @@ impl RealWriterHandle {
                 return Err(e);
             }
         };
+        let publication_turn = appended.turn.take();
         let lsn_first = appended.range.map(|(f, _)| f);
         let lsn_last = appended.range.map(|(_, l)| l);
         let lsn_reservation = LsnReservation {
@@ -836,8 +844,9 @@ impl RealWriterHandle {
                                 0,
                                 started_at,
                                 store
-                                    .entity_keys()
+                                    .entity_keys(RowScope::new(write.namespace, write.space_id))
                                     .ok()
+                                    .as_deref()
                                     .map(|keys| keys as &dyn SubjectDataKeys),
                             )?;
                         }
@@ -991,6 +1000,7 @@ impl RealWriterHandle {
             })??,
             None => apply()?,
         };
+        drop(publication_turn);
 
         // 5. Publish events (one per phase that has a wire surface).
         publish_events_for(self, &write, committed_at);
@@ -1093,6 +1103,8 @@ fn record_phase_outcomes(
 struct AppendedWrite {
     range: Option<(Lsn, Lsn)>,
     publications: Vec<PhasePublication>,
+    /// The space's publication turn, held until this write's apply resolves.
+    turn: Option<super::publication_order::PublicationTurn>,
 }
 
 struct PhasePublication {
@@ -1196,6 +1208,7 @@ async fn wal_append_for_write(
     if mapped.is_empty() {
         return Ok(AppendedWrite::default());
     }
+    let publications_pending = !published_records.is_empty();
 
     let to_record = |payload: &WalPayload| {
         let timestamp_ns = match payload {
@@ -1236,6 +1249,19 @@ async fn wal_append_for_write(
     // drain plus whatever share of a group-commit fsync this batch
     // pays for. Observed whether the append succeeds or fails; a slow
     // failure is latency the ack still spent.
+    // A write that publishes into its space applies in the space's WAL order:
+    // its turn is taken before the append and released after the apply.
+    let turn = if publications_pending {
+        Some(
+            writer
+                .publication_order
+                .turn(write.namespace, write.space_id, write.deadline)
+                .await
+                .map_err(|_| WriterError::PublicationTurnDeadline)?,
+        )
+    } else {
+        None
+    };
     let append_started = Instant::now();
     let append_result = sink.append_many(records).await;
     metrics
@@ -1252,6 +1278,7 @@ async fn wal_append_for_write(
     Ok(AppendedWrite {
         range: lsns.first().copied().zip(lsns.last().copied()),
         publications,
+        turn,
     })
 }
 
@@ -2032,10 +2059,9 @@ mod tests {
         );
         let paths = frame_paths(writer, space);
         let segment = VectorSegment::open(&paths, space, pointer.segment).unwrap();
-        let crypto = FrameCrypto::new(
-            brain_metadata::RowScope::new(brain_core::NamespaceId::SYSTEM, space),
-            store.subject_keys().unwrap(),
-        );
+        let scope = brain_metadata::RowScope::new(brain_core::NamespaceId::SYSTEM, space);
+        let keys = store.subject_keys(scope).unwrap();
+        let crypto = FrameCrypto::new(scope, &*keys);
         let body = open_frame(
             &segment,
             &crypto,
@@ -2302,7 +2328,9 @@ mod tests {
                 _namespace: &brain_storage::NamespacePaths,
             ) -> Result<NamespaceKeys, NamespaceKeyError> {
                 Ok(NamespaceKeys {
-                    entity: Arc::new(brain_metadata::InMemoryEntityKeys::new([8; 32])),
+                    entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(Arc::new(
+                        brain_metadata::InMemoryEntityKeys::new([8; 32]),
+                    ))),
                     space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
                 })
             }
@@ -2436,7 +2464,9 @@ mod tests {
                 &store,
                 brain_metadata::RowScope::new(namespace, space),
                 &paths,
-                store.subject_keys().unwrap(),
+                &*store
+                    .subject_keys(brain_metadata::RowScope::new(namespace, space))
+                    .unwrap(),
             )
             .unwrap();
             assert!(report.refused_frame.is_none());

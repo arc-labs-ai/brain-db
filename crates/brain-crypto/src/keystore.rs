@@ -24,17 +24,47 @@
 //!
 //! # Rotation
 //!
-//! A space key rotates: its subject data keys are rewrapped, no payload is
-//! rewritten, and the generation on the slot moves. Because the name-tag MAC
-//! key moves with it, a rotation reindexes the entity name tags from their
-//! mentions or is refused — the keystore cannot reach a mention, so that
-//! decision is a caller-supplied [`crate::space_key::TagReindex`] and not an
-//! assumption. A subject data key does not rotate here: rewriting that
-//! subject's payloads is the engine's work, not the keystore's.
+//! A space key rotates in two durable steps, so the engine can log the
+//! rotation between them and re-key the entity name tags it alone can reach:
 //!
-//! A rotation is not a destruction and appends no record. Nothing stays
-//! encrypted under the retired generation once the rewrap commits, so there
-//! is no key whose absence anyone must be able to prove.
+//! 1. [`Keystore::stage_space_key_rotation`] mints the next generation and
+//!    persists it sealed beside the active one, under a [`RotationId`]. The
+//!    active generation is unchanged: every tag, wrap and unwrap still uses
+//!    it. A space holds at most one staged rotation.
+//! 2. [`Keystore::complete_space_key_rotation`] rewraps every subject data key
+//!    under the staged generation and makes it the active one, in one write of
+//!    the state file. Completing a rotation that is already active is a no-op,
+//!    so completion is idempotent.
+//!
+//! Between the two, [`Keystore::rotation_tag_keys`] serves both name-tag MAC
+//! keys, and [`Keystore::abandon_space_key_rotation`] drops a staged
+//! generation that was never applied. A crash anywhere leaves either the old
+//! generation fully active with the staged one recoverable, or the new
+//! generation fully active — never a space with neither.
+//!
+//! [`Keystore::name_tag_mac_key_at`] serves the name-tag MAC key of a named
+//! generation: the active one, the staged one, and the one the last
+//! activation retired. The engine computes every tag under the generation
+//! its own snapshot records, so a snapshot taken before an activation keeps
+//! finding its tags after it, and an index already on a staged generation
+//! whose activation failed keeps resolving under the staged key.
+//!
+//! The retired generation serves name-tag keys only — no data key is wrapped
+//! under it — and lives in memory only: the activation's state write
+//! replaces it on disk, so no state file written after the activation holds
+//! it. It is retired for good when the space's next rotation is staged, when
+//! the space key is destroyed, when its owner drops it
+//! ([`Keystore::drop_retired_space_key`]), and when the process exits — no snapshot
+//! survives a restart. One retired generation per space bounds what is held,
+//! and a snapshot older than two activations is refused with
+//! [`KeystoreError::TagGenerationUnavailable`] rather than answered under
+//! another key.
+//!
+//! No payload is rewritten and a subject data key does not rotate here:
+//! rewriting that subject's payloads is the engine's work, not the
+//! keystore's. A rotation is not a destruction and appends no record. Nothing
+//! stays encrypted under the retired generation once completion commits, so
+//! there is no key whose absence anyone must be able to prove.
 //!
 //! # The open rule
 //!
@@ -123,7 +153,7 @@ use crate::destruction_log::{
 };
 use crate::generation::{GenerationBindingId, GenerationKeyNames, GenerationProbe};
 use crate::sealed::{Binding, CryptoError, KeyRing, SealedSecret};
-use crate::space_key::{wrapping_ring, NameTagMacKey, ReindexRefused, SpaceKey, TagReindex};
+use crate::space_key::{wrapping_ring, NameTagMacKey, SpaceKey};
 use crate::write_once::{FileReplica, ReplicaError, WriteOnceReplica};
 
 mod persistence;
@@ -352,6 +382,62 @@ impl DestructionEvidence {
     }
 }
 
+/// One staged rotation of one space key: random, minted when the rotation is
+/// staged, and carried by the engine's log record of it, so a record names
+/// exactly the staged generation it applies and no other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RotationId([u8; 16]);
+
+impl RotationId {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl fmt::Display for RotationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex(&self.0))
+    }
+}
+
+/// A rotation persisted in the keystore and not yet active: the space is
+/// still on `from_generation`, and `to_generation`'s key is sealed beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedRotation {
+    /// The space key's id, unchanged by the rotation.
+    pub space_key: KeyId,
+    /// The staged rotation.
+    pub rotation: RotationId,
+    /// The generation still active.
+    pub from_generation: u32,
+    /// The generation the rotation activates.
+    pub to_generation: u32,
+}
+
+/// The name-tag MAC keys of a staged rotation: the active generation's and
+/// the staged generation's. What re-keys every tag in the space.
+#[derive(Debug)]
+pub struct RotationTagKeys {
+    pub old: NameTagMacKey,
+    pub new: NameTagMacKey,
+}
+
+/// What completing a rotation did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotationCompletion {
+    /// The staged generation is now active.
+    Activated(Rotated),
+    /// The space was already on this generation or a later one: nothing
+    /// changed.
+    AlreadyActive { generation: u32 },
+}
+
 /// What a space-key rotation did. No payload is in it, because a rotation
 /// rewrites none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,10 +451,6 @@ pub struct Rotated {
     /// How many subject data keys were rewrapped. Their key material is
     /// unchanged, so every payload under them still opens.
     pub data_keys_rewrapped: usize,
-    /// How many entity name tags the caller reindexed from their mentions.
-    /// A rotation that could not reindex was refused and produced no
-    /// `Rotated` at all.
-    pub tags_reindexed: usize,
 }
 
 /// What a space purge destroyed: the space key, and the count of wrapped keys
@@ -632,28 +714,30 @@ pub enum KeystoreError {
     #[error("the wrapping chain for data key {key_id} does not reach a space key")]
     WrapChainUnrooted { key_id: KeyId },
 
-    /// The rotation was refused because the caller could not reindex the
-    /// entity name tags. The space keeps its key and every stored tag stays
-    /// valid — the alternative would be to commit a new MAC key and leave
-    /// every tag in the space incomputable.
-    #[error("rotation of space key {key_id} refused: the name tags cannot be reindexed: {source}")]
-    RotationRefused {
+    /// The space already has a staged rotation that is not complete. A
+    /// second one is refused until the first is completed or abandoned, so a
+    /// space never has two generations waiting to become active.
+    #[error("space key {key_id} has a staged rotation {rotation} to generation {to_generation} that is not complete")]
+    RotationPending {
         key_id: KeyId,
-        #[source]
-        source: ReindexRefused,
+        rotation: RotationId,
+        to_generation: u32,
     },
 
-    /// The caller reindexed the tags under the new MAC key, but the rotated
-    /// space key could not be made durable, so the keystore is still on the
-    /// old generation. Re-run the rotation: it recomputes every tag from the
-    /// mentions again and commits a fresh generation.
-    #[error("rotation of space key {key_id} reindexed {tags_reindexed} tag(s) and then could not be made durable: {source}")]
-    RotationNotDurable {
+    /// No rotation with this id and target generation is staged for the space
+    /// key, on top of the generation it would follow.
+    #[error("space key {key_id} has no staged rotation {rotation} to generation {to_generation}")]
+    RotationNotStaged {
         key_id: KeyId,
-        tags_reindexed: usize,
-        #[source]
-        source: Box<KeystoreError>,
+        rotation: RotationId,
+        to_generation: u32,
     },
+
+    /// The space key holds no name-tag key for this generation: it is not
+    /// the active generation, the staged one, or the generation the last
+    /// activation retired while it is still served.
+    #[error("space key {key_id} serves no name-tag key for generation {generation}")]
+    TagGenerationUnavailable { key_id: KeyId, generation: u32 },
 
     /// A data key must be [`DATA_KEY_LEN`] bytes of stored randomness.
     #[error("a data key is {DATA_KEY_LEN} raw random bytes")]
@@ -693,6 +777,7 @@ pub fn generate_data_key() -> Result<Zeroizing<[u8; DATA_KEY_LEN]>, KeystoreErro
 #[derive(Debug, Default, Clone)]
 struct State {
     space_keys: BTreeMap<KeyId, SpaceKeyEntry>,
+    rotations: BTreeMap<KeyId, StagedRoot>,
     wrapped: BTreeMap<KeyId, WrappedKey>,
     tombstones: BTreeMap<KeyId, Tombstone>,
     applied_through: u64,
@@ -708,6 +793,13 @@ struct SpaceKeyEntry {
     /// current by editing the number.
     generation: u32,
     sealed: SealedSecret,
+}
+
+/// A space key's next generation, sealed and persisted before it is active.
+#[derive(Debug, Clone)]
+struct StagedRoot {
+    rotation: RotationId,
+    entry: SpaceKeyEntry,
 }
 
 /// One key wrapped beneath another: a subject data key under its space key, a
@@ -741,6 +833,7 @@ struct Persisted {
     applied_through: u64,
     applied_head: [u8; 32],
     space_keys: Vec<PersistedSpaceKey>,
+    rotations: Vec<PersistedRotation>,
     wrapped: Vec<PersistedKey>,
     tombstones: Vec<PersistedTombstone>,
     pending: Vec<[u8; SIGNED_RECORD_LEN]>,
@@ -773,6 +866,14 @@ impl From<PersistedKind> for CustodyKind {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct PersistedSpaceKey {
     key_id: [u8; 32],
+    generation: u32,
+    sealed: SealedSecret,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct PersistedRotation {
+    key_id: [u8; 32],
+    rotation: [u8; 16],
     generation: u32,
     sealed: SealedSecret,
 }
@@ -819,6 +920,10 @@ pub struct Keystore<R: WriteOnceReplica> {
     persistence: Persistence,
     kind: CustodyKind,
     state: State,
+    /// Each space's generation retired by its last activation, held in
+    /// memory only and serving name-tag keys only; see the module's
+    /// rotation section for when it is retired.
+    retired: BTreeMap<KeyId, SpaceKeyEntry>,
     replica: R,
     verifier: LogVerifier,
 }
@@ -920,6 +1025,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             persistence,
             kind,
             state,
+            retired: BTreeMap::new(),
             replica,
             verifier,
         })
@@ -979,7 +1085,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
     ///
     /// One call per space, before anything is written in it. Minting a second
     /// key for a live space would orphan every payload in it, so that is a
-    /// rotation ([`Keystore::rotate_space_key`]) and not a mint.
+    /// rotation ([`Keystore::stage_space_key_rotation`]) and not a mint.
     ///
     /// # Errors
     /// [`KeystoreError::SpaceKeyExists`] when the space already has a key;
@@ -1088,6 +1194,12 @@ impl<R: WriteOnceReplica> Keystore<R> {
         if !same_root(
             self.state.space_keys.get(&key_id),
             disk.space_keys.get(&key_id),
+        ) || !same_root(
+            self.state
+                .rotations
+                .get(&key_id)
+                .map(|staged| &staged.entry),
+            disk.rotations.get(&key_id).map(|staged| &staged.entry),
         ) || self
             .state
             .tombstones
@@ -1172,6 +1284,52 @@ impl<R: WriteOnceReplica> Keystore<R> {
     ) -> Result<NameTagMacKey, KeystoreError> {
         Ok(self
             .space_key(ring, namespace, KeyId::space_key(namespace, space))?
+            .name_tag_mac_key())
+    }
+
+    /// The name-tag MAC key of generation `generation` of `(namespace,
+    /// space)`'s key: the active generation, the staged one, or the
+    /// generation the last activation retired, until it is retired for good.
+    ///
+    /// The engine keys every tag by the generation its own index records, so
+    /// a reader whose snapshot predates an activation, and a writer whose
+    /// index is on a staged generation whose activation has not happened yet,
+    /// each compute the tags that index holds.
+    ///
+    /// # Errors
+    /// [`KeystoreError::TagGenerationUnavailable`] for any other generation;
+    /// otherwise as [`Keystore::name_tag_mac_key`].
+    pub fn name_tag_mac_key_at(
+        &self,
+        ring: &KeyRing,
+        namespace: &str,
+        space: &str,
+        generation: u32,
+    ) -> Result<NameTagMacKey, KeystoreError> {
+        let key_id = KeyId::space_key(namespace, space);
+        self.persistence.require_ready()?;
+        if let Some(t) = self.state.tombstones.get(&key_id) {
+            return Err(KeystoreError::SpaceKeyDestroyed { key_id, seq: t.seq });
+        }
+        let active = self
+            .state
+            .space_keys
+            .get(&key_id)
+            .ok_or(KeystoreError::UnknownSpaceKey { key_id })?;
+        let entry = [
+            Some(active),
+            self.state
+                .rotations
+                .get(&key_id)
+                .map(|staged| &staged.entry),
+            self.retired.get(&key_id),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.generation == generation)
+        .ok_or(KeystoreError::TagGenerationUnavailable { key_id, generation })?;
+        Ok(self
+            .open_root_entry(ring, namespace, key_id, entry)?
             .name_tag_mac_key())
     }
 
@@ -1406,46 +1564,33 @@ impl<R: WriteOnceReplica> Keystore<R> {
         })
     }
 
-    /// Rotate `(namespace, space)`'s key: mint new key material, rewrap every
-    /// subject data key beneath it, and rewrite no payload.
-    ///
-    /// The asymmetry is the point of the envelope — but the name-tag MAC key
-    /// is derived from the space key, so a rotation invalidates every stored
-    /// tag in the space. The preimages are the entity mentions, which this
-    /// crate cannot reach, so `reindex` decides whether the rotation happens
-    /// at all: it is called with the old and the new MAC key before anything
-    /// is committed, and a refusal leaves the space on its old key with every
-    /// tag still valid. Pass
-    /// [`RefuseReindex`](crate::space_key::RefuseReindex) from a caller that
-    /// has no route to the mentions.
-    ///
-    /// The subject data keys' material does not change, so every payload
-    /// under them opens exactly as before, and so do the row-key wrappings
-    /// sealed beneath them.
+    /// Stage the next generation of `(namespace, space)`'s key: mint it, seal
+    /// it under the deployment ring beside the active generation, and make it
+    /// durable. Nothing else changes — the active generation still keys every
+    /// tag and wraps every data key.
     ///
     /// # Errors
-    /// [`KeystoreError::RotationRefused`] when the tags cannot be reindexed;
-    /// [`KeystoreError::RotationNotDurable`] when they were reindexed and the
-    /// new generation could not be written — the recovery is to run the
-    /// rotation again; [`KeystoreError::UnknownSpaceKey`],
+    /// [`KeystoreError::RotationPending`] when a staged rotation is not yet
+    /// complete; [`KeystoreError::UnknownSpaceKey`],
     /// [`KeystoreError::SpaceKeyDestroyed`] and [`KeystoreError::Crypto`] as
-    /// elsewhere.
-    pub fn rotate_space_key(
+    /// elsewhere; [`KeystoreError::State`] when the staged key cannot be made
+    /// durable, which leaves nothing staged.
+    pub fn stage_space_key_rotation(
         &mut self,
         ring: &KeyRing,
         namespace: &str,
         space: &str,
-        reindex: &mut impl TagReindex,
-    ) -> Result<Rotated, KeystoreError> {
-        self.persistence.require_ready()?;
+    ) -> Result<StagedRotation, KeystoreError> {
         let key_id = KeyId::space_key(namespace, space);
-        let (old, from_generation) = self.open_space_key(ring, namespace, key_id)?;
+        let (_, from_generation) = self.open_space_key(ring, namespace, key_id)?;
+        if let Some(staged) = self.state.rotations.get(&key_id) {
+            return Err(KeystoreError::RotationPending {
+                key_id,
+                rotation: staged.rotation,
+                to_generation: staged.entry.generation,
+            });
+        }
         let to_generation = from_generation + 1;
-
-        let new = SpaceKey::generate()?;
-
-        let children = self.wrappings_beneath(key_id);
-
         let binding = if self.kind == CustodyKind::Generation {
             Some(generation_binding(
                 &self
@@ -1458,25 +1603,134 @@ impl<R: WriteOnceReplica> Keystore<R> {
         } else {
             None
         };
-        let mut next = self.state.clone();
-        next.space_keys.insert(
-            key_id,
-            SpaceKeyEntry {
-                generation: to_generation,
-                sealed: with_binding_prefix(
-                    new.seal_under(
-                        ring,
-                        root_binding(
-                            namespace,
-                            &root_slot(key_id, to_generation, binding),
-                            binding,
-                        ),
-                    )?,
+        let new = SpaceKey::generate()?;
+        let sealed = with_binding_prefix(
+            new.seal_under(
+                ring,
+                root_binding(
+                    namespace,
+                    &root_slot(key_id, to_generation, binding),
                     binding,
                 ),
+            )?,
+            binding,
+        );
+        let mut id = [0u8; 16];
+        fill(&mut id).map_err(|_| CryptoError::SealFailed)?;
+        let rotation = RotationId(id);
+        self.state.rotations.insert(
+            key_id,
+            StagedRoot {
+                rotation,
+                entry: SpaceKeyEntry {
+                    generation: to_generation,
+                    sealed,
+                },
             },
         );
+        if let Err(error) = save_owned(&mut self.persistence, &self.state, self.kind) {
+            self.state.rotations.remove(&key_id);
+            return Err(error);
+        }
+        self.retired.remove(&key_id);
+        Ok(StagedRotation {
+            space_key: key_id,
+            rotation,
+            from_generation,
+            to_generation,
+        })
+    }
+
+    /// Whether any space key in this keystore has a rotation staged. Reads
+    /// the keystore's state only: no key is unwrapped and no space named.
+    #[must_use]
+    pub fn holds_staged_rotation(&self) -> bool {
+        self.persistence.ready() && !self.state.rotations.is_empty()
+    }
+
+    /// The rotation staged for `(namespace, space)` and not yet complete.
+    #[must_use]
+    pub fn staged_space_key_rotation(
+        &self,
+        namespace: &str,
+        space: &str,
+    ) -> Option<StagedRotation> {
+        if !self.persistence.ready() {
+            return None;
+        }
+        let key_id = KeyId::space_key(namespace, space);
+        let staged = self.state.rotations.get(&key_id)?;
+        let active = self.state.space_keys.get(&key_id)?;
+        Some(StagedRotation {
+            space_key: key_id,
+            rotation: staged.rotation,
+            from_generation: active.generation,
+            to_generation: staged.entry.generation,
+        })
+    }
+
+    /// The active and the staged name-tag MAC keys of the rotation `rotation`
+    /// to `to_generation`.
+    ///
+    /// # Errors
+    /// [`KeystoreError::RotationNotStaged`] unless exactly that rotation is
+    /// staged on top of the generation before it; otherwise as
+    /// [`Keystore::name_tag_mac_key`].
+    pub fn rotation_tag_keys(
+        &self,
+        ring: &KeyRing,
+        namespace: &str,
+        space: &str,
+        rotation: RotationId,
+        to_generation: u32,
+    ) -> Result<RotationTagKeys, KeystoreError> {
+        let key_id = KeyId::space_key(namespace, space);
+        let (old, active) = self.open_space_key(ring, namespace, key_id)?;
+        let staged = self.staged_root(key_id, active, rotation, to_generation)?;
+        let new = self.open_root_entry(ring, namespace, key_id, &staged.entry)?;
+        Ok(RotationTagKeys {
+            old: old.name_tag_mac_key(),
+            new: new.name_tag_mac_key(),
+        })
+    }
+
+    /// Make the staged rotation `rotation` to `to_generation` active: rewrap
+    /// every subject data key beneath the space key under the staged
+    /// generation and replace the active generation with it, in one durable
+    /// write. Idempotent: a space already on `to_generation` or later answers
+    /// [`RotationCompletion::AlreadyActive`] and changes nothing.
+    ///
+    /// The subject data keys' material does not change, so every payload
+    /// under them opens exactly as before, and so do the row-key wrappings
+    /// sealed beneath them.
+    ///
+    /// # Errors
+    /// [`KeystoreError::RotationNotStaged`] when that rotation is not staged;
+    /// [`KeystoreError::State`] when the new generation cannot be made
+    /// durable, which leaves the old one active and the rotation staged;
+    /// otherwise as [`Keystore::unwrap_data_key`].
+    pub fn complete_space_key_rotation(
+        &mut self,
+        ring: &KeyRing,
+        namespace: &str,
+        space: &str,
+        rotation: RotationId,
+        to_generation: u32,
+    ) -> Result<RotationCompletion, KeystoreError> {
+        let key_id = KeyId::space_key(namespace, space);
+        let (_, from_generation) = self.open_space_key(ring, namespace, key_id)?;
+        if from_generation >= to_generation {
+            return Ok(RotationCompletion::AlreadyActive {
+                generation: from_generation,
+            });
+        }
+        let staged = self
+            .staged_root(key_id, from_generation, rotation, to_generation)?
+            .clone();
+        let new = self.open_root_entry(ring, namespace, key_id, &staged.entry)?;
         let new_ring = new.wrapping_ring(to_generation)?;
+        let children = self.wrappings_beneath(key_id);
+        let mut next = self.state.clone();
         for child in &children {
             let material = self.unwrap_data_key(ring, namespace, *child)?;
             next.wrapped.insert(
@@ -1493,35 +1747,82 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 },
             );
         }
-
-        // The index decides. Nothing is committed until the tags exist under
-        // the new MAC key, because the alternative is a space whose every
-        // entity row holds a tag nobody can recompute.
-        let tags_reindexed = reindex
-            .reindex(
-                namespace,
-                space,
-                &old.name_tag_mac_key(),
-                &new.name_tag_mac_key(),
-            )
-            .map_err(|source| KeystoreError::RotationRefused { key_id, source })?;
-
-        save_owned(&mut self.persistence, &next, self.kind).map_err(|source| {
-            KeystoreError::RotationNotDurable {
-                key_id,
-                tags_reindexed,
-                source: Box::new(source),
-            }
-        })?;
+        let retired = next.space_keys.insert(key_id, staged.entry);
+        next.rotations.remove(&key_id);
+        save_owned(&mut self.persistence, &next, self.kind)?;
         self.state = next;
-
-        Ok(Rotated {
+        match retired {
+            Some(retired) => self.retired.insert(key_id, retired),
+            None => self.retired.remove(&key_id),
+        };
+        Ok(RotationCompletion::Activated(Rotated {
             space_key: key_id,
             from_generation,
             to_generation,
             data_keys_rewrapped: children.len(),
-            tags_reindexed,
-        })
+        }))
+    }
+
+    /// Stop serving the generation `(namespace, space)`'s last activation
+    /// retired. A tag asked for under it is refused with
+    /// [`KeystoreError::TagGenerationUnavailable`] from then on. Nothing on
+    /// disk changes: the retired generation is held in memory only.
+    pub fn drop_retired_space_key(&mut self, namespace: &str, space: &str) {
+        self.retired.remove(&KeyId::space_key(namespace, space));
+    }
+
+    /// Drop the staged rotation `rotation`, leaving the active generation as
+    /// it is. Returns whether that rotation was staged; any other staged
+    /// rotation is left alone.
+    ///
+    /// # Errors
+    /// [`KeystoreError::State`] when the drop cannot be made durable, which
+    /// leaves the rotation staged.
+    pub fn abandon_space_key_rotation(
+        &mut self,
+        namespace: &str,
+        space: &str,
+        rotation: RotationId,
+    ) -> Result<bool, KeystoreError> {
+        self.persistence.require_ready()?;
+        let key_id = KeyId::space_key(namespace, space);
+        if self
+            .state
+            .rotations
+            .get(&key_id)
+            .is_none_or(|staged| staged.rotation != rotation)
+        {
+            return Ok(false);
+        }
+        let mut next = self.state.clone();
+        next.rotations.remove(&key_id);
+        save_owned(&mut self.persistence, &next, self.kind)?;
+        self.state = next;
+        Ok(true)
+    }
+
+    /// The staged root of `rotation`, when it follows `active` and targets
+    /// `to_generation`.
+    fn staged_root(
+        &self,
+        key_id: KeyId,
+        active: u32,
+        rotation: RotationId,
+        to_generation: u32,
+    ) -> Result<&StagedRoot, KeystoreError> {
+        self.state
+            .rotations
+            .get(&key_id)
+            .filter(|staged| {
+                staged.rotation == rotation
+                    && staged.entry.generation == to_generation
+                    && active.checked_add(1) == Some(to_generation)
+            })
+            .ok_or(KeystoreError::RotationNotStaged {
+                key_id,
+                rotation,
+                to_generation,
+            })
     }
 
     /// Destroy `(namespace, space)`'s key — the first step of a space or
@@ -1764,6 +2065,20 @@ impl<R: WriteOnceReplica> Keystore<R> {
             .space_keys
             .get(&key_id)
             .ok_or(KeystoreError::UnknownSpaceKey { key_id })?;
+        Ok((
+            self.open_root_entry(ring, namespace, key_id, entry)?,
+            entry.generation,
+        ))
+    }
+
+    /// A space key generation's material, from its sealed slot.
+    fn open_root_entry(
+        &self,
+        ring: &KeyRing,
+        namespace: &str,
+        key_id: KeyId,
+        entry: &SpaceKeyEntry,
+    ) -> Result<SpaceKey, KeystoreError> {
         let material = if self.kind == CustodyKind::Generation {
             let (binding, sealed) = generation_envelope(&entry.sealed)?;
             let slot = root_slot(key_id, entry.generation, Some(binding));
@@ -1774,7 +2089,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 space_key_binding(namespace, &space_slot(key_id, entry.generation)),
             )?
         };
-        Ok((SpaceKey::from_unwrapped(material)?, entry.generation))
+        Ok(SpaceKey::from_unwrapped(material)?)
     }
 
     /// The space key a wrapped slot's chain roots at, for the enumerations a
@@ -1859,6 +2174,8 @@ impl<R: WriteOnceReplica> Keystore<R> {
             })?;
 
         let key_was_live = apply(&mut self.state, &signed);
+        let tombstones = &self.state.tombstones;
+        self.retired.retain(|id, _| !tombstones.contains_key(id));
         save_owned(&mut self.persistence, &self.state, self.kind)?;
 
         Ok(Destroyed {
@@ -2223,6 +2540,7 @@ fn apply(state: &mut State, signed: &SignedRecord) -> bool {
     // or a space key and with it every tag and every key beneath it.
     let wrapped_was_live = state.wrapped.remove(&key_id).is_some();
     let space_was_live = state.space_keys.remove(&key_id).is_some();
+    state.rotations.remove(&key_id);
     let was_live = wrapped_was_live || space_was_live;
     state.tombstones.insert(
         key_id,
@@ -2386,6 +2704,21 @@ fn decode_state(path: &Path, bytes: &[u8], expected: CustodyKind) -> Result<Stat
             },
         );
     }
+    for staged in persisted.rotations {
+        if expected == CustodyKind::Generation {
+            generation_binding(&staged.sealed)?;
+        }
+        state.rotations.insert(
+            KeyId::from_bytes(staged.key_id),
+            StagedRoot {
+                rotation: RotationId(staged.rotation),
+                entry: SpaceKeyEntry {
+                    generation: staged.generation,
+                    sealed: staged.sealed,
+                },
+            },
+        );
+    }
     for entry in persisted.wrapped {
         state.wrapped.insert(
             KeyId::from_bytes(entry.key_id),
@@ -2445,6 +2778,16 @@ fn save_owned(
                 sealed: entry.sealed.clone(),
             })
             .collect(),
+        rotations: state
+            .rotations
+            .iter()
+            .map(|(id, staged)| PersistedRotation {
+                key_id: *id.as_bytes(),
+                rotation: staged.rotation.0,
+                generation: staged.entry.generation,
+                sealed: staged.entry.sealed.clone(),
+            })
+            .collect(),
         wrapped: state
             .wrapped
             .iter()
@@ -2487,7 +2830,6 @@ mod tests {
     use super::*;
     use crate::generation::{GenerationKeyNames, GenerationKeystore};
     use crate::sealed::generate_kek;
-    use crate::space_key::{NoEntityTags, RefuseReindex};
     use crate::write_once::{Confirmation, MemoryReplica};
     use std::sync::Arc;
 
@@ -3782,29 +4124,15 @@ mod tests {
     /// comparable with a tag computed under another.
     const TAG_PREIMAGE: &[u8] = b"Organisation\0acme corp";
 
-    /// A reindexer that recomputes the space's tags, as the entity index
-    /// would recompute every tag from its mentions, and records which keys it
-    /// was handed.
-    #[derive(Debug, Default)]
-    struct Reindexer {
-        calls: usize,
-        under_old: Option<[u8; 32]>,
-        under_new: Option<[u8; 32]>,
-    }
-
-    impl TagReindex for Reindexer {
-        fn reindex(
-            &mut self,
-            namespace: &str,
-            space: &str,
-            old: &NameTagMacKey,
-            new: &NameTagMacKey,
-        ) -> Result<usize, ReindexRefused> {
-            assert_eq!((namespace, space), (NS, SPACE));
-            self.calls += 1;
-            self.under_old = Some(old.mac(TAG_PREIMAGE));
-            self.under_new = Some(new.mac(TAG_PREIMAGE));
-            Ok(3)
+    /// Stage and complete one rotation of the fixture space.
+    fn rotate(ks: &mut Keystore<Arc<MemoryReplica>>, f: &Fixture) -> Rotated {
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        match ks
+            .complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, staged.to_generation)
+            .unwrap()
+        {
+            RotationCompletion::Activated(rotated) => rotated,
+            other => panic!("a staged rotation activates: {other:?}"),
         }
     }
 
@@ -3825,10 +4153,27 @@ mod tests {
         let payload_bytes = payload.ciphertext.clone();
 
         let wrapped_before = ks.state.wrapped[&id].sealed.ciphertext.clone();
-        let mut reindex = Reindexer::default();
-        let rotated = ks
-            .rotate_space_key(&f.ring, NS, SPACE, &mut reindex)
+        let tag_before = ks
+            .name_tag_mac_key(&f.ring, NS, SPACE)
+            .unwrap()
+            .mac(TAG_PREIMAGE);
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        let tag_keys = ks
+            .rotation_tag_keys(&f.ring, NS, SPACE, staged.rotation, staged.to_generation)
             .unwrap();
+        assert_eq!(tag_keys.old.mac(TAG_PREIMAGE), tag_before);
+        assert_ne!(
+            tag_keys.new.mac(TAG_PREIMAGE),
+            tag_before,
+            "the tag key moves with the space key"
+        );
+        let rotated = match ks
+            .complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, staged.to_generation)
+            .unwrap()
+        {
+            RotationCompletion::Activated(rotated) => rotated,
+            other => panic!("a staged rotation activates: {other:?}"),
+        };
 
         assert_eq!(
             (rotated.from_generation, rotated.to_generation),
@@ -3837,8 +4182,8 @@ mod tests {
         );
         assert_eq!(rotated.space_key, KeyId::space_key(NS, SPACE));
         assert_eq!(rotated.data_keys_rewrapped, 2);
-        assert_eq!(rotated.tags_reindexed, 3);
         assert_eq!(ks.space_key_generation(NS, SPACE), Some(2));
+        assert_eq!(ks.staged_space_key_rotation(NS, SPACE), None);
 
         // Rewrapped: the sealing changed, the key material did not.
         assert_ne!(
@@ -3869,18 +4214,12 @@ mod tests {
             b"it rained"
         );
 
-        // The tag key moved with the space key, which is why the reindex is a
-        // precondition rather than a courtesy.
-        assert_eq!(reindex.calls, 1);
-        assert_ne!(reindex.under_old, reindex.under_new);
         assert_eq!(
-            reindex.under_new,
-            Some(
-                ks.name_tag_mac_key(&f.ring, NS, SPACE)
-                    .unwrap()
-                    .mac(TAG_PREIMAGE)
-            ),
-            "the caller reindexed under the key the space now holds"
+            tag_keys.new.mac(TAG_PREIMAGE),
+            ks.name_tag_mac_key(&f.ring, NS, SPACE)
+                .unwrap()
+                .mac(TAG_PREIMAGE),
+            "the staged tag key is the one the space is on once the rotation completes"
         );
 
         assert!(
@@ -3899,6 +4238,279 @@ mod tests {
             dk.as_slice(),
             "the rotation is durable"
         );
+    }
+
+    #[test]
+    fn a_staged_rotation_changes_nothing_until_completed_and_survives_a_restart() {
+        let f = Fixture::new();
+        let (mut ks, id, dk) = f.with_one_key();
+        let tag_before = ks
+            .name_tag_mac_key(&f.ring, NS, SPACE)
+            .unwrap()
+            .mac(TAG_PREIMAGE);
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        assert_eq!((staged.from_generation, staged.to_generation), (1, 2));
+        let staged_tag = ks
+            .rotation_tag_keys(&f.ring, NS, SPACE, staged.rotation, 2)
+            .unwrap()
+            .new
+            .mac(TAG_PREIMAGE);
+        assert_eq!(ks.space_key_generation(NS, SPACE), Some(1));
+        assert_eq!(
+            ks.name_tag_mac_key(&f.ring, NS, SPACE)
+                .unwrap()
+                .mac(TAG_PREIMAGE),
+            tag_before,
+            "the active generation still keys every tag"
+        );
+        assert_eq!(
+            ks.unwrap_data_key(&f.ring, NS, id).unwrap().as_slice(),
+            dk.as_slice()
+        );
+
+        // A crash between staging and completing keeps the staged key.
+        drop(ks);
+        let mut ks = f.open().unwrap();
+        assert_eq!(ks.staged_space_key_rotation(NS, SPACE), Some(staged));
+        assert_eq!(ks.space_key_generation(NS, SPACE), Some(1));
+        assert_eq!(
+            ks.rotation_tag_keys(&f.ring, NS, SPACE, staged.rotation, 2)
+                .unwrap()
+                .new
+                .mac(TAG_PREIMAGE),
+            staged_tag,
+            "the staged generation is recoverable after a restart"
+        );
+        ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2)
+            .unwrap();
+        assert_eq!(
+            ks.name_tag_mac_key(&f.ring, NS, SPACE)
+                .unwrap()
+                .mac(TAG_PREIMAGE),
+            staged_tag
+        );
+        assert_eq!(
+            ks.unwrap_data_key(&f.ring, NS, id).unwrap().as_slice(),
+            dk.as_slice()
+        );
+    }
+
+    #[test]
+    fn a_second_rotation_is_refused_while_one_is_staged() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        let first = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        let state = f.state_bytes();
+        match ks.stage_space_key_rotation(&f.ring, NS, SPACE) {
+            Err(KeystoreError::RotationPending {
+                rotation,
+                to_generation: 2,
+                ..
+            }) => assert_eq!(rotation, first.rotation),
+            other => panic!("a second staging is refused: {other:?}"),
+        }
+        assert_eq!(f.state_bytes(), state, "a refused staging writes nothing");
+        ks.complete_space_key_rotation(&f.ring, NS, SPACE, first.rotation, 2)
+            .unwrap();
+        let second = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        assert_eq!((second.from_generation, second.to_generation), (2, 3));
+        assert_ne!(second.rotation, first.rotation);
+    }
+
+    #[test]
+    fn completing_a_rotation_again_changes_nothing() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2)
+            .unwrap();
+        let state = f.state_bytes();
+        assert_eq!(
+            ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2)
+                .unwrap(),
+            RotationCompletion::AlreadyActive { generation: 2 }
+        );
+        assert_eq!(f.state_bytes(), state);
+    }
+
+    #[test]
+    fn an_abandoned_rotation_leaves_the_old_generation_active() {
+        let f = Fixture::new();
+        let (mut ks, id, dk) = f.with_one_key();
+        let tag_before = ks
+            .name_tag_mac_key(&f.ring, NS, SPACE)
+            .unwrap()
+            .mac(TAG_PREIMAGE);
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        assert!(!ks
+            .abandon_space_key_rotation(NS, SPACE, RotationId::from_bytes([7; 16]))
+            .unwrap());
+        assert!(ks.staged_space_key_rotation(NS, SPACE).is_some());
+        assert!(ks
+            .abandon_space_key_rotation(NS, SPACE, staged.rotation)
+            .unwrap());
+        assert_eq!(ks.staged_space_key_rotation(NS, SPACE), None);
+        assert!(matches!(
+            ks.rotation_tag_keys(&f.ring, NS, SPACE, staged.rotation, 2),
+            Err(KeystoreError::RotationNotStaged { .. })
+        ));
+        assert!(matches!(
+            ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2),
+            Err(KeystoreError::RotationNotStaged { .. })
+        ));
+        drop(ks);
+        let ks = f.open().unwrap();
+        assert_eq!(ks.staged_space_key_rotation(NS, SPACE), None);
+        assert_eq!(ks.space_key_generation(NS, SPACE), Some(1));
+        assert_eq!(
+            ks.name_tag_mac_key(&f.ring, NS, SPACE)
+                .unwrap()
+                .mac(TAG_PREIMAGE),
+            tag_before
+        );
+        assert_eq!(
+            ks.unwrap_data_key(&f.ring, NS, id).unwrap().as_slice(),
+            dk.as_slice()
+        );
+    }
+
+    /// The MAC of `TAG_PREIMAGE` under generation `generation`'s tag key.
+    fn tag_at(
+        f: &Fixture,
+        ks: &Keystore<Arc<MemoryReplica>>,
+        generation: u32,
+    ) -> Result<[u8; 32], KeystoreError> {
+        ks.name_tag_mac_key_at(&f.ring, NS, SPACE, generation)
+            .map(|key| key.mac(TAG_PREIMAGE))
+    }
+
+    #[test]
+    fn a_named_generation_serves_its_tag_key_while_active_staged_or_just_retired() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        let first = tag_at(&f, &ks, 1).unwrap();
+        assert_eq!(
+            first,
+            ks.name_tag_mac_key(&f.ring, NS, SPACE)
+                .unwrap()
+                .mac(TAG_PREIMAGE),
+            "the active generation's tag key"
+        );
+        assert!(matches!(
+            tag_at(&f, &ks, 2),
+            Err(KeystoreError::TagGenerationUnavailable { generation: 2, .. })
+        ));
+
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        let second = tag_at(&f, &ks, 2).expect("a staged generation serves its tag key");
+        assert_eq!(
+            second,
+            ks.rotation_tag_keys(&f.ring, NS, SPACE, staged.rotation, 2)
+                .unwrap()
+                .new
+                .mac(TAG_PREIMAGE)
+        );
+        assert_eq!(tag_at(&f, &ks, 1).unwrap(), first);
+
+        ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2)
+            .unwrap();
+        assert_eq!(tag_at(&f, &ks, 2).unwrap(), second);
+        assert_eq!(
+            tag_at(&f, &ks, 1).unwrap(),
+            first,
+            "the generation an activation retired still keys a snapshot taken before it"
+        );
+
+        ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        assert!(
+            matches!(
+                tag_at(&f, &ks, 1),
+                Err(KeystoreError::TagGenerationUnavailable { generation: 1, .. })
+            ),
+            "staging the next rotation retires the previous generation for good"
+        );
+        assert_eq!(tag_at(&f, &ks, 2).unwrap(), second);
+        assert!(tag_at(&f, &ks, 3).is_ok());
+    }
+
+    #[test]
+    fn a_retired_generation_is_never_persisted_and_ends_with_the_process() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2)
+            .unwrap();
+        assert!(tag_at(&f, &ks, 1).is_ok());
+        drop(ks);
+        let ks = f.open().unwrap();
+        assert!(matches!(
+            tag_at(&f, &ks, 1),
+            Err(KeystoreError::TagGenerationUnavailable { generation: 1, .. })
+        ));
+        assert!(tag_at(&f, &ks, 2).is_ok());
+    }
+
+    #[test]
+    fn a_purge_drops_a_staged_rotation() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        ks.destroy_space_key(&f.signer, NS, SPACE, 1_700_000_000_000)
+            .unwrap();
+        assert_eq!(ks.staged_space_key_rotation(NS, SPACE), None);
+        assert!(matches!(
+            tag_at(&f, &ks, 2),
+            Err(KeystoreError::SpaceKeyDestroyed { .. })
+        ));
+        drop(ks);
+        let ks = f.open().unwrap();
+        assert_eq!(
+            ks.staged_space_key_rotation(NS, SPACE),
+            None,
+            "the dropped staged generation stays dropped"
+        );
+    }
+
+    #[test]
+    fn a_purge_drops_the_retired_generation() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2)
+            .unwrap();
+        assert_eq!(ks.retired.len(), 1, "an activation retires its predecessor");
+        ks.destroy_space_key(&f.signer, NS, SPACE, 1_700_000_000_000)
+            .unwrap();
+        assert!(ks.retired.is_empty(), "no key of a purged space is held");
+        assert!(matches!(
+            tag_at(&f, &ks, 1),
+            Err(KeystoreError::SpaceKeyDestroyed { .. })
+        ));
+    }
+
+    #[test]
+    fn staging_a_rotation_on_a_keystore_that_is_not_ready_mints_nothing() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        ks.inject_persistence_fault(Some(persistence::FaultPoint::DirectorySync));
+        let id = KeyId::subject_data_key(NS, SPACE, "subject-8");
+        let dk = generate_data_key().unwrap();
+        assert!(ks
+            .wrap_data_key(&f.ring, NS, SPACE, id, dk.as_ref())
+            .is_err());
+        ks.inject_persistence_fault(None);
+        let state = f.state_bytes();
+
+        assert!(matches!(
+            ks.stage_space_key_rotation(&f.ring, NS, SPACE),
+            Err(KeystoreError::Persistence(
+                KeyPersistenceError::ReopenRequired
+            ))
+        ));
+        assert_eq!(f.state_bytes(), state, "a refused staging writes nothing");
+        drop(ks);
+        let ks = f.open().unwrap();
+        assert_eq!(ks.staged_space_key_rotation(NS, SPACE), None);
     }
 
     #[test]
@@ -3958,72 +4570,40 @@ mod tests {
     }
 
     #[test]
-    fn a_rotation_that_cannot_reindex_tags_is_refused() {
-        // The alternative to refusing is a space whose every entity row holds
-        // a tag nobody can recompute, which is why the reindex decides.
-        let f = Fixture::new();
-        let (mut ks, id, dk) = f.with_one_key();
-        let tag_before = ks
-            .name_tag_mac_key(&f.ring, NS, SPACE)
-            .unwrap()
-            .mac(TAG_PREIMAGE);
-        let state_before = f.state_bytes();
-
-        match ks.rotate_space_key(&f.ring, NS, SPACE, &mut RefuseReindex) {
-            Err(KeystoreError::RotationRefused { key_id, source }) => {
-                assert_eq!(key_id, KeyId::space_key(NS, SPACE));
-                assert!(source.detail.contains("mentions"), "{source}");
-            }
-            other => panic!("a rotation that cannot reindex must be refused: {other:?}"),
-        }
-
-        assert_eq!(ks.space_key_generation(NS, SPACE), Some(1));
-        assert_eq!(
-            f.state_bytes(),
-            state_before,
-            "a refused rotation writes nothing"
-        );
-        assert_eq!(
-            ks.name_tag_mac_key(&f.ring, NS, SPACE)
-                .unwrap()
-                .mac(TAG_PREIMAGE),
-            tag_before,
-            "every stored tag is still computable"
-        );
-        assert_eq!(
-            ks.unwrap_data_key(&f.ring, NS, id).unwrap().as_slice(),
-            dk.as_slice(),
-            "and every data key still unwraps under the key it was wrapped with"
-        );
-
-        // A space that holds no tags is the one place a rotation needs no
-        // reindex, and it says so at the call site.
-        assert_eq!(
-            ks.rotate_space_key(&f.ring, NS, SPACE, &mut NoEntityTags)
-                .unwrap()
-                .tags_reindexed,
-            0
-        );
-        assert_eq!(ks.space_key_generation(NS, SPACE), Some(2));
-    }
-
-    #[test]
-    fn rotating_a_purged_space_cites_its_purge_record_without_reindexing() {
+    fn rotating_a_purged_space_cites_its_purge_record() {
         let f = Fixture::new();
         let (mut ks, _, _) = f.with_one_key();
         let purged = ks.destroy_space_key(&f.signer, NS, SPACE, T0).unwrap();
         let purge_seq = purged.space_key.evidence.logged().unwrap().record.seq;
-        let mut reindex = Reindexer::default();
 
-        let error = ks
-            .rotate_space_key(&f.ring, NS, SPACE, &mut reindex)
-            .unwrap_err();
-        assert_eq!(reindex.calls, 0);
+        let error = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap_err();
         assert!(
             matches!(error, KeystoreError::SpaceKeyDestroyed { key_id, seq }
                 if key_id == KeyId::space_key(NS, SPACE) && seq == purge_seq),
             "{error}"
         );
+    }
+
+    #[test]
+    fn purging_a_space_destroys_its_staged_generation_too() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        let staged = ks.stage_space_key_rotation(&f.ring, NS, SPACE).unwrap();
+        let staged_tag = *ks
+            .rotation_tag_keys(&f.ring, NS, SPACE, staged.rotation, 2)
+            .unwrap()
+            .new
+            .as_bytes();
+        ks.destroy_space_key(&f.signer, NS, SPACE, T0).unwrap();
+        assert_eq!(ks.staged_space_key_rotation(NS, SPACE), None);
+        assert!(matches!(
+            ks.complete_space_key_rotation(&f.ring, NS, SPACE, staged.rotation, 2),
+            Err(KeystoreError::SpaceKeyDestroyed { .. })
+        ));
+        drop(ks);
+        let at_rest = f.state_bytes();
+        assert!(!at_rest.windows(staged_tag.len()).any(|w| w == staged_tag));
+        assert_eq!(f.open().unwrap().staged_space_key_rotation(NS, SPACE), None);
     }
 
     #[test]
@@ -4176,8 +4756,7 @@ mod tests {
         let f = Fixture::new();
         let (mut ks, id, _) = f.with_one_key();
         let stale = ks.state.wrapped[&id].clone();
-        ks.rotate_space_key(&f.ring, NS, SPACE, &mut NoEntityTags)
-            .unwrap();
+        rotate(&mut ks, &f);
         ks.state.wrapped.insert(id, stale);
         assert!(matches!(
             ks.unwrap_data_key(&f.ring, NS, id),

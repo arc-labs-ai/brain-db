@@ -287,9 +287,10 @@ mod graph_versions;
 mod statement_transaction;
 
 pub use statement_transaction::{
-    materialize_statement_rows, statement_snapshot, OpenStatementRows, ResidentStatementChanges,
-    ResidentStatementIndexMaintainer, StatementChange, StatementIndexMaintainer,
-    StatementMaintainers, StatementRowWriter, StatementWriteTransaction, UndecodableObject,
+    materialize_statement_rows, publish_clock_frame, published_head_time, statement_snapshot,
+    OpenStatementRows, ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,
+    StatementIndexMaintainer, StatementMaintainers, StatementRowWriter, StatementWriteTransaction,
+    UndecodableObject,
 };
 
 #[cfg(all(test, not(miri)))]

@@ -189,19 +189,33 @@ pub struct InspectPages {
 }
 
 impl InspectPages {
+    /// Pages `rows`, every one of which the collection holds.
     pub fn page<T: Serialize>(
         &mut self,
         collection: InspectCollection,
         rows: impl ExactSizeIterator<Item = T>,
+        remaining: usize,
+    ) -> Result<InspectPage<T>, OpError> {
+        let total = rows.len() as u32;
+        self.page_counted(collection, rows, total, remaining)
+    }
+
+    /// Pages the listed `rows` of a collection that holds `total` rows; the
+    /// page reports `total` and a cursor reaches only listed rows.
+    fn page_counted<T: Serialize>(
+        &mut self,
+        collection: InspectCollection,
+        rows: impl ExactSizeIterator<Item = T>,
+        total: u32,
         mut remaining: usize,
     ) -> Result<InspectPage<T>, OpError> {
-        let total = rows.len();
+        let listed = rows.len();
         let start = match self.starts[collection as usize].take() {
-            Some(start) if start < total => start,
+            Some(start) if start < listed => start,
             Some(_) => return Err(OpError::InvalidInspectCursor { collection }),
             None => 0,
         };
-        let max_rows = self.limit.min(total - start);
+        let max_rows = self.limit.min(listed - start);
         let mut output = Vec::with_capacity(max_rows);
         for row in rows.skip(start).take(max_rows) {
             let Some(after) = remaining.checked_sub(trace_encoded_len(&row)) else {
@@ -214,7 +228,7 @@ impl InspectPages {
             output.push(row);
         }
         let end = start + output.len();
-        let next = if end < total {
+        let next = if end < listed {
             let position = u16::try_from(end).map_err(inspect_storage)?;
             Some(
                 InspectCursor::new(collection, position, self.owner, self.snapshot)
@@ -223,7 +237,7 @@ impl InspectPages {
         } else {
             None
         };
-        InspectPage::new(output, total as u32, next).map_err(inspect_storage)
+        InspectPage::new(output, total, next).map_err(inspect_storage)
     }
 
     pub fn finish(self) -> Result<(), OpError> {
@@ -241,13 +255,20 @@ impl ReceiptProjection for InspectPages {
     type Rows<T> = InspectPage<T>;
     type Error = OpError;
 
-    fn rows<T, U: Serialize>(
+    /// Pages the listed rows and reports every row the receipt counted.
+    fn counted<T, U: Serialize>(
         &mut self,
         collection: InspectCollection,
         rows: &[T],
+        total: u32,
         project: impl FnMut(&T) -> U,
     ) -> Result<InspectPage<U>, OpError> {
-        self.page(collection, rows.iter().map(project), RECEIPT_ROW_BYTES)
+        self.page_counted(
+            collection,
+            rows.iter().map(project),
+            total,
+            RECEIPT_ROW_BYTES,
+        )
     }
 }
 
@@ -280,6 +301,38 @@ mod tests {
         assert_eq!(rest.rows(), &["second", "third"]);
         assert_eq!(rest.total(), 3);
         assert_eq!(rest.next(), None);
+    }
+
+    #[test]
+    fn listed_receipt_rows_page_to_the_listed_cap_and_report_every_counted_row() {
+        use brain_core::nodes::assertion_derivation::MAX_RECEIPT_LISTED_ROWS;
+
+        let collection = InspectCollection::AdmitDiagnostics;
+        let counted = MAX_RECEIPT_LISTED_ROWS as u32 + 8;
+        let listed = brain_core::nodes::assertion_derivation::Listed::keep(
+            (0..counted).collect(),
+            "admission diagnostics",
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut pager = pages(10);
+            pager.starts[collection as usize] =
+                cursor.map(|c: InspectCursor| usize::from(c.position()));
+            let page = pager.listed(collection, &listed, |row| *row).unwrap();
+            assert_eq!(page.total(), counted);
+            assert!(page.rows().len() <= 10);
+            seen.extend_from_slice(page.rows());
+            cursor = page.next();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            (0..MAX_RECEIPT_LISTED_ROWS as u32).collect::<Vec<_>>()
+        );
     }
 
     #[test]

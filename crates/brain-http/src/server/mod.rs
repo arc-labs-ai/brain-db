@@ -29,7 +29,7 @@ mod connection;
 pub mod limits;
 pub mod shutdown;
 
-pub use accept::{run, DEFAULT_DRAIN_TIMEOUT};
+pub use accept::{run, ServerStop, DEFAULT_DRAIN_TIMEOUT};
 pub use limits::{
     ServerLimits, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_HEADER_BYTES,
     DEFAULT_REQUEST_TIMEOUT,
@@ -145,7 +145,7 @@ impl BoundServer {
         self,
     ) -> (
         ShutdownHandle,
-        impl std::future::Future<Output = crate::Result<()>>,
+        impl std::future::Future<Output = crate::Result<ServerStop>>,
     ) {
         let (handle, signal) = channel();
         let fut = accept::run(

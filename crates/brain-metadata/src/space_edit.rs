@@ -672,11 +672,7 @@ pub fn commit_space_edit(
             SpaceEditOutcome::Applied(answer)
         }
     };
-    {
-        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-        let current = table.get(&())?.map_or(0, |value| value.value());
-        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
-    }
+    crate::records_frontier::advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(SpaceEditCommit {
         outcome,
@@ -1318,7 +1314,7 @@ fn withdrawing_one_fact_drops_its_memory_from_a_claim_another_memory_still_evide
     use crate::tables::scope::DeclScope;
     use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
     use crate::test_support::{
-        open_fixture_store, put_fixture_assertion, write_memory, write_memory_text,
+        file_fixture_assertion, open_fixture_store, write_memory, write_memory_text,
         FixtureAssertion,
     };
     use crate::{AssertionProjection, SpaceAssertionTable};
@@ -1399,8 +1395,9 @@ fn withdrawing_one_fact_drops_its_memory_from_a_claim_another_memory_still_evide
     };
     let fact = create("lives_in", "Berlin", &[source_entry]);
     let claim = create("works", "remotely", &[source_entry, other_entry]);
-    put_fixture_assertion(
-        &txn,
+    txn.commit().unwrap();
+    file_fixture_assertion(
+        &db,
         &keys,
         identity,
         source,
@@ -1411,8 +1408,8 @@ fn withdrawing_one_fact_drops_its_memory_from_a_claim_another_memory_still_evide
             polarity: AssertionPolarity::Positive,
             projects: Some(fact),
         },
-        1,
     );
+    let txn = db.statement_write_txn().unwrap();
     let assertion = SpaceAssertionTable::for_generation(identity, namespace, &keys)
         .read_in_txn(&txn, source, None, source_text)
         .unwrap()

@@ -15,7 +15,7 @@ use brain_protocol::ops::memory::{
     EncodeRequest, EncodeResponse, ForgetRequest, MemoryInspectRequest, MemoryInspectResponse,
 };
 use brain_protocol::ops::relation::{RelationListFromRequest, RelationView};
-use brain_protocol::schema::SchemaItem;
+use brain_protocol::schema::{LabelGroupKind, SchemaItem};
 use brain_protocol::{ErrorCodeWire, ForgetMode, RequestBody, ResponseBody, WaitMode};
 use brain_protocol::{SchemaScope, SchemaUploadRequest};
 use brain_server::shard::{
@@ -35,9 +35,13 @@ const FIXTURE_SCHEMA: &str = include_str!("../fixtures/assertion-invariants.brai
 
 type Completion = Box<dyn Fn(&Value) -> Vec<Value> + Send>;
 type Detections = Arc<Mutex<HashMap<String, Vec<ClassifiedSpan>>>>;
+/// Per memory text, the referent label key each detected name is scripted
+/// under: the kind the scripted composer gives that name.
+type NameKinds = Arc<Mutex<HashMap<String, HashMap<String, String>>>>;
 
 pub struct Script {
     detections: Detections,
+    kinds: NameKinds,
     completions: Arc<Mutex<HashMap<String, Completion>>>,
     provider: Provider,
     embed: Arc<KeywordDispatcher>,
@@ -50,19 +54,25 @@ impl Script {
 
     pub async fn with_compose_delay(delay: Duration) -> Self {
         let completions = Arc::new(Mutex::new(HashMap::<String, Completion>::new()));
+        let kinds = NameKinds::default();
         let replies = Arc::clone(&completions);
+        let named = Arc::clone(&kinds);
         let provider = Provider::scripted_with_delay(delay, move |request| {
-            let prompt = compose_prompt(request)?;
-            let text = prompt["utterance"].as_str()?;
+            let mut prompt = compose_prompt(request)?;
+            let text = prompt["utterance"].as_str()?.to_owned();
+            if let Some(kinds) = scripted(&named.lock().unwrap(), &text) {
+                prompt["kinds"] = json!(kinds);
+            }
             let replies = replies.lock().unwrap();
             Some(compose_response(
                 &prompt,
-                scripted(&replies, text).expect(text)(&prompt),
+                scripted(&replies, &text).expect(&text)(&prompt),
             ))
         })
         .await;
         Self {
             detections: Arc::default(),
+            kinds,
             completions,
             provider,
             embed: KeywordDispatcher::new(&[("assertion-test", 0)], [0x34; 16]),
@@ -77,21 +87,27 @@ impl Script {
     ) {
         let system = brain_metadata::system_schema::system_declarations().unwrap();
         let fixture = brain_protocol::schema::parse_schema(FIXTURE_SCHEMA).unwrap();
+        let mut kinds = HashMap::new();
         let spans = detections
             .iter()
             .map(|(surface, label_key)| {
                 let span = quote(text, surface);
-                let label = fixture
+                let (group, label) = fixture
                     .items
                     .iter()
                     .chain(&system.schema().as_schema().items)
                     .filter_map(|item| match item {
-                        SchemaItem::DetectionLabelGroup(group) => Some(&group.labels),
+                        SchemaItem::DetectionLabelGroup(group) => Some(group),
                         _ => None,
                     })
-                    .flatten()
-                    .find(|label| label.key.rsplit(':').next() == Some(*label_key))
+                    .flat_map(|group| group.labels.iter().map(move |label| (group, label)))
+                    .find(|(_, label)| label.key.rsplit(':').next() == Some(*label_key))
                     .unwrap_or_else(|| panic!("active label {label_key}"));
+                // The composer names a detected referent with the kind its
+                // label states; a detection label alone types nothing.
+                if group.kind == LabelGroupKind::Entity {
+                    kinds.insert((*surface).to_owned(), (*label_key).to_owned());
+                }
                 ClassifiedSpan {
                     label: label.prompt.to_string(),
                     text: (*surface).to_owned(),
@@ -102,6 +118,7 @@ impl Script {
             })
             .collect();
         self.detections.lock().unwrap().insert(text.into(), spans);
+        self.kinds.lock().unwrap().insert(text.into(), kinds);
         self.completions
             .lock()
             .unwrap()

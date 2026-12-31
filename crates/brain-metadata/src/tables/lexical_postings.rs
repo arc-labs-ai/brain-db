@@ -46,10 +46,11 @@ use crate::AnalyzerFingerprint;
 
 mod generation_terms;
 pub use generation_terms::{
-    apply_generation_term_deltas, generation_term_frontier, generation_term_key_changed,
-    generation_terms_cover, records_lexical_frontier, GenerationTermApply,
-    GenerationTermContribution, GenerationTermDelta, GenerationTermError, GenerationTermReader,
-    GenerationTermRebuild,
+    answered_question_terms, apply_generation_term_deltas, carry_generation_term_frontier,
+    erase_answered_question_terms, file_answered_question_terms, generation_term_frontier,
+    generation_term_key_changed, generation_terms_cover, records_lexical_frontier,
+    written_answered_question_terms, GenerationTermApply, GenerationTermContribution,
+    GenerationTermDelta, GenerationTermError, GenerationTermReader, GenerationTermRebuild,
 };
 
 #[cfg(target_os = "linux")]
@@ -312,11 +313,11 @@ struct SpeakerNameRow {
 
 crate::impl_redb_rkyv_value!(SpeakerNameRow, "brain_metadata::SpeakerNameRow");
 
-/// The sealed term key. One row, [`SINGLETON_ROW`].
+/// The sealed term key. One row, `SINGLETON_ROW`.
 pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
     TableDefinition::new("lexical_key");
 
-/// The key identity required by the postings. One row, [`SINGLETON_ROW`].
+/// The key identity required by the postings. One row, `SINGLETON_ROW`.
 pub const LEXICAL_KEY_ID_TABLE: TableDefinition<'static, u8, [u8; LEXICAL_KEY_ID_LEN]> =
     TableDefinition::new("lexical_key_id");
 

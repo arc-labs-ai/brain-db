@@ -746,7 +746,7 @@ mod tests {
             Some(SubjectId::from_bytes([8; 16])),
         );
         let receipt = DerivationReceipt::new(
-            StageState::Failed(DetectFailure::Provider),
+            StageState::Failed(DetectFailure::Unavailable),
             StageState::NotRun,
             StageState::NotRun,
         )

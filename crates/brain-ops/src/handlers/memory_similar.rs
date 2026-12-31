@@ -261,8 +261,9 @@ mod tests {
 
     use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier, VECTOR_DIM};
     use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
-    use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::memory::{flags, MemoryMetadata};
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    use brain_metadata::test_support::FixtureGraphWrite;
     use brain_metadata::{
         ensure_lexical_key, memory_vector_pointer_put, FrameCrypto, InMemoryEntityKeys,
         SealedUnder, VectorPointer,
@@ -326,7 +327,10 @@ mod tests {
         }
 
         fn seed(&self, slots: std::ops::RangeInclusive<u64>, varied: bool) {
-            let txn = self.db.begin_write().unwrap();
+            // Rows of the fixture's space publish as one applied member; a
+            // row of another space publishes in that space.
+            let txn = FixtureGraphWrite::begin_bare(&self.db, &self.keys, self.scope, 11);
+            let mut foreign = Vec::new();
             let space = self.scope.space();
             let frame_key = FrameKey {
                 space,
@@ -357,77 +361,75 @@ mod tests {
                     11,
                 )
             };
-            {
-                let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
-                for slot in slots {
-                    let owner = if varied && slot == 10 {
-                        SpaceId::from([9; 16])
-                    } else {
-                        space
+            for slot in slots {
+                let owner = if varied && slot == 10 {
+                    SpaceId::from([9; 16])
+                } else {
+                    space
+                };
+                let mut memory = row(slot, owner);
+                let mut vector = [0.0; VECTOR_DIM];
+                if varied {
+                    let speaker = match slot {
+                        1 | 2 | 5 | 6 => Some("archivist"),
+                        3 => Some("editor"),
+                        _ => None,
                     };
-                    let mut memory = row(slot, owner);
-                    let mut vector = [0.0; VECTOR_DIM];
-                    if varied {
-                        let speaker = match slot {
-                            1 | 2 | 5 | 6 => Some("archivist"),
-                            3 => Some("editor"),
-                            _ => None,
-                        };
-                        let source = speaker.map(|name| {
-                            brain_core::nodes::SourceContext::new(
-                                brain_core::nodes::SourceContextParts {
-                                    created_at: None,
-                                    creator: Some(
-                                        brain_core::nodes::SourceIdentity::new(name.into())
-                                            .unwrap(),
-                                    ),
-                                    submitter: None,
-                                    audience: Vec::new(),
-                                    source: None,
-                                    attachments: Vec::new(),
-                                    lang: None,
-                                    region: None,
-                                    segments: Vec::new(),
-                                },
-                                "",
-                            )
-                            .unwrap()
-                        });
-                        memory = memory.with_sealed_source_context(
-                            brain_metadata::recovery::memory::seal_encode_source_context(
-                                Some(&self.keys),
-                                self.scope,
-                                id(slot),
-                                None,
-                                source.as_ref(),
-                            )
-                            .unwrap(),
-                        );
-                        match slot {
-                            5 => {
-                                memory.flags &= !flags::ACTIVE;
-                                memory.tombstoned_at_unix_nanos = Some(1);
-                            }
-                            6 => assert!(memory.link_replacement(&mut row(7, space))),
-                            _ => {}
+                    let source = speaker.map(|name| {
+                        brain_core::nodes::SourceContext::new(
+                            brain_core::nodes::SourceContextParts {
+                                created_at: None,
+                                creator: Some(
+                                    brain_core::nodes::SourceIdentity::new(name.into()).unwrap(),
+                                ),
+                                submitter: None,
+                                audience: Vec::new(),
+                                source: None,
+                                attachments: Vec::new(),
+                                lang: None,
+                                region: None,
+                                segments: Vec::new(),
+                            },
+                            "",
+                        )
+                        .unwrap()
+                    });
+                    memory = memory.with_sealed_source_context(
+                        brain_metadata::recovery::memory::seal_encode_source_context(
+                            Some(&self.keys),
+                            self.scope,
+                            id(slot),
+                            None,
+                            source.as_ref(),
+                        )
+                        .unwrap(),
+                    );
+                    match slot {
+                        5 => {
+                            memory.flags &= !flags::ACTIVE;
+                            memory.tombstoned_at_unix_nanos = Some(1);
                         }
-                        vector[0] = if slot == 2 { 0.8 } else { 1.0 };
-                        vector[1] = if slot == 2 { 0.6 } else { 0.0 };
-                    } else if slot == 1 || slot == 9 {
-                        vector[0] = 1.0;
-                    } else {
-                        vector[0] = 0.25;
-                        vector[1] = 0.97;
+                        6 => assert!(memory.link_replacement(&mut row(7, space))),
+                        _ => {}
                     }
-                    table.insert(id(slot).to_be_bytes(), &memory).unwrap();
-                    if owner == space {
-                        placements.extend(
-                            appender
-                                .push(&crypto, frame_key, id(slot).raw(), vector)
-                                .unwrap(),
-                        );
-                    }
+                    vector[0] = if slot == 2 { 0.8 } else { 1.0 };
+                    vector[1] = if slot == 2 { 0.6 } else { 0.0 };
+                } else if slot == 1 || slot == 9 {
+                    vector[0] = 1.0;
+                } else {
+                    vector[0] = 0.25;
+                    vector[1] = 0.97;
                 }
+                if owner != space {
+                    foreign.push(memory);
+                    continue;
+                }
+                txn.write_memory_head(&memory);
+                placements.extend(
+                    appender
+                        .push(&crypto, frame_key, id(slot).raw(), vector)
+                        .unwrap(),
+                );
             }
             placements.extend(appender.flush(&crypto).unwrap());
             for placement in placements {
@@ -441,7 +443,13 @@ mod tests {
                 memory_vector_pointer_put(&txn, MemoryId::from_raw(placement.row_id), pointer)
                     .unwrap();
             }
-            txn.commit().unwrap();
+            txn.publish();
+            for row in foreign {
+                let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+                let write = FixtureGraphWrite::begin_bare(&self.db, &self.keys, scope, 11);
+                write.write_memory_head(&row);
+                write.publish();
+            }
         }
 
         fn query(

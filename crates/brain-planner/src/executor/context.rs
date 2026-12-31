@@ -10,13 +10,15 @@
 
 use parking_lot::{Condvar, Mutex};
 use redb::ReadableTable;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
+use brain_core::deadline::RequestDeadline;
 use brain_core::{
     BackfillId, BackfillProgress, BackfillRequest, CacheConsumer, CacheGrant, EdgeKind,
     MemoryBudget, MemoryId, MemoryKind, NamespaceId, SessionId,
@@ -24,19 +26,21 @@ use brain_core::{
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{SemanticRetriever, SharedHnsw, SpaceVectorSource};
 use brain_metadata::db::{StoreAdmission, StoreLifecycle, StoreObserver};
-use brain_metadata::{EntityKeys, MetadataDb, MetadataDbError, SpaceKeys};
+use brain_metadata::{EntityKeySource, MetadataDb, MetadataDbError, SpaceKeys};
 
 use super::writer::WriterHandle;
 
-/// The two key sources one namespace's rows are written under.
+/// The key sources one namespace's rows are written under.
 ///
-/// Resolved together because they are one key tree: the space key a
-/// [`SpaceKeys`] mints is the key a [`EntityKeys`] derives its name-tag MAC
-/// from and wraps its subject data keys under. A store holding one without the
-/// other could provision a space it cannot then write an entity into.
+/// Resolved together because they are one key tree per space: the space key
+/// a [`SpaceKeys`] mints is the key the [`EntityKeySource`] hands that space
+/// its name-tag MAC from and wraps its subject data keys under. A store
+/// holding one without the other could provision a space it cannot then write
+/// an entity into.
 pub struct NamespaceKeys {
-    /// What the entity graph computes name tags with and seals mentions under.
-    pub entity: Arc<dyn EntityKeys + Send + Sync>,
+    /// What each space's entity graph computes name tags with and seals
+    /// mentions under.
+    pub entity: Arc<dyn EntityKeySource>,
     /// What space provisioning mints from and a purge destroys first.
     pub space: Arc<dyn SpaceKeys + Send + Sync>,
 }
@@ -111,10 +115,9 @@ impl NamespaceKeyError {
 /// the result to the store it opens. The store is cached until it is released,
 /// and [`NamespaceKeySources::release`] tells the source so.
 ///
-/// Both sources are bound to a `(namespace, space)` in production, and the
-/// space dimension lives in the key id rather than in the handle: [`SpaceKeys`]
-/// takes the scope on every call, and a store serving several of a namespace's
-/// spaces needs an [`EntityKeys`] that spans them.
+/// Both sources answer per `(namespace, space)`: [`SpaceKeys`] and
+/// [`EntityKeySource`] take the scope on every call, so one pair serves every
+/// space of the namespace's store and no two spaces share key material.
 ///
 /// [`KeyRing`]: https://docs.rs/brain-crypto
 pub trait NamespaceKeySources: Send + Sync {
@@ -302,7 +305,9 @@ impl NamespaceKeySources for FixtureKeySources {
         _namespace: &brain_storage::NamespacePaths,
     ) -> Result<NamespaceKeys, NamespaceKeyError> {
         Ok(NamespaceKeys {
-            entity: Arc::new(brain_metadata::tables::entity_mention::MintingFixtureKeys::new()),
+            entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(Arc::new(
+                brain_metadata::tables::entity_mention::MintingFixtureKeys::new(),
+            ))),
             space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
         })
     }
@@ -424,12 +429,81 @@ struct RegistryState {
     slots: HashMap<NamespaceId, StoreSlot>,
     published: BTreeSet<NamespaceId>,
     idle: IdleOrder,
+    /// Admissions waiting for a slot, in arrival order. Only the front one
+    /// claims a free slot or evicts for one.
+    slot_queue: VecDeque<u64>,
+    next_ticket: u64,
     #[cfg(test)]
     victim_probes: usize,
     #[cfg(test)]
     closing_waiters: usize,
     #[cfg(test)]
     opening_waiters: usize,
+    #[cfg(test)]
+    slot_waiters: usize,
+}
+
+impl RegistryState {
+    fn holds(&self, ticket: Option<&SlotTicket<'_>>) -> bool {
+        match ticket {
+            Some(ticket) => self.slot_queue.front() == Some(&ticket.id),
+            None => self.slot_queue.is_empty(),
+        }
+    }
+
+    fn any_slot(&self, test: impl Fn(&StoreSlot) -> bool) -> bool {
+        self.slots.values().any(test)
+    }
+}
+
+/// An admission's place in the slot queue. It leaves the queue, waking the
+/// admissions behind it, when it is dropped or [`Self::leave`]s.
+struct SlotTicket<'a> {
+    registry: &'a StoreRegistry,
+    id: u64,
+}
+
+impl<'a> SlotTicket<'a> {
+    fn enqueue(registry: &'a StoreRegistry, state: &mut RegistryState) -> Self {
+        let id = state.next_ticket;
+        state.next_ticket += 1;
+        state.slot_queue.push_back(id);
+        Self { registry, id }
+    }
+
+    /// Leave the queue under the registry lock the caller already holds.
+    fn leave(self, state: &mut RegistryState) {
+        Self::dequeue(self.registry, state, self.id);
+        std::mem::forget(self);
+    }
+
+    fn dequeue(registry: &StoreRegistry, state: &mut RegistryState, id: u64) {
+        if let Some(position) = state.slot_queue.iter().position(|&queued| queued == id) {
+            state.slot_queue.remove(position);
+        }
+        registry.released.notify_all();
+    }
+}
+
+impl Drop for SlotTicket<'_> {
+    fn drop(&mut self) {
+        let mut state = self.registry.state.lock();
+        Self::dequeue(self.registry, &mut state, self.id);
+    }
+}
+
+/// The instant an admission stops waiting: its request's deadline, or the
+/// service deadline from its first wait.
+struct WaitBound {
+    deadline: Option<RequestDeadline>,
+}
+
+impl WaitBound {
+    fn until(&mut self) -> Instant {
+        self.deadline
+            .get_or_insert_with(|| RequestDeadline::from_service(Instant::now()))
+            .expires_at()
+    }
 }
 
 enum StoreSlot {
@@ -446,15 +520,18 @@ struct OpeningStore {
 }
 
 impl OpeningStore {
-    fn wait(&self) -> Result<SharedMetadataDb, MetadataDbError> {
+    /// The open's outcome, or `None` when it has not ended by `until`.
+    fn wait_until(&self, until: Instant) -> Option<Result<SharedMetadataDb, MetadataDbError>> {
         let mut outcome = self.outcome.lock();
         while outcome.is_none() {
-            self.ready.wait(&mut outcome);
+            if self.ready.wait_until(&mut outcome, until).timed_out() && outcome.is_none() {
+                return None;
+            }
         }
-        match outcome.as_ref().expect("completed open") {
+        Some(match outcome.as_ref().expect("completed open") {
             Ok(store) => Ok(Arc::clone(store)),
             Err(error) => Err(shared_open_error(Arc::clone(error))),
-        }
+        })
     }
 
     fn complete(&self, outcome: Result<SharedMetadataDb, Arc<MetadataDbError>>) {
@@ -910,10 +987,14 @@ impl NamespaceStores {
     /// An outstanding handle keeps it resident. A failed close keeps the
     /// slot unavailable for the lifetime of the registry.
     ///
-    /// With every slot taken, an idle store is evicted for the miss. A slot
-    /// still opening another namespace's store is waited for, then probed
-    /// again; the miss is refused [`StoreAdmission::Saturated`] only when
-    /// every slot holds a store in use, closing, or failed.
+    /// With every slot taken, an idle store is evicted for the miss. A miss
+    /// waits, no later than the service deadline, for a slot that is closing
+    /// or still opening another namespace's store, and is admitted in arrival
+    /// order among the misses waiting for a slot. It is refused
+    /// [`StoreAdmission::Saturated`] only when no slot is closing or opening
+    /// and no idle store can be evicted, or the store it evicted failed to
+    /// close, and
+    /// [`StoreAdmission::Deadline`] when no slot came free in time.
     ///
     /// Returns an owned handle, which is what lets a call site write
     /// `get(ns)?.read_txn()` in one expression: a redb transaction outlives the
@@ -923,7 +1004,21 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        self.resident(namespace, Handle::Held)
+        self.resident(namespace, Handle::Held, WaitBound { deadline: None })
+            .map(|store| store.expect("a held admission hands out its store"))
+    }
+
+    /// [`Self::get`] for a request: a miss waits for a slot no later than
+    /// the request's `deadline`.
+    pub fn get_until(
+        &self,
+        namespace: brain_core::NamespaceId,
+        deadline: RequestDeadline,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        let bound = WaitBound {
+            deadline: Some(deadline),
+        };
+        self.resident(namespace, Handle::Held, bound)
             .map(|store| store.expect("a held admission hands out its store"))
     }
 
@@ -934,85 +1029,142 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<(), brain_metadata::MetadataDbError> {
-        self.resident(namespace, Handle::Released).map(drop)
+        self.resident(namespace, Handle::Released, WaitBound { deadline: None })
+            .map(drop)
+    }
+
+    fn saturated(&self) -> MetadataDbError {
+        StoreAdmission::Saturated {
+            capacity: self.partition.capacity,
+        }
+        .into()
+    }
+
+    fn slot_deadline(&self) -> MetadataDbError {
+        StoreAdmission::Deadline {
+            capacity: self.partition.capacity,
+        }
+        .into()
+    }
+
+    /// Wait for a slot to leave its opening or closing, no later than
+    /// `bound`. A wait that starts past the bound is refused.
+    fn wait_released(
+        &self,
+        state: &mut parking_lot::MutexGuard<'_, RegistryState>,
+        bound: &mut WaitBound,
+    ) -> Result<(), MetadataDbError> {
+        let until = bound.until();
+        if Instant::now() >= until {
+            return Err(self.slot_deadline());
+        }
+        let _ = self.registry.released.wait_until(state, until);
+        Ok(())
     }
 
     fn resident(
         &self,
         namespace: brain_core::NamespaceId,
         handle: Handle,
+        mut bound: WaitBound,
     ) -> Result<Option<SharedMetadataDb>, brain_metadata::MetadataDbError> {
         self.check_admission(namespace)?;
+        let mut ticket: Option<SlotTicket<'_>> = None;
         let mut state = self.registry.state.lock();
+        // One eviction per probe of the slots: a victim whose close fails
+        // refuses the miss rather than evicting the next one.
         let mut evicted = false;
         let (opening, grants) = loop {
             match state.slots.get(&namespace) {
                 Some(StoreSlot::Open(opened)) => return Ok(handle.of(&opened.store)),
                 Some(StoreSlot::Opening(opening)) => {
                     let opening = Arc::clone(opening);
+                    if let Some(ticket) = ticket.take() {
+                        ticket.leave(&mut state);
+                    }
                     drop(state);
-                    return opening.wait().map(|store| handle.of(&store));
+                    return match opening.wait_until(bound.until()) {
+                        Some(opened) => opened.map(|store| handle.of(&store)),
+                        None => Err(self.slot_deadline()),
+                    };
                 }
                 Some(StoreSlot::Closing { .. }) => {
+                    if let Some(ticket) = ticket.take() {
+                        ticket.leave(&mut state);
+                    }
                     #[cfg(test)]
                     {
                         state.closing_waiters += 1;
                     }
-                    self.registry.released.wait(&mut state);
+                    let waited = self.wait_released(&mut state, &mut bound);
                     #[cfg(test)]
                     {
                         state.closing_waiters -= 1;
                     }
+                    waited?;
+                    evicted = false;
                     continue;
                 }
-                Some(StoreSlot::CloseFailed { .. }) => {
-                    return Err(StoreAdmission::Saturated {
-                        capacity: self.partition.capacity,
-                    }
-                    .into());
-                }
+                Some(StoreSlot::CloseFailed { .. }) => return Err(self.saturated()),
                 None => {}
             }
-            if state.slots.len() < self.partition.capacity.get() {
-                let grants = self.partition.reserve()?;
-                let opening = Arc::new(OpeningStore::default());
-                state
-                    .slots
-                    .insert(namespace, StoreSlot::Opening(Arc::clone(&opening)));
-                break (opening, grants);
+            let full = state.slots.len() >= self.partition.capacity.get();
+            if ticket.is_none() && (full || !state.holds(None)) {
+                ticket = Some(SlotTicket::enqueue(&self.registry, &mut state));
             }
-            let victim = if evicted { None } else { state.evict() };
-            let Some(victim) = victim else {
-                if state
-                    .slots
-                    .values()
-                    .any(|slot| matches!(slot, StoreSlot::Opening(_)))
-                {
+            if state.holds(ticket.as_ref()) {
+                if !full {
+                    let grants = self.partition.reserve()?;
+                    let opening = Arc::new(OpeningStore::default());
+                    state
+                        .slots
+                        .insert(namespace, StoreSlot::Opening(Arc::clone(&opening)));
+                    if let Some(ticket) = ticket.take() {
+                        ticket.leave(&mut state);
+                    }
+                    break (opening, grants);
+                }
+                let closing = state.any_slot(|slot| matches!(slot, StoreSlot::Closing { .. }));
+                if !closing {
+                    if let Some(victim) = (!evicted).then(|| state.evict()).flatten() {
+                        evicted = true;
+                        drop(state);
+                        let address = victim.paths.uuid();
+                        if let Some(keys) = self.keys.as_deref() {
+                            keys.release(address);
+                        }
+                        drop(victim);
+                        state = self.registry.state.lock();
+                        continue;
+                    }
+                    if !state.any_slot(|slot| matches!(slot, StoreSlot::Opening(_))) {
+                        return Err(self.saturated());
+                    }
                     #[cfg(test)]
                     {
                         state.opening_waiters += 1;
                     }
-                    self.registry.released.wait(&mut state);
+                    let waited = self.wait_released(&mut state, &mut bound);
                     #[cfg(test)]
                     {
                         state.opening_waiters -= 1;
                     }
+                    waited?;
                     evicted = false;
                     continue;
                 }
-                return Err(StoreAdmission::Saturated {
-                    capacity: self.partition.capacity,
-                }
-                .into());
-            };
-            evicted = true;
-            drop(state);
-            let address = victim.paths.uuid();
-            if let Some(keys) = self.keys.as_deref() {
-                keys.release(address);
             }
-            drop(victim);
-            state = self.registry.state.lock();
+            #[cfg(test)]
+            {
+                state.slot_waiters += 1;
+            }
+            let waited = self.wait_released(&mut state, &mut bound);
+            #[cfg(test)]
+            {
+                state.slot_waiters -= 1;
+            }
+            waited?;
+            evicted = false;
         };
         drop(state);
         #[cfg(test)]
@@ -1073,7 +1225,12 @@ impl NamespaceStores {
         let span = tracing::Span::current();
         spawn_blocking(Box::new(move || {
             span.in_scope(|| match opening {
-                Some(opening) => opening.wait(),
+                Some(opening) => {
+                    let until = RequestDeadline::from_service(Instant::now()).expires_at();
+                    opening
+                        .wait_until(until)
+                        .unwrap_or_else(|| Err(stores.slot_deadline()))
+                }
                 None => stores.get(namespace),
             })
         }))
@@ -1156,7 +1313,7 @@ impl NamespaceStores {
             }
         };
         if let Some(keys) = keys {
-            db.set_entity_keys(keys.entity);
+            db.set_entity_key_source(keys.entity);
             db.set_space_keys(keys.space);
         }
         Ok(OpenNamespaceStore {
@@ -1581,7 +1738,21 @@ mod namespace_stores_tests {
         MemoryBudget,
         Vec<NamespaceId>,
     ) {
-        let names: Vec<_> = (0..=capacity).map(|n| format!("tenant-{n}")).collect();
+        setup_tenants(capacity, capacity + 1, ceiling)
+    }
+
+    /// `tenants` namespaces behind `capacity` store slots.
+    fn setup_tenants(
+        capacity: usize,
+        tenants: usize,
+        ceiling: Option<u64>,
+    ) -> (
+        tempfile::TempDir,
+        NamespaceStores,
+        MemoryBudget,
+        Vec<NamespaceId>,
+    ) {
+        let names: Vec<_> = (0..tenants).map(|n| format!("tenant-{n}")).collect();
         let refs: Vec<_> = names.iter().map(String::as_str).collect();
         let (dir, stores, _shared, ids) = shard(&refs);
         let budget = MemoryBudget::from_sensed(ceiling);
@@ -1593,6 +1764,10 @@ mod namespace_stores_tests {
         };
         let partition = NamespaceStorePartition::new(budget.clone(), &bounds);
         (dir, stores.with_admission(partition), budget, ids)
+    }
+
+    fn within(duration: std::time::Duration) -> RequestDeadline {
+        RequestDeadline::at(Instant::now() + duration)
     }
 
     #[derive(Default)]
@@ -1669,6 +1844,9 @@ mod namespace_stores_tests {
                         * CACHE_BYTES;
 
                 tracing::subscriber::with_default(subscriber, || {
+                    // Another test's thread may have registered the close
+                    // warning's callsite while no subscriber wanted it.
+                    tracing::callsite::rebuild_interest_cache();
                     let assert_refused = |id| {
                         assert!(matches!(
                             stores.get(id),
@@ -1713,9 +1891,11 @@ mod namespace_stores_tests {
             .unwrap()
             .metadata
             .inject_close_failure();
+        // The evicted store's close waits for the writer, so the miss waits
+        // for that slot until its own deadline.
         assert!(matches!(
-            stores.get(ids[1]),
-            Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+            stores.get_until(ids[1], within(Duration::from_millis(20))),
+            Err(MetadataDbError::Admission(StoreAdmission::Deadline { .. }))
         ));
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1779,6 +1959,139 @@ mod namespace_stores_tests {
         });
         assert!(stores.open_store(ids[0]).is_some());
         assert!(stores.open_store(ids[1]).is_none());
+        assert_eq!(budget.reserved_bytes(), 2 * CACHE_BYTES);
+    }
+
+    /// Wait until `waiters` admissions wait for a slot.
+    fn await_slot_waiters(stores: &NamespaceStores, waiters: usize) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while stores.registry.state.lock().slot_waiters < waiters {
+            assert!(
+                Instant::now() < deadline,
+                "{waiters} admissions never waited"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_miss_waits_for_another_namespaces_closing_slot_and_opens_once_it_closes() {
+        const CACHE_BYTES: u64 = 1 << 20;
+        let (_dir, stores, budget, ids) = setup(1, Some(2 * CACHE_BYTES));
+        // The idle store's close waits for this writer.
+        let writer = stores.get(ids[0]).unwrap().write_txn().unwrap();
+        std::thread::scope(|scope| {
+            let miss = scope.spawn(|| stores.get(ids[1]).map(drop));
+            await_slot_waiters(&stores, 1);
+            assert!(matches!(
+                stores.registry.state.lock().slots.get(&ids[0]),
+                Some(StoreSlot::Closing { remaining: 1 })
+            ));
+            assert!(!miss.is_finished());
+            writer.commit().unwrap();
+            miss.join()
+                .unwrap()
+                .expect("the miss opens once the closing slot is released");
+        });
+        assert!(stores.open_store(ids[0]).is_none());
+        assert!(stores.open_store(ids[1]).is_some());
+        let state = stores.registry.state.lock();
+        assert!(state.slot_queue.is_empty());
+        assert_eq!(state.slot_waiters, 0);
+        drop(state);
+        assert_eq!(budget.reserved_bytes(), 2 * CACHE_BYTES);
+    }
+
+    #[test]
+    fn a_miss_still_waiting_for_a_closing_slot_at_its_deadline_is_refused_and_holds_nothing() {
+        use std::time::Duration;
+
+        const CACHE_BYTES: u64 = 1 << 20;
+        let (_dir, stores, budget, ids) = setup(1, Some(2 * CACHE_BYTES));
+        let writer = stores.get(ids[0]).unwrap().write_txn().unwrap();
+        let started = Instant::now();
+        let refused = stores
+            .get_until(ids[1], within(Duration::from_millis(30)))
+            .expect_err("the slot is still closing at the deadline");
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(
+            matches!(
+                refused,
+                MetadataDbError::Admission(StoreAdmission::Deadline { capacity })
+                    if capacity.get() == 1
+            ),
+            "{refused:?}"
+        );
+        {
+            let state = stores.registry.state.lock();
+            assert!(state.slot_queue.is_empty());
+            assert!(!state.slots.contains_key(&ids[1]));
+            assert!(matches!(
+                state.slots.get(&ids[0]),
+                Some(StoreSlot::Closing { remaining: 1 })
+            ));
+        }
+        assert_eq!(budget.reserved_bytes(), CACHE_BYTES);
+        writer.commit().unwrap();
+        drop(
+            stores
+                .get(ids[1])
+                .expect("the released slot admits the miss"),
+        );
+        assert_eq!(budget.reserved_bytes(), 2 * CACHE_BYTES);
+    }
+
+    #[test]
+    fn misses_waiting_for_one_slot_are_admitted_in_arrival_order() {
+        const CACHE_BYTES: u64 = 1 << 20;
+        const WAITERS: usize = 4;
+        let (_dir, stores, budget, ids) = setup_tenants(1, WAITERS + 1, Some(2 * CACHE_BYTES));
+        let first = stores.get(ids[0]).unwrap().write_txn().unwrap();
+        std::thread::scope(|scope| {
+            let stores = &stores;
+            let mut waiters = Vec::new();
+            for (arrival, &id) in ids[1..].iter().enumerate() {
+                waiters.push(scope.spawn(move || stores.open_idle(id)));
+                await_slot_waiters(stores, arrival + 1);
+            }
+            {
+                let state = stores.registry.state.lock();
+                assert_eq!(state.slot_queue.len(), WAITERS);
+                assert!(state.slot_queue.iter().is_sorted());
+            }
+            // Each admitted waiter stops before its open until the test has
+            // seen which namespace holds the slot.
+            let mut gate = Arc::new(std::sync::Barrier::new(2));
+            *stores.registry.before_open.lock() = Some(Arc::clone(&gate));
+            first.commit().unwrap();
+            for (arrival, &id) in ids[1..].iter().enumerate() {
+                gate.wait();
+                assert!(
+                    matches!(
+                        stores.registry.state.lock().slots.get(&id),
+                        Some(StoreSlot::Opening(_))
+                    ),
+                    "waiter {arrival} was not the one admitted"
+                );
+                let next = Arc::new(std::sync::Barrier::new(2));
+                if arrival + 1 < WAITERS {
+                    *stores.registry.before_open.lock() = Some(Arc::clone(&next));
+                }
+                gate.wait();
+                gate = next;
+            }
+            for waiter in waiters {
+                waiter
+                    .join()
+                    .unwrap()
+                    .expect("every waiter is admitted in turn");
+            }
+        });
+        let state = stores.registry.state.lock();
+        assert!(state.slot_queue.is_empty());
+        assert_eq!(state.slot_waiters, 0);
+        drop(state);
+        assert!(stores.open_store(ids[WAITERS]).is_some());
         assert_eq!(budget.reserved_bytes(), 2 * CACHE_BYTES);
     }
 
@@ -1895,8 +2208,8 @@ mod namespace_stores_tests {
         let writer = stores.get(id).unwrap().write_txn().unwrap();
         assert_eq!(budget.reserved_bytes(), PAIR_BYTES);
         assert!(matches!(
-            stores.get(ids[1]),
-            Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+            stores.get_until(ids[1], within(std::time::Duration::from_millis(20))),
+            Err(MetadataDbError::Admission(StoreAdmission::Deadline { .. }))
         ));
         assert!(matches!(
             stores.registry.state.lock().slots.get(&id),
@@ -1983,7 +2296,12 @@ mod namespace_stores_tests {
         let store = stores.get(ids[0]).expect("open acme");
 
         assert!(
-            store.entity_keys().is_ok(),
+            store
+                .entity_keys(brain_metadata::RowScope::new(
+                    ids[0],
+                    brain_core::SpaceId::default()
+                ))
+                .is_ok(),
             "no entity key source: every name tag and every mention seal refuses"
         );
         assert!(
@@ -2007,7 +2325,12 @@ mod namespace_stores_tests {
         let store = stores.get(ids[0]).expect("open acme");
 
         assert!(
-            store.entity_keys().is_err(),
+            store
+                .entity_keys(brain_metadata::RowScope::new(
+                    ids[0],
+                    brain_core::SpaceId::default()
+                ))
+                .is_err(),
             "a keyless store must refuse to compute a tag, not compute a wrong one"
         );
         assert!(
@@ -2141,7 +2464,12 @@ mod namespace_stores_tests {
         let stores = stores.with_key_sources(Arc::new(Unavailable));
         let store = stores.get(ids[0]).expect("the store still opens");
 
-        assert!(store.entity_keys().is_err());
+        assert!(store
+            .entity_keys(brain_metadata::RowScope::new(
+                ids[0],
+                brain_core::SpaceId::default()
+            ))
+            .is_err());
         assert!(store.space_keys().mint_space_key("1", "default").is_err());
     }
 

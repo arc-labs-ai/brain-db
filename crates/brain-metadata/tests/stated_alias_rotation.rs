@@ -9,11 +9,11 @@ use brain_core::{EntityId, EntityType, MemoryId, SessionId, TrustTier};
 use brain_crypto::{generate_kek, KeyRing, Keystore, LogSigner, LogVerifier, MemoryReplica};
 use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::entity::ops::{entity_record_resolved_alias, MentionOrder};
-use brain_metadata::entity::reindex::{subjects_in_scope, EntityTagReindex};
 use brain_metadata::entity::stated_aliases::{stated_holder, StatedHolder};
 use brain_metadata::registry::{keys::InMemorySpaceKeys, space_create};
 use brain_metadata::tables::entity::{StatedAlias, ENTITY_STATED_ALIASES_TABLE};
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::test_support::rotate_space_key;
 use brain_metadata::{entity_put, MentionWrite, MetadataDb, RowScope, SubjectId};
 use redb::ReadableTable;
 
@@ -29,7 +29,7 @@ const DOMAINS: [(&str, &str); 3] = [
 
 type Keys = KeystoreEntityKeys<Arc<MemoryReplica>>;
 
-fn key_source(dir: &tempfile::TempDir, signer: &LogSigner) -> Keys {
+fn key_source(dir: &tempfile::TempDir, signer: &LogSigner, scope: RowScope) -> Keys {
     let store = Keystore::open(
         &dir.path().join("rotating"),
         Arc::new(MemoryReplica::new()),
@@ -37,7 +37,7 @@ fn key_source(dir: &tempfile::TempDir, signer: &LogSigner) -> Keys {
     )
     .unwrap();
     let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
-    KeystoreEntityKeys::new(store, ring, "test", "rotating")
+    KeystoreEntityKeys::for_space(store, ring, scope)
 }
 
 /// An active memory of `scope` in `slot`, and `spelling` as its mention.
@@ -104,8 +104,8 @@ fn a_key_rotation_rekeys_every_stated_spelling_without_loss() {
         brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
     );
     let signer = LogSigner::generate().unwrap();
-    let keys = key_source(&dir, &signer);
     let scope = RowScope::from_bytes(1, [5; 16]);
+    let keys = key_source(&dir, &signer, scope);
     keys.mint_space_key().unwrap();
     keys.mint_subject(STATER).unwrap();
     let txn = db.write_txn().unwrap();
@@ -146,10 +146,7 @@ fn a_key_rotation_rekeys_every_stated_spelling_without_loss() {
     let before = stated_rows(&db);
     assert_eq!(before.len(), DOMAINS.len());
 
-    let subjects = subjects_in_scope(&db.read_txn().unwrap(), scope).unwrap();
-    let snapshot = keys.subject_keys(subjects).unwrap();
-    let mut reindex = EntityTagReindex::new(&db, "test", "rotating", scope, &snapshot);
-    keys.rotate_space_key(&mut reindex).unwrap();
+    rotate_space_key(&db, &keys.custody(), NOW + 1_000).unwrap();
 
     assert_eq!(
         stated_rows(&db),

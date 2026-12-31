@@ -4,7 +4,7 @@ use brain_core::MemoryId;
 use brain_index::RankedItemId;
 use redb::ReadableTable;
 
-use super::{occurred_in_window, raise_said_in_window};
+use super::{occurred_in_window, raise_said_in_window, vote_window};
 use crate::executor::QueryExecutionError;
 use crate::plan::recall::SaidAtWindow;
 use crate::retrieval::fusion::FusedItem;
@@ -150,8 +150,55 @@ mod occurred {
     }
 
     fn inside(db: &MetadataDb, window: &SaidAtWindow, ranks: &[FusedItem]) -> HashSet<MemoryId> {
+        inside_admitting(db, window, ranks, |_| true)
+    }
+
+    /// The window's occurred memories under a read that admits the stored
+    /// claims `admits` accepts, as stored.
+    fn inside_admitting(
+        db: &MetadataDb,
+        window: &SaidAtWindow,
+        ranks: &[FusedItem],
+        admits: impl Fn(StatementId) -> bool,
+    ) -> HashSet<MemoryId> {
+        use brain_metadata::tables::statement::OpenStatementRows;
+
         let read = db.read_txn().unwrap();
-        occurred_in_window::<QueryExecutionError>(window, (&read, scope()), ranks).unwrap()
+        let rows = read.open_statement_rows().unwrap();
+        occurred_in_window::<QueryExecutionError>(window, (&read, scope()), ranks, |id, _| {
+            Ok(admits(id)
+                .then(|| rows.get(id.to_bytes()).unwrap())
+                .flatten()
+                .and_then(|row| row.value().occurred())
+                .map(|occurred| occurred.start_unix_nanos()))
+        })
+        .unwrap()
+    }
+
+    /// A claim the recall's read does not admit earns its memory no vote,
+    /// whatever the occurred index names; on a crowded window too.
+    #[test]
+    fn a_claim_the_read_refuses_earns_its_memory_no_occurred_vote() {
+        let day = utc(2024, 3, 2);
+        let refused = claim(2, "warfarin", Some(day));
+        let refused_id = refused.id;
+        let (_dir, db) = store(&[
+            claim(1, "aspirin", Some(day)),
+            refused,
+            claim(5, "heparin", Some(day)),
+        ]);
+        let march = window(utc(2024, 3, 1), utc(2024, 4, 1));
+        let admits = |id: StatementId| id != refused_id;
+        let ranks = fused(&[(1, 0.040), (2, 0.039), (3, 0.01)]);
+        assert_eq!(
+            inside_admitting(&db, &march, &ranks, admits),
+            HashSet::from([memory(1)])
+        );
+        let crowded = fused(&[(1, 0.040), (2, 0.039)]);
+        assert_eq!(
+            inside_admitting(&db, &march, &crowded, admits),
+            HashSet::from([memory(1)])
+        );
     }
 
     /// "When did the patient start warfarin?" over March 2024: the memory
@@ -168,6 +215,73 @@ mod occurred {
         assert_eq!(occurred, HashSet::from([memory(2)]));
         raise_said_in_window(&mut ranks, 30, &occurred);
         assert_eq!(order(&ranks), order(&fused(&[(2, 0.0), (1, 0.0)])));
+    }
+
+    /// "When did the patient start warfarin?" over March 2024: the window's
+    /// memories are the said-at memories and the occurred ones, and the
+    /// recall's page lists them first without the window changing its shape.
+    #[test]
+    fn a_memory_whose_statement_occurred_in_the_window_leads_the_page() {
+        use crate::executor::resident_space_records::exact_recall::shape::{
+            shape, BoundAnswer, LaneReach, RecallShape,
+        };
+        use crate::retrieval::fusion::{RetrieverContribution, DEFAULT_K};
+        use crate::retrieval::router::Retriever;
+
+        let (_dir, db) = store(&[
+            claim(1, "aspirin", None),
+            claim(2, "warfarin", Some(utc(2024, 3, 2))),
+        ]);
+        // Memory 1 stands out in the lane, memory 2 cannot be judged, and
+        // memory 3 is said in the window.
+        let lane = |scores: &[(u128, f32)]| -> Vec<FusedItem> {
+            scores
+                .iter()
+                .enumerate()
+                .map(|(at, &(id, score))| FusedItem {
+                    id: RankedItemId::Memory(memory(id)),
+                    fused_score: f64::from(score),
+                    contributing: vec![RetrieverContribution {
+                        retriever: Retriever::Semantic,
+                        rank: at as u32 + 1,
+                        raw_score: score,
+                    }],
+                    rerank_score: None,
+                })
+                .collect()
+        };
+        let mut ranks = lane(&[(1, 0.040), (2, 0.039)]);
+        let unwindowed = shape(
+            ranks.clone(),
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &LaneReach::default(),
+            &HashSet::new(),
+        );
+        let march = window(utc(2024, 3, 1), utc(2024, 4, 1));
+        let occurred = inside(&db, &march, &ranks);
+        let said = HashSet::from([memory(3)]);
+        let in_window = vote_window(&mut ranks, 30, said, occurred);
+        assert_eq!(in_window, HashSet::from([memory(2), memory(3)]));
+
+        let page = |shaped: &super::super::super::shape::ShapedPage| -> Vec<RankedItemId> {
+            order(shaped.ranks())
+        };
+        let ranks = lane(&[(1, 0.040), (2, 0.039)]);
+        let shaped = shape(
+            ranks,
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &LaneReach::default(),
+            &in_window,
+        );
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        assert_eq!(shaped.account(), unwindowed.account());
+        assert_eq!(page(&shaped), order(&fused(&[(2, 0.0), (1, 0.0)])));
     }
 
     /// "What was deployed on 2025-07-14?": a window over another day raises no

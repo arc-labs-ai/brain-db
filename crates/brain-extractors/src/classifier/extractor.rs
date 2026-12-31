@@ -200,6 +200,6 @@ fn detect_failure(error: ExtractorError) -> DetectFailure {
             code: "overloaded" | "offload_draining",
             ..
         } => DetectFailure::Deferred,
-        _ => DetectFailure::Provider,
+        _ => DetectFailure::Unavailable,
     }
 }

@@ -28,6 +28,7 @@ use redb::{
     ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition, WriteTransaction,
 };
 
+use crate::records_frontier::advance_next_lsn;
 use crate::space_derivation::{memory_obligation, memory_write_root};
 use crate::space_history::{
     append_history, HistoryChange, HistoryEvent, HistoryLinkKey, HistoryRetention,
@@ -1353,14 +1354,6 @@ pub fn read_space_link_receipt(
         .transpose()
 }
 
-/// Moves the generation's next LSN past `lsn`; it never moves back.
-fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceLinkError> {
-    let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-    let current = table.get(&())?.map_or(0, |value| value.value());
-    table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
-    Ok(())
-}
-
 /// An active memory row of this scope, or `None` when it is absent, inactive
 /// or owned by another scope.
 fn active_memory(
@@ -2015,7 +2008,9 @@ mod tests {
         let encode = |slot, text| {
             let id = mem(slot);
             let sealed = seal_encode_payloads(
-                db.subject_keys(),
+                db.subject_keys(RowScope::new(NAMESPACE, space))
+                    .as_deref()
+                    .map(|keys| keys as _),
                 RowScope::new(NAMESPACE, space),
                 id,
                 None,
@@ -2070,7 +2065,8 @@ mod tests {
             active,
             Lsn(1),
             &encoded,
-            db.subject_keys().unwrap(),
+            &*db.subject_keys(RowScope::new(NAMESPACE, active.intent().identity().space()))
+                .unwrap(),
         )
         .unwrap();
 

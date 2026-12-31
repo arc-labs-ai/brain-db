@@ -47,6 +47,7 @@ use brain_core::{
     StatementId, StatementKind, StatementObject, SubjectRef,
 };
 use brain_metadata::entity::merge::{merge_entity, unmerge_entity, EntityMergeOpError, MergeActor};
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::DeclScope;
 use brain_metadata::RelationAttribution;
 use brain_metadata::{
@@ -222,7 +223,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
         if es.attr != 0 {
             e.attributes = EntityAttributes::from(vec![es.attr; usize::from(es.attr)]);
         }
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope(), NOW);
         entity_put_named(
             &wtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -234,7 +235,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             NOW,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         entity_ids.push(e.id);
     }
 
@@ -276,9 +277,9 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             NOW,
             1,
         );
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope(), NOW);
         let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         stmt_ids.push(id);
         stmt_adj.push((subj_idx, obj_idx));
     }
@@ -319,7 +320,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             NOW,
             symmetric,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope(), NOW);
         let id = relation_create(
             &wtxn,
             scope(),
@@ -329,7 +330,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             NOW,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         rel_ids.push(id);
         rel_adj.push((from_idx, to_idx));
     }
@@ -404,7 +405,7 @@ fn snapshot(db: &MetadataDb, built: &BuiltGraph) -> GraphSnap {
 }
 
 fn commit_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> (u32, u32) {
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), MERGE_AT);
     let out = merge_entity(
         &wtxn,
         survivor,
@@ -417,14 +418,14 @@ fn commit_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> (u32, 
         MERGE_AT,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     (out.statements_rerouted, out.relations_rerouted)
 }
 
 fn commit_unmerge(db: &MetadataDb, merged: EntityId) -> EntityId {
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), UNMERGE_AT);
     let survivor = unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), UNMERGE_AT).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     survivor
 }
 

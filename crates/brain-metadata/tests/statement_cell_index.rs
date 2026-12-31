@@ -20,6 +20,7 @@ use brain_metadata::statement::{
 };
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::{cell_index_bounds, STATEMENTS_BY_CELL_TABLE};
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use redb::{ReadableDatabase, ReadableTable};
 
@@ -39,9 +40,9 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
     (dir, md)
 }
 
-fn put_entity(db: &redb::Database, name: &str) -> EntityId {
+fn put_entity(md: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = FixtureGraphWrite::begin(md, scope(), T0);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -53,7 +54,7 @@ fn put_entity(db: &redb::Database, name: &str) -> EntityId {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -66,7 +67,7 @@ fn intern(db: &redb::Database, name: &str) -> PredicateId {
 
 /// Write one claim. `valid` is the claim's `[valid_from, valid_to)`.
 fn claim(
-    db: &redb::Database,
+    md: &MetadataDb,
     subject: EntityId,
     predicate: PredicateId,
     kind: StatementKind,
@@ -74,7 +75,7 @@ fn claim(
     valid: (Option<u64>, Option<u64>),
 ) -> StatementId {
     let id = StatementId::new();
-    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
+    let wtxn = FixtureGraphWrite::begin(md, scope(), T0);
     let memory = MemoryId::pack(1, SessionId::NONE.into(), 0);
     let row = MemoryMetadata::new_active(
         memory,
@@ -130,7 +131,7 @@ fn claim(
     stmt.valid_to_unix_nanos = valid.1;
     let written =
         statement_create(&wtxn, scope(), SessionId::NONE, &stmt, T0).expect("create claim");
-    wtxn.commit().unwrap();
+    wtxn.publish();
     written
 }
 
@@ -170,12 +171,12 @@ fn cell_index_rows(
 fn a_cell_declared_without_a_kind_visits_only_that_cell() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let subject = put_entity(db, "anchor");
+    let subject = put_entity(&md, "anchor");
 
     let predicates: Vec<PredicateId> = (0..5).map(|i| intern(db, &format!("p{i}"))).collect();
     // Two claims in the cell under test, one in each of the other four.
     claim(
-        db,
+        &md,
         subject,
         predicates[2],
         StatementKind::Fact,
@@ -183,7 +184,7 @@ fn a_cell_declared_without_a_kind_visits_only_that_cell() {
         (None, None),
     );
     claim(
-        db,
+        &md,
         subject,
         predicates[2],
         StatementKind::Preference,
@@ -191,7 +192,7 @@ fn a_cell_declared_without_a_kind_visits_only_that_cell() {
         (None, None),
     );
     for p in [predicates[0], predicates[1], predicates[3], predicates[4]] {
-        claim(db, subject, p, StatementKind::Fact, "other", (None, None));
+        claim(&md, subject, p, StatementKind::Fact, "other", (None, None));
     }
 
     let rtxn = db.begin_read().unwrap();
@@ -250,7 +251,7 @@ fn a_cell_declared_without_a_kind_visits_only_that_cell() {
 fn a_cell_returns_every_kind_it_holds() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let subject = put_entity(db, "anchor");
+    let subject = put_entity(&md, "anchor");
     let predicate = intern(db, "located_in");
 
     let kinds = [
@@ -261,7 +262,7 @@ fn a_cell_returns_every_kind_it_holds() {
     ];
     for (i, kind) in kinds.iter().enumerate() {
         claim(
-            db,
+            &md,
             subject,
             predicate,
             *kind,
@@ -308,12 +309,12 @@ fn a_cell_returns_every_kind_it_holds() {
 fn the_current_bit_is_a_prefilter_and_the_window_decides() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let subject = put_entity(db, "anchor");
+    let subject = put_entity(&md, "anchor");
     let predicate = intern(db, "leases");
 
     // A lease that ran from T0 to T0 + 1 day.
     let lapsed = claim(
-        db,
+        &md,
         subject,
         predicate,
         StatementKind::Fact,
@@ -356,12 +357,12 @@ fn the_current_bit_is_a_prefilter_and_the_window_decides() {
 fn an_absent_cell_is_distinguishable_from_an_emptied_one() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let subject = put_entity(db, "anchor");
+    let subject = put_entity(&md, "anchor");
     let emptied = intern(db, "emptied");
     let never = intern(db, "never_written");
 
     let id = claim(
-        db,
+        &md,
         subject,
         emptied,
         StatementKind::Fact,
@@ -369,9 +370,9 @@ fn an_absent_cell_is_distinguishable_from_an_emptied_one() {
         (None, None),
     );
     {
-        let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
+        let wtxn = FixtureGraphWrite::begin(&md, scope(), T0 + 1);
         statement_tombstone(&wtxn, id, TombstoneReason::UserRequest, T0 + 1).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     // The displaced claim stays in the cell, in the other half of the bit.
@@ -410,12 +411,12 @@ fn an_absent_cell_is_distinguishable_from_an_emptied_one() {
 fn resubjecting_a_claim_moves_it_between_cells() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let merged = put_entity(db, "merged");
-    let survivor = put_entity(db, "survivor");
+    let merged = put_entity(&md, "merged");
+    let survivor = put_entity(&md, "survivor");
     let predicate = intern(db, "works_at");
 
     let id = claim(
-        db,
+        &md,
         merged,
         predicate,
         StatementKind::Fact,
@@ -424,7 +425,7 @@ fn resubjecting_a_claim_moves_it_between_cells() {
     );
 
     {
-        let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
+        let wtxn = FixtureGraphWrite::begin(&md, scope(), T0 + 1);
         cell_index_resubject(
             &wtxn,
             scope(),
@@ -442,7 +443,7 @@ fn resubjecting_a_claim_moves_it_between_cells() {
         row.subject_entity_bytes = survivor.to_bytes();
         t.put_graph_row(&id.to_bytes(), &row).unwrap();
         drop(t);
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     assert!(cell_index_rows(db, merged, predicate).is_empty());
@@ -470,12 +471,12 @@ fn resubjecting_a_claim_moves_it_between_cells() {
 fn a_cell_row_contradicted_by_its_statement_is_not_reported() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let subject = put_entity(db, "anchor");
-    let other = put_entity(db, "other");
+    let subject = put_entity(&md, "anchor");
+    let other = put_entity(&md, "other");
     let predicate = intern(db, "works_at");
 
     let id = claim(
-        db,
+        &md,
         subject,
         predicate,
         StatementKind::Fact,

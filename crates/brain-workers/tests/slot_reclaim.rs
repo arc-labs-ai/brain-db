@@ -369,10 +369,15 @@ fn worker_reclaim_survives_real_wal_recovery_over_an_older_snapshot() {
                 msg.records[0].kind,
                 brain_storage::wal::kinds::WalRecordKind::Reclaim
             );
-            let lsns = wal.append_many(msg.records).await.unwrap();
-            writer
-                .redb_committed_watermark()
-                .reserve(lsns[0].raw(), lsns[0].raw());
+            let lsns = wal
+                .enqueue_many(msg.records)
+                .await
+                .unwrap()
+                .durable()
+                .await
+                .unwrap();
+            let first = lsns[0].lsn().raw();
+            writer.redb_committed_watermark().reserve(first, first);
             msg.reply.send(Ok(lsns)).unwrap();
         };
         let worker = fix.worker();

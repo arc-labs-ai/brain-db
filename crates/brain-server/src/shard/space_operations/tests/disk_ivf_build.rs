@@ -453,6 +453,8 @@ fn publication_interruption(point: PublicationInterruption) {
             .published(key, JobClass::Foreground, None)
             .await
             .unwrap();
+        // The space's paths are anchored at the directory the open holds.
+        let paths = published.read().unwrap().records().frame_paths().unwrap();
         assert_eq!(
             publication_membership(&published, &memories),
             baseline_membership,
@@ -1145,6 +1147,78 @@ fn disk_ivf_erasure_replies_only_after_durable_retirement() {
         assert_eq!(check_epoch(), 1);
         drop((read, published));
         task.await;
+        owner.close().await;
+    });
+}
+
+/// The IVF retirement completes an operator's erasure: with the lane's
+/// background seat held and its waiting line full of derivation work, the
+/// retirement is still admitted and answered, never refused as a full queue.
+#[test]
+fn disk_ivf_erasure_retires_while_derivation_work_fills_the_background_line() {
+    use brain_metadata::GenerationSubjectErased;
+    use brain_ops::error::BackpressureCause;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap()
+            .with_vector_budget(u64::MAX),
+        );
+        for slot in 1..=MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        owner.start_disk_ivf_build(key, published.vectors(), erasure_calibration());
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready { .. }
+        ));
+        super::subject_erase::sweep(
+            &fixture,
+            &owner,
+            &drain,
+            fixture.first,
+            SUBJECT,
+            MEMORIES + 1,
+        )
+        .await;
+        let slot = owner.registry.slot(key).expect("the space is resident");
+        let mut line = Vec::new();
+        let held = loop {
+            match slot.lane().request_background_seat() {
+                Ok(request) => line.push(request),
+                Err(full) => break full,
+            }
+        };
+        assert_eq!(
+            held.cause(),
+            BackpressureCause::QueueFull,
+            "the background seat is held and its line is full"
+        );
+        let epoch = owner
+            .retire_disk_ivf_erasure(key, fixture.first)
+            .await
+            .expect("the retirement is admitted while the background line is full");
+        assert_eq!(epoch, 1);
+        let read = published.read().unwrap();
+        let pinned = read.records().pin_snapshot().unwrap();
+        assert_eq!(
+            GenerationSubjectErased::ivf_retired_epoch(pinned.phase().transaction()).unwrap(),
+            1
+        );
+        drop((pinned, read, line, slot, published));
         owner.close().await;
     });
 }

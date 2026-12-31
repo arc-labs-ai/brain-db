@@ -13,6 +13,7 @@ use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 
 use crate::space_schema::SchemaRebuildTicket;
+use crate::tables::entity_mention::TagGeneration;
 use crate::tables::scope::RowScope;
 
 /// Stage 3 borrows the same source and schema snapshot used by detection and composition.
@@ -168,6 +169,9 @@ pub struct PreparedAssertionSet {
     effects: PreparedAssertionEffects,
     ticket: Option<SchemaRebuildTicket>,
     trace: ResolutionTrace,
+    /// The tag generation the preparing transaction keyed the space under:
+    /// every keyed entry of the preparation is computed under it.
+    tag_generation: TagGeneration,
 }
 
 impl PreparedAssertionSet {
@@ -198,6 +202,12 @@ impl PreparedAssertionSet {
 
     pub const fn ticket(&self) -> Option<&SchemaRebuildTicket> {
         self.ticket.as_ref()
+    }
+
+    /// The tag generation the preparation's keyed entries are computed
+    /// under.
+    pub const fn tag_generation(&self) -> TagGeneration {
+        self.tag_generation
     }
 
     pub fn into_parts(
@@ -238,6 +248,7 @@ pub fn prepare_set(
     rows: AssertionSetRows,
     effects: PreparedAssertionEffects,
     ticket: Option<SchemaRebuildTicket>,
+    tag_generation: TagGeneration,
 ) -> Result<PreparedAssertionSet, OwnerRefusal> {
     if rows.key() != effects.key
         || rows.source_revision() != effects.source_revision
@@ -257,6 +268,7 @@ pub fn prepare_set(
         effects,
         ticket,
         trace: ResolutionTrace::new(crate::space_derivation::MAX_RESULT_KEYS),
+        tag_generation,
     })
 }
 

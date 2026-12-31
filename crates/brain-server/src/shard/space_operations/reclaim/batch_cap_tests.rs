@@ -97,7 +97,10 @@ fn a_budget_above_the_transaction_member_limit_reclaims_one_full_transaction() {
                     let transaction =
                         SpaceTransactionPayload::decode(&message.records[0].payload).unwrap();
                     assert_eq!(transaction.members().len(), MAX_SPACE_TRANSACTION_OPS);
-                    message.reply.send(Ok(vec![Lsn(1)])).unwrap();
+                    message
+                        .reply
+                        .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(Lsn(1))]))
+                        .unwrap();
                 };
                 let (count, ()) =
                     tokio::join!(owner.reclaim_expired(namespace, space, 100, budget), sync);

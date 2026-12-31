@@ -36,8 +36,13 @@ const SHARED_SESSION: u64 = 11;
 const EVENT_SESSION: u64 = 12;
 const OTHER_SESSION: u64 = 13;
 const EVENT_TIME: u64 = 1_700_000_000_000_000_000;
-// The unbound span leaves all of the candidates in discovery coverage.
-const CUE: &str = "Iris recorded summary";
+// The cue names no entity and no relation, so no member claim bounds the
+// answer to one memory: every candidate stays in discovery coverage.
+const CUE: &str = "summary";
+// Names the recorder and the relation: the recorded fact is a member claim,
+// so the answer is that claim's one memory, with its fact and event as
+// evidence.
+const BOUND_CUE: &str = "Iris recorded summary";
 const EVENT_TEXT: &str = "Iris recorded amber at 2023-11-14T22:13:20Z.";
 const EVENT_TIMESTAMP: &str = "2023-11-14T22:13:20Z";
 const NEIGHBOUR_TEXT: &str = "ébauche at dawn.";
@@ -81,6 +86,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
     let embed = KeywordDispatcher::new(
         &[
             ("iris recorded", 0),
+            (CUE, 0),
             ("dispatch", 0),
             ("transfer", 0),
             ("courier", 0),
@@ -250,7 +256,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
                 expected_decisions,
                 "record-time bound {as_of:?}, limit {limit}"
             );
-            assert_evidence(multihop, novel, &[Memory(novel), Fact(fact), Event(event)]);
+            assert_evidence(multihop, novel, &[Memory(novel)]);
             assert_evidence(multihop, first, &[Memory(first), Memory(repeat)]);
             assert_evidence(multihop, other, &[Memory(other)]);
             assert_evidence(multihop, repeat, &[]);
@@ -282,26 +288,6 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_eq!(novel_hit.session_id, EVENT_SESSION);
             assert_eq!(novel_hit.text, EVENT_TEXT);
             assert_eq!(novel_hit.exchange[0].text, EVENT_TEXT);
-            let [claim] = &novel_hit.claims[..] else {
-                panic!("one claim on the novel hit: {:?}", novel_hit.claims);
-            };
-            assert_eq!(
-                claim.value,
-                brain_protocol::ClaimValueWire::Literal {
-                    text: "amber".into()
-                }
-            );
-            assert_eq!(claim.subject_text, "Iris");
-            assert_eq!(
-                claim
-                    .holder
-                    .as_ref()
-                    .and_then(|holder| holder.name.as_deref()),
-                Some("Iris")
-            );
-            assert_eq!(claim.relation.label, "recorded");
-            assert_eq!(claim.event_at_unix_nanos, Some(EVENT_TIME));
-            assert_eq!(claim.polarity, brain_core::nodes::Polarity::Positive);
             let other_hit = hit(&answer.memories, other);
             exchange(other_hit, &[other]);
             assert_eq!(other_hit.session_id, OTHER_SESSION);
@@ -337,6 +323,58 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_hydration_budget(&answer);
         }
     }
+
+    // A cue binding the recorded fact answers with that claim's one memory,
+    // whose coverage evidence is the memory, its fact and its event.
+    let bound = recall_final(
+        &mut client,
+        RecallRequest {
+            cue_text: BOUND_CUE.into(),
+            max_results: 4,
+            ..recall.clone()
+        },
+    )
+    .await;
+    assert_eq!(ids(&bound), [novel]);
+    assert_evidence(
+        multihop(&bound),
+        novel,
+        &[Memory(novel), Fact(fact), Event(event)],
+    );
+    let novel_hit = hit(&bound.memories, novel);
+    let [claim] = &novel_hit.claims[..] else {
+        panic!("one claim on the novel hit: {:?}", novel_hit.claims);
+    };
+    assert_eq!(
+        claim.value,
+        brain_protocol::ClaimValueWire::Literal {
+            text: "amber".into()
+        }
+    );
+    assert_eq!(claim.subject_text, "Iris");
+    assert_eq!(
+        claim
+            .holder
+            .as_ref()
+            .and_then(|holder| holder.name.as_deref()),
+        Some("Iris")
+    );
+    assert_eq!(claim.relation.label, "recorded");
+    // The event's time is the cited assertion's, not an authored claim time.
+    assert_eq!(claim.event_at_unix_nanos, None);
+    assert!(claim
+        .assertion_times
+        .as_ref()
+        .expect("the claim's cited assertion times")
+        .iter()
+        .any(|citation| matches!(
+            citation.time,
+            brain_core::nodes::ProjectedAssertionTime::Stated { bounds, .. }
+            if bounds.start() == brain_core::nodes::AssertionTimeBound::Known(
+                brain_core::time::TimePoint::Instant(i128::from(EVENT_TIME)),
+            )
+        )));
+    assert_eq!(claim.polarity, brain_core::nodes::Polarity::Positive);
 
     let metadata_only = recall_final(
         &mut client,
@@ -377,6 +415,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
     )
     .await;
     let event_recall = RecallRequest {
+        cue_text: BOUND_CUE.into(),
         session_filter: Some(vec![EVENT_SESSION]),
         ..recall
     };

@@ -936,7 +936,6 @@ mod tests {
         use brain_storage::frames::segment::VectorSegment;
 
         use crate::entity::keys::KeystoreEntityKeys;
-        use crate::registry::keys::keystore_names;
 
         let directory = tempfile::tempdir().unwrap();
         let signer = LogSigner::generate().unwrap();
@@ -947,8 +946,7 @@ mod tests {
         )
         .unwrap();
         let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
-        let (namespace, space) = keystore_names(scope());
-        let keys = KeystoreEntityKeys::new(keystore, ring, namespace, space);
+        let keys = KeystoreEntityKeys::for_space(keystore, ring, scope());
         keys.mint_space_key().unwrap();
         keys.mint_space_payload_key().unwrap();
         keys.mint_subject(KEY.subject.unwrap()).unwrap();

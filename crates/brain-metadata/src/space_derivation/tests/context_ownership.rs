@@ -394,11 +394,13 @@ fn add_spelling(db: &crate::MetadataDb, entity: EntityId, spelling: &str) {
 }
 
 fn name_key(name: &str) -> OpenReferenceKey {
-    OpenReferenceKey::name(&keys(), name).unwrap().unwrap()
+    OpenReferenceKey::name(&keys(), crate::TagGeneration::FIRST, name)
+        .unwrap()
+        .unwrap()
 }
 
 fn description_key(description: &str) -> OpenReferenceKey {
-    OpenReferenceKey::description(&keys(), description)
+    OpenReferenceKey::description(&keys(), crate::TagGeneration::FIRST, description)
         .unwrap()
         .unwrap()
 }
@@ -455,7 +457,9 @@ fn pending_reference_proposals(db: &crate::MetadataDb) -> Vec<(MergeId, EntityId
 
 /// The holder of the description `words` scoped to `anchor`.
 fn holder_of(db: &crate::MetadataDb, words: &str, anchor: Option<EntityId>) -> DescriptionHolder {
-    let tag = description_tag(&keys(), words, anchor).unwrap().unwrap();
+    let tag = description_tag(&keys(), crate::TagGeneration::FIRST, words, anchor)
+        .unwrap()
+        .unwrap();
     let txn = db.write_txn().unwrap();
     let found = description_holder(&txn, scope(), tag).unwrap();
     txn.abort().unwrap();
@@ -494,7 +498,7 @@ fn opened_named(
 /// describing an open entity keeps it.
 fn give_description(db: &crate::MetadataDb, entity: EntityId, description: &str) {
     let txn = db.write_txn().unwrap();
-    let tag = description_tag(&keys(), description, None)
+    let tag = description_tag(&keys(), crate::TagGeneration::FIRST, description, None)
         .unwrap()
         .unwrap();
     keep_words(
@@ -800,9 +804,14 @@ fn my_boss_is_one_open_entity_per_speaker() {
             domain.speaker
         );
         let first = entity_named(&db, domain.speaker).expect("the first speaker");
-        let anchored = OpenReferenceKey::anchored_description(&keys(), "boss", Some(first))
-            .unwrap()
-            .unwrap();
+        let anchored = OpenReferenceKey::anchored_description(
+            &keys(),
+            crate::TagGeneration::FIRST,
+            "boss",
+            Some(first),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(waiting(&db, anchored).len(), 1, "{}", domain.speaker);
     }
 }

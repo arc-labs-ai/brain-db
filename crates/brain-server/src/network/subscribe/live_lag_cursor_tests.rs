@@ -91,7 +91,7 @@ async fn notice_after(
     let (hub, tx) = test_hub();
     let business = LiveFeed(hub.subscribe_shard(0).unwrap());
     let hints = hub.journal_hints[0].subscribe();
-    let registry = SubscriptionRegistry::new(hub, 1);
+    let registry = SubscriptionRegistry::new(hub, 1, crate::connection::ConnectionTasks::new());
     let slot = registry.reserve(STREAM, space()).unwrap();
     let (frame_tx, frame_rx) = flume::unbounded();
     let delivery = Delivery {

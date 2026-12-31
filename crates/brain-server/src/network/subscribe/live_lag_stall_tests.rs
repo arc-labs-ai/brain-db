@@ -61,7 +61,7 @@ async fn a_slow_consumer_of_the_business_feed_is_told_what_it_missed() {
     // Events evicted from the broadcast before the stalled subscription reads them: any
     // positive count shows the gap; three makes it distinct from every other count asserted.
     let evicted = 3;
-    let registry = SubscriptionRegistry::new(hub, 2);
+    let registry = SubscriptionRegistry::new(hub, 2, crate::connection::ConnectionTasks::new());
 
     // The stall: the slow subscription's outgoing queue holds one frame and is already full.
     let (slow_tx, slow_rx) = flume::bounded(1);

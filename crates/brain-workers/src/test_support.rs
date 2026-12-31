@@ -239,7 +239,7 @@ impl brain_planner::executor::context::NamespaceKeySources for SubjectsKeySource
             keys.admit_subject(*s, dk);
         }
         Ok(brain_planner::executor::context::NamespaceKeys {
-            entity: Arc::new(keys),
+            entity: Arc::new(brain_metadata::EveryScopeEntityKeys::new(Arc::new(keys))),
             space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
         })
     }

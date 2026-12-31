@@ -10,14 +10,12 @@ use brain_metadata::tables::edge::{
     list_memory_edges_to_checked,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::{EntityKeys, GenerationReadKeys, RowScope, SubjectDataKeys};
+use brain_metadata::{EntityKeys, GenerationReadKeys, RowScope, SpaceEntityKeys, SubjectDataKeys};
 use redb::{ReadTransaction, ReadableTable};
 
 use super::context::QueryCues;
 use super::path::search_scoped_memories;
-use super::{
-    ExecError, ExecutorContext, QueryDeadline, ResidentSpaceRead, SharedMetadataDb, TxnSnapshot,
-};
+use super::{ExecError, ExecutorContext, QueryDeadline, ResidentSpaceRead, TxnSnapshot};
 use crate::plan::common::SessionScope;
 
 const EDGE_ENTRIES: usize = 4096;
@@ -25,7 +23,9 @@ const VECTOR_ROWS: usize = 100_000;
 const FRAME_CACHE_BYTES: usize = 512 * std::mem::size_of::<(u128, [f32; VECTOR_DIM])>();
 
 pub enum ReasoningRead<'a> {
-    Namespace(StoreRead, SharedMetadataDb),
+    /// A tenant store's snapshot, with the entity keys of the one space the
+    /// reasoning reads, or `None` when that space has none.
+    Namespace(StoreRead, Option<SpaceEntityKeys>),
     Exact(&'a ReadTransaction, &'a GenerationReadKeys),
 }
 
@@ -43,16 +43,14 @@ impl Deref for ReasoningRead<'_> {
 impl ReasoningRead<'_> {
     pub fn subject_keys(&self) -> Option<&dyn SubjectDataKeys> {
         match self {
-            Self::Namespace(_, store) => store.subject_keys(),
+            Self::Namespace(_, keys) => keys.as_deref().map(|keys| keys as &dyn SubjectDataKeys),
             Self::Exact(_, keys) => Some(*keys),
         }
     }
 
     pub fn entity_keys(&self) -> Option<&dyn EntityKeys> {
         match self {
-            Self::Namespace(_, store) => {
-                store.entity_keys().ok().map(|keys| keys as &dyn EntityKeys)
-            }
+            Self::Namespace(_, keys) => keys.as_deref().map(|keys| keys as &dyn EntityKeys),
             Self::Exact(_, keys) => Some(*keys),
         }
     }
@@ -150,7 +148,10 @@ impl ReasoningContext for ExecutorContext {
     fn read(&self) -> Result<ReasoningRead<'_>, ExecError> {
         let store = self.tenant_store()?;
         let txn = store.read_txn().map_err(read_error)?;
-        Ok(ReasoningRead::Namespace(txn, store))
+        Ok(ReasoningRead::Namespace(
+            txn,
+            store.entity_keys(ReasoningContext::scope(self)).ok(),
+        ))
     }
 
     fn scope(&self) -> RowScope {

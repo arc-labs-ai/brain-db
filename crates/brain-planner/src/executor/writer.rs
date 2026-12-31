@@ -174,6 +174,10 @@ pub enum WriterError {
     /// ours.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The write's deadline passed before its space's publication turn
+    /// came; nothing was logged.
+    #[error("overloaded: the space's write order cannot meet the write's deadline")]
+    PublicationTurnDeadline,
     #[error("memory index pending capacity: requested {requested}, available {available}")]
     PendingIndexFull { requested: usize, available: usize },
     #[error(transparent)]

@@ -22,7 +22,7 @@ use brain_ops::{NativeSpaceRead, OpError};
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::schema::{parse_schema, validate, SchemaItem};
 use brain_protocol::SchemaGetRequest;
-use brain_storage::{wal::Lsn, SpaceGenerationPaths};
+use brain_storage::SpaceGenerationPaths;
 use published_space::{PublishedSpace, NAMESPACE_NAME};
 
 struct NopDispatcher;
@@ -73,12 +73,11 @@ fn seed_ticket_declaration(fixture: &PublishedSpace, space: SpaceId) {
         at_unix_nanos: 1,
     };
     let request = SpaceSchemaRequest::new(origin, SpaceSchemaMode::Merge(declarations), 1).unwrap();
-    commit_space_schema(
-        brain_metadata::StatementWriteTransaction::begin(&records, None).unwrap(),
-        &request,
-        Lsn(1),
-    )
-    .unwrap();
+    let txn = brain_metadata::StatementWriteTransaction::begin(&records, None).unwrap();
+    let position = txn
+        .next_fixture_position(brain_metadata::RowScope::new(namespace, identity.space()))
+        .unwrap();
+    commit_space_schema(txn, &request, position).unwrap();
 }
 
 fn get(fixture: &PublishedSpace, space: SpaceId) -> Result<ResponseBody, OpError> {

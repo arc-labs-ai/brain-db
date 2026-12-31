@@ -750,7 +750,8 @@ pub struct ResidentRecall {
     statement_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
     statement_lanes: StatementLanes<'static>,
     occurrence_names: Option<Arc<brain_metadata::GenerationReadKeys>>,
-    memory_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
+    /// The statement documents published when the recall's snapshot opened.
+    published_statements: Option<brain_index::PublishedStatements>,
     statement_vectors: Option<(Arc<ResidentSpaceVectors>, StatementVectorWidth)>,
     /// The space's answered questions, kept when the question lane was
     /// admitted; a passage recall measures its relevance populations from them.
@@ -1156,8 +1157,9 @@ fn vector_match_facet(
 }
 
 impl ResidentRecall {
-    /// The recall's page: the candidates a disk probe keeps, and the depth a disk index
-    /// build calibrates for.
+    /// The recall's page: the most results the shaped answer returns, and the depth a disk
+    /// index build calibrates for. A disk probe keeps the vector lane's full
+    /// [`VECTOR_CANDIDATES`](brain_planner::query::VECTOR_CANDIDATES), whatever the page.
     pub fn page_limit(&self) -> std::num::NonZeroUsize {
         let limit = match self.request.max_results {
             0 => DEFAULT_RECALL_RESULTS,
@@ -1218,10 +1220,10 @@ impl ResidentRecall {
             query_vector,
             cue_embed,
             statement_retriever: Some(Arc::clone(&ctx.lexical_retriever)),
-            memory_retriever: Some(Arc::clone(&ctx.lexical_retriever)),
             trace_identity: None,
             proof_authorization,
             occurrence_names: None,
+            published_statements: None,
             statement_vectors: None,
             answered_questions: None,
             memory_access: None,
@@ -1236,6 +1238,54 @@ impl ResidentRecall {
     pub fn with_occurrence_names(mut self, keys: Arc<brain_metadata::GenerationReadKeys>) -> Self {
         self.occurrence_names = Some(keys);
         self
+    }
+
+    /// Open the recall's records snapshot with `open`, and pin beside it the
+    /// statement documents published when it opened. The statement lanes
+    /// search exactly those documents and the snapshot's pending changes, so
+    /// a publication that lands while the recall runs never changes their
+    /// candidates, scores or order.
+    pub fn open_with_published_statements<T>(
+        &mut self,
+        resident: &ResidentSpaceRead,
+        mut open: impl FnMut() -> Result<T, OpError>,
+    ) -> Result<T, OpError> {
+        let Some(retriever) = self.statement_retriever.clone() else {
+            return open();
+        };
+        let identity = resident.identity();
+        let refused = |error: ResidentSpaceRecordsError| {
+            resident_recall_execution_error(identity, error.into())
+        };
+        let generation = brain_index::LexicalGenerationIdentity::new(
+            *identity.namespace().as_bytes(),
+            *identity.space().0.as_bytes(),
+            *identity.generation().as_bytes(),
+        )
+        .map_err(|error| refused(ResidentSpaceRecordsError::SearchIndex(error.to_string())))?;
+        let scope = resident.scope();
+        let mut opened = None;
+        let published = retriever
+            .published_statements(
+                brain_index::SpaceAddress::new(scope.namespace(), scope.space()),
+                generation,
+                &mut || opened = Some(open()),
+            )
+            .map_err(|error| {
+                refused(match error {
+                    brain_index::LexicalError::Withdrawn { .. } => {
+                        ResidentSpaceRecordsError::SearchWithdrawn(error)
+                    }
+                    error => ResidentSpaceRecordsError::PublishedStatements(error),
+                })
+            })?;
+        let snapshot = opened.ok_or_else(|| {
+            refused(ResidentSpaceRecordsError::SearchIndex(
+                "statement publications opened no records snapshot".into(),
+            ))
+        })??;
+        self.published_statements = Some(published);
+        Ok(snapshot)
     }
 
     pub fn with_statement_search(
@@ -1486,9 +1536,13 @@ impl ResidentRecall {
             resident_recall_execution_error(resident.identity(), error.into())
         };
         if let Some(read_keys) = planned.recall.occurrence_names.take() {
-            let snapshot = resident
-                .open_recall_snapshot(read_keys)
-                .map_err(open_error)?;
+            let snapshot = planned
+                .recall
+                .open_with_published_statements(resident, || {
+                    resident
+                        .open_recall_snapshot(Arc::clone(&read_keys))
+                        .map_err(open_error)
+                })?;
             planned.execute_on_snapshot(
                 resident,
                 (snapshot.records(), Some(snapshot.keys())),
@@ -1498,7 +1552,11 @@ impl ResidentRecall {
                 None,
             )
         } else {
-            let snapshot = resident.pin_snapshot().map_err(open_error)?;
+            let snapshot = planned
+                .recall
+                .open_with_published_statements(resident, || {
+                    resident.pin_snapshot().map_err(open_error)
+                })?;
             planned.execute_on_snapshot(resident, (&snapshot, None), None, deadline, keys, None)
         }
     }
@@ -1522,7 +1580,9 @@ impl PlannedResidentRecall {
         self.planned.vector_share_start()
     }
 
-    /// The recall's page: the candidates a disk probe keeps.
+    /// The recall's page: the most results the shaped answer returns. A disk probe keeps
+    /// the vector lane's full
+    /// [`VECTOR_CANDIDATES`](brain_planner::query::VECTOR_CANDIDATES), whatever the page.
     pub fn page_limit(&self) -> std::num::NonZeroUsize {
         self.recall.page_limit()
     }
@@ -1668,7 +1728,9 @@ impl PlannedResidentRecall {
             projected.borrow_mut().push(row);
             Ok(())
         };
-        // A later statement searcher covers changes already settled in this snapshot.
+        // The statement lanes read the documents published when this snapshot
+        // opened, with the snapshot's pending changes in place of theirs.
+        let published_statements = recall.published_statements.take();
         let statement_tail = recall
             .statement_retriever
             .as_ref()
@@ -1681,24 +1743,33 @@ impl PlannedResidentRecall {
                         OpError::RecallRecords,
                     )
                 };
-                if let Some(keys) = occurrence_names {
-                    return crate::index::text_indexer::read_statement_tail(
+                let published = published_statements.ok_or_else(|| {
+                    records_error(
+                        "statement search requires the documents published when its snapshot \
+                         opened"
+                            .into(),
+                    )
+                })?;
+                let tail = if let Some(keys) = occurrence_names {
+                    crate::index::text_indexer::read_statement_tail(
                         txn,
                         identity,
                         phase.scope(),
                         keys,
                     )
-                    .map_err(|error| records_error(error.to_string()));
-                }
-                let pending = brain_metadata::pending_lexical_change_count(txn)
-                    .map_err(|error| records_error(error.to_string()))?;
-                if pending == 0 {
-                    Ok(StatementTail::default())
+                    .map_err(|error| records_error(error.to_string()))?
                 } else {
-                    Err(records_error(
-                        "statement tail requires generation read keys".into(),
-                    ))
-                }
+                    let pending = brain_metadata::pending_lexical_change_count(txn)
+                        .map_err(|error| records_error(error.to_string()))?;
+                    if pending != 0 {
+                        return Err(records_error(
+                            "statement tail requires generation read keys".into(),
+                        ));
+                    }
+                    StatementTail::default()
+                };
+                tail.with_published(published)
+                    .map_err(|error| records_error(error.to_string()))
             })
             .transpose()?;
         let mut inputs = recall
@@ -1707,13 +1778,18 @@ impl PlannedResidentRecall {
             .with_hit_row_projector(&project_hit)
             .with_proof_authorization(recall.proof_authorization)
             .read_at(now)
+            .scored_at_snapshot(
+                snapshot.phase().transaction(),
+                snapshot.phase().scope(),
+                req.as_of_record_time_unix_nanos,
+            )
+            .map_err(|error| OpError::space_records(error, OpError::RecallRecords))?
             .with_salience_floor(req.salience_floor)
             .with_text(req.include_text)
             .with_statement_lanes(statement_lanes, recall.planner_config.statement_candidates)
             .with_passage_search(
                 occurrence_names.map(|keys| keys as &dyn brain_metadata::EntityKeys),
                 &admits_mention,
-                recall.memory_retriever.as_deref(),
                 sessions,
                 kind,
                 req.include_graph,
@@ -2258,7 +2334,6 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
 
 struct ResidentTraceStages<'a> {
     lexical: Option<ResidentTraceLane<'a>>,
-    lexical_source: Option<&'static str>,
     statements: Vec<(RecallTraceLane, ResidentTraceLane<'a>)>,
     statement_sources: &'a [RecallTraceStatementSource],
     semantic: Option<ResidentTraceLane<'a>>,
@@ -2282,7 +2357,6 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             .map(|(_, lane)| ResidentTraceLane::from(lane));
         Self {
             lexical: metrics.lexical().map(ResidentTraceLane::from),
-            lexical_source: metrics.lexical_source(),
             statements: metrics
                 .statement_lanes()
                 .map(|(tag, lane)| (statement_trace_lane(tag), ResidentTraceLane::from(lane)))
@@ -2449,9 +2523,6 @@ fn resident_recall_trace(
         RecallTraceLane::MemoryLexical,
         stages.lexical.as_ref(),
     );
-    if let Some(source) = stages.lexical_source {
-        write!(lexical.status_detail, " source={source}").expect("writing to String");
-    }
     lexical.status_detail.push_str(" | ");
     lexical.status_detail.push_str(&stages.operators);
     let mut retrievers = vec![
@@ -3817,7 +3888,6 @@ pub mod tests {
             statements: Vec::new(),
             statement_sources: &[],
             lexical: None,
-            lexical_source: None,
             semantic: None,
             graph: Some(ResidentTraceLane {
                 operator,
@@ -3869,7 +3939,6 @@ pub mod tests {
             statements: Vec::new(),
             statement_sources: &[],
             lexical: None,
-            lexical_source: None,
             semantic: None,
             graph: None,
             graph_only: &[],
@@ -3996,7 +4065,6 @@ pub mod tests {
             statements: Vec::new(),
             statement_sources: &[],
             lexical: None,
-            lexical_source: None,
             graph: None,
             graph_only: &[],
             diagnostics: None,
@@ -4656,12 +4724,12 @@ pub mod tests {
             cue_embed: CueEmbedReport::default(),
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
+            published_statements: None,
             statement_vectors: None,
             answered_questions: None,
             memory_access: None,
             ivf_offer: None,
             statement_lanes: StatementLanes::default(),
-            memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
             proof_authorization: [0; 32],
@@ -4735,12 +4803,12 @@ pub mod tests {
             cue_embed: CueEmbedReport::default(),
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
+            published_statements: None,
             statement_vectors: None,
             answered_questions: None,
             memory_access: None,
             ivf_offer: None,
             statement_lanes: StatementLanes::default(),
-            memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
             proof_authorization: [0; 32],
@@ -4969,6 +5037,38 @@ pub mod tests {
             .unwrap();
         assert_eq!(response.memories.len(), 1);
         response.memories.into_iter().next().unwrap()
+    }
+
+    /// A recall that searches statements reads them only beside the
+    /// statement documents published when its snapshot opened: executed on a
+    /// snapshot opened without pinning them, it is refused.
+    #[test]
+    fn a_statement_search_on_a_snapshot_opened_without_its_published_statements_is_refused() {
+        let (_root, _resident, permit) =
+            recall_test_resident_filed(10, Some(needle_every_hundredth));
+        let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(30), Arc::default());
+        let planned = passage_recall("needle")
+            .plan(&permit, &deadline, None)
+            .unwrap();
+        let snapshot = permit.pin_snapshot().unwrap();
+        let refused = planned
+            .execute_on_snapshot(
+                &permit,
+                (&snapshot, None),
+                None,
+                deadline,
+                recall_test_space_key,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                OpError::RecallRecords(ResidentSpaceRecordsError::SearchIndex(message))
+                    if message.contains("documents published when its snapshot opened")
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]

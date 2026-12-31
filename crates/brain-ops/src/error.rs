@@ -627,7 +627,9 @@ impl OpError {
                 }
                 ExecError::StoreAdmission(_)
                 | ExecError::WriterFailed(
-                    WriterError::PendingIndexFull { .. } | WriterError::StoreAdmission(_),
+                    WriterError::PendingIndexFull { .. }
+                    | WriterError::StoreAdmission(_)
+                    | WriterError::PublicationTurnDeadline,
                 ) => ErrorCode::Overloaded,
                 ExecError::WriterFailed(
                     WriterError::Internal(_)
@@ -720,6 +722,7 @@ fn writer_server_detail(error: &WriterError) -> Option<String> {
         WriterError::IdempotencyLookup(source) => Some(source.to_string()),
         WriterError::MetadataReopenRequired(source) => Some(source.to_string()),
         WriterError::NotFound { .. }
+        | WriterError::PublicationTurnDeadline
         | WriterError::Conflict(_)
         | WriterError::Refused(_)
         | WriterError::InvalidRequest(_)
@@ -1071,12 +1074,18 @@ mod tests {
         use std::num::NonZeroUsize;
 
         type AdmissionCase = (fn() -> StoreAdmission, &'static str);
-        let cases: [AdmissionCase; 2] = [
+        let cases: [AdmissionCase; 3] = [
             (
                 || StoreAdmission::Saturated {
                     capacity: NonZeroUsize::new(17).unwrap(),
                 },
                 "namespace store capacity of 17 is saturated",
+            ),
+            (
+                || StoreAdmission::Deadline {
+                    capacity: NonZeroUsize::new(17).unwrap(),
+                },
+                "no namespace store slot of 17 was released before the request deadline",
             ),
             (
                 || {

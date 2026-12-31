@@ -37,7 +37,7 @@ impl ComposeWindowLimits {
 /// refused by the provider as too long.
 pub const ASCII_BYTES_PER_TOKEN: usize = 4;
 
-/// Counts one token per [`ASCII_BYTES_PER_TOKEN`] ASCII bytes (rounded up)
+/// Counts one token per `ASCII_BYTES_PER_TOKEN` ASCII bytes (rounded up)
 /// and one per non-ASCII code point. A non-ASCII code point costs a whole
 /// token whatever its script, which over-counts most alphabetic scripts: the
 /// estimate errs toward dropping optional context early.

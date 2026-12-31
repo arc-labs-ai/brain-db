@@ -46,7 +46,7 @@ use tempfile::TempDir;
 mod support_derived;
 mod support_harness;
 
-use support_derived::{declare_fixture_vocabulary, memory_bytes, Client, Space};
+use support_derived::{declare_fixture_vocabulary, memory_bytes, Client, Space, POLL_DEADLINE};
 use support_harness::{install_multi_namespace_bounds, start_with_real_keystore};
 
 const NAMESPACE: &str = "tenant_encrypted_lexical";
@@ -176,6 +176,21 @@ async fn committed_fixture(path: &Path) -> [Owner; 2] {
             memory: MemoryId::from_raw(memory.memory_id),
             statement: StatementId::from(statement.statement_id),
         });
+    }
+    // The fixture is committed once both spaces are quiescent: nothing is left
+    // for a later boot to publish into their indexes.
+    for input in INPUTS {
+        tokio::time::timeout(POLL_DEADLINE, async {
+            while !client
+                .space_status(input.space, input.subject)
+                .await
+                .quiescent
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{:?} never became quiescent", input.space));
     }
     drop(client);
     server.stop().await;

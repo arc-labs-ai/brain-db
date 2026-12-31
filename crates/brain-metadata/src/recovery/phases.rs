@@ -144,12 +144,16 @@ impl ReplayedStatementPhase {
         txn: &StatementWriteTransaction,
         db: &MetadataDb,
     ) -> Result<(), MetadataSinkError> {
-        let keys = db
-            .entity_keys()
-            .ok()
-            .map(|keys| keys as &dyn crate::SubjectDataKeys);
-        txn.stage_statement_publication(self.scope, self.lsn, 0, self.prepared_at, keys)
-            .map_err(transient)?;
+        let keys = db.entity_keys(self.scope).ok();
+        txn.stage_statement_publication(
+            self.scope,
+            self.lsn,
+            0,
+            self.prepared_at,
+            keys.as_deref()
+                .map(|keys| keys as &dyn crate::SubjectDataKeys),
+        )
+        .map_err(transient)?;
         Ok(())
     }
 }
@@ -174,9 +178,10 @@ impl MetadataDb {
 }
 
 impl MetadataDb {
-    /// Replay an `EntityCreate` body: rebuild the identity row and
-    /// re-seal its first mention, so the replayed entity carries the
-    /// same tag and the same name the write produced.
+    /// Replay an `EntityCreate` body: rebuild the identity row, its tag
+    /// computed under the store's tag generation at the record's position,
+    /// and re-seal its first mention, so the replayed entity carries the
+    /// tag and the name the write produced in that position's order.
     fn apply_entity_create(
         &self,
         lsn: u64,
@@ -185,11 +190,11 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         let b = decode_entity_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create decode: {e}")))?;
-        // The WAL body carries the identity row, so it already carries
-        // the owning scope — recovery re-stamps the exact same one.
+        // The WAL body carries the owning scope — recovery re-stamps the
+        // exact same one.
         let scope = b.scope();
-        let id = b.row.entity_id();
-        let entity_type = b.row.entity_type();
+        let id = b.entity_id();
+        let entity_type = b.entity_type();
         let attributes = if b.mention.attributes_blob.is_empty() {
             AttributeIntent::Unchanged
         } else {
@@ -197,8 +202,9 @@ impl MetadataDb {
         };
         let mention = b.mention.to_mention(attributes);
         let keys = self
-            .entity_keys()
+            .entity_keys(scope)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create keys: {e}")))?;
+        let keys = &*keys;
         self.replay_graph_member(scope, lsn, timestamp_ns, |wtxn| {
             let mut accepted = false;
             let owner = entity_row_owner(wtxn, id)?;
@@ -278,10 +284,10 @@ impl MetadataDb {
                     "replayed entity tombstone refused at write time; skipping",
                 );
             } else {
-                let keys = self.entity_keys().map_err(|e| {
+                let keys = self.entity_keys(b.scope()).map_err(|e| {
                     MetadataSinkError::Corruption(format!("entity_tombstone keys: {e}"))
                 })?;
-                match entity_tombstone(wtxn, keys, id) {
+                match entity_tombstone(wtxn, &*keys, id) {
                     Ok(_) => accepted = true,
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
@@ -326,8 +332,9 @@ impl MetadataDb {
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_update decode: {e}")))?;
         let id = EntityId::from(b.id);
         let keys = self
-            .entity_keys()
+            .entity_keys(b.scope())
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_update keys: {e}")))?;
+        let keys = &*keys;
         self.replay_graph_member(b.scope(), lsn, timestamp_ns, |wtxn| {
             let mut accepted = false;
             let owner = entity_row_owner(wtxn, id)?;
@@ -606,8 +613,9 @@ impl MetadataDb {
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_rename decode: {e}")))?;
         let id = EntityId::from(b.id);
         let keys = self
-            .entity_keys()
+            .entity_keys(b.scope())
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_rename keys: {e}")))?;
+        let keys = &*keys;
         self.replay_graph_member(b.scope(), lsn, timestamp_ns, |wtxn| {
             let mut accepted = false;
             let owner = entity_row_owner(wtxn, id)?;
@@ -747,8 +755,9 @@ impl MetadataDb {
                 // path believes; refusing to boot does not. The guard above
                 // means a statement that DID materialise is skipped before we
                 // get here, so nothing already durable is dropped.
+                let keys = self.entity_keys(scope).ok();
                 let created = wtxn
-                    .authored_citations(scope, &s, self.entity_keys().ok().map(|keys| keys as _))
+                    .authored_citations(scope, &s, keys.as_deref().map(|keys| keys as _))
                     .and_then(|citations| {
                         let id = statement_create(
                             wtxn,
@@ -848,12 +857,9 @@ impl MetadataDb {
             };
             if !already {
                 let scope = b.new.scope();
+                let keys = self.entity_keys(scope).ok();
                 let updated = wtxn
-                    .authored_citations(
-                        scope,
-                        &new_s,
-                        self.entity_keys().ok().map(|keys| keys as _),
-                    )
+                    .authored_citations(scope, &new_s, keys.as_deref().map(|keys| keys as _))
                     .and_then(|citations| {
                         let id = statement_supersede(
                             wtxn,
@@ -1539,10 +1545,8 @@ mod tests {
     use crate::recovery::phase_bodies::{
         encode_entity_create, encode_entity_tombstone, EntityTombstoneBody,
     };
-    use crate::tables::entity::{flags, EntityMetadata};
-    use crate::tables::entity_mention::{
-        fixture_entity_keys, InMemoryEntityKeys, NameTagKey, FIXTURE_SUBJECT,
-    };
+    use crate::tables::entity::flags;
+    use crate::tables::entity_mention::{fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT};
 
     const NOW: u64 = 1_700_000_000_000_000_000;
 
@@ -1581,13 +1585,12 @@ mod tests {
 
     /// An entity-create body for `e`, named by the fixture subject.
     fn create_body(e: &Entity, scope: RowScope) -> Vec<u8> {
-        let tag = keys()
-            .name_tag(e.entity_type, &normalize_name(fixture_name(e)))
-            .expect("fixture keys hold a tag key");
-        encode_entity_create(&crate::recovery::phase_bodies::EntityCreateBody {
-            row: EntityMetadata::new_identity(e.id, scope, e.entity_type, tag),
-            mention: mention_body(fixture_name(e), NOW),
-        })
+        encode_entity_create(&crate::recovery::phase_bodies::EntityCreateBody::new(
+            e.id,
+            scope,
+            e.entity_type,
+            mention_body(fixture_name(e), NOW),
+        ))
     }
 
     use crate::tables::scope::RowScope;
@@ -4810,7 +4813,9 @@ define predicate admires {
                     .unwrap()
                     .unwrap();
                 for spelling in entity.canonical_name.iter().chain(&entity.aliases) {
-                    let tag = subject_name_tag(&keys, spelling).unwrap().unwrap();
+                    let tag = subject_name_tag(&keys, crate::TagGeneration::FIRST, spelling)
+                        .unwrap()
+                        .unwrap();
                     names.insert((row_scope.namespace_id, row_scope.space_id_bytes, tag, id));
                 }
             }
@@ -4986,7 +4991,8 @@ define predicate admires {
             predicate_intern_hint: Some(("app".into(), "knows".into())),
             evidence_overflow: Vec::new(),
         });
-        db.apply_statement_create(41, NOW, &stmt_body).unwrap();
+        let at = crate::test_support::next_wal_position(&db, scope).raw();
+        db.apply_statement_create(at, NOW, &stmt_body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let filter = StatementListFilter::default();

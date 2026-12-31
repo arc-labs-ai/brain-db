@@ -20,6 +20,7 @@
 //! - a subject whose key is unopenable with **no destruction record** is
 //!   refused, because a purge looks exactly like that.
 
+use brain_metadata::test_support::FixtureGraphWrite;
 use std::sync::Arc;
 
 use brain_core::{
@@ -55,7 +56,6 @@ use brain_metadata::{
 };
 use redb::ReadableTable;
 
-const NS: &str = "acme";
 const SPACE: &str = "prod";
 const NOW: u64 = 1_700_000_000_000_000_000;
 const SEC: u64 = 1_000_000_000;
@@ -110,7 +110,11 @@ impl Deployment {
     /// minting nothing. What a restart does.
     fn reopen(&self, space: &str) -> Arc<Keys> {
         let ks = self.open_keystore(space).unwrap();
-        Arc::new(KeystoreEntityKeys::new(ks, self.ring(), NS, space))
+        Arc::new(KeystoreEntityKeys::for_space(
+            ks,
+            self.ring(),
+            labelled(space),
+        ))
     }
 
     fn state_path(&self, space: &str) -> std::path::PathBuf {
@@ -177,7 +181,7 @@ fn name_it(
     at: u64,
     spelling: &str,
 ) -> EntityId {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), NOW);
     let id = entity_resolve_or_create(
         &wtxn,
         keys.as_ref(),
@@ -187,7 +191,7 @@ fn name_it(
         &mention(subject, memory, at, spelling),
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -889,7 +893,7 @@ fn the_dedup_index_stops_answering_for_an_erased_memory() {
         let wtxn = db.write_txn().unwrap();
         let mac = ensure_dedup_mac(
             &wtxn,
-            db.subject_keys(),
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
             scope().namespace_id,
             space,
             Some(alice()),
@@ -923,7 +927,7 @@ fn the_dedup_index_stops_answering_for_an_erased_memory() {
     assert!(
         dedup_mac(
             &rtxn,
-            db.subject_keys(),
+            db.subject_keys(scope()).as_deref().map(|keys| keys as _),
             scope().namespace_id,
             space,
             Some(alice()),
@@ -1056,4 +1060,13 @@ fn phase_1_refuses_while_the_subjects_key_is_still_live() {
         matches!(err, Phase1Error::KeyStillLive),
         "a row must not be marked orphaned before the destruction that orphaned it: {err}",
     );
+}
+
+/// The space a test names by `label`, distinct for every label.
+fn labelled(label: &str) -> brain_metadata::RowScope {
+    let mut id = [0u8; 16];
+    for (slot, byte) in id.iter_mut().zip(label.bytes()) {
+        *slot = byte;
+    }
+    brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), id)
 }

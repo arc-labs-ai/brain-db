@@ -253,10 +253,11 @@ mod tests {
     use brain_core::{MemoryKind, SessionId, SubjectId, TrustTier};
     use brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
     use brain_metadata::space_stats::initialize_empty_derived_stats;
-    use brain_metadata::tables::memory::{flags, MemorySubject, MEMORIES_TABLE};
+    use brain_metadata::tables::memory::{flags, MemorySubject};
     use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
     use brain_metadata::tables::memory_source::{put_memory_source, MEMORY_SOURCE_TABLE};
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    use brain_metadata::test_support::FixtureGraphWrite;
     use brain_metadata::{
         apply_memory_count_delta, apply_transition, FailureCause, InMemoryEntityKeys,
         MemoryCountDelta, Obligation, OperationKey, PipelineStageState, ProgressChange, Stage,
@@ -267,7 +268,7 @@ mod tests {
         space_state::UnknownReason,
     };
     use brain_storage::NamespaceUuid;
-    use redb::{Database, ReadableDatabase, WriteTransaction};
+    use redb::{Database, ReadableDatabase};
 
     use super::*;
 
@@ -335,9 +336,6 @@ mod tests {
                 initialize_empty_derived_stats(&txn, SCOPE, generation).unwrap();
             }
             brain_metadata::initialize_settlement(&txn).unwrap();
-            for slot in 1..=10 {
-                put(&txn, &keys, SCOPE, &row(slot, SCOPE, None));
-            }
             apply_memory_count_delta(
                 &txn,
                 SCOPE,
@@ -347,6 +345,8 @@ mod tests {
             )
             .unwrap();
             txn.commit().unwrap();
+            let rows: Vec<_> = (1..=10).map(|slot| row(slot, SCOPE, None)).collect();
+            publish(&db, &keys, SCOPE, &rows.iter().collect::<Vec<_>>());
             Self {
                 db,
                 generation,
@@ -409,18 +409,36 @@ mod tests {
         }
     }
 
-    fn put(
-        txn: &WriteTransaction,
+    /// Store `rows` of `scope` with their text and publish them as one
+    /// applied member, as the shard's writer publishes an admitted write.
+    fn publish(
+        db: &Database,
         keys: &InMemoryEntityKeys,
         scope: RowScope,
-        row: &MemoryMetadata,
+        rows: &[&MemoryMetadata],
     ) {
-        let keying = MemoryKeying::of_row(scope, row).unwrap();
-        put_text_keyed(txn, Some(keys), &keying, row.memory_id(), TEXT.as_bytes()).unwrap();
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .insert(row.memory_id_bytes, row)
+        let write = FixtureGraphWrite::begin_bare(db, keys, scope, 11);
+        for row in rows {
+            let keying = MemoryKeying::of_row(scope, row).unwrap();
+            put_text_keyed(
+                &write,
+                Some(keys),
+                &keying,
+                row.memory_id(),
+                TEXT.as_bytes(),
+            )
             .unwrap();
+            write.write_memory_head(row);
+        }
+        write.publish();
+    }
+
+    /// Publish a changed head for `row`, leaving its stored text as it is.
+    fn publish_head(db: &Database, keys: &InMemoryEntityKeys, row: &MemoryMetadata) {
+        let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+        let write = FixtureGraphWrite::begin_bare(db, keys, scope, 11);
+        write.write_memory_head(row);
+        write.publish();
     }
 
     #[test]
@@ -440,10 +458,9 @@ mod tests {
         let subject = SubjectId::from_bytes([5; 16]);
         fixture.keys.admit_subject(subject, [6; 32]);
         let erased = row(3, SCOPE, Some(MemorySubject::new(subject).unwrap()));
+        publish(&fixture.db, &fixture.keys, SCOPE, &[&soft, &erased]);
+        publish(&fixture.db, &fixture.keys, foreign_scope, &[&foreign]);
         let txn = fixture.db.begin_write().unwrap();
-        for (scope, row) in [(SCOPE, &soft), (foreign_scope, &foreign), (SCOPE, &erased)] {
-            put(&txn, &fixture.keys, scope, row);
-        }
         {
             let mut sessions = txn.open_table(SESSIONS_TABLE).unwrap();
             for (scope, session_id, title) in [
@@ -691,12 +708,7 @@ mod tests {
         let fixture = Fixture::new(false);
         let mut forgotten = row(1, SCOPE, None);
         forgotten.set_flag(flags::ACTIVE, false);
-        let txn = fixture.db.begin_write().unwrap();
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .insert(forgotten.memory_id_bytes, &forgotten)
-            .unwrap();
-        txn.commit().unwrap();
+        publish_head(&fixture.db, &fixture.keys, &forgotten);
 
         assert!(matches!(
             fixture.detail(forgotten.memory_id(), 20),
@@ -717,16 +729,8 @@ mod tests {
         let subject = SubjectId::from_bytes([5; 16]);
         fixture.keys.admit_subject(subject, [6; 32]);
         let mut erased = row(4, SCOPE, Some(MemorySubject::new(subject).unwrap()));
-        let txn = fixture.db.begin_write().unwrap();
-        for (scope, row) in [
-            (SCOPE, &soft),
-            (SCOPE, &hard),
-            (other_scope, &foreign),
-            (SCOPE, &erased),
-        ] {
-            put(&txn, &fixture.keys, scope, row);
-        }
-        txn.commit().unwrap();
+        publish(&fixture.db, &fixture.keys, SCOPE, &[&soft, &hard, &erased]);
+        publish(&fixture.db, &fixture.keys, other_scope, &[&foreign]);
         assert!(fixture.keys.destroy_subject(subject));
         let detail = fixture.detail(soft.memory_id(), 29).unwrap();
         assert_eq!(detail.memory.text, TEXT);
@@ -752,12 +756,7 @@ mod tests {
         }
         // Erasure may clear the subject column while leaving sealed text behind.
         erased.subject_bytes = None;
-        let txn = fixture.db.begin_write().unwrap();
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .insert(erased.memory_id_bytes, &erased)
-            .unwrap();
-        txn.commit().unwrap();
+        publish_head(&fixture.db, &fixture.keys, &erased);
         assert!(matches!(
             fixture.detail(erased.memory_id(), 29),
             Err(MemoryDetailError::NotFound)
@@ -775,10 +774,12 @@ mod tests {
         let mut original = row(1, SCOPE, None);
         let mut replacement = row(2, SCOPE, None);
         assert!(original.link_replacement(&mut replacement));
-        let txn = fixture.db.begin_write().unwrap();
-        put(&txn, &fixture.keys, SCOPE, &original);
-        put(&txn, &fixture.keys, SCOPE, &replacement);
-        txn.commit().unwrap();
+        publish(
+            &fixture.db,
+            &fixture.keys,
+            SCOPE,
+            &[&original, &replacement],
+        );
         fixture.seed_pipeline(original.memory_id());
         let detail = fixture.detail(original.memory_id(), 20).unwrap();
         assert_eq!(

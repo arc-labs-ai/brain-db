@@ -4230,56 +4230,63 @@ mod memory_list_tests {
 
     #[test]
     fn memories_lifecycle_payload() {
+        use ciborium::{cbor, Value};
+
         fn decode<T: serde::de::DeserializeOwned>(
-            value: &serde_json::Value,
+            value: Result<Value, ciborium::value::Error>,
         ) -> Result<T, ciborium::de::Error<std::io::Error>> {
             let mut bytes = Vec::new();
-            ciborium::into_writer(value, &mut bytes).expect("encode fixture");
+            ciborium::into_writer(&value.expect("build fixture"), &mut bytes)
+                .expect("encode fixture");
             ciborium::from_reader(bytes.as_slice())
         }
 
-        use serde_json::json;
-
         let id = 1u64 << 16;
-        let history: MemoryHistoryRequest = decode(&json!({"memory_id": id})).unwrap();
+        let history: MemoryHistoryRequest = decode(cbor!({"memory_id" => id})).unwrap();
         assert_eq!((history.memory_id, history.limit), (u128::from(id), 50));
-        let related: MemoryRelatedRequest = decode(&json!({"memory_id": id})).unwrap();
+        let related: MemoryRelatedRequest = decode(cbor!({"memory_id" => id})).unwrap();
         assert_eq!(related.limit, 5);
-        assert!(decode::<MemoryRelatedRequest>(&json!({
-            "memory_id": id, "cursor": [1]
+        assert!(decode::<MemoryRelatedRequest>(cbor!({
+            "memory_id" => id, "cursor" => [1]
         }))
         .is_err());
-        let related: MemoryRelatedRequest = decode(&json!({
-            "memory_id": id, "limit": 100, "cursor": [1], "group": "same_exchange"
+        let related: MemoryRelatedRequest = decode(cbor!({
+            "memory_id" => id, "limit" => 100, "cursor" => [1], "group" => "same_exchange"
         }))
         .unwrap();
         assert_eq!(related.group, Some(MemoryRelatedGroupKind::SameExchange));
         assert_eq!(related.cursor, vec![1]);
 
         for invalid in [0, 101] {
-            let value = json!({"memory_id": id, "limit": invalid});
-            assert!(decode::<MemoryHistoryRequest>(&value).is_err());
-            assert!(decode::<MemoryRelatedRequest>(&value).is_err());
+            let value = || cbor!({"memory_id" => id, "limit" => invalid});
+            assert!(decode::<MemoryHistoryRequest>(value()).is_err());
+            assert!(decode::<MemoryRelatedRequest>(value()).is_err());
         }
-        for invalid in [json!(0), json!(id + 1), json!("not an id")] {
-            let value = json!({"memory_id": invalid});
-            assert!(decode::<MemoryHistoryRequest>(&value).is_err());
-            assert!(decode::<MemoryRelatedRequest>(&value).is_err());
-            assert!(decode::<MemorySupersedeRequest>(&json!({
-                "memory_id": invalid, "text": "replacement", "session_id": 0
+        for invalid in [
+            Value::from(0_u64),
+            Value::from(id + 1),
+            Value::from("not an id"),
+        ] {
+            let value = || cbor!({"memory_id" => invalid.clone()});
+            assert!(decode::<MemoryHistoryRequest>(value()).is_err());
+            assert!(decode::<MemoryRelatedRequest>(value()).is_err());
+            assert!(decode::<MemorySupersedeRequest>(cbor!({
+                "memory_id" => invalid.clone(), "text" => "replacement", "session_id" => 0
             }))
             .is_err());
-            assert!(decode::<RestoreRequest>(&value).is_err());
-            assert!(decode::<ReextractRequest>(&value).is_err());
+            assert!(decode::<RestoreRequest>(value()).is_err());
+            assert!(decode::<ReextractRequest>(value()).is_err());
         }
-        assert!(decode::<MemoryRelatedRequest>(&json!({
-            "memory_id": id, "group": "unknown"
+        assert!(decode::<MemoryRelatedRequest>(cbor!({
+            "memory_id" => id, "group" => "unknown"
         }))
         .is_err());
-        assert!(decode::<MemoryHistoryEntry>(&json!({"at": 1, "change": "unknown"})).is_err());
-        assert!(decode::<RestoreResponse>(&json!({"memory_id": id, "outcome": "queued"})).is_err());
-        assert!(decode::<ReextractResponse>(&json!({
-            "memory_id": id, "outcome": "restored", "write_lsn": 2
+        assert!(decode::<MemoryHistoryEntry>(cbor!({"at" => 1, "change" => "unknown"})).is_err());
+        assert!(
+            decode::<RestoreResponse>(cbor!({"memory_id" => id, "outcome" => "queued"})).is_err()
+        );
+        assert!(decode::<ReextractResponse>(cbor!({
+            "memory_id" => id, "outcome" => "restored", "write_lsn" => 2
         }))
         .is_err());
 

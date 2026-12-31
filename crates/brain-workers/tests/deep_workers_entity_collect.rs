@@ -89,6 +89,15 @@ fn open(path: &std::path::Path) -> MetadataDb {
     )
 }
 
+/// The store at `path` with no key source attached, the position of a store
+/// whose keys were destroyed.
+fn open_keyless(path: &std::path::Path) -> MetadataDb {
+    brain_metadata::test_support::open_unkeyed_fixture_store(
+        path,
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+}
+
 /// A fresh store keyed with `subjects`.
 fn store(subjects: &[SubjectId]) -> (tempfile::TempDir, MetadataDb, Arc<InMemoryEntityKeys>) {
     let dir = tempfile::tempdir().unwrap();
@@ -469,8 +478,8 @@ mod phase2_deadline {
             let db = open(&path).with_entity_keys(keyring(&[]));
             orphan_in(&db, SPACE, 7, &["Priya Patel"]);
         }
-        let db = open(&path);
-        assert!(db.entity_keys().is_err());
+        let db = open_keyless(&path);
+        assert!(db.entity_key_source().is_none());
         (dir, db)
     }
 
@@ -604,7 +613,7 @@ mod phase2_limit {
             orphan_in(&db, LATER_SPACE, 8, &["Omar Haddad"]);
         }
         // Keyless: neither scope can ever finish.
-        let db = open(&path);
+        let db = open_keyless(&path);
 
         let mut later_reported = false;
         for now in [

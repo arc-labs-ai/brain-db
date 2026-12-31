@@ -1244,7 +1244,13 @@ mod scope_tests {
                 .unwrap();
             brain_metadata::tables::memory_payload::put_text_self_scoped(
                 &wtxn,
-                store.subject_keys(),
+                store
+                    .subject_keys(brain_metadata::RowScope::new(
+                        ctx.caller_namespace,
+                        SpaceId::default(),
+                    ))
+                    .as_deref()
+                    .map(|keys| keys as _),
                 ids[i],
                 b"OAuth login flow is blocked",
             )

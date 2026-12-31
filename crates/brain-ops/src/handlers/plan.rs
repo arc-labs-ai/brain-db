@@ -324,7 +324,9 @@ fn fetch_trace_texts(
     let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("plan trace read_txn: {e}")))?;
-    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.executor.caller_scope())
+    let scope = ctx.executor.caller_scope();
+    let keys = store.subject_keys(scope);
+    let texts = TextReader::open(&rtxn, keys.as_deref().map(|keys| keys as _), scope)
         .map_err(|e| OpError::Internal(format!("plan trace open texts: {e}")))?;
 
     read_trace_texts(ids, &texts)

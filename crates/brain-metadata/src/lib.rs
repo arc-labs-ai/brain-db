@@ -57,6 +57,7 @@ pub mod page_cache;
 pub mod query_access;
 pub mod receipt_store;
 mod reclaim_counts;
+mod records_frontier;
 pub mod recovery;
 pub mod registry;
 pub mod relation;
@@ -113,6 +114,7 @@ mod space_work_hint;
 pub mod statement;
 pub mod system_schema;
 pub mod tables;
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
 
@@ -255,8 +257,9 @@ pub use space_assertion::{
 };
 pub use tables::entity::{EntityMetadata, EntityStanding, RenderedName};
 pub use tables::entity_mention::{
-    EntityKeys, EntityMentionRow, InMemoryEntityKeys, MentionKeyError, MentionPayload, NameTag,
-    NameTagKey, RowAad, SubjectDataKeys, SubjectId, SubjectKeyState, NAME_TAG_LEN,
+    EntityKeySource, EntityKeys, EntityMentionRow, EveryScopeEntityKeys, InMemoryEntityKeys,
+    MentionKeyError, MentionPayload, NameTag, NameTagKey, RowAad, SpaceEntityKeys, SubjectDataKeys,
+    SubjectId, SubjectKeyState, TagGeneration, NAME_TAG_LEN,
 };
 pub use tables::lexical_postings::{
     ensure_lexical_key, indexed_documents, insert_terms, lexical_key, postings_totals,
@@ -265,7 +268,8 @@ pub use tables::lexical_postings::{
     SpeakerCursor, SpeakerPage, TermDigest,
 };
 pub use tables::memory_payload::{
-    ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError, TextReader,
+    ArtifactBundle, ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass,
+    MemoryPayloadError, QuestionsSection, TextReader,
 };
 pub use tables::relation::{
     relation_properties, relation_with_properties, seal_relation_properties, RelationAad,

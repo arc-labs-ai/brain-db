@@ -181,6 +181,8 @@ pub struct RealWriterHandle {
     frame_appenders: Arc<Mutex<HashMap<(NamespaceId, SpaceId), FrameAppender>>>,
     frame_io: frame_io::FrameIo,
     frame_lifecycle: FrameLifecycleGate,
+    /// Each space's publishing writes apply in WAL order.
+    publication_order: publication_order::PublicationOrder,
     #[cfg(test)]
     frame_commit_pause: Mutex<
         Option<(
@@ -803,6 +805,7 @@ impl RealWriterHandle {
             frame_appenders: Arc::new(Mutex::new(HashMap::new())),
             frame_io: frame_io::FrameIo::Thread,
             frame_lifecycle: FrameLifecycleGate::default(),
+            publication_order: publication_order::PublicationOrder::default(),
             #[cfg(test)]
             frame_commit_pause: Mutex::new(None),
             #[cfg(test)]
@@ -1265,6 +1268,7 @@ impl WriterHandle for RealWriterHandle {
 
 pub mod extractor_writes;
 mod frame_io;
+mod publication_order;
 mod reclaim;
 pub mod submit;
 pub mod wal_map;

@@ -147,7 +147,9 @@ fn reclamation_skips_a_space_that_failed_its_repair_check_and_leaves_its_tombsto
                     let message = drain.recv_async().await.unwrap();
                     message
                         .reply
-                        .send(Ok(vec![brain_storage::wal::Lsn(1)]))
+                        .send(Ok(vec![brain_storage::wal::DurableLsn::fixture(
+                            brain_storage::wal::Lsn(1),
+                        )]))
                         .unwrap();
                 };
                 let (reclaimed, ()) = tokio::join!(reclaim(), sync);

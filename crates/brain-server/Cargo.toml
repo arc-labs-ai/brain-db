@@ -103,6 +103,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 brain-planner = { path = "../brain-planner", features = ["proof-test-observer"] }
+# Tests open fixture stores and shards through each crate's `test_support`.
+brain-metadata = { path = "../brain-metadata", features = ["test-support"] }
+brain-workers = { path = "../brain-workers", features = ["test-support"] }
 brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk", rev = "515188a50c1a161d364a280c4caccd4c4241e1d5", default-features = false }
 tempfile.workspace = true
 tokio = { workspace = true, features = [

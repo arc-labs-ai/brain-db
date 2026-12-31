@@ -32,6 +32,7 @@ use brain_metadata::schema::predicate::{
 };
 use brain_metadata::schema::store::{schema_upload, schema_upload_with_mode, SourceMode};
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::RelationAttribution;
 use brain_metadata::{
     relation_create, relation_get, relation_list_from, relation_list_to, relation_supersede,
@@ -89,7 +90,7 @@ fn schema(predicates: &[&str], relations: &[&str], changed: Option<&str>) -> Val
 
 fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), NOW);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -107,7 +108,7 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
         NOW,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -244,6 +245,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
 #[derive(Default)]
 struct Model {
     statements: Vec<(StatementId, String)>,
+    /// Statements a user tombstone retracted: no read path surfaces them.
+    tombstoned: std::collections::BTreeSet<StatementId>,
     relations: Vec<(RelationId, String)>,
     predicate_ids: std::collections::BTreeMap<u32, String>,
     relation_type_ids: std::collections::BTreeMap<u32, String>,
@@ -364,7 +367,15 @@ fn assert_invariants(
     )
     .map_err(|e| e.to_string())?;
     for (id, _) in &model.statements {
-        if !listed.iter().any(|row| row.id == *id) && !paged.rows.iter().any(|row| row.id == *id) {
+        let surfaced =
+            listed.iter().any(|row| row.id == *id) || paged.rows.iter().any(|row| row.id == *id);
+        if model.tombstoned.contains(id) {
+            if surfaced {
+                return Err(format!(
+                    "tombstoned statement {id:?} is still surfaced by a list/page read path"
+                ));
+            }
+        } else if !surfaced {
             return Err(format!(
                 "statement {id:?} vanished from list/page read paths"
             ));
@@ -592,18 +603,18 @@ fn apply(
             Ok(format!("id={:?} force={force}", got.map(|x| x.raw())))
         }
         Op::CreateStatement { name } => {
-            let w = db.statement_write_txn().unwrap();
+            let w = FixtureGraphWrite::begin(db, scope(), NOW);
             let pid = predicate_intern_or_get(&w, DeclScope::base(NS), PREDICATES[name], 0, NOW)
                 .map_err(model_rejection)?;
             let s = statement_for(&w, pid, entities[0]);
             let id =
                 statement_create(&w, scope(), SessionId::NONE, &s, NOW).map_err(model_rejection)?;
-            w.commit().unwrap();
+            w.publish();
             model.statements.push((id, qname(PREDICATES[name])));
             Ok(format!("sid={id:?} pid={}", pid.raw()))
         }
         Op::CreateRelation { name } => {
-            let w = db.write_txn().unwrap();
+            let w = FixtureGraphWrite::begin(db, scope(), NOW);
             let ty = relation_type_id_by_qname(&w, DeclScope::base(NS), RELATIONS[name]).unwrap();
             let Some(ty) = ty else {
                 drop(w);
@@ -619,7 +630,7 @@ fn apply(
                 NOW,
             )
             .map_err(model_rejection)?;
-            w.commit().unwrap();
+            w.publish();
             model.relations.push((id, qname(RELATIONS[name])));
             Ok(format!("rid={id:?} type={}", ty.raw()))
         }
@@ -638,10 +649,10 @@ fn apply(
             let mut next = row.clone();
             next.id = StatementId::new();
             drop(rtxn);
-            let w = db.statement_write_txn().unwrap();
+            let w = FixtureGraphWrite::begin(db, scope(), NOW);
             let id = statement_supersede(&w, scope(), SessionId::NONE, old, &next, NOW)
                 .map_err(model_rejection)?;
-            w.commit().unwrap();
+            w.publish();
             model.statements.push((id, written));
             Ok(format!("old={old:?} new={id:?}"))
         }
@@ -660,7 +671,7 @@ fn apply(
             let mut next = row.clone();
             next.id = RelationId::new();
             drop(rtxn);
-            let w = db.write_txn().unwrap();
+            let w = FixtureGraphWrite::begin(db, scope(), NOW);
             let id = relation_supersede(
                 &w,
                 scope(),
@@ -671,7 +682,7 @@ fn apply(
                 NOW,
             )
             .map_err(model_rejection)?;
-            w.commit().unwrap();
+            w.publish();
             model.relations.push((id, written));
             Ok(format!("old={old:?} new={id:?}"))
         }
@@ -683,10 +694,11 @@ fn apply(
             else {
                 return Ok("no statement; skipped".into());
             };
-            let w = db.statement_write_txn().unwrap();
+            let w = FixtureGraphWrite::begin(db, scope(), NOW);
             statement_tombstone(&w, id, TombstoneReason::UserRequest, NOW)
                 .map_err(model_rejection)?;
-            w.commit().unwrap();
+            w.publish();
+            model.tombstoned.insert(id);
             Ok(format!("sid={id:?}"))
         }
         Op::TombstoneRelation { slot } => {
@@ -697,9 +709,9 @@ fn apply(
             else {
                 return Ok("no relation; skipped".into());
             };
-            let w = db.write_txn().unwrap();
+            let w = FixtureGraphWrite::begin(db, scope(), NOW);
             relation_tombstone(&w, id, NOW).map_err(model_rejection)?;
-            w.commit().unwrap();
+            w.publish();
             Ok(format!("rid={id:?}"))
         }
     })();
@@ -753,11 +765,11 @@ fn dropping_the_highest_numbered_predicate_then_declaring_a_new_one_leaves_old_r
     w.commit().unwrap();
     let mut model = Model::default();
     for name in ["prefers", "likes"] {
-        let w = db.statement_write_txn().unwrap();
+        let w = FixtureGraphWrite::begin(&db, scope(), NOW);
         let p = predicate_intern_or_get(&w, DeclScope::base(NS), name, 0, NOW).unwrap();
         let s = statement_for(&w, p, subject);
         let id = statement_create(&w, scope(), SessionId::NONE, &s, NOW).unwrap();
-        w.commit().unwrap();
+        w.publish();
         model.statements.push((id, qname(name)));
     }
     let w = db.write_txn().unwrap();

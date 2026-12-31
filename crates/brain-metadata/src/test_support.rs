@@ -8,32 +8,137 @@ use crate::RowScope;
 use brain_core::{MemoryId, MemoryKind, SessionId, TrustTier};
 use redb::{ReadableTable, WriteTransaction};
 
-/// Publishes graph fixture mutations at an ordinal on the current WAL position.
-#[cfg(test)]
+/// Publishes graph fixture mutations as one WAL member at the next WAL
+/// position, the shape a replayed graph member has.
 pub struct FixtureGraphWrite<'db> {
-    db: &'db crate::MetadataDb,
+    keys: FixtureKeys<'db>,
     txn: crate::space_stats::StatementWriteTransaction,
     scope: RowScope,
     at: u64,
 }
 
-#[cfg(test)]
+/// The keys a fixture graph write publishes under.
+enum FixtureKeys<'db> {
+    /// The store's own keys for the scope, else the fixture entity keys.
+    Store(&'db crate::MetadataDb),
+    /// The keys a bare store's fixture holds.
+    Given(&'db dyn crate::SubjectDataKeys),
+}
+
+/// The WAL position a fixture record for `scope` takes, as the shard's log
+/// would assign it: the first after every position the store has applied.
+pub fn next_wal_position(db: &crate::MetadataDb, scope: RowScope) -> brain_storage::wal::Lsn {
+    db.statement_write_txn()
+        .expect("fixture position transaction")
+        .next_fixture_position(scope)
+        .expect("fixture WAL position")
+}
+
+/// [`next_wal_position`] as the receipt a WAL sink answers for a synced
+/// record: a fixture stands in for the shard's log.
+pub fn durable_wal_position(
+    db: &crate::MetadataDb,
+    scope: RowScope,
+) -> brain_storage::wal::DurableLsn {
+    brain_storage::wal::DurableLsn::fixture(next_wal_position(db, scope))
+}
+
+/// Rotate `custody`'s space key as the shard's writer does — stage it, log
+/// its record at the next WAL position and apply it — with the fixture
+/// standing in for the shard's log.
+///
+/// # Errors
+/// As [`crate::entity::rotation::LoggedSpaceKeyRotation::apply`].
+pub fn rotate_space_key(
+    db: &crate::MetadataDb,
+    custody: &dyn crate::entity::rotation::SpaceKeyCustody,
+    at: u64,
+) -> Result<crate::entity::rotation::RotationApplied, crate::entity::rotation::SpaceKeyRotationError>
+{
+    let staged = crate::entity::rotation::StagedSpaceKeyRotation::stage(custody)?;
+    staged
+        .logged(durable_wal_position(db, custody.scope()), at)
+        .apply(db, custody)
+}
+
 impl<'db> FixtureGraphWrite<'db> {
     pub fn begin(db: &'db crate::MetadataDb, scope: RowScope, at: u64) -> Self {
         let txn = db.statement_write_txn().expect("begin fixture graph write");
+        Self::enrolled(FixtureKeys::Store(db), txn, scope, at)
+    }
+
+    /// [`Self::begin`] over a bare records store whose fixture holds `keys`.
+    pub fn begin_bare(
+        db: &redb::Database,
+        keys: &'db dyn crate::SubjectDataKeys,
+        scope: RowScope,
+        at: u64,
+    ) -> Self {
+        let txn =
+            crate::StatementWriteTransaction::begin(db, None).expect("begin fixture graph write");
+        Self::enrolled(FixtureKeys::Given(keys), txn, scope, at)
+    }
+
+    fn enrolled(
+        keys: FixtureKeys<'db>,
+        txn: crate::space_stats::StatementWriteTransaction,
+        scope: RowScope,
+        at: u64,
+    ) -> Self {
         txn.begin_fixture_graph(scope);
-        Self { db, txn, scope, at }
+        Self {
+            keys,
+            txn,
+            scope,
+            at,
+        }
     }
 
     pub fn publish(self) {
-        let fallback = crate::tables::entity_mention::fixture_entity_keys();
-        let keys = self
-            .db
-            .entity_keys()
-            .map_or(&fallback as &dyn crate::SubjectDataKeys, |keys| {
-                keys as &dyn crate::SubjectDataKeys
-            });
-        self.txn.commit_fixture_graph(self.scope, self.at, keys);
+        match self.keys {
+            FixtureKeys::Store(db) => {
+                let fallback = crate::tables::entity_mention::fixture_entity_keys();
+                let held = db.entity_keys(self.scope).ok();
+                let keys = held
+                    .as_deref()
+                    .map_or(&fallback as &dyn crate::SubjectDataKeys, |keys| {
+                        keys as &dyn crate::SubjectDataKeys
+                    });
+                self.txn.commit_fixture_graph(self.scope, self.at, keys);
+            }
+            FixtureKeys::Given(keys) => self.txn.commit_fixture_graph(self.scope, self.at, keys),
+        }
+    }
+
+    /// Store `row` as its memory's head; publishing records its lifecycle
+    /// (current, superseded, forgotten, hard-forgotten) as its version.
+    pub fn write_memory_head(&self, row: &MemoryMetadata) {
+        crate::tables::memory::MemoryVersion::write_head(
+            &self.txn,
+            &mut self.txn.open_table(MEMORIES_TABLE).expect("memories table"),
+            row,
+        )
+        .expect("memory head");
+    }
+
+    /// Store `row` as relation `id`'s head; publishing records its lifecycle
+    /// as its version.
+    pub fn write_relation_head(
+        &self,
+        id: brain_core::RelationId,
+        row: &crate::tables::relation::RelationMetadata,
+    ) {
+        self.txn
+            .open_table(crate::tables::relation::RELATION_METADATA_TABLE)
+            .expect("relation table")
+            .insert(id.to_bytes(), row)
+            .expect("relation head");
+        crate::snapshot::GraphVersionEdits::track(
+            &self.txn,
+            self.scope,
+            crate::VersionRow::Relation(id),
+        )
+        .expect("track fixture relation");
     }
 
     pub fn track_memory(&self, id: MemoryId) {
@@ -46,7 +151,6 @@ impl<'db> FixtureGraphWrite<'db> {
     }
 }
 
-#[cfg(test)]
 impl std::ops::Deref for FixtureGraphWrite<'_> {
     type Target = crate::space_stats::StatementWriteTransaction;
 
@@ -124,19 +228,24 @@ pub fn write_memory(
     Ok(id)
 }
 
-/// Admit the memory `id` under the write `(lsn, member)` with its stage
+/// Admit the memory `id` of `scope` as member `member` of a write at the WAL
+/// position the store assigns next, which `txn` takes, with its stage
 /// obligations outstanding, so the write stays pending until it settles.
+/// Answers that position.
 #[cfg(target_os = "linux")]
-pub fn admit_pending_write(wtxn: &WriteTransaction, id: MemoryId, lsn: u64, member: u32) {
-    crate::space_derivation::admit_memory_write(
-        wtxn,
-        id,
-        brain_storage::wal::Lsn(lsn),
-        member,
-        0,
-        false,
-    )
-    .expect("pending write");
+pub fn admit_pending_write_at_next_position(
+    txn: &crate::StatementWriteTransaction,
+    scope: RowScope,
+    id: MemoryId,
+    member: u32,
+) -> brain_storage::wal::Lsn {
+    let lsn = txn
+        .next_fixture_position(scope)
+        .expect("fixture WAL position");
+    crate::space_derivation::admit_memory_write(txn, id, lsn, member, 0, false)
+        .expect("pending write");
+    assert_eq!(txn.take_fixture_position(scope), lsn);
+    lsn
 }
 
 /// Record the resident memory `id` as hard-forgotten the way a hard FORGET's
@@ -211,8 +320,22 @@ pub fn fixture_entity_types(
 }
 
 /// Open the store at `path` with [`FIXTURE_ENTITY_TYPES`] registered in
-/// `namespace`, as a fixture whose entities use those types needs it.
+/// `namespace`, as a fixture whose entities use those types needs it, and with
+/// [`crate::tables::entity_mention::fixture_entity_keys`] attached, so every
+/// record it publishes or replays carries its custody binding.
 pub fn open_fixture_store(path: impl AsRef<std::path::Path>, namespace: u32) -> crate::MetadataDb {
+    open_unkeyed_fixture_store(path, namespace).with_entity_keys(std::sync::Arc::new(
+        crate::tables::entity_mention::fixture_entity_keys(),
+    ))
+}
+
+/// Open the store at `path` with [`FIXTURE_ENTITY_TYPES`] registered in
+/// `namespace` and no key source attached: it opens no sealed payload and
+/// publishes no record, the position of a store whose key was destroyed.
+pub fn open_unkeyed_fixture_store(
+    path: impl AsRef<std::path::Path>,
+    namespace: u32,
+) -> crate::MetadataDb {
     let db = crate::MetadataDb::open(path).expect("open fixture store");
     declare_fixture_entity_types(db.db(), namespace);
     db
@@ -249,11 +372,38 @@ pub struct FixtureAssertion<'a> {
     pub projects: Option<brain_core::StatementId>,
 }
 
+/// File `assertion` as resident memory `memory`'s admitted write-time
+/// assertion set over its whole `text` at the WAL position the store assigns
+/// next, which it takes.
+pub fn file_fixture_assertion(
+    db: &crate::MetadataDb,
+    keys: &dyn crate::SubjectDataKeys,
+    identity: brain_storage::SpaceIdentity,
+    memory: brain_core::MemoryId,
+    text: &str,
+    assertion: &FixtureAssertion<'_>,
+) {
+    let txn = db
+        .statement_write_txn()
+        .expect("fixture assertion transaction");
+    let position = txn.take_fixture_position(RowScope::new(memory.namespace(), identity.space()));
+    put_fixture_assertion(
+        &txn,
+        keys,
+        identity,
+        memory,
+        text,
+        assertion,
+        position.raw(),
+    );
+    txn.commit().expect("commit fixture assertion");
+}
+
 /// Admit `assertion` as resident memory `memory`'s write-time assertion set
 /// in the exact space `identity`: derived from the memory's encoded revision,
 /// sealed under `keys` for the memory's subject and filed at `lsn`, as the
 /// derivation owner files an admitted set.
-pub fn put_fixture_assertion(
+fn put_fixture_assertion(
     txn: &crate::StatementWriteTransaction,
     keys: &dyn crate::SubjectDataKeys,
     identity: brain_storage::SpaceIdentity,
@@ -381,6 +531,53 @@ pub fn put_fixture_assertion(
         crate::AssertionProjection::Statement(statement)
             .record(txn, memory, time, lsn)
             .expect("record the statement projection");
+    }
+}
+
+/// A graph of two nodes and an edge each way between them: an entity and a
+/// memory node, a relation edge carrying an event time, polarity and modality,
+/// and a similarity edge carrying none. Every id is a distinct 16-byte value a
+/// stored artifact section must keep intact.
+pub fn graph_with_nodes_and_edges() -> brain_protocol::envelope::response::EncodeStageGraph {
+    use brain_core::nodes::assertion::{Modality, Polarity};
+    use brain_protocol::envelope::response::{EncodeGraphEdge, EncodeGraphNode, EncodeStageGraph};
+    EncodeStageGraph {
+        nodes: vec![
+            EncodeGraphNode {
+                id: [0xA1; 16],
+                name: Some("Northgate Credit Union".into()),
+                kind: "entity".into(),
+                type_qname: "acme:Organization".into(),
+            },
+            EncodeGraphNode {
+                id: [0xB2; 16],
+                name: None,
+                kind: "memory".into(),
+                type_qname: String::new(),
+            },
+        ],
+        edges: vec![
+            EncodeGraphEdge {
+                source: [0xB2; 16],
+                target: [0xA1; 16],
+                predicate: "acme:banked_at".into(),
+                kind: "relation".into(),
+                confidence: 0.75,
+                event_at_unix_nanos: Some(1_700_000_000_000_000_000),
+                polarity: Some(Polarity::Denied),
+                modality: Some(Modality::Planned),
+            },
+            EncodeGraphEdge {
+                source: [0xA1; 16],
+                target: [0xB2; 16],
+                predicate: "similar_to".into(),
+                kind: "similar_to".into(),
+                confidence: 0.5,
+                event_at_unix_nanos: None,
+                polarity: None,
+                modality: None,
+            },
+        ],
     }
 }
 

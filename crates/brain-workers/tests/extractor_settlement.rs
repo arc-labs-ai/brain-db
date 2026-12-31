@@ -80,9 +80,16 @@ impl Fixture {
             seed_memory_row(&self.metadata, memory_id, SpaceId::default());
         }
         let wtxn = self.metadata.write_txn().unwrap();
+        let scope =
+            brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, memory_id)
+                .unwrap()
+                .scope();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            self.metadata.subject_keys(),
+            self.metadata
+                .subject_keys(scope)
+                .as_deref()
+                .map(|keys| keys as _),
             memory_id,
             text.as_bytes(),
         )

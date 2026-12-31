@@ -108,9 +108,8 @@ pub type TrackedProviderResult = (
     ExtractionOverflow,
 );
 
-/// Object-safe extractor interface. The pattern, classifier and LLM
-/// impls live in the [`crate::pattern`], [`crate::classifier`] and
-/// [`crate::llm`] modules. The registry stores `Arc<dyn Extractor>`.
+/// Object-safe extractor interface, implemented by the pattern tier,
+/// [`crate::classifier`] and [`crate::llm`]. The registry stores `Arc<dyn Extractor>`.
 ///
 /// `run` returns a boxed future to let LLM extractors call out
 /// to HTTP providers without blocking the executor thread. Sync
@@ -351,11 +350,9 @@ pub struct LlmCacheContext<'a> {
     /// cached: an entry no subject's erasure could reach is one the engine
     /// declines to create.
     pub keying: &'a HashMap<MemoryId, brain_metadata::LlmCacheKeying>,
-    /// The key source of the store those rows live in.
-    ///
-    /// `Send + Sync` because the context is shared across the futures the
-    /// tiers run on.
-    pub keys: &'a (dyn brain_metadata::SubjectDataKeys + Send + Sync),
+    /// The key source of the store those rows live in, which hands each
+    /// memory's space its own keys.
+    pub keys: &'a dyn brain_metadata::EntityKeySource,
 }
 
 impl ExtractionContext<'_> {

@@ -637,8 +637,8 @@ impl<'a> ScopedRecallInventory<'a> {
 
     /// Resolve the spelling using the already-admitted read: the entities
     /// holding it as a name or confirmed alias, else the one entity a
-    /// binding stated spelling names ([`Self::stated_subject`]), else the one
-    /// entity holding it as a description ([`Self::described_subject`]).
+    /// binding stated spelling names, else the one entity holding it as a
+    /// description.
     pub fn lookup_subjects_on(
         &self,
         read: &ScopedRead<'_>,
@@ -648,7 +648,9 @@ impl<'a> ScopedRecallInventory<'a> {
         lookup(span, budget, |span, budget, matches| {
             budget.probe()?;
             let folded = fold_name(span);
-            if let Some(tag) = subject_name_tag_normalized(self.keys, &folded)? {
+            if let Some(tag) =
+                subject_name_tag_normalized(self.keys, read.tag_generation()?, &folded)?
+            {
                 self.admit_binding(read, EntityBinding::SubjectName(tag), budget, matches)?;
                 if matches.is_empty() {
                     if let Some(entity) = self.stated_subject(read, &folded, budget)? {
@@ -731,7 +733,8 @@ impl<'a> ScopedRecallInventory<'a> {
         budget: &mut InventoryBudget,
     ) -> Result<Option<EntityId>, InventoryLookupError> {
         budget.probe()?;
-        let Some(tag) = subject_name_tag_normalized(self.keys, folded)? else {
+        let Some(tag) = subject_name_tag_normalized(self.keys, read.tag_generation()?, folded)?
+        else {
             return Ok(None);
         };
         let (ns, space) = (self.scope.namespace_id, self.scope.space_id_bytes);

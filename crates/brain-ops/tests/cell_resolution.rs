@@ -27,16 +27,14 @@ use redb::{Database, ReadableDatabase, ReadableTable};
 
 use brain_core::{
     Entity, EntityId, EntityType, ExtractorId, MemoryId, MemoryKind, RequestId, SessionId, SpaceId,
-    StatementId, StatementKind, StatementObject, StatementValue,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectId,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits;
 use brain_metadata::entity::ops::{entity_put_named, normalize_name};
-use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::{commit_space_claim, RowScope, SpaceClaim, SpacePlacements};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
-use brain_storage::wal::Lsn;
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
 
 #[allow(dead_code)]
@@ -109,20 +107,27 @@ impl Fixture {
             normalize_name(name),
             1,
         );
-        let txn = self.records.begin_write().unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&self.records, None).unwrap();
+        txn.begin_fixture_graph(self.scope());
         entity_put_named(
             &txn,
-            &fixture_entity_keys(),
+            self.keys(),
             self.scope(),
             &entity,
-            Some(FIXTURE_SUBJECT),
+            Some(SubjectId::from_bytes(published_space::SUBJECT)),
             SessionId::NONE,
             self.evidence,
             1,
         )
         .unwrap();
-        txn.commit().unwrap();
+        txn.commit_fixture_graph(self.scope(), 1, self.keys());
         id.to_bytes()
+    }
+
+    /// The generation's keys, under which every fixture row is sealed and
+    /// every read opens it.
+    fn keys(&self) -> &brain_metadata::GenerationReadKeys {
+        self.published.read_keys(self.identity.space()).as_ref()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -160,13 +165,9 @@ impl Fixture {
             self.caller(bits::FULL).claim_writer().unwrap(),
         )
         .unwrap();
-        commit_space_claim(
-            brain_metadata::StatementWriteTransaction::begin(&self.records, None).unwrap(),
-            &claim,
-            Lsn(u64::from(rid)),
-            self.published.read_keys(self.identity.space()).as_ref(),
-        )
-        .unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&self.records, None).unwrap();
+        let position = txn.next_fixture_position(self.scope()).unwrap();
+        commit_space_claim(txn, &claim, position, self.keys()).unwrap();
         id.to_bytes()
     }
 }
@@ -227,7 +228,7 @@ fn read(fix: &Fixture, body: RequestBody) -> Result<ResponseBody, OpError> {
         &fix.records.begin_read().unwrap(),
         fix.scope(),
         fix.identity,
-        &fixture_entity_keys(),
+        fix.keys(),
     )
 }
 

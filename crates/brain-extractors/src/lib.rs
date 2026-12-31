@@ -8,7 +8,7 @@
 //!
 //! - [`framework`] — the `Extractor` trait, registry, output items
 //!   (`EntityMention` / `StatementMention` / `RelationMention`).
-//! - [`pattern`] — regex extraction for explicitly configured extractors.
+//! - the pattern tier — regex extraction for explicitly configured extractors.
 //! - [`classifier`] — active-schema span detection.
 //! - [`llm`] — structured assertion composition.
 //! - [`resolver`] — entity-resolution gauntlet (exact, alias, cross-type

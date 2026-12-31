@@ -15,6 +15,13 @@
 //! or past the end of the file are refused. The index is what the frame's
 //! authentication binds, so a pointer never supplies it.
 //!
+//! **A frame still being appended is not yet readable, and never blocks the
+//! frames before it.** The index covers whole frames only: a trailing frame
+//! whose header or sealed bytes are not all on disk ends the indexed range,
+//! and a later scan indexes it once it is complete. A committed pointer
+//! always names a whole frame, because a frame is synced before the record
+//! naming it commits.
+//!
 //! **A held descriptor never serves a replaced or rewritten file.** Each scan
 //! compares the descriptor's length with what was indexed, the pathname's
 //! device and inode with the descriptor's, and the last indexed frame's header
@@ -164,8 +171,9 @@ impl HeldSegment {
     /// Open `sequence` once under `paths`, validate its header and frame
     /// framing, and index frame offsets within `index_budget_bytes`.
     ///
-    /// Refuses a missing, empty or torn file, a header naming another space,
-    /// sequence or vector layout, and an incomplete trailing frame.
+    /// Refuses a missing, empty or torn file, and a header naming another
+    /// space, sequence or vector layout. A trailing frame not yet wholly on
+    /// disk stays outside the index.
     pub fn open(
         paths: &SpacePaths,
         space: SpaceId,
@@ -240,8 +248,10 @@ impl HeldSegment {
         self.offsets.is_some()
     }
 
-    /// Walk frames from `indexed_end` up to `length`, extending the index.
-    /// State changes only when the whole walk succeeds.
+    /// Walk frames from `indexed_end` up to `length`, extending the index
+    /// through the last whole frame; a trailing frame that runs past `length`
+    /// is still being appended and ends the walk. State changes only when the
+    /// whole walk succeeds.
     fn index_through(&mut self, length: usize, budget_bytes: usize) -> Result<(), SegmentError> {
         let held = self.offsets.as_ref().map_or(0, Vec::len);
         let max_new = (budget_bytes / OFFSET_BYTES).saturating_sub(held);
@@ -255,7 +265,11 @@ impl HeldSegment {
         let mut frames = self.frames;
         let mut anchor = self.anchor;
         while offset < length {
-            let frame = read_frame_header(&self.file, offset, length)?;
+            let frame = match read_frame_header(&self.file, offset, length) {
+                Ok(frame) => frame,
+                Err(SegmentError::Frame(FrameError::FramingTruncated { .. })) => break,
+                Err(error) => return Err(error),
+            };
             if let Some(list) = &mut fresh {
                 if list.len() == cap {
                     fresh = None;
@@ -281,7 +295,7 @@ impl HeldSegment {
             }
             (offsets, _) => *offsets = None,
         }
-        self.indexed_end = length;
+        self.indexed_end = offset;
         self.frames = frames;
         self.anchor = anchor;
         Ok(())
@@ -888,20 +902,74 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn held_segment_refuses_a_torn_tail() {
-        let (_dir, paths, _) = fixture(&[b"first", b"second"]);
-        let length = fs::metadata(paths.vector_segment(7)).unwrap().len();
-        OpenOptions::new()
-            .write(true)
+    /// Append the first `written` bytes of a frame holding `body`, as a
+    /// writer mid-append leaves the file.
+    fn append_partial(paths: &SpacePaths, nonce: u8, body: &[u8], written: usize) {
+        let mut frame = vec![nonce; FRAME_NONCE_BYTES];
+        frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+        frame.extend_from_slice(body);
+        let mut file = OpenOptions::new()
+            .append(true)
             .open(paths.vector_segment(7))
-            .unwrap()
-            .set_len(length - 1)
             .unwrap();
-        assert!(matches!(
-            HeldSegment::open(&paths, SPACE, 7, BUDGET),
-            Err(SegmentError::Frame(FrameError::FramingTruncated { .. }))
-        ));
+        io::Write::write_all(&mut file, &frame[..written]).unwrap();
+    }
+
+    #[test]
+    fn a_frame_still_being_appended_is_unindexed_and_the_frames_before_it_read() {
+        let body: &[u8] = b"third-frame";
+        let whole = FRAME_HEADER_BYTES + body.len();
+        for written in [1, FRAME_NONCE_BYTES, FRAME_HEADER_BYTES, whole - 1] {
+            let (_dir, paths, offsets) = fixture(&[b"first", b"second"]);
+            let partial = fs::metadata(paths.vector_segment(7)).unwrap().len();
+            append_partial(&paths, 9, body, written);
+            for budget in [0, BUDGET] {
+                let held = HeldSegment::open(&paths, SPACE, 7, budget).unwrap();
+                assert_eq!(held.frame_count(), 2, "written {written}");
+                assert_eq!(held.read_frame(offsets[0]).unwrap().sealed, b"first");
+                assert_eq!(held.read_frame(offsets[1]).unwrap().sealed, b"second");
+                assert!(
+                    matches!(
+                        held.read_frame(partial),
+                        Err(SegmentError::NotFrameBoundary { .. })
+                    ),
+                    "written {written}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_segment_reads_through_an_append_in_progress_and_indexes_it_once_whole() {
+        let body: &[u8] = b"third-frame";
+        let (_dir, paths, offsets) = fixture(&[b"first", b"second"]);
+        let mut set = handles(&paths, 4, BUDGET);
+        set.scan().read_frame(7, offsets[1]).unwrap();
+        let third = fs::metadata(paths.vector_segment(7)).unwrap().len();
+        let split = FRAME_HEADER_BYTES + 3;
+        append_partial(&paths, 9, body, split);
+        {
+            let mut scan = set.scan();
+            assert_eq!(scan.read_frame(7, offsets[0]).unwrap().sealed, b"first");
+            assert_eq!(scan.read_frame(7, offsets[1]).unwrap().sealed, b"second");
+            assert!(matches!(
+                scan.read_frame(7, third),
+                Err(SegmentError::NotFrameBoundary { .. })
+            ));
+        }
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(paths.vector_segment(7))
+            .unwrap();
+        io::Write::write_all(&mut file, &body[3..]).unwrap();
+        let mut scan = set.scan();
+        let frame = scan.read_frame(7, third).unwrap();
+        assert_eq!(frame.frame_index, 2);
+        assert_eq!(frame.nonce, [9; FRAME_NONCE_BYTES]);
+        assert_eq!(frame.sealed, body);
+        assert_eq!(scan.segment(7).unwrap().frame_count(), 3);
+        assert_eq!(set.opens(), 1);
+        assert_eq!(set.closes(), 0);
     }
 
     #[test]

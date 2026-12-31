@@ -49,7 +49,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use brain_core::ShardId;
 use brain_http::server::{BoundServer, HttpServer, ShutdownHandle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::auth::AuthStore;
 use crate::bootstrap::{RecentError, RecentErrors};
@@ -253,6 +253,49 @@ impl RouterKind {
             RouterKind::Unified => "admin server",
         }
     }
+
+    /// The listener role its `listener bound` and `listener stopped` lines name.
+    fn role(self) -> &'static str {
+        match self {
+            RouterKind::Public => "metrics",
+            RouterKind::Admin | RouterKind::Unified => "admin",
+        }
+    }
+}
+
+/// What an HTTP listener's stop did: the connections open when it stopped
+/// accepting, those aborted at the drain deadline, and how long it took.
+struct HttpListenerStop {
+    role: &'static str,
+    addr: SocketAddr,
+    stop: brain_http::server::ServerStop,
+}
+
+impl HttpListenerStop {
+    fn log(&self) {
+        let Self {
+            role,
+            addr,
+            stop:
+                brain_http::server::ServerStop {
+                    connections,
+                    cancelled,
+                    elapsed_ms,
+                },
+        } = *self;
+        if cancelled == 0 {
+            info!(role, %addr, connections, cancelled, elapsed_ms, "listener stopped");
+        } else {
+            warn!(
+                role,
+                %addr,
+                connections,
+                cancelled,
+                elapsed_ms,
+                "listener stopped; connections cancelled at the drain deadline"
+            );
+        }
+    }
 }
 
 /// Pre-bind admin server descriptor. Call [`Self::bind`] to acquire
@@ -273,6 +316,7 @@ pub struct BoundAdminServer {
     local_addr: SocketAddr,
     shutdown: ShutdownSignal,
     log_name: &'static str,
+    role: &'static str,
 }
 
 impl AdminServer {
@@ -342,6 +386,7 @@ impl AdminServer {
             local_addr,
             shutdown: self.shutdown,
             log_name,
+            role: self.kind.role(),
         })
     }
 }
@@ -361,6 +406,7 @@ impl BoundAdminServer {
     pub async fn serve(mut self) -> io::Result<SocketAddr> {
         let local_addr = self.local_addr;
         let log_name = self.log_name;
+        let role = self.role;
         debug!(addr = %local_addr, "{log_name} accepting");
 
         // Bridge: brain-server::ShutdownSignal → brain-http::ShutdownHandle.
@@ -381,8 +427,13 @@ impl BoundAdminServer {
         bridge_task.abort();
 
         match result {
-            Ok(()) => {
-                debug!(addr = %local_addr, "{log_name} shutdown complete");
+            Ok(stop) => {
+                HttpListenerStop {
+                    role,
+                    addr: local_addr,
+                    stop,
+                }
+                .log();
                 Ok(local_addr)
             }
             Err(brain_http::Error::Io(e)) => Err(e),

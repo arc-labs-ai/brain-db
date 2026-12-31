@@ -43,6 +43,7 @@ use brain_core::{
     SessionId, Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
     TrustTier, WriterChannel,
 };
+use brain_metadata::test_support::FixtureGraphWrite;
 use brain_metadata::DeclScope;
 use brain_metadata::{
     entity_put_named, normalize_name, predicate_intern, statement_create, statement_get,
@@ -74,7 +75,7 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 /// Seed a Person entity; return its id.
 fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), T0);
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -86,7 +87,7 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     id
 }
 
@@ -153,9 +154,9 @@ fn create_value_stmt(
         // the cell is contested instead.
         s.valid_from_unix_nanos = Some(extracted_at);
     }
-    let wtxn = db.statement_write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(db, scope(), extracted_at);
     let stored = statement_create(&wtxn, scope(), SessionId::NONE, &s, extracted_at).unwrap();
-    wtxn.commit().unwrap();
+    wtxn.publish();
     stored
 }
 

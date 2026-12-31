@@ -631,6 +631,86 @@ fn required_branches_must_exhaust_before_certifying_exactness() {
 }
 
 #[test]
+fn the_same_read_charges_the_same_work_on_every_execution() {
+    let candidates: u64 = 16;
+    let fixture = RequiredFixture::new(
+        vec![ScalarType::Unsigned; 2],
+        vec![
+            (0..candidates).map(Scalar::Unsigned).collect(),
+            (0..candidates).rev().map(Scalar::Unsigned).collect(),
+        ],
+        8,
+    );
+    let join = fixture.node(
+        RowOperator::Join {
+            kind: JoinKind::Inner,
+            keys: Box::new([JoinKey {
+                left: Var(0),
+                right: Var(1),
+            }]),
+            residual: None,
+        },
+        vec![fixture.scan(0), fixture.scan(1)],
+    );
+    let plans = [fixture.node(RowOperator::Distinct(Box::new([Var(0)])), vec![join])];
+    let work = 1 << 16;
+    let mut charged = None;
+    for _ in 0..32 {
+        let mut grant = frontier(1 << 12, work, &fixture.cancel);
+        let read = fixture.execute(&plans, &mut grant, |_, _, _| Ok(RowConsumption::Continue));
+        assert!(
+            matches!(read.status(), ReadStatus::ExhaustedExact(certificate) if certificate.exhausted_rows() == candidates),
+            "{read:?}"
+        );
+        let used = work - grant.remaining_work();
+        assert_eq!(*charged.get_or_insert(used), used);
+    }
+}
+
+/// The hash a table keyed with the public default key would give `key`.
+fn public_key_hash(key: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    [key].into_iter().for_each(|value| value.hash(&mut hasher));
+    hasher.finish()
+}
+
+#[test]
+fn tables_hash_under_a_key_other_than_the_public_default() {
+    let table = crate::query::Table::<()>::default();
+    let keys = ["Acme Corp", "Stripe", "", "OAuth login flow"];
+    assert!(keys
+        .iter()
+        .any(|key| table.hash([*key]) != public_key_hash(key)));
+    assert_eq!(table.hash(["Acme Corp"]), table.hash(["Acme Corp"]));
+}
+
+#[test]
+fn keys_colliding_under_the_public_key_charge_work_linear_in_their_count() {
+    let count = 512;
+    let mask = (2 * count as u64) - 1;
+    let colliding: Vec<String> = (0..)
+        .map(|i| format!("Acme Corp {i}"))
+        .filter(|key| public_key_hash(key) & mask == 0)
+        .take(count)
+        .collect();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let work = 1 << 24;
+    let mut grant = frontier(0, work, &cancel);
+    let mut table = crate::query::Table::default();
+    for key in &colliding {
+        let hash = table.hash([key.as_str()]);
+        let mut at = table.head(hash);
+        while let Some(found) = table.next(&mut at, hash, &mut grant).unwrap() {
+            assert_ne!(table.get(found), key);
+        }
+        table.insert(hash, key.clone(), &mut grant).unwrap();
+    }
+    let charged = work - grant.remaining_work();
+    assert!(charged <= 16 * count, "{count} keys charged {charged}");
+}
+
+#[test]
 fn a_page_limit_and_one_unit_short_do_not_certify_empty() {
     for candidates in [0, 1, 5] {
         let fixture = RequiredFixture::new(
@@ -692,16 +772,19 @@ fn a_page_limit_and_one_unit_short_do_not_certify_empty() {
             assert!(
                 matches!(read.status(), ReadStatus::Incomplete(IncompleteCause::Ledger(reasons))
                 if reasons.contains(IncompleteReason::Stopped(stop))),
-                "{read:?}"
+                "candidates {candidates}, short {stop:?} (rows {rows}, work {work}, bytes {bytes}): {read:?}"
             );
             assert!(read.outstanding().is_some());
         }
         let mut exact = frontier(visits, used, &fixture.cancel);
         let read = fixture.execute(&plans, &mut exact, |_, _, _| Ok(RowConsumption::PageFull));
-        assert!(matches!(
-            read.status(),
-            ReadStatus::Incomplete(IncompleteCause::ConsumerPage)
-        ));
+        assert!(
+            matches!(
+                read.status(),
+                ReadStatus::Incomplete(IncompleteCause::ConsumerPage)
+            ),
+            "{read:?}"
+        );
         assert_eq!(read.outstanding().unwrap().0, BranchFrontier::Pulling);
     }
 

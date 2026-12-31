@@ -4,9 +4,12 @@
 //! - Direction: an edge from a fact's subject to the filler of a directed role
 //!   (object, recipient, destination) is listed and traversed only from the
 //!   subject; a co-participant edge reads the same from either side.
-//! - One relation per fact: the same predicate in the same role between the
-//!   same entities, asserted by several memories in different words, is one
-//!   relation whose evidence counts every memory.
+//! - One relation per fact: the same canonical predicate in the same role
+//!   between the same entities, asserted by several memories in different
+//!   words, is one relation whose evidence counts every memory; senses filed
+//!   under no common predicate stay separate relations. Superseding the fact
+//!   ends that one relation, and forgetting a backing memory withdraws only
+//!   its evidence until none is left.
 //! - One owner: a relation carries the validity of the statement its
 //!   assertion projected.
 //! - Provenance: list rows, RELATION_GET, traversal steps and graph exports
@@ -62,6 +65,13 @@ const COWORKERS: &str = "L. Ortiz works with T. Novak.";
 const SENSOR_IN: &str = "Sensor T-4 is in Hall C.";
 const SENSOR_SITS: &str = "Sensor T-4 sits in Hall C.";
 const SENSOR_LOCATED: &str = "Sensor T-4 is located in Hall C.";
+/// A later sensor log: the sensor's location changes.
+const SENSOR_MOVED: &str = "Sensor T-4 is in Hall D.";
+/// Plant logs linking a pump to a tank in three wordings that state no
+/// property.
+const PUMP_FEEDS: &str = "Pump P-2 feeds Tank K.";
+const PUMP_FILLS: &str = "Pump P-2 fills Tank K.";
+const PUMP_SUPPLIES: &str = "Pump P-2 supplies Tank K.";
 
 const SURFACES: &[(&str, &str)] = &[
     ("M. Chen", PERSON_PROMPT),
@@ -76,6 +86,9 @@ const SURFACES: &[(&str, &str)] = &[
     ("T. Novak", PERSON_PROMPT),
     ("Sensor T-4", PERSON_PROMPT),
     ("Hall C", PERSON_PROMPT),
+    ("Hall D", PERSON_PROMPT),
+    ("Pump P-2", PERSON_PROMPT),
+    ("Tank K", PERSON_PROMPT),
 ];
 
 static HARNESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -130,8 +143,33 @@ fn fact(
     })
 }
 
-fn role(role: &str, quote: &str) -> Value {
-    json!({"role": role, "quote": quote, "description": null})
+/// The kind the composer names each fixture surface with: a detection label
+/// is never a kind.
+const KINDS: &[(&str, &str)] = &[
+    ("M. Chen", "person"),
+    ("D. Park", "person"),
+    ("Dr. Ruiz", "person"),
+    ("amlodipine", "thing"),
+    ("insulin", "thing"),
+    ("J. Wu", "person"),
+    ("Pallet P-9", "thing"),
+    ("Depot D2", "place"),
+    ("L. Ortiz", "person"),
+    ("T. Novak", "person"),
+    ("Sensor T-4", "thing"),
+    ("Hall C", "place"),
+    ("Hall D", "place"),
+    ("Pump P-2", "thing"),
+    ("Tank K", "thing"),
+];
+
+/// A role naming the fixture surface `name` with its kind.
+fn role(role: &str, name: &str) -> Value {
+    let (_, kind) = KINDS
+        .iter()
+        .find(|(surface, _)| *surface == name)
+        .unwrap_or_else(|| panic!("a fixture kind for {name}"));
+    json!({"role": role, "quote": name, "description": null, "name": name, "kind": kind})
 }
 
 /// The fact a model composes for each memory.
@@ -139,12 +177,20 @@ fn facts(memory: &str) -> Vec<Value> {
     let prescribe = ("prescribe", "order a medication for a patient");
     let located = |base_form| (base_form, "be situated at a place");
     let location = json!({"name": "location", "values": "one", "known": null});
-    let sensor = |base_form| {
+    let sensor = |base_form, hall| {
         fact(
             memory,
             located(base_form),
-            json!([role("subject", "Sensor T-4"), role("object", "Hall C")]),
+            json!([role("subject", "Sensor T-4"), role("object", hall)]),
             location.clone(),
+        )
+    };
+    let pump = |base_form, definition| {
+        fact(
+            memory,
+            (base_form, definition),
+            json!([role("subject", "Pump P-2"), role("object", "Tank K")]),
+            Value::Null,
         )
     };
     let fact = match memory {
@@ -183,15 +229,24 @@ fn facts(memory: &str) -> Vec<Value> {
             ]),
             Value::Null,
         ),
-        COWORKERS => fact(
-            memory,
-            ("work with", "do one's job alongside someone"),
-            json!([role("subject", "L. Ortiz"), role("participant", "T. Novak")]),
-            Value::Null,
-        ),
-        SENSOR_IN => sensor("be in"),
-        SENSOR_SITS => sensor("sit in"),
-        SENSOR_LOCATED => sensor("be located in"),
+        COWORKERS => {
+            let mut coworkers = fact(
+                memory,
+                ("work with", "do one's job alongside someone"),
+                json!([role("subject", "L. Ortiz"), role("participant", "T. Novak")]),
+                Value::Null,
+            );
+            // Working with someone holds the same with the two swapped.
+            coworkers["predicate"]["symmetric"] = json!(true);
+            coworkers
+        }
+        SENSOR_IN => sensor("be in", "Hall C"),
+        SENSOR_SITS => sensor("sit in", "Hall C"),
+        SENSOR_LOCATED => sensor("be located in", "Hall C"),
+        SENSOR_MOVED => sensor("be in", "Hall D"),
+        PUMP_FEEDS => pump("feed", "send fluid into"),
+        PUMP_FILLS => pump("fill", "make full of fluid"),
+        PUMP_SUPPLIES => pump("supply", "provide a steady flow to"),
         _ => return Vec::new(),
     };
     vec![fact]
@@ -744,6 +799,135 @@ async fn one_fact_in_several_memories_is_one_relation_with_the_statement_times()
             "{surface} after replay"
         );
     }
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn senses_filed_under_no_common_predicate_stay_separate_relations() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(GRAPH, SUBJECT).await;
+    let memories = write(
+        &server,
+        &mut client,
+        &[PUMP_FEEDS, PUMP_FILLS, PUMP_SUPPLIES],
+    )
+    .await;
+    let entity = entities(&mut client, &["Pump P-2", "Tank K"]).await;
+
+    // Three plant logs link the pump to the tank in three senses and name no
+    // property: three relations, each typed by its own sense's predicate and
+    // evidenced by its own memory.
+    let (pump, tank) = (entity["Pump P-2"], entity["Tank K"]);
+    let from_pump = listed(&mut client, pump, true).await;
+    let edges = between(&from_pump, pump, tank);
+    assert_eq!(edges.len(), 3, "one relation per sense: {from_pump:?}");
+    let mut types: Vec<_> = edges
+        .iter()
+        .map(|edge| edge.identity.relation_type.clone())
+        .collect();
+    types.sort_unstable();
+    types.dedup();
+    assert_eq!(types.len(), 3, "{types:?}");
+    let mut backing: Vec<_> = edges
+        .iter()
+        .map(|edge| {
+            assert_eq!(edge.identity.evidence.count, 1, "{edge:?}");
+            sources(edge)[0].0
+        })
+        .collect();
+    backing.sort_unstable();
+    let mut expected = memories.clone();
+    expected.sort_unstable();
+    assert_eq!(backing, expected);
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseding_a_fact_ends_the_one_relation_every_wording_backs() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(GRAPH, SUBJECT).await;
+    let memories = write(
+        &server,
+        &mut client,
+        &[SENSOR_IN, SENSOR_SITS, SENSOR_LOCATED, SENSOR_MOVED],
+    )
+    .await;
+    let entity = entities(&mut client, &["Sensor T-4", "Hall C", "Hall D"]).await;
+
+    // The sensor's later location replaces the one three logs stated: the
+    // one relation to Hall C ends, and the relation to Hall D holds open.
+    let sensor = entity["Sensor T-4"];
+    let from_sensor = listed(&mut client, sensor, true).await;
+    let [earlier] = between(&from_sensor, sensor, entity["Hall C"])[..] else {
+        panic!("one relation for the earlier location: {from_sensor:?}");
+    };
+    assert_projected_by(earlier, &memories[..3]);
+    let [later] = between(&from_sensor, sensor, entity["Hall D"])[..] else {
+        panic!("one relation for the later location: {from_sensor:?}");
+    };
+    assert_projected_by(later, &memories[3..]);
+    assert_eq!(
+        earlier.identity.relation_type, later.identity.relation_type,
+        "both locations are filed under one predicate"
+    );
+    assert_ne!(earlier.valid_to_unix_nanos, 0, "{earlier:?}");
+    assert!(
+        earlier.valid_to_unix_nanos >= earlier.valid_from_unix_nanos,
+        "{earlier:?}"
+    );
+    assert_eq!(later.valid_to_unix_nanos, 0, "{later:?}");
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_a_backing_memory_keeps_the_relation_until_the_last_is_gone() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = boot(data.path(), &provider).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(GRAPH, SUBJECT).await;
+    let memories = write(
+        &server,
+        &mut client,
+        &[SENSOR_IN, SENSOR_SITS, SENSOR_LOCATED],
+    )
+    .await;
+    let entity = entities(&mut client, &["Sensor T-4", "Hall C"]).await;
+    let (sensor, hall) = (entity["Sensor T-4"], entity["Hall C"]);
+    let from_sensor = listed(&mut client, sensor, true).await;
+    let [located] = between(&from_sensor, sensor, hall)[..] else {
+        panic!("one relation for one fact: {from_sensor:?}");
+    };
+    let id = located.identity.relation_id;
+
+    // Forgetting one of the three logs leaves the relation backed by the
+    // other two.
+    client.forget(GRAPH, SUBJECT, memories[0]).await;
+    let after = listed(&mut client, sensor, true).await;
+    let [kept] = between(&after, sensor, hall)[..] else {
+        panic!("the relation outlives one forgotten memory: {after:?}");
+    };
+    assert_eq!(kept.identity.relation_id, id);
+    assert_projected_by(kept, &memories[1..]);
+
+    // Forgetting the remaining two removes it.
+    for memory in &memories[1..] {
+        client.forget(GRAPH, SUBJECT, *memory).await;
+    }
+    let gone = listed(&mut client, sensor, true).await;
+    assert!(between(&gone, sensor, hall).is_empty(), "{gone:?}");
     drop(client);
     server.stop().await;
 }

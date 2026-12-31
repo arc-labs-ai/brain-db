@@ -61,10 +61,11 @@ use {
         tables::{
             entity_class::GenerationTermSources,
             lexical_postings::{
-                apply_generation_term_deltas, generation_terms_can_advance,
-                invalidate_generation_term_coverage, native_body_terms,
-                record_generation_term_basis, GenerationTermContribution, GenerationTermDelta,
-                GenerationTermRebuild, LexicalTermKey, TermDigest, LEXICAL_FORWARD_TABLE,
+                answered_question_terms, apply_generation_term_deltas,
+                generation_terms_can_advance, invalidate_generation_term_coverage,
+                native_body_terms, record_generation_term_basis, written_answered_question_terms,
+                GenerationTermContribution, GenerationTermDelta, GenerationTermRebuild,
+                LexicalTermKey, TermDigest, LEXICAL_FORWARD_TABLE,
             },
             memory::{decode_memory_row, RAW_MEMORIES_TABLE},
             memory_payload::TextReader,
@@ -776,15 +777,53 @@ impl SourceDerivedTexts {
             .table(STATEMENTS_BY_EVIDENCE_TABLE)
             .map_err(projection_storage)?;
         let statements = txn.table(RECOUNT_STATEMENTS).map_err(projection_storage)?;
+        let identity =
+            crate::PublishedSpaceRecords::read_snapshot_owner(txn).map_err(projection_storage)?;
         let mut terms = Vec::new();
         let mut documents = 0;
         for row in memories.iter()? {
             let (id, row) = row?;
             let row = decode_memory_row(id.value(), row.value()).map_err(projection_storage)?;
-            if !row.is_active() || !scope.owns(row.namespace_id, row.space_id_bytes) {
+            if !scope.owns(row.namespace_id, row.space_id_bytes) {
                 continue;
             }
             let memory = row.memory_id();
+            let questions = match identity {
+                Some(identity) => super::hype::stored_hype_question_texts(
+                    txn,
+                    identity,
+                    scope,
+                    memory,
+                    row.subject(),
+                    keys,
+                )
+                .map_err(projection_storage)?,
+                None => Vec::new(),
+            };
+            if !questions.is_empty() {
+                let key = key.ok_or_else(|| {
+                    projection_storage(
+                        crate::tables::lexical_postings::LexicalPostingsError::KeyAbsent,
+                    )
+                })?;
+                let contribution = GenerationTermContribution::AnsweredQuestion {
+                    counted: row.is_active(),
+                };
+                let mut digests = BTreeSet::new();
+                for question in &questions {
+                    terms.clear();
+                    analyzer.terms(question, &mut terms);
+                    digests.extend(terms.iter().map(|term| key.digest(term)));
+                }
+                for term in digests {
+                    rebuild
+                        .contribute(memory, term, contribution)
+                        .map_err(projection_storage)?;
+                }
+            }
+            if !row.is_active() {
+                continue;
+            }
             if id.value() != memory.to_be_bytes() || memory.namespace() != scope.namespace() {
                 return Err(projection_storage(
                     crate::SpaceRecordsError::LexicalDocumentScope(memory),
@@ -850,7 +889,9 @@ impl SourceDerivedTexts {
         Ok(documents)
     }
 
-    /// Stage native body and distinct live-fact memberships with the records.
+    /// Stage the memberships of each touched memory's document (its native
+    /// body postings and, while it is active, its answered questions' terms)
+    /// and of distinct live facts with the records.
     pub fn stage_generation_term_advance(
         before: &ReadTransaction,
         after: &WriteTransaction,
@@ -884,14 +925,25 @@ impl SourceDerivedTexts {
                 .open_multimap_table(LEXICAL_FORWARD_TABLE)
                 .map_err(projection_storage)?;
             for memory in memories {
-                let old_terms = old_forward
+                let mut old_terms = old_forward
                     .as_ref()
                     .map(|table| native_body_terms(table, memory))
                     .transpose()
                     .map_err(projection_storage)?
                     .unwrap_or_default();
-                let new_terms =
+                if counts_documents(before, scope, memory)? {
+                    old_terms.extend(
+                        answered_question_terms(before, memory).map_err(projection_storage)?,
+                    );
+                }
+                let mut new_terms =
                     native_body_terms(&new_forward, memory).map_err(projection_storage)?;
+                if counts_documents(after, scope, memory)? {
+                    new_terms.extend(
+                        written_answered_question_terms(after, memory)
+                            .map_err(projection_storage)?,
+                    );
+                }
                 for &term in old_terms.difference(&new_terms) {
                     changes.entry((memory, term)).or_default().0 = Some(false);
                 }
@@ -924,6 +976,23 @@ impl SourceDerivedTexts {
         record_generation_term_basis(before, after, key, analyzer.fingerprint())
             .map_err(projection_storage)
     }
+}
+
+/// Whether `memory` is an active source of `scope` in `txn`: only an active
+/// memory's document holds its answered questions' terms.
+#[cfg(target_os = "linux")]
+fn counts_documents(
+    txn: &impl LexicalSnapshot,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<bool, redb::StorageError> {
+    let Some(memories) = txn.table(MEMORIES_TABLE).map_err(projection_storage)? else {
+        return Ok(false);
+    };
+    let active = memories
+        .get(memory.to_be_bytes())?
+        .is_some_and(|row| active_source(&row.value(), scope, memory));
+    Ok(active)
 }
 
 #[cfg(target_os = "linux")]

@@ -31,7 +31,9 @@ pub mod embed_text;
 pub mod evidence;
 pub mod list;
 mod live;
-pub use live::{has_no_withdrawal, withdrawn_by_operation, RecordView, StatementEligibility};
+pub use live::{
+    has_no_withdrawal, withdrawn_by_operation, withdrawn_undated, RecordView, StatementEligibility,
+};
 #[cfg(test)]
 mod canonical_citation_tests;
 pub mod resolve;

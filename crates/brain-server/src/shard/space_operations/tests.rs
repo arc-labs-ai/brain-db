@@ -815,7 +815,7 @@ fn failed_member(input: &SpaceDerivationInput) -> brain_workers::workers::SpaceD
         input.active().expect("memory is live"),
         DerivationReceipt::new(
             StageState::NotRun,
-            StageState::Failed(ComposeFailure::Provider),
+            StageState::Failed(ComposeFailure::ProviderRefused),
             StageState::NotRun,
         )
         .unwrap(),
@@ -2530,7 +2530,7 @@ fn deliver(message: WalAppendMessage, owner: &SpaceOperations, lsn: Lsn) {
     WalReplyDisposition::for_records(&message.records).complete(
         &owner.watermark,
         message.reply,
-        Ok(vec![lsn]),
+        Ok(vec![brain_storage::wal::DurableLsn::fixture(lsn)]),
     );
 }
 
@@ -5151,6 +5151,7 @@ mod disk_ivf_recall;
 mod entity_filtered_recall;
 mod fact_memory_documents;
 mod isolation;
+mod key_rotation;
 mod lexical_publisher;
 mod maintenance_on_unavailable_storage;
 mod memory_ann_build;
@@ -5869,7 +5870,7 @@ mod derivation {
                             input.active().unwrap(),
                             brain_core::nodes::assertion_derivation::DerivationReceipt::new(
                                 brain_core::nodes::assertion_derivation::StageState::Failed(
-                                    brain_core::nodes::assertion_derivation::DetectFailure::Provider,
+                                    brain_core::nodes::assertion_derivation::DetectFailure::Unavailable,
                                 ),
                                 brain_core::nodes::assertion_derivation::StageState::NotRun,
                                 brain_core::nodes::assertion_derivation::StageState::NotRun,
@@ -7279,4 +7280,27 @@ async fn native_reasoning_walk_is_scoped_and_excludes_erased_evidence() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// Whether the space's generation term rows cover every record its store
+/// has committed, as a recall reads them.
+async fn terms_cover_records(owner: &Arc<SpaceOperations>, key: SlotKey) -> bool {
+    let read = owner
+        .published(key, JobClass::Foreground, None)
+        .await
+        .unwrap()
+        .read()
+        .unwrap();
+    read.records()
+        .with_scoped_snapshot(unavailable, |txn, scope| {
+            let reader = brain_metadata::tables::lexical_postings::GenerationTermReader::at_records_frontier(
+                txn,
+                scope,
+                read.keys(),
+                brain_metadata::LexicalAnalyzer::fingerprint(&brain_planner::executor::ProcessLexicalAnalyzer),
+            )
+            .map_err(unavailable)?;
+            Ok::<_, OpError>(reader.is_some())
+        })
+        .unwrap()
 }
