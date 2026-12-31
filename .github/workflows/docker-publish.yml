@@ -80,6 +80,12 @@ jobs:
           # operator named is what must be built.
           ref: ${{ inputs.tag || github.ref }}
 
+      # The commit the image is built from is the checked-out tag's commit,
+      # which on a manual dispatch is not github.sha.
+      - name: Resolve built commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Derive platform tag pair
         run: |
           platform="${{ matrix.platform }}"
@@ -115,6 +121,7 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: GIT_COMMIT=${{ steps.commit.outputs.sha }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
