@@ -2532,14 +2532,75 @@ fn parked_publication_is_due_at_its_retry_time_and_not_before() {
     assert!(parked.retry_at(refused, refused_key, now + Duration::from_millis(44)));
 
     assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(44)));
-    assert!(parked.take_due(now + Duration::from_millis(43)).is_empty());
-    let due = parked.take_due(now + Duration::from_millis(44));
+    assert!(parked
+        .take_due(now + Duration::from_millis(43), 16)
+        .is_empty());
+    let due = parked.take_due(now + Duration::from_millis(44), 16);
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].0, refused);
     assert_eq!(parked.count(), 1, "the later entry stays parked");
     assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(90)));
-    assert_eq!(parked.take_due(now + Duration::from_millis(90)).len(), 1);
+    assert_eq!(
+        parked.take_due(now + Duration::from_millis(90), 16).len(),
+        1
+    );
     assert_eq!(parked.next_retry(), None);
+}
+
+/// One wake of the retry task takes at most its limit of due publications,
+/// earliest first; the rest stay due for the next wake.
+#[test]
+fn due_publications_beyond_one_wakes_limit_stay_due_for_the_next() {
+    let fixture = Fixture::new();
+    let [(early, early_key), (late, late_key)] = parked_spaces(&fixture);
+    let now = Instant::now();
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    parked.retry_at(late, late_key, now + Duration::from_millis(20));
+    parked.retry_at(early, early_key, now + Duration::from_millis(10));
+
+    let first = parked.take_due(now + Duration::from_millis(30), 1);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, early, "the earliest due publication goes first");
+    assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(20)));
+    let second = parked.take_due(now + Duration::from_millis(30), 1);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].0, late);
+    assert_eq!(parked.count(), 0);
+}
+
+/// A generation's runs that end unsettled in a row are counted, so each
+/// waits a longer retry backoff; a published page or a run that reads
+/// nothing pending starts the count again, and so does leaving residency.
+#[test]
+fn unsettled_runs_in_a_row_grow_the_retry_backoff_until_one_settles() {
+    let fixture = Fixture::new();
+    let [(space, _), _] = parked_spaces(&fixture);
+    let backoff = brain_core::retry_backoff::RetryBackoff::new(
+        Duration::from_secs(1),
+        Duration::from_secs(8),
+    )
+    .unwrap();
+    let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
+    let delays: Vec<_> = (0..5)
+        .map(|_| backoff.delay_nanos(parked.ended_unsettled(space)) / 1_000_000_000)
+        .collect();
+    assert_eq!(delays, [1, 2, 4, 8, 8]);
+
+    parked.drained(space);
+    assert_eq!(
+        parked.ended_unsettled(space),
+        1,
+        "a drained run starts again"
+    );
+    parked.ended_unsettled(space);
+    parked.published(space, Instant::now());
+    assert_eq!(
+        parked.ended_unsettled(space),
+        1,
+        "a published page starts again"
+    );
+    parked.forget(space);
+    assert_eq!(parked.ended_unsettled(space), 1, "residency ends the count");
 }
 
 /// A retry refused again parks with its new hint; an earlier retry time
@@ -2555,7 +2616,10 @@ fn refused_retry_parks_again_with_the_earliest_retry_time() {
     assert!(!parked.retry_at(space, key, now + Duration::from_millis(400)));
     assert_eq!(parked.count(), 1, "one entry per generation");
     assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(50)));
-    assert_eq!(parked.take_due(now + Duration::from_millis(50)).len(), 1);
+    assert_eq!(
+        parked.take_due(now + Duration::from_millis(50), 16).len(),
+        1
+    );
 
     assert!(parked.retry_at(space, key, now + Duration::from_millis(120)));
     assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(120)));
@@ -2676,12 +2740,16 @@ fn parked_retry_takes_no_lane_job_while_waiting_and_the_close_cancels_it() {
     run_on_shard(move || async move {
         let (lexical, link, _) = changes_left_for_a_retry(&fixture, 1).await;
         let finished = lexical.owner.lexical_publisher.finished();
-        let jobs = lexical.owner.registry_sample().write_jobs();
+        let steps = lexical.owner.lexical_publisher.steps();
 
         lexical.lane_refused(&fixture, Duration::from_secs(60));
         glommio::timer::sleep(Duration::from_millis(200)).await;
         assert_eq!(lexical.owner.lexical_publisher.finished(), finished);
-        assert_eq!(lexical.owner.registry_sample().write_jobs(), jobs);
+        assert_eq!(
+            lexical.owner.lexical_publisher.steps(),
+            steps,
+            "the parked publication ran no step on its lane"
+        );
         assert_eq!(link.publications(), 0);
         assert_eq!(lexical.owner.lexical_publisher.parked(), 1);
 

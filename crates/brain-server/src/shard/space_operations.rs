@@ -2220,15 +2220,13 @@ impl SpaceOperations {
                 Ok(())
             }
             Err(PublicationFailure::Deferred(error)) => {
-                self.lexical_publisher
-                    .retry_later(published.identity(), key);
                 tracing::debug!(
                     namespace = key.namespace().raw(),
                     space = %key.space().0,
                     changes = members.len(),
                     %error,
                     "statement lexical publication deferred; its changes stay pending, with no \
-                     attempt consumed, until the retry backoff's first delay, the statement \
+                     attempt consumed, until the publication's retry time, the statement \
                      indexer's next announcement or the space's next admission",
                 );
                 Err(PublicationFailure::Deferred(error))

@@ -21,8 +21,8 @@
 //! indexer did not take, and a run that ended without finding its
 //! generation's changes drained (a lane step expired or dropped, a generation
 //! not resident or not readable), consume none and run again after the
-//! backoff's first delay, or earlier on the indexer's next announcement or the
-//! space's next admission. A publication the space's lane refused consumes
+//! backoff for the generation's runs in a row that ended so, or earlier on
+//! the indexer's next announcement or the space's next admission. A publication the space's lane refused consumes
 //! none and runs again once the lane's retry hint has passed, or earlier on
 //! those triggers; a refused retry waits for the new hint. Exhausted changes
 //! fail their obligations or are abandoned when no write is waiting on them.
@@ -66,6 +66,10 @@ use super::{
 pub const PUBLICATION_PAGE: usize =
     brain_metadata::MAX_DERIVATIONS_PER_RECORD * brain_metadata::MAX_DERIVED_STATEMENTS;
 
+/// Parked publications one wake of the retry task starts once their retry
+/// time has passed; the rest start on the next wake, which follows at once.
+const RETRIES_PER_TICK: usize = 16;
+
 /// Resident generations awaiting their publication run, the generations whose
 /// publication waits to run again, and the generations whose publication run
 /// is running. Each holds at most one entry per resident generation. Counts
@@ -95,6 +99,8 @@ struct State {
     stopped: bool,
     #[cfg(test)]
     finished: usize,
+    #[cfg(test)]
+    steps: usize,
 }
 
 /// Generations whose publication stopped with changes still pending and waits
@@ -111,6 +117,9 @@ struct State {
 pub struct ParkedPublications {
     entries: HashMap<SpaceIdentity, Parked>,
     stalls: HashMap<SpaceIdentity, LaneStall>,
+    /// Each generation's runs in a row that ended unsettled, since it last
+    /// published a page or read nothing pending.
+    unsettled: HashMap<SpaceIdentity, u32>,
     /// Each whole multiple of this a refused generation stays unpublished is
     /// reported once.
     stall_bound: ServiceDeadline,
@@ -176,6 +185,7 @@ impl ParkedPublications {
         Self {
             entries: HashMap::with_capacity(capacity),
             stalls: HashMap::with_capacity(capacity),
+            unsettled: HashMap::with_capacity(capacity),
             stall_bound,
         }
     }
@@ -219,11 +229,26 @@ impl ParkedPublications {
     pub fn forget(&mut self, space: SpaceIdentity) {
         self.entries.remove(&space);
         self.stalls.remove(&space);
+        self.unsettled.remove(&space);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
         self.stalls.clear();
+        self.unsettled.clear();
+    }
+
+    /// A run of `space`'s publication ended unsettled: answers its runs in a
+    /// row that did, this one included.
+    pub fn ended_unsettled(&mut self, space: SpaceIdentity) -> u32 {
+        let runs = self.unsettled.entry(space).or_insert(0);
+        *runs = runs.saturating_add(1);
+        *runs
+    }
+
+    /// A run of `space`'s publication read that nothing is pending.
+    pub fn drained(&mut self, space: SpaceIdentity) {
+        self.unsettled.remove(&space);
     }
 
     /// Record a lane refusal of `space`'s publication at `now` and answer how
@@ -261,6 +286,7 @@ impl ParkedPublications {
     /// `space`'s publication published a page at `now`: answers how long it
     /// had been parked on lane refusals, `None` when it had not.
     pub fn published(&mut self, space: SpaceIdentity, now: Instant) -> Option<Resumed> {
+        self.unsettled.remove(&space);
         self.stalls.remove(&space).map(|stall| Resumed {
             parked: now.saturating_duration_since(stall.since),
             refusals: stall.refusals,
@@ -284,18 +310,23 @@ impl ParkedPublications {
         self.entries.values().map(|parked| parked.retry_at).min()
     }
 
-    /// Take the entries whose retry time is at or before `now`.
-    pub fn take_due(&mut self, now: Instant) -> Vec<(SpaceIdentity, SlotKey)> {
-        let due: Vec<_> = self
+    /// Take at most `limit` of the entries whose retry time is at or before
+    /// `now`, earliest first; the rest stay due.
+    pub fn take_due(&mut self, now: Instant, limit: usize) -> Vec<(SpaceIdentity, SlotKey)> {
+        let mut due: Vec<_> = self
             .entries
             .iter()
             .filter(|(_, parked)| parked.retry_at <= now)
-            .map(|(space, parked)| (*space, parked.key))
+            .map(|(space, parked)| (parked.retry_at, *space, parked.key))
             .collect();
-        for (space, _) in &due {
+        due.sort_unstable_by_key(|(at, ..)| *at);
+        due.truncate(limit);
+        for (_, space, _) in &due {
             self.entries.remove(space);
         }
-        due
+        due.into_iter()
+            .map(|(_, space, key)| (space, key))
+            .collect()
     }
 
     /// Take every entry: the indexer announced.
@@ -349,11 +380,6 @@ impl State {
         }
     }
 
-    /// The retry backoff's first delay from now.
-    fn first_retry(&self) -> Instant {
-        Instant::now() + Duration::from_nanos(self.retry_backoff.delay_nanos(0))
-    }
-
     /// Wake the retry task: a parked publication's retry time moved earlier.
     fn rearm(&self) {
         if let Some(rearm) = &self.rearm {
@@ -401,6 +427,8 @@ impl LexicalPublisher {
                 stopped: false,
                 #[cfg(test)]
                 finished: 0,
+                #[cfg(test)]
+                steps: 0,
             }),
             abandoned: AtomicU64::new(0),
             settled,
@@ -500,31 +528,30 @@ impl LexicalPublisher {
         }
     }
 
-    /// A publication of `space`, the space `key` names, did not complete and
-    /// its changes may stay pending, with no attempt consumed: it runs again
-    /// once the retry backoff's first delay has passed, or earlier on the
-    /// statement indexer's next announcement or the space's next admission. A
-    /// retry time it already holds is kept when earlier. Dropped once the
-    /// close has begun.
-    pub fn retry_later(&self, space: SpaceIdentity, key: SlotKey) {
-        self.attempt_failed(space, key, 0);
-    }
-
     /// A publication run of `space`, the space `key` names, ended without
     /// reading that its generation holds no pending change. Unless it is
     /// parked already, on a lane's retry hint or a failed attempt's backoff,
-    /// it runs again once the retry backoff's first delay has passed, or
-    /// earlier on the statement indexer's next announcement or the space's
-    /// next admission. Dropped once the close has begun.
+    /// it runs again once the retry backoff for its runs in a row that ended
+    /// so has passed, or earlier on the statement indexer's next announcement
+    /// or the space's next admission. Dropped once the close has begun.
     pub fn unsettled(&self, space: SpaceIdentity, key: SlotKey) {
         let mut state = self.state.lock();
         if state.stopped {
             return;
         }
-        let at = state.first_retry();
-        if state.parked.park_unless_parked(space, key, at) {
+        let runs = state.parked.ended_unsettled(space);
+        let delay = Duration::from_nanos(state.retry_backoff.delay_nanos(runs));
+        if state
+            .parked
+            .park_unless_parked(space, key, Instant::now() + delay)
+        {
             state.rearm();
         }
+    }
+
+    /// A publication run of `space` read that nothing is pending.
+    fn drained(&self, space: SpaceIdentity) {
+        self.state.lock().parked.drained(space);
     }
 
     /// The lane of `space`, the space `key` names, refused a step of its
@@ -593,6 +620,12 @@ impl LexicalPublisher {
         self.state.lock().finished
     }
 
+    /// Publication steps its lanes ran.
+    #[cfg(test)]
+    pub fn steps(&self) -> usize {
+        self.state.lock().steps
+    }
+
     /// `changes` failed their last attempt with no write waiting on them.
     pub fn abandoned(&self, changes: u64) {
         self.abandoned.fetch_add(changes, Ordering::Relaxed);
@@ -626,7 +659,7 @@ impl LexicalPublisher {
         let mut state = self.state.lock();
         match wake {
             RetryWake::Announced => state.parked.take_all(),
-            RetryWake::Due => state.parked.take_due(Instant::now()),
+            RetryWake::Due => state.parked.take_due(Instant::now(), RETRIES_PER_TICK),
         }
     }
 
@@ -775,8 +808,9 @@ async fn publish(owner: Weak<SpaceOperations>, run: PublicationRun) {
         let Some(operations) = owner.upgrade() else {
             return;
         };
-        if ended == RunEnd::Unsettled {
-            operations.lexical_publisher.unsettled(space, admission.key);
+        match ended {
+            RunEnd::Unsettled => operations.lexical_publisher.unsettled(space, admission.key),
+            RunEnd::Drained => operations.lexical_publisher.drained(space),
         }
         match operations.lexical_publisher.end(space) {
             Some(next) => admission = next,
@@ -1083,6 +1117,10 @@ type DispatchAnswer = Result<Option<(LexicalPage, TrackedStatements)>, Publicati
 
 impl LexicalStep {
     pub async fn run(self, owner: Arc<SpaceOperations>, key: SlotKey, slot: Arc<Slot<LaneJob>>) {
+        #[cfg(test)]
+        {
+            owner.lexical_publisher.state.lock().steps += 1;
+        }
         let published = slot
             .published()
             .filter(|published| published.identity() == self.identity);
