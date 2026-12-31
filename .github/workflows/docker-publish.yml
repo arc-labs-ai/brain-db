@@ -136,10 +136,11 @@ jobs:
       # can be pulled and started directly. No secret needed: nothing here
       # calls a provider.
       #
-      # No provider credential of any kind: the image ships without one by
-      # design and a namespace registers its own at run time, so a keyless
-      # boot is exactly what this must prove. The provider hosts stay
-      # blackholed so nothing here can reach the network.
+      # The image ships no credential. The embedding endpoint key is a
+      # required deployment setting, given here as a placeholder that is
+      # never sent: the provider hosts are unreachable, so the embedder
+      # settles unverified and boot proceeds without it. LLM credentials
+      # stay per namespace, registered at run time.
       - name: Smoke-test the pushed image
         run: |
           set -euo pipefail
@@ -150,6 +151,7 @@ jobs:
             --add-host=api.openai.com:127.0.0.1 \
             --add-host=api.anthropic.com:127.0.0.1 \
             -e BRAIN__ADMIN__TOKEN=smoke-admin-token \
+            -e BRAIN_EMBED_OPENAI_KEY=smoke-placeholder-not-a-key \
             "$IMG"
           echo "::endgroup::"
 
@@ -171,10 +173,10 @@ jobs:
             docker logs smoke; docker rm -f smoke; exit 1
           fi
 
-          # Startup loads the embedder. The extraction worker loads on demand.
+          # The extraction worker loads on demand.
           docker exec smoke test -x /usr/local/bin/brain-extraction-worker
           logs="$(docker logs smoke 2>&1)"
-          for want in "loaded embedding model" "brain-server listening"; do
+          for want in "brain-server ready"; do
             if ! grep -qF "$want" <<<"$logs"; then
               echo "::error title=Smoke test failed::missing from startup log: $want"
               echo "$logs" | tail -40; docker rm -f smoke; exit 1
@@ -186,7 +188,7 @@ jobs:
             grep '"level":"ERROR"' <<<"$logs" | head -20; docker rm -f smoke; exit 1
           fi
 
-          echo "healthy; both models loaded; no ERROR lines"
+          echo "healthy; brain-server ready; no ERROR lines"
           docker rm -f smoke
 
       - name: Export digest
