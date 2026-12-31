@@ -46,8 +46,8 @@ created when an operator provisions it (mints the first key bound to it);
 there is **no implicit or default namespace**. Each `SCHEMA_UPLOAD`
 declares one namespace and may only target the caller's own namespace;
 subsequent uploads under that namespace bump its version. Different
-namespaces are fully independent — uploading `acme` v2 doesn't affect
-`crm` v3.
+namespaces are fully independent. Uploading a declaration to `acme` leaves
+`crm`’s active schema unchanged.
 
 **Namespace is the ownership boundary.** Every memory, entity,
 statement, and relation is *owned by exactly one namespace*, recorded as
@@ -61,42 +61,49 @@ widens past the caller's namespace — they only widen *within* it. A
 request that names another namespace, or a redundant namespace at all, is
 rejected (the namespace is taken from the authenticated key, see §3).
 
-**Fail-closed.** Namespace is a required attribute of every write. A
-write whose namespace cannot be resolved to a real, provisioned tenant
-namespace is **rejected** — never silently bucketed. See
-[`../04_wire_protocol/07_error_handling.md`](../04_wire_protocol/07_error_handling.md)
-(`NamespaceRequired` / `NamespaceUnknown`). The reserved `brain`
-namespace (§6) is **read-only to users**: it owns only the system
-schema's own type/registry rows and is never a valid owner for user
+**Fail-closed by construction.** Namespace is a required attribute of every
+write, and it is never client-supplied: the interned `namespace_id` comes from
+the authenticated key and is stamped by the writer. A row cannot be built
+without naming its owner, so there is no path by which a write arrives without
+a namespace to be bucketed under a default. A caller whose authenticated
+namespace id has no registry row is a server-side impossibility and surfaces as
+an internal error, not as a client-correctable validation code.
+
+What a client *can* get wrong is naming someone else's namespace in a schema
+document, and that is refused as unauthorized before any persisted state is
+consulted — so neither the response nor a would-be version number can serve as
+an existence oracle for another tenant.
+
+The reserved `brain` namespace (§6) is **read-only to users**: it owns only the
+system schema's registry rows and is never a valid owner of user
 data.
 
 **Owner namespace vs type namespace.** These are distinct and must not
 be conflated:
 - The **owner namespace** is the tenant that owns a data row.
 - The **type namespace** is the qname prefix on the *type* a row
-  references (`acme:Role`, or the shared `brain:Person`).
-A row owned by `acme` may reference a `brain:`-namespace system type; it
-is still owned by, and walled to, `acme`.
+  references (for example, `acme:Person`).
+A row owned by `acme` may reference a system relation declaration under
+`brain:`. Its owner is still `acme`.
 
 ## 2. Identifier resolution rules
 
-Within a schema document, type references resolve in the declaring
-namespace, with the shared `brain:` system namespace also referenceable:
+Within a schema document, entity type references resolve in the declaring
+namespace:
 
 ```
 namespace acme
 
 define entity_type Person { ... }
-define relation_type reports_to {
+define relation_type managed_by {
     from: Person     # resolves to acme:Person
     to: Person
 }
 ```
 
 A reference to another *user* namespace (`from: crm:Person`) is **not
-supported**: the validator rejects it → `UnresolvedTypeRef`. References to
-the shared `brain:` system types are permitted (every namespace may use
-the system vocabulary). Each schema is otherwise self-contained.
+supported**. The validator rejects an unresolved reference. The shared
+system vocabulary supplies detector labels and explicit graph relation declarations.
 
 ## 3. Wire-level qnames + scope derivation
 
@@ -104,8 +111,8 @@ Wire requests + responses use canonical qnames `namespace:name` wherever
 a **type** is referenced:
 
 - `STATEMENT_CREATE.predicate: "acme:role"`.
-- `RELATION_CREATE.relation_type: "acme:reports_to"`.
-- `ENTITY_CREATE.entity_type: "acme:Person"` (or `"brain:Person"`).
+- `RELATION_CREATE.relation_type: "acme:managed_by"`.
+- `ENTITY_CREATE.entity_type_id` is the ID of a visible declaration such as `acme:Person`.
 
 The **owner** namespace of the resulting rows is NOT taken from these
 qnames — it is the caller's authenticated namespace, derived once at AUTH
@@ -162,12 +169,15 @@ Every read path filters to the caller's `(namespace, space)` scope:
 ## 6. Reserved namespace `brain`
 
 The `brain` namespace is reserved for the system schema (§06) and is
-**read-only to users**: built-in types (`brain:related_to`,
-`brain:Person`, `brain:is_a`, …) are seeded at `MetadataDb::open` and may
-be *referenced* by any namespace, but user `SCHEMA_UPLOAD` /
-`SCHEMA_REPLACE` declaring `namespace brain` are rejected, and no user
-data is ever *owned* by `brain` (`NamespaceId::SYSTEM` is reserved for
-the system's own registry rows only).
+**read-only to users**. The system schema provides detector label groups,
+authored behavior predicates, explicit graph relation types and extractor
+configuration. Fresh registries have zero declared entity types. A user
+`SCHEMA_UPLOAD` or `SCHEMA_REPLACE` declaring `namespace brain` is rejected.
+The reserved `NamespaceId::SYSTEM` (id `0`) owns system registry rows.
+User data is owned by its authenticated tenant.
+
+`brain` is also the one namespace other than its own that a caller may *read*:
+`SCHEMA_GET` accepts `namespace = "brain"` from everyone.
 
 ## 7. Listing
 
@@ -194,5 +204,7 @@ This section verifies:
   RECALL / STATEMENT_LIST / RELATION_LIST / ENTITY_RESOLVE /
   capabilities result crosses the namespace boundary; the same entity
   name resolves to distinct entities per `(namespace, space)`.
-- A write whose namespace can't be resolved is rejected
-  (`NamespaceRequired` / `NamespaceUnknown`), never bucketed.
+- A schema document naming a namespace other than the caller's is refused as
+  unauthorized, before any persisted state for that namespace is read.
+- Every written row carries the caller's interned `namespace_id`; no write path
+  accepts a client-supplied owner namespace.

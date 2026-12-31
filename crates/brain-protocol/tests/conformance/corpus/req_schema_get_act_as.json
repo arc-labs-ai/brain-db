@@ -1,8 +1,11 @@
 {
-  "namespace": "org",
-  "version": 3,
-  "act_as": {
+  "envelope": {},
+  "body": {
     "namespace": "org",
-    "space": "support-bot:user123"
+    "version": 3,
+    "act_as": {
+      "namespace": "org",
+      "space": "support-bot:user123"
+    }
   }
 }

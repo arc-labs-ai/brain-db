@@ -68,27 +68,13 @@ pub fn reflink_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
         .truncate(true)
         .open(dst)?;
 
-    // SAFETY: `ioctl` with FICLONE reads the source fd (an `int`) and
-    // writes into the destination fd's inode. Both fds are owned by the
-    // `File` values above and stay alive for the whole call; the kernel
-    // does not retain them past the syscall. No Rust-side memory is
-    // aliased or mutated.
-    let rc = unsafe {
-        libc::ioctl(
-            dst_file.as_raw_fd(),
-            FICLONE,
-            src_file.as_raw_fd() as libc::c_int,
-        )
-    };
-
-    if rc == 0 {
+    let Err(err) = reflink(&src_file, &dst_file) else {
         return Ok(());
-    }
+    };
 
     // Reflink failed — almost always EOPNOTSUPP / EXDEV (filesystem
     // doesn't support reflinks, or src and dst are on different mounts).
     // Fall back to a plain copy so the snapshot still completes.
-    let err = io::Error::last_os_error();
     if first_report_of(&REPORTED_ERRNO, err.raw_os_error().unwrap_or(-1)) {
         tracing::warn!(
             src = %src.display(),
@@ -108,6 +94,28 @@ pub fn reflink_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
     drop(dst_file);
     std::fs::copy(src, dst)?;
     Ok(())
+}
+
+/// Clone the contents of one open file into another with `FICLONE`.
+pub fn reflink(source: &File, target: &File) -> io::Result<()> {
+    // SAFETY: `ioctl` with FICLONE reads the source fd (an `int`) and
+    // writes into the destination fd's inode. Both fds are owned by the
+    // `File` values above and stay alive for the whole call; the kernel
+    // does not retain them past the syscall. No Rust-side memory is
+    // aliased or mutated.
+    let rc = unsafe {
+        libc::ioctl(
+            target.as_raw_fd(),
+            FICLONE,
+            source.as_raw_fd() as libc::c_int,
+        )
+    };
+
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 // Tests touch real files (`copy_file_range`/`reflink`). Gated out under miri.

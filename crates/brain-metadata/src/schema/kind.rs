@@ -7,8 +7,9 @@
 //! pattern in [`super::predicate`].
 
 use brain_core::{KindBehavior, KindCardinality, StatementKind, TemporalModel};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
 
+use crate::tables::id_cursor::{next_u8, KIND_BYTE_CURSOR_TABLE};
 use crate::tables::kind::{KindDefinition, KINDS_BY_BYTE_TABLE, KINDS_TABLE};
 
 #[derive(thiserror::Error, Debug)]
@@ -23,6 +24,12 @@ pub enum KindOpError {
     Capacity,
     #[error("kind {0:?} redeclared with conflicting behavior")]
     Conflict(String),
+    /// Refuses allocating a custom kind byte in a store whose registry holds
+    /// custom kinds but no byte mark: the mark is written with the first byte,
+    /// so its absence there means it was lost, and allocating could reissue a
+    /// byte that a statement still carries.
+    #[error("the custom kind byte mark is missing from a store that has issued custom kind bytes")]
+    IdMarkLost,
 }
 
 fn qname(namespace: &str, name: &str) -> String {
@@ -64,18 +71,7 @@ pub fn kind_intern(
     }
 
     // Allocate the next free Custom byte (>= FIRST_CUSTOM_BYTE).
-    let next_byte: u8 = {
-        let t = wtxn.open_table(KINDS_BY_BYTE_TABLE)?;
-        let mut max: u8 = StatementKind::FIRST_CUSTOM_BYTE - 1;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            let b = k.value();
-            if b > max {
-                max = b;
-            }
-        }
-        max.checked_add(1).ok_or(KindOpError::Capacity)?
-    };
+    let next_byte = kind_next_byte(wtxn)?;
 
     let row = KindDefinition {
         byte_id: next_byte,
@@ -97,6 +93,28 @@ pub fn kind_intern(
         idx.insert(next_byte, q.as_str())?;
     }
     Ok(StatementKind::Custom(next_byte))
+}
+
+/// The next custom kind byte, advancing the store's byte mark.
+///
+/// A store with no mark has issued no custom kind byte, so numbering starts at
+/// [`StatementKind::FIRST_CUSTOM_BYTE`]; one with no mark whose registry holds
+/// a custom kind lost its mark and is refused.
+fn kind_next_byte(wtxn: &WriteTransaction) -> Result<u8, KindOpError> {
+    let next = next_u8(
+        wtxn,
+        KIND_BYTE_CURSOR_TABLE,
+        |wtxn| -> Result<u8, KindOpError> {
+            if wtxn.open_table(KINDS_BY_BYTE_TABLE)?.is_empty()?
+                && wtxn.open_table(KINDS_TABLE)?.is_empty()?
+            {
+                Ok(StatementKind::FIRST_CUSTOM_BYTE - 1)
+            } else {
+                Err(KindOpError::IdMarkLost)
+            }
+        },
+    )?;
+    next.ok_or(KindOpError::Capacity)
 }
 
 /// Decode a stored [`KindDefinition`] row into a [`KindBehavior`].
@@ -129,7 +147,8 @@ pub fn kind_behavior(
     };
     let qn: Option<String> = {
         let idx = rtxn.open_table(KINDS_BY_BYTE_TABLE)?;
-        idx.get(byte)?.map(|g| g.value().to_string())
+        let hit = idx.get(byte)?;
+        hit.map(|g| g.value().to_string())
     };
     let Some(qn) = qn else {
         return Ok(KindBehavior::new(
@@ -140,7 +159,8 @@ pub fn kind_behavior(
     };
     let row: Option<KindDefinition> = {
         let t = rtxn.open_table(KINDS_TABLE)?;
-        t.get(qn.as_str())?.map(|g| g.value())
+        let hit = t.get(qn.as_str())?;
+        hit.map(|g| g.value())
     };
     Ok(row.map(|r| behavior_of(&r)).unwrap_or_else(|| {
         KindBehavior::new(KindCardinality::Set, TemporalModel::Atemporal, false)

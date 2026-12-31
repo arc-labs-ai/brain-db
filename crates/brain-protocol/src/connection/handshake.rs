@@ -5,17 +5,15 @@
 //! server-bound) and `ResponseBody` (WELCOME, AUTH_OK — client-bound) so
 //! Frame dispatch is uniform.
 //!
-//! [`negotiate`] picks the highest mutually-supported wire-protocol version
-//! that the frame codec decodes and intersects the
-//! [`HelloCapabilities`] flags. Auth-method intersection is *not* part of
-//! negotiation — that check happens when the server validates the AUTH frame
-//! against the methods it advertised in WELCOME, owned by the connection-layer
-//! AUTH handler.
+//! HELLO validates the protocol number and intersects capabilities.
 
-use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
-use crate::codec::header::{SUPPORTED_VERSIONS, VERSION};
+use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
 use crate::envelope::request::WireUuid;
 use crate::error::ProtocolError;
+
+pub const PROTOCOL_VERSION: u8 = 1;
+
+const CLIENT_ID_MAX_BYTES: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Shared helper types.
@@ -25,21 +23,24 @@ use crate::error::ProtocolError;
 /// shape appears in HELLO (client-supported) and WELCOME (mutually-
 /// supported after intersection).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelloCapabilities {
-    /// Streaming support. Always `true` in v1.
+    /// Streaming support.
     pub streaming: bool,
-    /// zstd payload compression. Reserved; not used in v1.
-    pub compression_zstd: bool,
-    /// Server-pushed events. Reserved; not used in v1.
-    pub server_push: bool,
 }
 
 /// — server-declared parameters carried in WELCOME.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerFeatures {
     /// Server's max accepted payload (spec default 16 MiB).
     pub max_payload_size: u32,
     /// Per-connection concurrent stream limit (spec default 1024).
+    ///
+    /// A budget a client may rely on for any stream it opens, whether a
+    /// request or a subscription. A server enforcing a different cap per kind
+    /// advertises the smaller of them here, so a stream the handshake promised
+    /// is never refused.
     pub max_concurrent_streams: u32,
     /// Idle window before the server emits `SERVER_PING` (spec default 300 s).
     pub idle_timeout_seconds: u32,
@@ -51,8 +52,7 @@ pub struct ServerFeatures {
 /// — supported authentication method.
 ///
 /// Numeric repr is stable wire-side: `Token = 0`, `Mtls = 1`. Auth is
-/// mandatory — there is no anonymous method. Adding a new method requires
-/// a wire-version bump.
+/// mandatory.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
@@ -75,6 +75,7 @@ pub enum AuthCredentials {
 
 /// — mTLS claim accompanying an mTLS auth.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MtlsClaim {
     /// SHA-256 of the client's certificate.
     #[serde(with = "serde_bytes")]
@@ -85,6 +86,7 @@ pub struct MtlsClaim {
 
 /// — the space's permitted operations after AUTH_OK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpacePermissions {
     pub can_encode: bool,
     pub can_recall: bool,
@@ -100,6 +102,12 @@ pub struct SpacePermissions {
     /// a normal space's key never carries it. Backed by the minted-key
     /// bit `ACT_AS = 1 << 6`.
     pub can_act_as: bool,
+    /// Authorizes the four operations that move a claim's currency —
+    /// `resolve_conflict`, `retract`, retroactive invalidation and
+    /// `re-tier`. Insufficient on its own: each also requires the acting
+    /// identity's trust tier to be at least the highest tier present in the
+    /// contest. Backed by the minted-key bit `RESOLVE = 1 << 8`.
+    pub can_resolve: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -108,37 +116,29 @@ pub struct SpacePermissions {
 
 /// — first frame after TCP/TLS establishment.
 ///
-/// `client_id` and `supported_versions` are the negotiation inputs; the
-/// server intersects against its own capabilities and replies with
-/// `WelcomePayload`. `client_connection_token` is reserved for future
-/// connection-resumption (not used in v1).
+/// The server intersects the client capabilities with its own.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelloPayload {
     /// Free-form client identifier (≤ 256 bytes).
     pub client_id: String,
-    /// Wire-protocol versions the client can speak.
-    pub supported_versions: Vec<u8>,
+    /// Protocol number accepted by the server.
+    pub protocol_version: u8,
     pub capabilities: HelloCapabilities,
-    /// Reserved for v2 connection-resumption.
-    #[serde(with = "serde_bytes")]
-    pub client_connection_token: Option<[u8; 32]>,
 }
 
 // ---------------------------------------------------------------------------
 // WELCOME (0x81) — server → client.
 // ---------------------------------------------------------------------------
 
-/// — server's response to `HELLO`. The connection is bound
-/// to `chosen_version` and `connection_id` once this frame is received.
+/// The server accepts HELLO and assigns a connection identifier.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WelcomePayload {
     /// Free-form server identifier (≤ 256 bytes).
     pub server_id: String,
-    /// Negotiated wire-protocol version. Highest mutual; fail-closed
-    /// otherwise.
-    pub chosen_version: u8,
     /// 16 cryptographically-random bytes; per-connection identifier
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub connection_id: [u8; 16],
     /// Mutually-supported feature flags (intersection of client and
     /// server `HelloCapabilities`).
@@ -152,10 +152,11 @@ pub struct WelcomePayload {
 
 /// — credentials for the space claiming identity.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthPayload {
     /// Auth method. MUST be one of the methods declared in
     /// `WelcomePayload.server_features.auth_methods` (validated at the
-    /// AUTH-frame handler in the connection layer, not by [`negotiate`]).
+    /// AUTH-frame handler in the connection layer, not by [`accept_hello`]).
     pub method: AuthMethod,
     /// The credential. Identity `(namespace, space, permissions)` is derived
     /// entirely from this by the server — the client does NOT claim an space.
@@ -170,11 +171,17 @@ pub struct AuthPayload {
 /// After this frame, the connection is in the "established" state and
 /// operations can flow.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthOkPayload {
     /// Server-assigned space_id. The client learns its identity here — it is
     /// derived from the presented credential, never claimed by the client.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub space_id: WireUuid,
+    /// The name the key binds its space by: the string `space_id` derives
+    /// from in `namespace`, and the same string a delegated request names as
+    /// `act_as.space` for that space. `None` for a key minted by storage id,
+    /// whose space has no name.
+    pub space_name: Option<String>,
     /// Runtime shard ID this space is bound to.
     pub bound_shard_id: u16,
     pub permissions: SpacePermissions,
@@ -187,18 +194,12 @@ pub struct AuthOkPayload {
 }
 
 // ---------------------------------------------------------------------------
-// Negotiation.
+// Handshake admission.
 // ---------------------------------------------------------------------------
 
-/// The server's local view of what it supports — input to [`negotiate`].
-///
-/// Held by the connection-layer handler when a `HELLO` arrives; combined
-/// with the inbound `HelloPayload` to produce a [`NegotiatedSession`] (or
-/// `BadVersion` if no version overlaps).
+/// Server-side inputs to the handshake.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServerCapabilities {
-    /// Wire-protocol versions the server supports.
-    pub supported_versions: Vec<u8>,
     /// Server-side feature flags. The intersection with the client's
     /// `HelloCapabilities` ends up in `WelcomePayload.capabilities`.
     pub capabilities: HelloCapabilities,
@@ -207,18 +208,12 @@ pub struct ServerCapabilities {
 }
 
 impl ServerCapabilities {
-    /// A reasonable default: supports only the current wire `VERSION`,
-    /// streaming only, no compression / push. 16 MiB max payload, 1024
+    /// Enables streaming with 16 MiB max payload, 1024
     /// concurrent streams, 5 min idle timeout. Convenient for tests.
     #[must_use]
-    pub fn v1_default(server_id: impl Into<String>, auth_methods: Vec<AuthMethod>) -> Self {
+    pub fn streaming_only(server_id: impl Into<String>, auth_methods: Vec<AuthMethod>) -> Self {
         Self {
-            supported_versions: vec![VERSION],
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: false,
-                server_push: false,
-            },
+            capabilities: HelloCapabilities { streaming: true },
             server_features: ServerFeatures {
                 max_payload_size: crate::MAX_PAYLOAD_BYTES as u32,
                 max_concurrent_streams: 1024,
@@ -230,66 +225,25 @@ impl ServerCapabilities {
     }
 }
 
-/// Result of a successful version + capability handshake. The server
-/// uses this to populate `WelcomePayload`; the connection layer uses it
-/// to bind the session.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct NegotiatedSession {
-    /// Highest mutually-supported wire-protocol version.
-    pub chosen_version: u8,
-    /// AND-intersection of client and server [`HelloCapabilities`].
-    pub capabilities: HelloCapabilities,
-}
-
-/// Pick the highest mutually-supported wire-protocol version that the codec
-/// decodes and intersect the capability flags. The negotiated version is
-/// bounded by the codec's decodable versions, so a server that advertises
-/// more versions than this build implements still settles on a decodable one,
-/// or fails the handshake outright.
-///
-/// Returns [`ProtocolError::BadVersion`] if no version overlaps. The
-/// over-the-wire failure path emits an `ERROR` frame with code
-/// `VersionNotSupported`; mapping `BadVersion` → that code is the
-/// connection layer's responsibility.
-///
-/// Auth-method intersection is **not** performed here — that's checked
-/// when the AUTH frame arrives, not at handshake-negotiation time.
-pub fn negotiate(
+/// Validate the HELLO and intersect capabilities.
+pub fn accept_hello(
     client: &HelloPayload,
     server: &ServerCapabilities,
-) -> Result<NegotiatedSession, ProtocolError> {
-    let chosen_version = client
-        .supported_versions
-        .iter()
-        .filter(|v| server.supported_versions.contains(v) && SUPPORTED_VERSIONS.contains(v))
-        .copied()
-        .max()
-        .ok_or_else(|| {
-            // Surface the client's highest claim and the codec's highest
-            // decodable version so the resulting ERROR frame names the
-            // version the server can actually accept.
-            let client_max = client.supported_versions.iter().copied().max().unwrap_or(0);
-            ProtocolError::BadVersion {
-                got: client_max,
-                expected: SUPPORTED_VERSIONS.iter().copied().max().unwrap_or(0),
-            }
-        })?;
+) -> Result<HelloCapabilities, ProtocolError> {
+    if client.client_id.len() > CLIENT_ID_MAX_BYTES {
+        return Err(ProtocolError::MalformedPayload(format!(
+            "HELLO client_id exceeds {CLIENT_ID_MAX_BYTES} bytes"
+        )));
+    }
 
-    let capabilities = HelloCapabilities {
-        // Streaming is always true in v1; the AND below
-        // produces `true` whenever both sides set it, which they always
-        // should. If a client somehow sends `streaming=false`, the
-        // intersection still falls back to false and the server can
-        // reject at a higher layer.
+    if client.protocol_version != PROTOCOL_VERSION {
+        return Err(ProtocolError::MalformedPayload(format!(
+            "HELLO protocol_version must be {PROTOCOL_VERSION}"
+        )));
+    }
+
+    Ok(HelloCapabilities {
         streaming: client.capabilities.streaming && server.capabilities.streaming,
-        compression_zstd: client.capabilities.compression_zstd
-            && server.capabilities.compression_zstd,
-        server_push: client.capabilities.server_push && server.capabilities.server_push,
-    };
-
-    Ok(NegotiatedSession {
-        chosen_version,
-        capabilities,
     })
 }
 
@@ -343,6 +297,8 @@ impl AuthOkPayload {
 
 #[cfg(test)]
 mod tests {
+    use ciborium::Value;
+
     use super::*;
 
     fn sample_uuid(seed: u8) -> WireUuid {
@@ -365,20 +321,8 @@ mod tests {
         t
     }
 
-    fn full_caps() -> HelloCapabilities {
-        HelloCapabilities {
-            streaming: true,
-            compression_zstd: true,
-            server_push: true,
-        }
-    }
-
-    fn v1_caps() -> HelloCapabilities {
-        HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        }
+    fn streaming_caps() -> HelloCapabilities {
+        HelloCapabilities { streaming: true }
     }
 
     // ---- HELLO -------------------------------------------------------------
@@ -387,42 +331,33 @@ mod tests {
     fn hello_payload_round_trips() {
         let original = HelloPayload {
             client_id: "example-client/1.0".into(),
-            supported_versions: vec![1, 2],
-            capabilities: full_caps(),
-            client_connection_token: Some(sample_token(1)),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: streaming_caps(),
         };
         let bytes = original.encode();
         let decoded = HelloPayload::decode(&bytes).expect("hello round-trip");
         assert_eq!(decoded, original);
     }
 
-    #[test]
-    fn hello_payload_round_trips_without_session_token() {
-        let original = HelloPayload {
-            client_id: "client".into(),
-            supported_versions: vec![crate::VERSION],
-            capabilities: v1_caps(),
-            client_connection_token: None,
-        };
-        assert_eq!(HelloPayload::decode(&original.encode()).unwrap(), original);
-    }
-
     // ---- WELCOME -----------------------------------------------------------
 
-    #[test]
-    fn welcome_payload_round_trips() {
-        let original = WelcomePayload {
+    fn welcome_fixture() -> WelcomePayload {
+        WelcomePayload {
             server_id: "brain-server/0.5.0".into(),
-            chosen_version: 1,
             connection_id: sample_session_id(2),
-            capabilities: v1_caps(),
+            capabilities: streaming_caps(),
             server_features: ServerFeatures {
                 max_payload_size: crate::MAX_PAYLOAD_BYTES as u32,
                 max_concurrent_streams: 1024,
                 idle_timeout_seconds: 300,
                 auth_methods: vec![AuthMethod::Token, AuthMethod::Mtls],
             },
-        };
+        }
+    }
+
+    #[test]
+    fn welcome_payload_round_trips() {
+        let original = welcome_fixture();
         let bytes = original.encode();
         let decoded = WelcomePayload::decode(&bytes).expect("welcome round-trip");
         assert_eq!(decoded, original);
@@ -453,10 +388,10 @@ mod tests {
 
     // ---- AUTH_OK -----------------------------------------------------------
 
-    #[test]
-    fn auth_ok_payload_round_trips() {
-        let original = AuthOkPayload {
+    fn auth_ok_fixture() -> AuthOkPayload {
+        AuthOkPayload {
             space_id: sample_uuid(7),
+            space_name: Some("01a26961-64f5-7c00-bb01-0def32cfc36b".to_string()),
             bound_shard_id: 3,
             permissions: SpacePermissions {
                 can_encode: true,
@@ -466,158 +401,110 @@ mod tests {
                 can_forget: true,
                 can_admin: false,
                 can_act_as: false,
+                can_resolve: false,
             },
             namespace: "acme".to_string(),
             server_time_unix_nanos: 1_700_000_000_000_000_000,
-        };
+        }
+    }
+
+    #[test]
+    fn auth_ok_payload_round_trips() {
+        let original = auth_ok_fixture();
         assert_eq!(AuthOkPayload::decode(&original.encode()).unwrap(), original);
     }
 
-    // ---- Negotiation: version intersection ---------------------------------
-
-    /// The mutual set is bounded by codec-decodable versions, so advertising
-    /// more does not select a version the next frame would reject.
     #[test]
-    fn negotiate_bounds_the_mutual_set_by_codec_versions() {
-        let client = HelloPayload {
-            client_id: "c".into(),
-            supported_versions: vec![1, 2, 3],
-            capabilities: v1_caps(),
-            client_connection_token: None,
-        };
-        let mut server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
-        server.supported_versions = vec![1, 2];
-        let session = negotiate(&client, &server).expect("overlap on 1, 2");
-        assert_eq!(session.chosen_version, crate::VERSION);
+    fn handshake_response_ids_require_exactly_16_bytes() {
+        let welcome = welcome_fixture();
+        assert_strict_response_id(
+            "connection_id",
+            welcome.encode(),
+            WelcomePayload::decode,
+            WelcomePayload::encode,
+        );
+        let auth_ok = auth_ok_fixture();
+        assert_strict_response_id(
+            "space_id",
+            auth_ok.encode(),
+            AuthOkPayload::decode,
+            AuthOkPayload::encode,
+        );
     }
 
-    #[test]
-    fn negotiate_one_overlap() {
-        let client = HelloPayload {
-            client_id: "c".into(),
-            supported_versions: vec![crate::VERSION],
-            capabilities: v1_caps(),
-            client_connection_token: None,
-        };
-        let mut server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
-        server.supported_versions = vec![1, 2];
-        // Client only speaks the current wire version; server speaks
-        // both 1 and the current. Negotiation must pick the current,
-        // not the older. Pinning the assert to `crate::VERSION` keeps
-        // the test honest across future bumps.
-        let session = negotiate(&client, &server).expect("overlap on current version");
-        assert_eq!(session.chosen_version, crate::VERSION);
-    }
+    fn assert_strict_response_id<T: std::fmt::Debug>(
+        field: &str,
+        bytes: Vec<u8>,
+        decode: fn(&[u8]) -> Result<T, ProtocolError>,
+        encode: fn(&T) -> Vec<u8>,
+    ) {
+        let decoded = decode(&bytes)
+            .unwrap_or_else(|err| panic!("{field}: valid body failed to decode: {err}"));
+        assert_eq!(encode(&decoded), bytes, "{field}: round-trip changed bytes");
 
-    #[test]
-    fn negotiate_no_overlap_fails() {
-        let client = HelloPayload {
-            client_id: "c".into(),
-            supported_versions: vec![3, 4],
-            capabilities: v1_caps(),
-            client_connection_token: None,
-        };
-        let mut server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
-        server.supported_versions = vec![1, 2];
-        let err = negotiate(&client, &server).expect_err("no overlap");
-        assert!(matches!(
-            err,
-            ProtocolError::BadVersion {
-                got: 4,
-                expected: 1
-            }
-        ));
-    }
-
-    /// A handshake can never hand back a version the next frame would reject.
-    #[test]
-    fn negotiated_versions_are_accepted_by_the_codec() {
-        let combinations = [
-            (vec![1, 2, 3], vec![1, 2]),
-            (vec![1], vec![1, 4]),
-            (vec![7, 1], vec![9, 1]),
-        ];
-        for (client_versions, server_versions) in combinations {
-            let client = HelloPayload {
-                client_id: "c".into(),
-                supported_versions: client_versions,
-                capabilities: v1_caps(),
-                client_connection_token: None,
+        for (case, replacement) in [
+            (
+                "integer array",
+                Value::Array(vec![Value::Integer(1.into()); 16]),
+            ),
+            ("15-byte string", Value::Bytes(vec![1; 15])),
+            ("17-byte string", Value::Bytes(vec![1; 17])),
+        ] {
+            let mut body: Value = ciborium::from_reader(bytes.as_slice())
+                .unwrap_or_else(|err| panic!("{field}: invalid CBOR fixture: {err}"));
+            let Value::Map(entries) = &mut body else {
+                panic!("{field}: expected a CBOR map");
             };
-            let mut server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
-            server.supported_versions = server_versions;
-            let session =
-                negotiate(&client, &server).expect("the lists overlap on a codec version");
-            let mut header = crate::codec::header::Header::new(0, 0, 0, 0);
-            header.version = session.chosen_version;
-            header.seal();
+            let (_, value) = entries
+                .iter_mut()
+                .find(|(key, _)| key.as_text() == Some(field))
+                .unwrap_or_else(|| panic!("{field}: missing from CBOR map"));
+            *value = replacement;
+            let altered = to_cbor_bytes(&body);
+            let result = decode(&altered);
             assert!(
-                header.validate().is_ok(),
-                "a negotiated version the header rejects would strand the connection"
+                matches!(result, Err(ProtocolError::MalformedPayload(_))),
+                "{field}: expected MalformedPayload for {case}, got {result:?}"
             );
         }
     }
 
-    /// An overlap outside the codec's versions must fail rather than establish
-    /// a connection that cannot carry a frame.
     #[test]
-    fn negotiate_rejects_overlap_outside_codec_versions() {
+    fn accept_hello_refuses_client_id_over_256_bytes() {
         let client = HelloPayload {
-            client_id: "c".into(),
-            supported_versions: vec![2, 3],
-            capabilities: v1_caps(),
-            client_connection_token: None,
+            client_id: format!("{}x", "é".repeat(128)),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: streaming_caps(),
         };
-        let mut server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
-        server.supported_versions = vec![2, 3];
-        assert!(
-            matches!(
-                negotiate(&client, &server),
-                Err(ProtocolError::BadVersion { .. })
-            ),
-            "a version both peers claim but neither can frame is not a usable connection"
-        );
-    }
-
-    // ---- Negotiation: capabilities intersection ----------------------------
-
-    #[test]
-    fn negotiate_intersects_capabilities() {
-        let client = HelloPayload {
-            client_id: "c".into(),
-            supported_versions: vec![VERSION],
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: true, // client supports
-                server_push: true,
-            },
-            client_connection_token: None,
-        };
-        let mut server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
-        server.capabilities = HelloCapabilities {
-            streaming: true,
-            compression_zstd: false, // server doesn't
-            server_push: true,
-        };
-        let session = negotiate(&client, &server).expect("overlap");
-        assert!(session.capabilities.streaming);
-        assert!(
-            !session.capabilities.compression_zstd,
-            "AND-intersect should drop"
-        );
-        assert!(session.capabilities.server_push);
+        let server = ServerCapabilities::streaming_only("s", vec![AuthMethod::Token]);
+        assert!(matches!(
+            accept_hello(&client, &server),
+            Err(ProtocolError::MalformedPayload(_))
+        ));
     }
 
     #[test]
-    fn negotiate_streaming_always_true_in_v1() {
+    fn accept_hello_accepts_client_id_of_256_bytes() {
+        let client = HelloPayload {
+            client_id: "é".repeat(128),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: streaming_caps(),
+        };
+        let server = ServerCapabilities::streaming_only("s", vec![AuthMethod::Token]);
+        assert!(accept_hello(&client, &server).is_ok());
+    }
+
+    // ---- Capabilities intersection ----------------------------
+
+    #[test]
+    fn accept_hello_preserves_streaming() {
         let client = HelloPayload {
             client_id: "c".into(),
-            supported_versions: vec![VERSION],
-            capabilities: v1_caps(),
-            client_connection_token: None,
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: streaming_caps(),
         };
-        let server = ServerCapabilities::v1_default("s", vec![AuthMethod::Token]);
-        let session = negotiate(&client, &server).expect("happy path");
-        assert!(session.capabilities.streaming);
+        let server = ServerCapabilities::streaming_only("s", vec![AuthMethod::Token]);
+        let session = accept_hello(&client, &server).expect("happy path");
+        assert!(session.streaming);
     }
 }

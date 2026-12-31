@@ -18,57 +18,83 @@ Cross-references:
 
 ```rust
 pub struct PatternExtractor {
-    pub id: ExtractorId,
-    pub name: String,                       // qname, e.g. "acme:person_mentions"
-    pub target: ExtractorTarget,            // Entity / Statement / Relation
-    pub patterns: Vec<CompiledRegex>,
-    pub confidence: f32,                    // fixed per-match value
-    pub trigger: TriggerExpr,
-    pub depends_on: Vec<ExtractorId>,
+    id: ExtractorId,
+    name: String,                 // qname, e.g. "acme:person_mentions"
+    target: ExtractorTarget,      // Entity / Statement / Relation / EntityOrStatement
+    patterns: Vec<CompiledRegex>,
+    confidence: f32,              // fixed per-match value
 }
 ```
 
-`PatternExtractor` is constructed once at schema-apply time by
-compiling each `ExtractorField::Patterns(Vec<String>)` entry. The
-compiled struct is cached in the per-shard `ExtractorRegistry`.
+Six private fields. There is **no `trigger` and no `depends_on` on this
+struct**: triggers are an LLM-tier mechanism (see
+[`./02_triggers.md`](./02_triggers.md) §1), and a pattern extractor runs on
+every memory the worker dispatches it over.
+
+`PatternExtractor::try_new` is called at schema-apply time, compiling each
+`ExtractorField::Patterns(Vec<String>)` entry. The compiled struct is cached in
+the per-shard `ExtractorRegistry`.
+
+A second pattern-tier extractor ships beside it: `TemporalExtractor`, which
+resolves temporal expressions in the text into Event statements, one per
+distinct resolved absolute time.
 
 ### 2. Compilation
 
+Patterns are compiled inside `PatternExtractor::try_new`, which returns
+`Result<Self, ExtractorError>` — an empty pattern list is refused up front, and
+each entry is compiled in declaration order so the index in a compile error
+names the offending pattern.
+
+`CompiledRegex` wraps `regex::Regex` with a single **compile-time** size cap,
+`REGEX_SIZE_LIMIT = 1 << 20` (1 MiB), applied to both of the `regex` crate's
+builder knobs:
+
 ```rust
-fn compile_patterns(raw: &[String]) -> Result<Vec<CompiledRegex>, PatternError> {
-    raw.iter()
-        .map(|p| CompiledRegex::new(p))
-        .collect()
-}
+RegexBuilder::new(raw)
+    .size_limit(REGEX_SIZE_LIMIT)       // compiled program
+    .dfa_size_limit(REGEX_SIZE_LIMIT)   // lazy-DFA cache
 ```
 
-`CompiledRegex` wraps `regex::Regex` with a compile-time complexity
-cap (DFA size) and a per-match runtime cap. Both come from the
-`regex` crate's built-in `RegexBuilder::size_limit` and
-`dfa_size_limit` settings.
+There is **no match-time step budget**. The `regex` crate's automaton has no
+backtracking to bound, so a compiled pattern's match time is linear in the
+text — the compile-time cap is the whole protection, and nothing counts steps
+per match.
 
-**Caps (v1, conservative):**
-- DFA size limit: 1 MiB per pattern.
-- NFA size limit: 1 MiB per pattern.
-- Match-time backtracking budget: 10 000 steps per pattern per text.
-
-Patterns that exceed any cap fail compilation with `PatternError::
-ResourceLimit`. The extractor never registers.
+A pattern over either limit fails compilation with
+`ExtractorError::ResourceLimit { index, limit }` and the extractor never
+registers.
 
 ### 3. Execution
 
+Every tier implements one object-safe trait, and `run` is async for all three —
+the pattern and classifier impls wrap a synchronous body, the LLM impl needs it
+for the HTTP round trip:
+
 ```rust
-fn run(&self, mem: &Memory) -> Vec<ExtractedItem> {
-    let mut out = Vec::new();
-    for r in &self.patterns {
-        for cap in r.captures_iter(&mem.text) {
-            let text = cap_text(&cap);
-            out.push(self.project(mem, &text, cap.range()));
-        }
+pub trait Extractor: Send + Sync {
+    fn run<'a>(&'a self, ctx: &'a ExtractionContext<'a>, mem: &'a Memory)
+        -> ExtractionFuture<'a>;          // -> ExtractionResult
+    fn run_batch<'a>(&'a self, ctx: &'a ExtractionContext<'a>, mems: &'a [Memory])
+        -> ...;                            // -> Vec<ExtractionResult>, input-aligned
+    fn encode_trigger_decision(&self, _mem: &Memory) -> TriggerDecision {
+        TriggerDecision::Run               // only LlmExtractor overrides this
     }
-    out
+}
+
+pub struct ExtractionResult {
+    pub items: Vec<ExtractedItem>,
+    pub status: ExtractionStatus,
+    pub status_reason: String,
+    pub failure_class: ExtractionFailureClass,
+    pub started_at_unix_nanos: u64,
+    pub completed_at_unix_nanos: u64,
 }
 ```
+
+The result carries its own timestamps; the caller writes the audit row from
+them. The pattern tier walks each compiled pattern over the memory text and
+projects every match.
 
 Per-extractor invariants:
 - Walks all patterns in source order.
@@ -82,27 +108,41 @@ Per-extractor invariants:
 
 Per the `target` enum from [`../03_schema/02_ast.md`](../03_schema/02_ast.md):
 
+Four targets (`ExtractorTarget`, `crates/brain-protocol/src/schema/ast.rs:302-307`):
+
 | `ExtractorTarget` | Output kind |
 |---|---|
-| `Entity { entity_type }` | `EntityMention { entity_type, text, range }` — picked up by the entity-resolver worker (§11/03). |
-| `Statement { kind }` | `StatementMention { kind, text, range, confidence }` — post-v1 promotes to a full `Statement` via a follow-on extractor or resolver. |
-| `Relation { relation_type }` | Requires two capture groups (`subject`, `object`); emits `RelationMention { relation_type, subject_text, object_text, confidence }`. |
-| `EntityOrStatement` | Best-effort — emits `EntityMention` if the match looks like a name, else `StatementMention`. v1 always emits `EntityMention`. |
+| `Entity { entity_type }` | `EntityMention { entity_type_qname, text, start, end, confidence, .. }` — resolved to an `EntityId` by the gauntlet ([`./03_resolver.md`](./03_resolver.md)). |
+| `Statement { kind }` | `StatementMention` with the declared kind and the matched text as `object_text`. It **is** promoted to a real `Statement` row by the worker, which interns the predicate. |
+| `Relation { relation_type }` | Requires two capture groups (`subject`, `object`); emits `RelationMention`. |
+| `EntityOrStatement` | Always an `EntityMention`, with an **empty** `entity_type_qname` — the pattern tier makes no name-versus-claim judgement. |
 
-`ExtractedItem` is the sum type carrying any of the above plus
-provenance fields (`extractor_id`, `extracted_at_unix_nanos`,
-`schema_version`).
+A pattern-tier `StatementMention` carries conservative defaults for everything
+the tier cannot judge: `predicate_qname` is **empty** (predicate inference is
+not in the pattern tier), `subject_text` is `None`, `is_stateful` is false (so
+the statement is cumulative rather than single-valued), `object_is_entity` is
+false (the object is a literal value), `event_at_unix_nanos` is `None`,
+`subject_is_self` is false, and `retract` is false — a pattern match is a
+positive assertion. Negation, self-reference and event time are meaning
+judgements only the LLM tier makes.
+
+One mention is dropped before projection: an `Entity` or `EntityOrStatement`
+match whose surface is a pure date or relative-time expression ("Last Friday",
+"yesterday") names no entity, so it is discarded rather than minting a phantom
+node. Statement and relation targets are unaffected — a temporal object stays
+text.
+
+`ExtractedItem` is the sum type carrying any of the above, each variant with its
+own `extractor_id` provenance.
 
 ### 5. Confidence
 
-Pattern extractors **don't compute per-match confidence**. Every
-emitted item carries `ExtractorDef.fields[Confidence(_)]` verbatim
-(default `0.7` if the user omits the field, per
-[`./00_purpose.md`](./00_purpose.md)).
+Pattern extractors **don't compute per-match confidence**. Every emitted item
+carries the declaration's `confidence:` field verbatim.
 
-The resolver tier downstream may multiply this by its own
-confidence (e.g., low-confidence resolution drops the overall
-score). The audit record retains both values.
+The resolver computes its own confidence per mention, and the two are recorded
+separately rather than multiplied — there is no `final_confidence`. See
+[`./03_resolver.md`](./03_resolver.md) §5.
 
 ### 6. Determinism
 
@@ -111,50 +151,57 @@ Pattern execution is bit-deterministic given:
 - The same `mem.text` bytes.
 - The same source-order of patterns.
 
-The `regex` crate version is pinned at the workspace level (see
-[`../09_indexing/`](../09_indexing/00_purpose.md) prior pin practice).
-Upgrading the crate is a versioned event: every extractor that
-relies on a particular regex feature gets a `schema_version` bump
-on rebuild.
+The workspace pins the `regex` dependency.
 
 ### 7. Errors
 
+There is no per-tier error enum. All three tiers share **one**, with eight
+variants (`crates/brain-extractors/src/framework/extractor.rs:418-442`):
+
 ```rust
-pub enum PatternError {
-    InvalidRegex { index: usize, message: String },
+pub enum ExtractorError {
+    RegexCompile { index: usize, message: String },
     ResourceLimit { index: usize, limit: &'static str },
     EmptyPatterns,
+    ModelNotFound { id: String },
+    FeatureExtractionFailed { reason: String },
+    InferenceFailed { reason: String },
+    OutputDecodeFailed { reason: String },
+    TriggerEval { reason: String },
 }
 ```
 
-- `InvalidRegex` — surfaces during `compile_patterns`; aborts the
-  schema upload with `ExtractorInvalidConfig` (see
+The first three are the pattern tier's:
+
+- `RegexCompile` — a malformed pattern; aborts the schema upload with
+  `ExtractorInvalidConfig` (see
   [`../03_schema/03_validator.md`](../03_schema/03_validator.md)).
-- `ResourceLimit` — same; the regex is too large to compile.
-- `EmptyPatterns` — `pattern` extractor with no `patterns:` field;
-  the validator already catches this (see
-  [`../03_schema/03_validator.md`](../03_schema/03_validator.md))
-  but the compiler asserts it defensively.
+- `ResourceLimit` — the pattern is too large to compile under §2's cap.
+- `EmptyPatterns` — a `pattern` extractor with no `patterns:` field. The
+  validator already catches it; `try_new` asserts it defensively.
 
 ### 8. Performance budget
 
-Per [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
+**Targets, not measurements.** No percentile in this chapter has been measured;
+see [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md).
 
-| Operation | p50 | p99 |
+| Operation | p50 target | p99 target |
 |---|---|---|
 | `PatternExtractor::run` over a 4 KiB memory | 30 µs | 100 µs |
 
-The pattern-extractor criterion bench runs N patterns × M memories
-and asserts the p99 stays under cap.
+`crates/brain-extractors/benches/pattern_extract.rs` exercises N patterns over
+M memories. It **measures**; a criterion bench asserts no ceiling, so nothing
+fails when a target is missed.
 
 ### 9. Idempotency
 
-Re-running the same `(memory_id, text_hash, extractor_id,
-extractor_version)` produces byte-identical outputs. The audit
-record's `input_hash` field carries the BLAKE3 of `mem.text`; a
-re-run with matching hash + extractor version writes a duplicate
-audit row only if the caller explicitly requested replay (see
-[`./05_idempotency.md`](./05_idempotency.md)).
+Re-running the same patterns over the same text produces byte-identical outputs
+(§6). The audit row's `input_hash` carries the BLAKE3 of the memory's text, so
+an operator can tell whether a re-extraction ran over edited text — it is a
+diagnostic, not a gate.
+
+There is no per-call replay flag. What stops a re-run, and what makes one safe
+when it happens, is in [`./05_idempotency.md`](./05_idempotency.md) §3-§4.
 
 ## Classifier Extractor
 
@@ -165,167 +212,129 @@ memory text + features and emit typed outputs. They are the
 
 ### 10. Surface
 
-```rust
-pub struct ClassifierExtractor {
-    pub id: ExtractorId,
-    pub name: String,
-    pub target: ExtractorTarget,
-    pub model: Box<dyn ClassifierModel>,
-    pub feature_extractor: FeatureExtractor,
-    pub confidence_threshold: f32,
-    pub trigger: TriggerExpr,
-    pub depends_on: Vec<ExtractorId>,
-}
-```
+The tier runs zero-shot named-entity recognition and emits entity mentions.
+`ClassifierExtractor` calls the `ClassifierModel` port. The server implements
+that port through `ExtractionWorkerClient`. The worker's model implementation
+owns checkpoint loading, tokenization, inference, and span decoding.
 
-`ClassifierModel` is an object-safe trait:
+**Labels are passed per `predict()` call**, not loaded from a static file,
+which is what lets the tier track the active schema's entity-type vocabulary
+with no per-schema retraining and no relabel layer. `ClassifierExtractor`
+carries a `target_labels` snapshot taken at construction; a per-call
+`ExtractionContext.entity_type_labels` overrides it.
 
-```rust
-pub trait ClassifierModel: Send + Sync {
-    fn predict(&self, features: &Features) -> Prediction;
-    fn version(&self) -> &str;          // pinned; e.g. "brain-basic-ner-v1.0"
-}
-```
-
-`Features` is an opaque newtype carrying whatever
-`feature_extractor` produces — typically tokenised text + optional
-NER tags from a preceding pattern pass.
+There is no `FeatureExtractor`, no `Features` newtype and no `Prediction` type.
+The tier takes memory text and a label set, and returns spans.
 
 ### 11. Determinism contract
 
-The classifier MUST be bit-deterministic across runs of the same
-binary version:
+The classifier MUST be bit-deterministic across runs of the same binary:
 
 | Source | Pinning |
 |---|---|
-| Model weights | Embedded via `include_bytes!` or shipped at a fixed `models/` path. |
-| Tokeniser | Pinned (same crate version, same vocabulary file). |
-| Random seed | Fixed (0). |
-| Math library | Pinned (candle workspace version). |
-| Float ops | Default precision; no opt-in fast-math. |
+| Model weights | The worker loads the Q8_0 checkpoint from the [model bundle](08_extraction_worker_ipc.md#image-artifacts). |
+| Tokeniser | Pinned — the same crate version and the `tokenizer.json` beside the weights. |
+| Math library | Pinned (candle, at the workspace version). |
+| Weight format | Q8_0. |
 
-A change to any of the above is a **model version bump** —
-`ClassifierModel::version()` returns a new string, every
-`ExtractionAudit` row written after the bump carries the new
-version, and downstream statements get a `schema_version` /
-`extractor_version` bump that the stale-extraction detector
-(see [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md))
-notices.
+The cache key binds the model identity.
 
-### 12. Feature extraction
+### 12. Classifier startup and configuration
 
-`FeatureExtractor` is one of:
+The server starts the worker on demand. The worker verifies and loads the
+model on the first batch and exits when idle. The
+[worker IPC spec](08_extraction_worker_ipc.md) defines the batch format and
+image artifact paths.
 
-- `Builtin` — uses the model's bundled tokeniser + featurizer.
-  Standard path; Brain uses this for `brain.basic_ner`.
-- `Custom { id: FeatureExtractorId }` — refers to a registered
-  Rust function. Deferred.
-
-```rust
-pub enum FeatureExtractor {
-    Builtin,
-    Custom { id: FeatureExtractorId },
-}
+```toml
+[extraction.worker]
+mode = "worker"
+model = "gliner2.5-multi-v1"
+idle_timeout_sec = 300
+threads = 0
+batch_max = 16
+max_inflight_batches = 2
+memory_limit_mb = 512
 ```
+
+Set `mode = "disabled"` to turn off classification.
 
 ### 13. Execution
 
-```rust
-fn run(&self, mem: &Memory) -> Vec<ExtractedItem> {
-    let features = self.feature_extractor.extract(mem);
-    let pred = self.model.predict(&features);
-    if pred.confidence < self.confidence_threshold {
-        return vec![];
-    }
-    vec![self.project(mem, pred)]
-}
-```
+Resolve the effective label set — the per-call
+`ExtractionContext.entity_type_labels` when present, else the labels baked in
+at construction. An empty set is a skip with "no entity-type labels declared by
+the active schema": a zero-shot tagger with no labels can find nothing.
 
-Output projection mirrors §4 above:
+Then map each qname to the label the model will see (§15), run the forward pass,
+drop spans under the threshold, and map each surviving label back to its qname.
 
-| `ExtractorTarget` | Output kind |
-|---|---|
-| `Entity { entity_type }` | One `EntityMention` per detected span; predictions with multiple spans emit multiple items. |
-| `Statement { kind }` | One `StatementMention` per high-confidence prediction. |
-| `Relation { relation_type }` | One `RelationMention` per (subject, object) pair the model emits. |
+**This tier emits `EntityMention` and nothing else.** It does not produce
+statements or relations: those come from the pattern tier's declared targets,
+the temporal extractor, and the LLM tier.
 
-`Prediction.confidence` carries through to `ExtractedItem.confidence`
-verbatim — unlike pattern extractors, classifiers can produce
-variable per-match confidence, and the value lands in the audit
-row.
+Each accepted span becomes one `EntityMention`, and the label the model returned
+is mapped back to the schema qname it came from. The span's post-sigmoid score
+carries through to `ExtractedItem.confidence` verbatim — unlike the pattern
+tier, the classifier produces a variable per-match confidence, and the value
+lands in the resolution audit.
 
 ### 14. Performance budget
 
-Per [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
+**Targets, not measurements.**
 
-| Operation | p50 | p99 |
+| Operation | p50 target | p99 target |
 |---|---|---|
 | `ClassifierExtractor::run` over a 4 KiB memory | 5 ms | 15 ms |
 
-Budget includes feature extraction + inference. This is a
-**worker-throughput** target, not part of ENCODE's latency:
+This is a **worker-throughput** target and not part of ENCODE's latency:
 extraction runs in the per-shard extractor worker (see
 [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)),
-so classifier cost never widens ENCODE's p99.
+so no tier here can widen ENCODE's latency. **Nothing in the extractor
+pipeline is on the ENCODE hot path.**
 
-### 14.1 GLiNER backbone sharing
+### 14.1 Batched inference
 
-The statement-kind head (Fact / Preference / Event) shares the GLiNER encoder used by the entity-mention classifier — one BERT-shaped forward pass on the memory text feeds both heads. No second model load: the classifier registry hands the loaded `GLiNERBackbone` to whichever head needs an inference, and the head runs a small linear-projection-plus-softmax on the pooled token embeddings.
+`Extractor::run_batch` exists so the classifier can amortise one model forward
+pass across several memories. Single-input inference is seconds on CPU,
+while a batched backbone pass over eight memories costs one to two times a
+single input's. The pattern and LLM tiers gain nothing from batching and fall
+through to the default implementation, which calls `run` per memory.
 
-| Aspect | Setting |
-|---|---|
-| Backbone | Shared GLiNER encoder (loaded once per shard) |
-| Inference dtype | F32 default; F16 path gated behind a feature flag |
-| Label-set namespace | The label vocabulary is namespace-prefixed (`brain:Fact`, `brain:Preference`, `brain:Event`); the head strips the namespace prefix before emitting `StatementKind` to keep downstream code provider-agnostic |
+Output is aligned to input order: `result[i]` is the result for `mems[i]`.
 
-A real forward pass is what makes the statement-kind head usable in the ENCODE hot path. Without it the pipeline falls through to the LLM tier for every statement, blowing the ENCODE p99 budget and the cost moat.
+### 15. The built-in classifier uses zero-shot inference
 
-### 15. Built-in `brain.basic_ner`
+The zero-shot classifier, `brain:classifier`, receives the effective schema's
+prompt groups with each detection attempt. The worker returns scored UTF-8
+spans against the labels supplied for that attempt. Default prompts identify
+named referents, date and time expressions, and quantities. Ready spans can
+guide composition, drive the bounded follow-up, and ground entity candidates.
+Compose can publish independently of classifier availability. Active user
+declarations supply declared types when they match.
 
-Brain ships one built-in classifier:
+Spans below the threshold carried in the worker request are dropped.
 
-```text
-define extractor brain.basic_ner {
-    kind: classifier
-    target: entity Person
-    model: "brain-basic-ner-v1"
-    feature_extraction: builtin
-    confidence_threshold: 0.6
-    trigger: on encode
-}
-```
-
-Model details:
-- Architecture: small distilled BERT (with a fallback rule-based
-  path; see the bundled-NER risk note).
-- Weights: ≤ 30 MB compressed, bundled via `include_bytes!` in
-  `crates/brain-extractors/`.
-- Output classes: `PER`, `ORG`, `LOC`, `O`.
-- v1 projects only `PER` spans into `EntityMention { entity_type:
-  Person }`; `ORG` / `LOC` are dropped until post-v1 adds
-  `Organization` / `Location` to the system schema.
+**There is no statement-kind head.** No classifier head emits
+`StatementKind`, and no second head shares the
+encoder. Statement kinds come from a pattern extractor's declared `target`, the
+temporal extractor (Event), and the LLM tier.
 
 ### 16. Classifier errors
 
-```rust
-pub enum ClassifierError {
-    ModelNotFound { id: String },
-    FeatureExtractionFailed { reason: String },
-    InferenceFailed { reason: String },
-    OutputDecodeFailed { reason: String },
-}
-```
+The classifier's failures are variants of the shared `ExtractorError` (§7):
+`ModelNotFound`, `FeatureExtractionFailed`, `InferenceFailed` and
+`OutputDecodeFailed`. There is no separate `ClassifierError` enum.
 
-Classifier errors are captured in the audit row's `status =
-Failure` + `error: Some(_)`. They DO NOT fail the surrounding
-ENCODE; the extractor returns empty output and the audit row
-records the failure.
+They land on the audit row as `status = Failure` with an operator-actionable
+`status_reason`. They do **not** fail the surrounding ENCODE — which already
+returned — and they do not fail the other tiers: the extractor contributes
+nothing and the row records why.
 
 ### 17. Classifier open questions
 
-- Exact CONLL-NER checkpoint, licensing, candle compatibility.
-- Multi-memory batching (post-v1).
-- User-supplied feature extractors (post-v1).
+- Whether to expose the dtype and `max_seq_len` knobs in the config surface.
+- User-supplied label-set overrides per extractor.
 
 ## LLM Extractor
 
@@ -352,7 +361,6 @@ pub struct LlmExtractor {
     id: ExtractorId,
     name: String,
     target: ExtractorTarget,
-    extractor_version: u32,
     confidence_threshold: f32,
     cache_ttl: Duration,
     /// `None` on a degraded extractor, which carries only `degraded_reason`.
@@ -373,9 +381,9 @@ pub struct LlmExtractorInner {
     pub cache: Option<Arc<Mutex<LlmCacheDb>>>,
     pub prompt: String,
     pub examples: Option<Value>,
-    pub response_schema: Option<Value>,
-    /// Compiled draft-7 validator; `None` in free-form response mode.
-    pub schema_compiled: Option<JSONSchema>,
+    /// Raw schema plus its compiled draft-7 validator, together in one
+    /// type; `None` in free-form response mode.
+    pub response_schema: Option<ResponseSchema>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub timeout: Duration,
@@ -396,12 +404,13 @@ pub trait LlmClient: Send + Sync {
 
 `LlmCacheDb` is the file-per-shard cache from
 [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md)
-§ 16.3, keyed by `(input_hash, extractor_id, extractor_version,
-model_id)`. The wiring just reads + writes through it.
+§ 16.3, keyed by the **four**-component tuple `(input_hash, extractor_id,
+model_id, credential_scope)` — §20 has the components and
+why each one is there. The wiring just reads and writes through it.
 
 ### 19. Provider routing
 
-Two transports ship in v1:
+Two transports ship:
 - `AnthropicClient` (claude-* models).
 - `OpenAIClient` (gpt-*, o1-*, o3-*), with JSON-schema structured output mode.
 
@@ -430,7 +439,11 @@ This is the only path. A deployment holds no provider credential of its own and 
 Two consequences for this tier specifically:
 
 - **The client is built from the namespace's own key**, opened from the credential store for the call and dropped after it. The two client implementations are reused verbatim.
-- **A namespace with no key never reaches this tier.** ENCODE is refused at admission with `LlmCredentialMissing`, because HyPE needs the same key. When a credential merely could not be *resolved*, the write lands and the tier reports `StageOutcome::Failed` with a reason on the `StageCompleted` event and in the encode trace, while the pattern and classifier tiers still contribute — the caller gets entities without statements, and is told why.
+- **A namespace with no key never reaches this tier.** ENCODE is refused at admission with `LlmCredentialMissing`, because HyPE needs the same key. When a credential cannot be
+  resolved, the write is admitted and the pattern and classifier tiers can
+  still contribute. The encode trace reports `EncodeTraceStageStatus::Failed`
+  with the reason. The lifecycle journal reports `Failed{stage, cause}` and
+  ends the failed attempt with `Halted`.
 
 #### 19.2 Reasoning models need a budget that covers reasoning
 
@@ -444,12 +457,12 @@ Some models also refuse an explicitly-set `temperature`. The tier retries once w
 
 Provider completions run on a Tokio runtime, **not** on the shard executor. The shard's executor is a thread-per-core Glommio runtime with no business blocking on a multi-second HTTP round trip.
 
-Local LLM backends (llama.cpp / vLLM) are post-v1.
+Local LLM backends (llama.cpp / vLLM) are outside this scope.
 
 ### 20. Cache integration
 
 ```text
-LlmCacheKey = (input_hash, extractor_id, extractor_version, model_id, credential_scope)
+LlmCacheKey = (input_hash, extractor_id, model_id, credential_scope)
 ```
 
 **`input_hash` here is not a hash of the memory text.** It is
@@ -476,7 +489,7 @@ The credential scope is what keeps one tenant's paid completion from being serve
 
 ```text
 1. Build LlmCacheKey with cache_input_hash(ctx, memory) as its
-   input component (see above), plus id, extractor_version,
+   input component (see above), plus id,
    model_id_hash and credential_scope.
 2. cache.get(key):
    - Some(row) → decode `response_blob` per response_schema;
@@ -702,10 +715,22 @@ Per `target`:
 
 Items below `confidence_threshold` are skipped.
 
+The system extraction response includes role quotations for each claim and up
+to three questions with answer quotations. The extractor retains a valid
+response envelope when individual candidates fail schema validation. It checks
+quotations against the original turn and refuses an individual malformed
+candidate with a typed reason. A reported event names its actor in the actor
+role and its speaker in the reporter role. Questions and relations are emitted
+by the same extraction request. The existing statement embedding worker batches
+accepted question text with other eligible statement inputs.
+
 ### 25. LLM determinism
 
 Per [`./00_purpose.md`](./00_purpose.md):
-- `temperature = 0` (default; configurable via extractor field).
+- `temperature = 0.0`, fixed. The brainschema grammar has no `temperature`
+  field, so no declaration can raise it. Some models refuse an explicitly-set
+  temperature; the tier retries once without the parameter rather than treating
+  the refusal as a provider failure (§19.2).
 - Schema validation rejects malformed; same input + cache hit →
   byte-identical output.
 - Cache invalidation = drift event; uncached re-runs are treated
@@ -754,9 +779,10 @@ Two of these name spend that cannot be reconciled from Brain's side — `Request
 
 ### 27. LLM performance budget
 
-Per [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
+**Targets, not measurements.** Per
+[`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
 
-| Operation | p50 | p99 |
+| Operation | p50 target | p99 target |
 |---|---|---|
 | `LlmExtractor::predict` (cache hit) | 1 ms | 5 ms |
 | `LlmExtractor::predict` (cache miss, claude-haiku) | 600 ms | 3 s |
@@ -801,55 +827,92 @@ injected into the registry — CI does not hit live providers.
 
 ### 29. Bounded context
 
-The LLM tier receives a **bounded** context window — not the space's full history. Two constraints define it:
-
-- `top_m_neighbors = 10` — the ten semantically nearest memories surfaced by the SemanticRetriever at extraction time. The neighbors carry whatever entities and statements the prior extraction passes resolved, so the LLM has anchors to reuse instead of resolving from scratch.
-- **Rolling summary** — a single condensed paragraph produced by the summarizer worker. The summary covers the space's recent activity at a much higher compression ratio than the raw memories.
-
-Combined input cap: ~2k tokens median. Hard cap before the prompt is sent: 4k tokens — over-cap inputs trigger summary trimming + neighbor pruning until the cap is met.
+The LLM tier receives a **bounded** context window — not the space's full
+history:
 
 ```rust
-pub struct LlmExtractContext {
-    pub top_m_neighbors: Vec<MemoryDigest>,   // ≤ 10
-    pub rolling_summary: Option<String>,      // from summarizer worker
+pub struct ExtractorContext {
+    /// Most-similar prior memories, ranked by descending cosine. Capped at
+    /// the caller-chosen `top_m` (10 by default).
+    pub neighbors: Vec<NeighborMemory>,
+    /// `None` when no summarizer is wired — which is the default.
+    pub summary: Option<String>,
 }
 
-impl LlmExtractor {
-    pub async fn extract_with_context(
-        &self,
-        memory: &Memory,
-        context: &LlmExtractContext,
-    ) -> Vec<ExtractedItem> { ... }
+pub struct NeighborMemory {
+    pub memory_id: MemoryId,
+    pub text: String,
+    pub similarity_score: f32,
+    pub created_at_unix_nanos: u64,
 }
 ```
 
-The bounded context is **the cost moat** vs the "send everything" pattern. Unbounded-history extractors hit per-call costs an order of magnitude higher and ENCODE p99 budgets they can't honor; the bounded pattern holds the LLM tier's per-call cost down while still giving the model enough context to resolve coreferents and dedupe near-duplicate statements against recent ones.
+- **Neighbors.** `top_m` defaults to 10, fetched by the semantic retriever at
+  extraction time. Each neighbor's text is truncated to 200 characters in the
+  prompt, and each carries a recency hint rendered from its creation time. They
+  give the model anchors to reuse instead of resolving from scratch.
+- **Rolling summary.** Always `None`: nothing produces a rolling summary, and
+  the tier logs that it passed `None`. The field is where one would land if a
+  summarizer were wired.
+
+The hard cap is `LLM_INPUT_TOKEN_BUDGET = 4_000` approximate input tokens,
+counted as ASCII bytes divided by four and rounded up, plus one token per
+non-ASCII character. Over budget, the prompt builder trims in a
+fixed order: **first the summary, then neighbors from the tail** — lowest
+similarity first, which is why the list is re-sorted by descending score before
+the loop. The memory text and the prior-entity block are the inviolable floor:
+zero neighbors and no summary still leaves the prompt the tier needs to do its
+primary job.
+
+The tier reports what survived — `neighbors_included`, `summary_included` and
+`approx_input_tokens` — so the worker can publish them without re-parsing the
+prompt.
+
+The bounded context is **the cost moat** against the "send everything" pattern:
+it holds the per-call cost down while still giving the model enough context to
+resolve coreferents and dedupe near-duplicate statements against recent ones.
+ENCODE's latency is not part of the argument — extraction is post-ack (§14).
 
 ### 30. Supersession judge
 
-The LLM extractor surface doubles as the host for the **supersession judge** invoked by the Tier 2 band of the five-tier supersession ladder (see [`../02_data_model/07_statement.md`](../02_data_model/07_statement.md) §"Statement supersession"). The judge is a separate prompt shape that runs through the same `LlmClient` + cache infrastructure.
+The LLM extractor surface implements the **supersession judge** — the `StatementJudge` trait, returning one of `Supersedes` / `Contradicts` / `Coexists` for a pair of statements. It is a separate prompt shape that runs through the same `LlmClient` and cache infrastructure.
 
-Inputs:
+**Nothing calls it.** The trait has no production caller in `brain-ops`, `brain-workers` or `brain-server`; the implementation is reachable only from its own tests. A write's supersession decision is made without it — see [`../02_data_model/07_statement.md`](../02_data_model/07_statement.md) §"The similarity-and-judge ladder" for what the write path does instead and what the unwired surfaces would have been for.
+
+There is no judge-input struct. The entry point takes the two statements and
+the transaction that can render them:
 
 ```rust
-pub struct SupersessionJudgeInput {
-    pub subject_canonical_name: String,
-    pub predicate_qname: String,
-    pub existing: StatementSummary,    // current row's surface + extracted_at
-    pub candidate: StatementSummary,   // new row arriving at STATEMENT_CREATE
-    pub recent_evidence: Vec<String>,  // up to 3 surface forms from cited memories
-}
+pub async fn judge_supersedes_call(
+    &self,
+    namespace: &str,
+    new: &Statement,
+    existing: &Statement,
+    rtxn: &ReadTransaction,
+) -> Result<JudgeVerdict, JudgeError>;
 ```
 
-Output is a typed verdict — `SUPERSEDES`, `COEXISTS`, or `CONTRADICTS` — accompanied by a brief rationale (audit-only, never user-facing).
+Each statement is rendered to a human-readable line inside that read
+transaction; no evidence surfaces are attached. The call is billed to the
+`namespace` whose statements are being judged — not to the namespace that
+happened to trigger the write — and a degraded extractor (no client wired)
+refuses the call rather than guessing a verdict.
 
-Prompt structure splits into three cacheable blocks:
+Output is a one-word verdict, parsed into `JudgeVerdict::Supersedes`,
+`JudgeVerdict::Contradicts` or `JudgeVerdict::Coexists`. The prompt instructs
+the model to prefer `COEXISTS` when uncertain, so the ambiguous case defaults to
+keeping both rows rather than retiring one.
 
-1. **Role block** — the judge persona + decision protocol (stable across all judge calls; `cache_control: ephemeral`, see [`./06_prompt_caching.md`](./06_prompt_caching.md)).
-2. **Schema block** — the typed-verdict response schema (stable per validator version; same caching).
-3. **Query block** — the per-call inputs above; not cached.
+The prompt is **two** blocks, not three:
 
-The role + schema blocks are the same across every Tier 2 invocation on a given shard. Steady-state cache_read ratio for the judge target ≥ 0.7.
+1. **Role block** — the judge persona and decision protocol, identical on every
+   Tier 2 invocation, sent as a cached system block
+   (`cache_control: ephemeral`, see [`./06_prompt_caching.md`](./06_prompt_caching.md)).
+2. **Query block** — the two rendered statements and the question; not cached.
+
+There is no cached schema block: the reply is one word, so there is no JSON
+schema to send. A cache-read ratio at or above 0.7 in steady state is the
+target.
 
 Cost: typically one Claude Haiku call per Tier 2 hit. Cache hits on the role + schema blocks make the marginal cost dominated by the input query block (~200 tokens) plus the verdict response (~80 tokens). The five-tier ladder is engineered so that Tier 0/1/3 carry the bulk of decisions and only the ambiguous middle band pays the LLM cost.
 
@@ -858,5 +921,20 @@ Cost: typically one Claude Haiku call per Tier 2 hit. Cache hits on the role + s
 - Adaptive rate-limit retry (currently `Failure` on 429).
 - Proper tokenizer integration for the projected-spend figure
   (`approx_input_tokens` uses `chars / 4`).
-- Local LLM backends (post-v1).
+- Local LLM backends.
 - `STATEMENT_ADD_EVIDENCE` for richer per-call confidence.
+
+### Occurrence extraction
+
+The system LLM extractor requests version 1 records alongside its entity,
+claim, relation and turn-question projections. Each 16 KiB UTF-8 batch uses
+one completion on a cache miss. Large turns split in source order at UTF-8
+boundaries. Returned ranges are rebased to the source turn. Each batch supplies
+up to eight local record IDs and each record supplies at most two question keys.
+A source derivation retains up to eight accepted records in input order.
+
+Record and role citations name the current turn. The provider schema restricts
+those IDs and apply validates each role quotation independently. A refused
+role leaves the other cited roles available. A relative time uses the cited
+turn's time and retains its raw phrase when it has no resolvable anchor. A link
+proposal cites a displayed prior turn by ID and exact quotation.

@@ -27,7 +27,6 @@ fn success_row(memory: MemoryId, extractor_id: u32, started_at: u64) -> Extracti
         memory,
         extractor_id,
         1,
-        1,
         started_at,
         started_at + 100,
         vec![OutputRef {

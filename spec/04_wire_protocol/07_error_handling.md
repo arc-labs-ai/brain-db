@@ -6,7 +6,7 @@ Error handling spans two layers: error codes / frame layout / propagation (cover
 
 ### 1. The ERROR frame
 
-Every error is delivered as an `ERROR` frame (opcode `0xFF`). The error frame layout is in [`05_frame_layouts.md`](05_frame_layouts.md) §72.
+Every error is delivered as an `ERROR` frame (opcode `0x00FF`). The error frame layout is in [`05_frame_layouts.md`](05_frame_layouts.md) §72.
 
 An error frame has the same `stream_id` as the operation that errored — except for connection-level errors (during handshake, on stream_id 0), which use stream_id 0.
 
@@ -39,23 +39,23 @@ A more specific error code accompanies each category. The complete table:
 
 | Code | Meaning |
 |---|---|
-| `BadMagic` | Frame's magic bytes aren't "BRN0" |
+| `BadMagic` | Frame's magic bytes aren't "BRNF" |
 | `BadHeaderCrc` | Header CRC32C doesn't match |
 | `BadPayloadCrc` | Payload CRC32C doesn't match |
 | `BadOpcode` | Unknown or wrong-direction opcode |
-| `BadVersion` | Frame's version doesn't match negotiated version |
 | `BadFrame` | Generic malformed frame |
 | `OversizePayload` | Payload exceeds server's max |
 | `ReservedFieldNonZero` | A reserved field had a non-zero value |
 | `MalformedPayload` | CBOR payload didn't decode or failed schema validation |
 
-Frame flags carry no cross-flag consistency rule: a reserved flag bit set to 1 is `ReservedFieldNonZero`, and no combination of the defined flags is illegal. A malformed payload is reported by the layer that found it. The codec answers `MalformedPayload` for a body that does not decode; a vector whose declared dimension, finiteness or L2 norm is wrong decodes cleanly and is caught by the handler, which answers `InvalidArgument` naming the field — the same code and the same shape of answer as every other bad field value.
+**Which of these a client actually receives is narrower than the table.** The codes above are the taxonomy the codec computes internally, and the frame reader collapses every header- and payload-validation failure onto one wire code: `BadFrame`, with the specific reason in the error `message` (§14). So a client branches on `BadFrame` for bad magic, a bad header CRC, a bad payload CRC, an unsupported header `version`, a non-zero reserved field, and an oversize `payload_len` alike. `BadOpcode` and `MalformedPayload` are raised past the frame reader and do arrive under their own names, and `OversizePayload` arrives on a **response** the server could not fit in a frame (§18).
+
+Frame flags carry no cross-flag consistency rule: no combination of the three defined flags is illegal, and a reserved flag bit set to 1 is refused along with every other header-validation failure. A malformed payload is reported by the layer that found it. The codec answers `MalformedPayload` for a body that does not decode; a vector whose declared dimension, finiteness or L2 norm is wrong decodes cleanly and is caught by the handler, which answers `InvalidArgument` naming the field — the same code and the same shape of answer as every other bad field value.
 
 #### 3.2 Connection / handshake (Category: `Protocol` or `Authentication`)
 
 | Code | Meaning |
 |---|---|
-| `VersionNotSupported` | No mutual version between client and server |
 | `NoSuchAuthMethod` | AUTH method not in WELCOME's auth_methods |
 | `Unauthenticated` | AUTH credentials rejected |
 | `NotAuthenticated` | Operation attempted before AUTH_OK |
@@ -83,7 +83,7 @@ The error `message` MAY distinguish these for the operator but the code is the s
 
 The namespace failures above are deliberately **not** separately coded. Each one is a denial of access to a namespace, and a caller's recovery is the same in every case: it is not allowed to write there. A distinct code per cause would also be an information leak — "that namespace exists but is not yours" and "that namespace does not exist" are exactly the pair a prober wants told apart. `ErrorDetails.field` names which input was at fault for an operator reading a log.
 
-`ActAsDenied` is the dedicated code for a per-request-identity denial (see [`04_handshake.md`](04_handshake.md) §10a). It is distinct from `PermissionDenied` so that "this principal may not impersonate / may not act for that namespace" is never confused with "the effective agent lacks permission for this op" — the latter is resolved against the effective identity and surfaces as ordinary `PermissionDenied` (invariant R4). Per R1, an `act_as` the principal cannot honor is **hard-rejected** with `ActAsDenied`; the server never silently downgrades the op to the connection's own identity. Like every `Authorization`-category error it is **not** retryable. The transport precondition (R6 — `act_as` honored only over mTLS / a trusted network) is a deployment guarantee, not a per-request error code.
+`ActAsDenied` is the dedicated code for a per-request-identity denial (see [`04_handshake.md`](04_handshake.md) §10a). It is distinct from `PermissionDenied` so that "this principal may not impersonate / may not act for that namespace" is never confused with "the effective agent lacks permission for this op" — the latter is resolved against the effective identity and surfaces as ordinary `PermissionDenied` (invariant R4). Per R1, an `act_as` the principal cannot honor is **hard-rejected** with `ActAsDenied`; the server never silently downgrades the op to the connection's own identity. Like every `Authorization`-category error it is **not** retryable. The transport precondition (R6 — `act_as` honored only over a trusted network; mTLS is not available, see [`04_handshake.md`](04_handshake.md) §4.4) is a deployment guarantee the operator owns, not a per-request error code.
 
 #### 3.4 Validation (Category: `Validation`)
 
@@ -93,6 +93,10 @@ The namespace failures above are deliberately **not** separately coded. Each one
 | `BadSessionId` | Session ID isn't valid for this space |
 | `PredicateNotInSchema` (0x004B) | Predicate qname is not declared in the active schema for this namespace. Returned in strict mode only. |
 | `RelationTypeNotInSchema` (0x004C) | Relation type qname is not declared in the active schema for this namespace. Returned in strict mode only. |
+| `SpaceRequired` (0x004D) | A memory request is missing its space. Slug: `space_required`. |
+| `InvalidInspectCursor` (0x004F) | The cursor belongs to another memory, scope or collection, or its position is outside the collection. `details.field` names the cursor input. |
+| `InspectRowTooLarge` (0x0043) | A row exceeds the byte allowance for an empty inspection page. `details.field` names the collection. |
+| `ExactSpaceUnsupported` (0x004E) | The command is unsupported on an exact space: `ENTITY_RESOLVE` with `allow_create`, `RELATION_CREATE` with a nonempty `properties_blob`, `RELATION_SUPERSEDE` with a nonempty `new_relation.properties_blob`, `ENCODE_VECTOR_DIRECT`, `QUERY_TRACE`, `ADMIN_LIST_MERGE_PROPOSALS`, `ADMIN_APPROVE_MERGE`, `ADMIN_REJECT_MERGE` and `ADMIN_LIST_PENDING_CONTRADICTIONS`. Entity, relation and statement edits, `PLAN` and `REASON` are served by the space owner. Slug: `exact_space_unsupported`. |
 
 Field-level validation is **one** code. `InvalidArgument` names the offending input in `ErrorDetails.field`, so an empty or oversize `text`, an out-of-range plan or reason budget, a `model_fingerprint` that does not match the serving embedder, a client-supplied `kind` the server will not accept, and a vector of the wrong dimension or norm all report `InvalidArgument` with the field named rather than a code apiece — a client that branched on a code per field would still have to read the field to recover. Three conditions have no code at all. A field absent from the body never reaches validation: it fails CBOR decode as `MalformedPayload`. The RECALL result cap is **clamped**, not refused, because `0` is its documented "use the server default" sentinel and the cap is a safety bound rather than a meaning the caller chose. And a strategy hint is accepted in every wire-decodable form by design, as is an edge kind: both decode infallibly, so there is no invalid value to report.
 
@@ -104,19 +108,38 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 | `ContextNotFound` (0x0051) | A referenced session has no registry row in the caller's space. The code name predates the session → session rename and is kept because the wire value is what clients branch on; the condition it reports is a missing **session**. |
 | `SubscriptionNotFound` | Stream isn't an active subscription |
 | `SnapshotNotFound` | Snapshot name doesn't exist |
-| `TxnNotFound` | Transaction id not active |
+| `TxnNotFound` | Transaction id unknown to the caller's scope and connection, or its finished state is no longer retained |
 
 #### 3.6 Conflict (Category: `Conflict`)
 
 | Code | Meaning |
 |---|---|
-| `IdempotencyConflict` | Same request_id with different parameters |
+| `IdempotencyConflict` | Idempotency key conflicts with an existing operation |
 | `TransactionConflict` | Transaction commit failed due to a conflict (e.g., a referenced memory was forgotten between operations) |
-| `TransactionTimeout` | Transaction timed out before commit |
+| `TransactionTimeout` | The transaction exists but is no longer active: it expired, was aborted or has committed (a retried COMMIT of a committed transaction answers its receipt instead) |
 | `StreamIdInUse` | Tried to open a stream with an already-active stream_id |
 | `SubscriptionLsnTooOld` | Subscription resumption LSN is past WAL retention |
 | `CardinalityViolation` (0x0065) | RELATION_CREATE would violate the declared cardinality (`one_to_one` / `many_to_one` / `one_to_many`). The existing edge must be explicitly `RELATION_SUPERSEDE`d first. |
-| `LlmCredentialMissing` (0x0066) | The write's namespace is **known** to have no usable LLM provider credential, so the write is refused up front rather than acked. See the note below. |
+| `StaleInspectCursor` (0x0067) | The memory's derivation changed after the cursor was issued. Restart the inspection without cursors. `details.field` names the cursor input. |
+| `LlmCredentialMissing` (0x0066) | The namespace has no usable LLM provider credential for a write, or no saved chat credential for VERIFY. |
+| `LlmCredentialBaseUrlKeyRequired` (0x0068) | A keyless credential PUT requires an installed row with the same dialect, provider label and API base URL. Supply a fresh key to register or change the provider identity or URL. |
+
+##### Named memory lifecycle conflicts
+
+An `ERROR` for a `MemoryLifecycleReason` carries the native code
+`TransactionConflict` (`0x0061`) and the snake_case reason in
+`details.lifecycle_reason`. Edge consumers use that string for the named
+failure mapping. The numeric code belongs to the native wire.
+
+| `MemoryLifecycleReason` | `details.lifecycle_reason` | Native code | When returned |
+|---|---|---|---|
+| `AlreadySuperseded` | `already_superseded` | `TransactionConflict` | `MEMORY_SUPERSEDE` targets a memory that already has a replacement, including a competing request after the replacement commits. |
+| `Forgotten` | `forgotten` | `TransactionConflict` | `MEMORY_SUPERSEDE` or `REEXTRACT` targets a forgotten memory. |
+| `HardForgotten` | `hard_forgotten` | `TransactionConflict` | `RESTORE` targets a permanently forgotten memory. |
+| `RestoreWindowClosed` | `restore_window_closed` | `TransactionConflict` | `RESTORE` reaches or exceeds the soft-forget deadline, or the tombstone lacks a deadline. |
+
+A missing or foreign memory returns `MemoryNotFound`. Lifecycle conflicts carry
+no retry hint.
 
 #### 3.7 Resource exhausted (Category: `ResourceExhausted`)
 
@@ -127,8 +150,8 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 | `OutOfMemory` | Process memory exhausted |
 | `RateLimited` | Per-connection or per-space rate limit exceeded |
 | `StreamLimitExceeded` | Per-connection concurrent stream limit |
-| `TransactionLimitExceeded` (0x0076) | Per-space active-transaction limit |
-| `TransactionTooLarge` (0x0077) | A transaction exceeded the per-transaction operation cap |
+| `TransactionLimitExceeded` (0x0076) | Per-connection open-transaction limit (1024 routes) |
+| `TransactionTooLarge` (0x0077) | A transaction exceeded the 1000-operation cap, or its commit's WAL record would exceed the 16 MiB WAL payload limit (`TransactionWalPayloadTooLarge`); a commit refused for size ends the transaction |
 
 The connection caps in §10 are enforced at accept, before TLS and before the handshake, so an over-cap connection is dropped rather than answered. There is no negotiated session and no stream on which an error frame could be sent, which is the point: shedding a connection flood must cost less than serving it.
 
@@ -158,10 +181,14 @@ The connection caps in §10 are enforced at accept, before TLS and before the ha
 
 Brain resolves the serving LLM credential **per namespace**, from its own credential store, at the moment a request names its namespace (see [`../11_extractors/01_extractor_tiers.md`](../11_extractors/01_extractor_tiers.md)). Two different things can go wrong, and they are coded apart because the caller's recovery differs:
 
-- `LlmCredentialMissing` (`0x0066`, **Conflict**, terminal) — the store answered definitively that this namespace has **no** registered key. The tenant fixes this by registering one; retrying changes nothing. On the write path a definitive miss **rejects the write** rather than acking it: HyPE and extraction are mandatory, so an admitted write would land as text with no questions, entities or statements, and recall would quietly degrade with nothing telling the caller why.
+- `LlmCredentialMissing` (`0x0066`, **Conflict**, terminal) — the store answered definitively that this namespace has **no** registered key. The tenant fixes this by registering one; retrying changes nothing. On the write path a definitive miss **rejects the write** rather than acking it: extraction needs the key, so an admitted write would land as text with no entities or statements, and recall would quietly degrade with nothing telling the caller why.
 - `LlmCredentialUnavailable` (`0x0095`, **Unavailable**, retryable) — the credential could not be resolved *right now*. A storage fault, or a sealing key that is no longer loaded, is not evidence of a missing key, so an unresolved credential **admits** the write and lets the derivation stages resolve and retry.
 
-The write-path gate that returns `LlmCredentialMissing` reads the credential store directly. The store is local, so a definitive answer costs one point read and the synchronous write path never blocks on a network round trip — which is what lets the gate refuse a keyless namespace at the door with a reason, instead of admitting the write and degrading several stages later. A degraded write is additionally reported per stage on the write trace and the `StageCompleted` event, where a HyPE stage that could not run reports `StageOutcome::Failed` with the reason (see [`05_frame_layouts.md`](05_frame_layouts.md) §43.2).
+The write-path gate that returns `LlmCredentialMissing` reads the credential store directly. The store is local, so a definitive answer costs one point read and the synchronous write path never blocks on a network round trip — which is what lets the gate refuse a keyless namespace at the door with a reason, instead of admitting the write and degrading several stages later. For a stage that cannot run, the encode trace reports
+`EncodeTraceStageStatus::Failed` with its reason in `detail`. The lifecycle
+journal records `Failed{stage, cause}` and ends the failed attempt with
+`Halted` after outstanding work drains. See
+[write progress](05_frame_layouts.md#432-write-progress).
 
 #### 3.10 Typed-graph errors
 
@@ -169,7 +196,6 @@ Typed-graph opcodes (the `0x01xx` namespace) surface their own error codes. Code
 
 | Code | Name | Family | Category |
 |---|---|---|---|
-| `0x0121` | `SchemaMigrationRequired` | Schema | Conflict |
 | `0x0130` | `EntityNotFound` | Entity | NotFound |
 | `0x0131` | `EntityTypeMismatch` | Entity | Validation |
 | `0x0132` | `EntityAmbiguous` | Entity | Conflict |
@@ -209,10 +235,15 @@ The cognitive primitives (the `0x00xx` namespace) are unaffected and work the sa
 |---|---|
 | `ShardStorageFaulted` (0x00A0) | This shard's write-ahead log has entered its terminal broken state after a durability failure. The state is held for the life of the process and nothing clears it, so every subsequent write on this shard fails identically until an operator restarts it. **Not retryable:** an identical retry cannot succeed before that restart. |
 | `UnrecoverableInternal` (0x00A1) | The engine's invariant or stored state is broken in a way an identical retry cannot clear: a non-terminating supersession chain, a row that will not decode, stored text that is not UTF-8, or a writer phase the handler could not have asked for. **Not retryable:** the same request produces the same failure, and no restart clears it; stop and investigate the fault. Unlike `ShardStorageFaulted`, which names a shard whose write-ahead log an operator restart recovers, this names a fault a restart does not touch. |
+| `VectorSpaceMismatch` (0x00A2) | The background probe measured a vector space different from the one recorded for the data directory. Operations requiring an embedding from that endpoint are refused and the error names both spaces. Writes are still acknowledged and their embedding stays queued. The state is held for the life of the process. **Not retryable:** an operator restores an endpoint serving the recorded space and restarts Brain, or starts from a fresh data directory. |
+
+RECALL reads locally and uses an eligible cached query vector when one is
+available. A cue without an eligible cached vector uses term, entity and
+structured retrieval and reports `degraded: SemanticUnavailable`.
 
 `OperatorIntervention` is the one server-side category that is never retryable. `ShardStorageFaulted` covers a write-ahead log an operator restart recovers; `UnrecoverableInternal` covers an engine invariant or stored-state fault that a restart does not touch. `Internal` covers a bug that may not recur and `Unavailable` covers a condition expected to pass on its own; both are retryable, and a client that treats a permanent fault as either retries forever. A fault no amount of waiting clears is coded here so the client stops.
 
-`0x00A0`–`0x00A1` opens the block this category owns. The substrate tables above assign one `0x00N0` block per category, running `0x0001`–`0x000B`, `0x0020`–`0x0025`, `0x0030`–`0x0033`, `0x0040`–`0x004C`, `0x0050`–`0x0054`, `0x0060`–`0x0066`, `0x0070`–`0x0077`, `0x0080`–`0x0085` and `0x0090`–`0x0095` before the typed-graph namespace begins at `0x0120`.
+`0x00A0`–`0x00A2` opens the block this category owns. The substrate tables above assign one `0x00N0` block per category, running `0x0001`–`0x000B`, `0x0020`–`0x0025`, `0x0030`–`0x0033`, `0x0040`–`0x004E`, `0x0050`–`0x0054`, `0x0060`–`0x0068`, `0x0070`–`0x0077`, `0x0080`–`0x0085` and `0x0090`–`0x0095` before the typed-graph namespace begins at `0x0120`.
 
 ### 4. ErrorDetails
 
@@ -223,6 +254,7 @@ struct ErrorDetails {
     field: Option<String>,                   // which field was invalid
     expected: Option<String>,                // what was expected
     actual: Option<String>,                  // what was received
+    lifecycle_reason: Option<MemoryLifecycleReason>,
 }
 ```
 
@@ -231,6 +263,9 @@ Used primarily for `Validation` category errors to indicate exactly which field 
 For `IdempotencyConflict`, `field` may be the parameter that differs; `expected` is the original value, `actual` is the new (conflicting) value.
 
 For `Conflict` errors, `details` may indicate which entity caused the conflict.
+
+`lifecycle_reason` is set only on a memory lifecycle conflict. See
+[§3.6 Named memory lifecycle conflicts](#named-memory-lifecycle-conflicts).
 
 #### 4.1 Conventions for typed-graph errors
 
@@ -260,7 +295,7 @@ For retryable errors (`ResourceExhausted`, `Internal`, `Unavailable`), the serve
 
 The client SHOULD honor the hint when it is present. Ignoring it (retrying immediately) likely produces another retry response, congesting the server.
 
-`Overloaded` is the code that carries one, at 1000 ms — load shedding is the one condition the server can put a number on. Every other code leaves `retry_after_ms` unset and leaves the schedule to the client's own backoff.
+Subscription load shedding can return `Overloaded` with a 1000 ms hint. An exact-space client write whose space stays above its processing-lag budget until the write's deadline returns `Overloaded` with cause `processing_lag` and a `retry_after_ms` estimated from the space's drain rate; below the budget lag is never an error ([flow control](../05_operations/02_write_pipeline.md#3b-flow-control-by-processing-lag)). An exact-space write whose bytes do not fit the shard's write budget by its deadline returns cause `QueueFull`, and derived work still waiting in the write lane at the service deadline (`[server] request_deadline_ms` from when it started waiting) before it starts returns cause `QueueDeadline`, each with a positive `retry_after_ms`. Once the write starts, the server awaits its outcome. Every other `Overloaded` answer also carries a positive hint, and every code other than `Overloaded` leaves `retry_after_ms` unset and leaves the schedule to the client's own backoff. See [Space write-lane deadlines](../14_concurrency/02_writer_model.md#41-space-write-lane-deadlines).
 
 ### 6. Client retry guidance
 
@@ -279,7 +314,12 @@ The recommended client retry policy:
 | `Unavailable` | Retry after `retry_after_ms` with backoff |
 | `OperatorIntervention` | Don't retry; the shard or stored engine state needs investigation before any request on it can succeed |
 
-For idempotent operations (those with `request_id`), retries are safe — duplicates are deduplicated. For non-idempotent operations (`PLAN`, `REASON`), retries may produce different but valid results.
+Retry a keyed write with the same envelope `idempotency_key`. For
+operations with a cached answer, a replay returns that answer and the
+original receipt with `replayed=true`. Other completed mutations return
+`IdempotencyConflict` with the original receipt marked replayed. An in-flight
+conflict also returns a response envelope, with its own refusal receipt and
+no work facts. A repeated read may run again and produce a new result.
 
 ### 7. Error propagation
 
@@ -370,7 +410,7 @@ The validation rules MUST be implemented by every conforming server. Clients SHO
 
 Validation happens in three layers, in order:
 
-1. **Frame-level** — the 32-byte header is parsed and structurally validated. Bad framing closes the connection.
+1. **Frame-level** — the 31-byte header is parsed and structurally validated. Bad framing closes the connection.
 2. **Payload-level** — the payload is decoded (CBOR for structured fields, little-endian f32 for vectors) and structurally validated. Bad payloads return an error frame.
 3. **Operation-level** — the parameters of a specific opcode are validated against the data model. Bad parameters return an opcode-specific error frame.
 
@@ -382,36 +422,29 @@ For every incoming frame, the server checks:
 
 #### 14.1 Magic bytes
 
-The first four bytes MUST be `BRN0` (0x42, 0x52, 0x4E, 0x30). Any deviation closes the connection without sending an error — the peer is not speaking Brain.
+The first four bytes MUST be `BRNF` (0x42, 0x52, 0x4E, 0x46). Any deviation closes the connection, after one `BadFrame` error frame on `stream_id = 0` naming the mismatch, and the close is recorded as `brain_connections_closed_total{reason="protocol_error"}`.
 
-**Rationale.** Magic-byte mismatch usually means the connection got garbled (TLS misconfiguration, port confusion). Returning an error frame would imply that the server is willing to talk Brain; closing silently is the safer response to "this is not Brain traffic".
-
-#### 14.2 Version field
-
-The version field MUST be a wire-protocol version the server supports (currently 1). Two separate checks reject a version, and they return different codes:
-
-- A header `version` byte the server does not support is rejected at header validation, before the opcode is even read: `BadVersion`, carrying both the received and the expected value, and the connection closes.
-- A HELLO whose `supported_versions` list shares no version with the server's is `VersionNotSupported`, carrying both maxima, and the connection closes. This is the only version failure the handshake itself can raise — the frame carrying the HELLO has already passed the header check above.
+**What a client sees.** A magic-byte mismatch usually means the connection got garbled — TLS misconfiguration, or a port serving something else. The one frame the server emits is what tells an operator which it was; a silent close would leave a misconfigured client with nothing but a reset.
 
 #### 14.3 Header CRC32C
 
-The header carries a CRC32C of bytes [0..28]. The server recomputes and compares. Mismatch closes the connection — header corruption typically means deeper transport corruption that further communication cannot recover from.
+The header CRC32C covers bytes 0–6 followed by bytes 11–30. A mismatch produces `BadFrame` and closes the connection.
 
 #### 14.4 Payload length bounds
 
-The 24-bit `payload_len` MUST be ≤ 16 MiB (2^24 - 1). Larger values close the connection.
+The 24-bit `payload_len` MUST be ≤ 16 MiB − 1 (2^24 − 1), which is also the whole range the field can express.
 
-The server's *effective* limit is configurable, defaulting to the same 16 MiB − 1 hard cap. A frame with `payload_len > effective_limit` returns `OversizePayload` and closes the stream (but not the connection, unless many such frames arrive).
+The server's effective limit is that same hard cap and is **not** operator-configurable. `payload_len` is read before the payload is, so an over-cap claim never drives an allocation; the frame is refused with `BadFrame` and the **connection** closes. Closing the stream alone is not an option here: the declared length is how the reader finds the next frame boundary, so a reader that distrusts it has lost framing for the rest of the connection.
 
 #### 14.5 Stream ID rules
 
 Stream IDs MUST follow the parity convention from [`06_streaming.md`](06_streaming.md):
 
-- Client-initiated streams: odd values.
-- Reserved for server-initiated: even values (not currently used).
-- Stream ID 0: reserved for connection-level frames (HELLO, WELCOME, PING, PONG, BYE).
+- Client-initiated op streams: odd, non-zero values.
+- Reserved for server-initiated streams: even values. There are none.
+- Stream ID 0: reserved for connection-level frames (HELLO, WELCOME, AUTH, AUTH_OK, PING, PONG, SERVER_PING, CLIENT_PONG, BYE).
 
-Violations return `BadFrame`.
+Violations return `BadFrame` on the offending `stream_id` and the connection stays open. Both directions are checked: an op frame on `0` or an even id, and a connection-level opcode on a non-zero id. The `ERROR` opcode is exempt, since the server may emit it on stream 0 or on the stream that failed.
 
 #### 14.6 Opcode validity
 
@@ -425,9 +458,9 @@ After the frame header is accepted, the payload is decoded.
 
 #### 15.1 Payload CRC32C
 
-The payload's CRC32C in the header is recomputed against the actual payload bytes. Mismatch returns `BadPayloadCrc`.
+The payload's CRC32C in the header is recomputed against the actual payload bytes. A mismatch is reported as `BadFrame` with the reason in the message, and the connection closes (§14); `BadPayloadCrc` is the codec's internal name for the condition, not the code on the wire.
 
-For zero-length payloads, the payload CRC field is 0; no CRC check.
+For zero-length payloads the payload CRC field is 0, which is also CRC32C of the empty input, so the check holds without a special case.
 
 #### 15.2 CBOR structural validation
 
@@ -441,14 +474,14 @@ For structured payloads encoded with CBOR:
 
 Failure returns `MalformedPayload`.
 
-#### 15.3 bytemuck raw payloads
+#### 15.3 The raw vector section
 
-For raw byte payloads (vectors via `ENCODE_VECTOR_DIRECT`):
+`ENCODE_VECTOR_DIRECT` is the one opcode whose payload has a raw section, and it sits after the CBOR item with no padding and no offset field (see [`02_wire_format.md`](02_wire_format.md) §12):
 
-- The payload length MUST exactly equal `dim * sizeof(f32)` (1536 bytes for the 384-dim vector).
-- Length mismatch returns `MalformedPayload`.
+- The trailing length MUST be a whole number of 4-byte floats. A length that is not a multiple of 4 returns `MalformedPayload`.
+- The resulting **dimension** is `trailing_len / 4`, and a dimension other than 384 decodes cleanly and is refused one layer up as `InvalidArgument` naming the `vector` field — the same code and shape of answer as any other bad field value.
 
-After length check, the bytes are interpreted as `[f32; 384]`. Element-level validation (NaN, Inf, normalization) is a separate operation-level check.
+The bytes are assembled into `f32`s 4 bytes at a time rather than cast in place: the section is not guaranteed to be 4-byte aligned within the payload buffer, so a cast would be unsound. Element-level validation (NaN, Inf, L2 norm) is a separate operation-level check (§16.2).
 
 ### 16. Operation-level validation
 
@@ -459,7 +492,6 @@ Per-opcode validation, after the payload has decoded successfully.
 - `text` MUST be valid UTF-8.
 - `text` MUST NOT be empty after Unicode whitespace trim.
 - `text.len()` MUST be ≤ `MAX_TEXT_BYTES` (1 MiB).
-- `request_id` MUST NOT be the all-zero `RequestId`.
 - `session_id` is the client's own opaque `u64`; `0` is the default session and any value is acceptable.
 
 `ENCODE` carries no `kind`, no `salience_hint` and no edge list — the client contract is text plus provenance, and kind, salience and edges are the write pipeline's business. The rules for those three fields belong to `ENCODE_VECTOR_DIRECT` below, which is the admin / bulk-import path that still carries them.
@@ -483,12 +515,12 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 
 #### 16.3 RECALL
 
-- `cue_text` validation matches `ENCODE`'s `text`.
-- `max_results` MUST be in `[1, max_k]` (`max_k` defaults to 1000). A larger value is **rejected** with `InvalidArgument`, not silently capped — a caller that asked for 5000 and received 1000 cannot tell a truncated answer from an exhausted corpus.
+- `cue_text` is UTF-8 and is validated like `ENCODE`'s `text`: non-empty after a Unicode-whitespace trim, at most 1 MiB.
+- `max_results` is **clamped, not refused** (as §3.4 states): `0` means "use the server default" and resolves to 50, and anything above the ceiling of 1000 resolves to 1000. It is a safety bound on the answer buffer, not a ranking knob — the answer's shape comes from the data and the membership band, so there is no value of it a caller can get wrong.
 - `confidence_threshold` MUST be in [0.0, 1.0]. NaN/Inf rejected.
 - `salience_floor` MUST be in [0.0, 1.0]. NaN/Inf rejected.
 - `age_bound_unix_nanos`, if present, is a floor on record time; any value decodes.
-- `kind_filter`, if present, MUST contain only valid `MemoryKind` values.
+- `kinds` MUST contain only valid `MemoryKind` values. `state: forgotten` returns `InvalidField(state)`. A zero `entity` ID returns `InvalidField(entity)`.
 
 `session_filter` is not checked against the session registry. A session id is a client-chosen opaque `u64` out of no bounded table, so "unknown" is not a state the server can distinguish from "no memories written under it yet"; an id matching nothing simply filters everything out.
 
@@ -501,34 +533,32 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 #### 16.5 FORGET
 
 - `memory_id` MUST be a valid `MemoryId` belonging to the agent.
-- `request_id` MUST NOT be the all-zero value.
 - `mode` MUST be either `Soft` or `Hard`.
 
 #### 16.6 SUBSCRIBE
 
 - `filter` parameters validated per their types.
-- `from_lsn`, if present, MUST be ≤ the server's current LSN. Future LSNs return `InvalidArgument`.
-- `from_lsn` older than the WAL retention horizon returns `SubscriptionLsnTooOld`.
+- A `from_cursor` with another generation or a position ahead of the journal
+  tail returns `InvalidArgument`.
+- If the cursor's next position is older than retained history, the stream
+  reports the missed positions with a `lagged` event and resumes delivery.
 
 #### 16.7 TXN_*
 
 - `timeout_seconds` is clamped into `[1, 300]`; `0` means the 30 s default.
 - `TXN_BEGIN` for an already-active `txn_id` is a **replay**, not an error: the cached begin response is returned, so a client that retries a lost begin gets the original transaction rather than a second one.
-- `TXN_COMMIT` and `TXN_ABORT` for an unknown, expired or already-terminated `txn_id` return `TxnNotFound`.
+- `TXN_BEGIN` on an id its space holds a durable commit receipt for returns `InvalidArgument` ("transaction ID has already committed in this space"); on the id of any other finished transaction still retained, `InvalidArgument` ("transaction already finished").
+- A finished transaction keeps its final state for 30 s (or until evicted to admit a new one at capacity). In that window a retried `TXN_COMMIT` of a committed transaction replays its receipt, a repeated `TXN_ABORT` of an aborted or size-refused one replays its `operations_discarded`, and a read, write or `TXN_COMMIT` into an aborted or expired one returns `TransactionTimeout`, as does `TXN_ABORT` of a committed or expired one.
+- `TXN_COMMIT` and `TXN_ABORT` for an unknown `txn_id`, or one whose retention has ended, return `TxnNotFound`; a `TXN_COMMIT` that resolves the space still answers the durable receipt of a committed transaction.
 - A `txn_id` that exists but was begun on another connection also returns `TxnNotFound` — the same answer as a never-created id, so a connection that guesses another's `txn_id` learns nothing about whether it exists.
-- A buffer that reaches `MAX_TXN_OPS` (1000) rejects the next append with `TransactionTooLarge`, and the commit re-checks the same bound before touching the writer.
+- A buffer that reaches `MAX_TXN_OPS` (1000) rejects the next append with `TransactionTooLarge` and stays active; the commit re-checks the same bound before touching the writer.
+- A commit whose transaction WAL record would exceed the 16 MiB WAL payload limit is refused with `TransactionTooLarge` (`TransactionWalPayloadTooLarge`, message carrying `bytes` and `limit`) before anything is appended.
+- A commit refused for size ends the transaction: its buffer is dropped, a retried `TXN_COMMIT` and any read or write into it return the same refusal (`TransactionTooLarge`, not `TransactionTimeout`), and `TXN_ABORT` returns its `operations_discarded`.
 
 #### 16.8 ADMIN_*
 
-- The connection's key MUST carry the `ADMIN` permission bit (resolved during AUTH). Otherwise `PermissionDenied`.
-- The permission check comes first, and for the substrate admin range it is the
-  only check that runs: an authorized caller then receives `InvalidRequest`
-  naming the HTTP admin listener, because those opcodes are refused on this
-  plane by design (§03 §1.6). So a client cannot distinguish "I lack the admin
-  bit" from "this operation is HTTP-only" by the error alone — the first is
-  `PermissionDenied`, the second `InvalidRequest`.
-- `ADMIN_LIST_PENDING_CONTRADICTIONS` is the one that proceeds to parameter
-  validation, as documented in its request shape.
+- Live typed-graph admin operations require the `ADMIN` permission bit resolved during AUTH. Otherwise the operation returns `PermissionDenied`.
+- Retired substrate admin opcodes return `BadOpcode` during frame decoding. The connection stays open.
 
 #### 16.9 Typed-graph opcodes (`0x01xx`)
 
@@ -551,7 +581,7 @@ A qualified name (`predicate`, `relation_type`) is **not** an identifier-ish str
 Two things this table deliberately does not govern:
 
 - **How many**, as opposed to how long. There is no universal collection cap; element counts are per-op policy, they are not uniform (`session_filter` admits 1024 where `predicate_filter` admits 256), and they live with the handler that applies them. §16.9.8 lists them.
-- **Cursors.** A continuation token is not length-capped. It is a fixed-width opaque token carrying a version tag and the minting tenant's scope, and it is refused unless it decodes exactly: wrong length, unrecognized version, or another tenant's scope is a malformed cursor, which is stricter than any byte ceiling.
+- **Cursors.** The opaque entity continuation token is exactly 36 bytes and binds the minting tenant and space. An incorrect width or foreign scope is refused as a malformed cursor (`crates/brain-ops/src/handlers/cursor.rs`).
 
 `name_prefix` (`ENTITY_LIST`) is the one identifier-ish field with no cap enforced on it today. It is normalized and used as a prefix bound on an index walk, never stored, so an over-long prefix costs one normalization and then matches nothing.
 
@@ -569,7 +599,6 @@ Violations return `InvalidArgument` (category `Validation`) with `details.field`
 | `aliases.len()` | ≤ 256 | `InvalidArgument` |
 | each `alias` | non-empty after `.trim()`; ≤ 256 bytes | `InvalidArgument` |
 | `attributes_blob` | ≤ 64 KiB | `InvalidArgument` |
-| `request_id` | non-zero UUIDv7 | `InvalidArgument` |
 
 Aliases are deduplicated server-side on the normalized form before insertion. A request supplying duplicates is **not** rejected — duplicates are silently collapsed.
 
@@ -588,13 +617,13 @@ Aliases are deduplicated server-side on the normalized form before insertion. A 
 | `entity_id` | non-zero; entity must exist; must not be tombstoned | `EntityNotFound` |
 | `new_canonical_name` | non-empty; ≤ 256 bytes | `InvalidArgument` |
 | `new_canonical_name` (normalized) | must not collide with an existing entity of the same `entity_type_id` | `EntityAmbiguous` |
-| `move_to_alias` | currently must be `true` | `InvalidArgument` |
+| Unexpected request field | Refused by typed decoding | `InvalidArgument` |
 
 **`ENTITY_MERGE` (0x0134).**
 
 | Field | Rule | Error code |
 |---|---|---|
-| `survivor`, `merged` | both non-zero; both exist; both same `entity_type_id` (cross-type merge currently forbidden) | `EntityNotFound` / `EntityTypeMismatch` |
+| `survivor`, `merged` | both non-zero; both exist; both same `entity_type_id` unless `merged` is an open entity, which merges into a survivor of any type | `EntityNotFound` / `EntityTypeMismatch` |
 | `survivor == merged` | rejected | `EntityMergeConflict` |
 | `merged.merged_into` | must be `None` (no double-merge) | `EntityMergeConflict` |
 | `survivor.merged_into` | must be `None` | `EntityMergeConflict` |
@@ -692,7 +721,10 @@ The derived ones name the constraint they come from. `RELATION_PROPERTIES_MAX_BY
 
 The policy ones are chosen, and say so. A qname's two halves intern to integer ids before any key is built, so nothing binds it; 96 bounds the registry key while covering any namespace and identifier a caller declares. A category has no storage or wire constraint at all; 64 bounds registry and renderer work. Query text's only real bound is the request frame, a thousand times wider, and a cap that large would stop bounding parser and planner work — which is the whole reason it exists.
 
-These are write-time bounds, and that is the point. `SCHEMA_GET`, `STATEMENT_GET`, `RELATION_GET` and `MEMORY_INSPECT` take no limit argument, so a stored value too large to frame makes that resource permanently unreadable with nothing the client can pass to recover it. A refused write is something the caller can retry smaller; a refused read of data already stored is not.
+These write-time bounds keep whole-resource reads frameable. The `MEMORY_INSPECT`
+limit applies to assertion and receipt collections. The base memory bundle,
+`SCHEMA_GET`, `STATEMENT_GET` and `RELATION_GET` still require frameable stored
+values.
 
 Count caps and range checks are per-op policy and stay with their handler rather than in that module: `MAX_ENTITY_ALIASES` (256) in `brain-ops::handlers::entity`, `MAX_PREDICATE_FILTER` / `MAX_KIND_FILTER` (256 each), `MAX_SESSION_FILTER` (1024) and `MAX_EXPLICIT_RETRIEVERS` (3) in `brain-ops::handlers::query`, `MAX_TXN_OPS` (1000) in `brain-ops::handlers::txn`, and `MIN_MERGE_CONFIDENCE` (0.7) in `brain-metadata::entity::merge`.
 
@@ -705,7 +737,7 @@ Per typed-graph request, the server runs validations in this order. The first fa
 3. **Op-specific field-level rules** (§16.9.2 – §16.9.7). Various codes per table.
 4. **Cross-field rules** (e.g. `survivor != merged`). Op-specific codes.
 5. **Existence / registry checks** (entity exists, type registered, schema declared). Op-specific codes.
-6. **Idempotency replay check**. Cached response returned if `request_id` is a duplicate match; mismatch raises `IdempotencyConflict`.
+6. **Idempotency replay check**. Cached response returned if the envelope idempotency key is a duplicate match; mismatch raises `IdempotencyConflict`.
 7. **Handler proceeds.** Errors from this point are storage / commit failures (`Internal`).
 
 ### 17. Cross-frame validation
@@ -719,7 +751,7 @@ Frames within a stream MUST follow the lifecycle rules from [`06_streaming.md`](
 - A stream is opened by the first request frame.
 - Subsequent frames on the stream MUST be either continuation or response frames belonging to that opcode's pattern.
 - A stream is closed by the end-of-stream frame.
-- A stream-opening frame reusing the `stream_id` of a still-active stream returns `StreamIdInUse`, and the new frame is ignored.
+- A `SUBSCRIBE_REQ` reusing the `stream_id` of a still-active subscription returns `StreamIdInUse`, and the new frame is ignored. A subscription is the only thing that holds a `stream_id` across frames; a request/response op holds none, so a repeated id there is simply the next operation (see [`06_streaming.md`](06_streaming.md) §12.3).
 - A `CANCEL_STREAM` naming a stream that is not active is **not** an error: cancel is best-effort and idempotent, and the server answers `CANCEL_STREAM_ACK` (see [`06_streaming.md`](06_streaming.md) §12.1).
 
 There is no `BadStream` code. A stream id is either in use or it is not, and both of those states already have an answer.
@@ -744,27 +776,28 @@ If the commit fails, the entire transaction is aborted — the buffered operatio
 
 ### 18. Rate and resource limits
 
-Validation also enforces resource limits (server-side configurable):
+Validation also enforces resource limits. Every number below is a **build constant**, not a config key — there is no `[limits]` section and no way for an operator to raise or lower one:
 
 | Limit | Default | Error code |
 |---|---|---|
 | Max concurrent streams per connection | 1024 | `StreamLimitExceeded` (0x0074) |
 | Max open transactions per connection | 1024 | `TransactionLimitExceeded` (0x0076) |
 | Max operations per transaction | 1000 | `TransactionTooLarge` (0x0077) |
+| Max WAL record bytes per transaction commit | 16 MiB | `TransactionTooLarge` (0x0077), `TransactionWalPayloadTooLarge` |
 | Transaction timeout | 30 s, clamped into [1 s, 300 s] | `TransactionTimeout` (0x0062) |
-| Max results per RECALL | 1000 | `InvalidArgument` (0x0040) |
+| Max results per RECALL | 1000 (and 50 when the request says `0`) | none — clamped, not refused (§16.3) |
 | Max predicate / kind filter entries per QUERY | 256 each | `InvalidArgument` (0x0040) |
 | Max schema document size | 1 MiB | `InvalidArgument` (0x0040) |
 | Max concurrent connections, process-wide / per peer IP | 4096 / 64 | connection dropped at accept |
-| Max payload bytes per frame | 16 MiB − 1 | `OversizePayload` (0x0007) |
+| Max payload bytes per frame | 16 MiB − 1 | `BadFrame` (0x0006) inbound, and the connection closes; `OversizePayload` (0x0007) on a response body the server could not fit |
 
 The stream budget is two independent counts against the same cap — in-flight op dispatches and active subscriptions — because each pins a request body up to `max_payload_bytes` in memory. The transaction budget is per **connection**, not per space: `TXN_BEGIN` releases its stream permit at ack while the transaction stays open, so a pooled connection can hold more open transactions than the stream cap. At the cap a fresh begin is rejected rather than evicting a live transaction's route, which would strand its later commit on the wrong shard.
 
-Each limit has exactly **one** code. There is no parallel `TooMany*` family: a stream-count overrun is `StreamLimitExceeded`, not `TooManyStreams`, and a transaction-count overrun is `TransactionLimitExceeded`. The two naming schemes described the same conditions, and a client that branched on the second one would never match a real error frame.
+Each limit that reports at all has exactly **one** code. There is no parallel `TooMany*` family: a stream-count overrun is `StreamLimitExceeded`, not `TooManyStreams`, and a transaction-count overrun is `TransactionLimitExceeded`. The two naming schemes described the same conditions, and a client that branched on the second one would never match a real error frame. Two limits report nothing at all, by design: the RECALL result cap clamps, and the connection caps shed at accept with no frame on the wire.
 
 Limits a reader may expect are deliberately absent. There is no edge cap on `ENCODE`, because `ENCODE` does not carry edges — explicit edges are written one at a time with `LINK`, and derived edges are the write pipeline's business. There is no per-space session cap: `session_id` is an opaque client-chosen `u64`, not a server-allocated handle out of a bounded table. And there is no frames-per-second limit: what bounds a connection's load is the stream budget plus the accept-time connection caps above, both of which bound concurrent work rather than frame arrival rate.
 
-These are not strict invariants of the protocol; servers MAY configure higher or lower values. Clients SHOULD treat the error codes as recoverable and back off.
+These are not invariants of the protocol — a future build may change any of them, and a conforming server MAY choose different values — but **this** server exposes none of them as configuration, so a deployment cannot be tuned past them. The values a client can actually read at runtime are the three in `WELCOME.server_features`. Clients SHOULD treat the error codes as recoverable and back off.
 
 ### 19. Validation determinism
 
@@ -791,14 +824,14 @@ The server SHOULD include enough detail to diagnose the issue without leaking in
 
 ### 22. The validation budget
 
-Validation is on the hot path. Each validation step adds latency. The budget for validation cost is:
+Validation is on the hot path. Each validation step adds latency. The figures below are **design targets, not measurements** — no validation percentile has been measured:
 
 - Frame-level: < 100 ns per frame (CRC plus a few comparisons).
 - Payload-level CBOR decode: single-digit µs typical, larger for bigger payloads.
-- Payload-level bytemuck cast: < 100 ns (no copying, just a length check and a pointer reinterpret).
+- Raw-vector section: one pass over the trailing bytes, assembling an `f32` per 4 bytes. It is a copy, not a cast — the section has no alignment guarantee (§15.3) — so the cost is linear in the vector, not constant.
 - Operation-level: < 5 µs typical.
 
-Validators MUST stay within these budgets. Heavyweight checks (e.g., re-embedding to verify a vector) belong in operation handlers, not validation.
+Validators SHOULD stay within these budgets. Heavyweight checks (e.g., re-embedding to verify a vector) belong in operation handlers, not validation.
 
 ---
 

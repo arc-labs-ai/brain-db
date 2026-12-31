@@ -11,7 +11,7 @@ use crate::context::PlannerContext;
 use crate::cost;
 use crate::error::PlanError;
 use crate::plan::{
-    common::RecallSubStep,
+    common::{RecallSubStep, SessionScope},
     path::{default_plan_edge_kinds, EvidenceResponseStep, PathPlan, ScoringStep, TraversalStep},
     recall::{
         AnnSearchStep, EmbeddingStep, FilterStep, MergeStep, MetadataLookupStep, ShardSearchStep,
@@ -19,6 +19,12 @@ use crate::plan::{
     FilterStage, SortKey,
 };
 
+/// A session filter restricts committed and pending memories, typed statements,
+/// and entity name mentions, including memory-id seeds. Absent or empty lists
+/// admit all sessions. Memory relations and entity identities have no session: they
+/// remain available as graph structure under any filter; names use scoped mentions.
+/// Predicate definitions, lookup indexes and contradiction membership records
+/// are sessionless structure and remain available under any evidence scope.
 pub fn plan_path_inner(req: &PlanRequest, ctx: &PlannerContext) -> Result<PathPlan, PlanError> {
     validate(req, &ctx.config)?;
 
@@ -30,8 +36,8 @@ pub fn plan_path_inner(req: &PlanRequest, ctx: &PlannerContext) -> Result<PathPl
     let estimated = cost::cost_path(max_depth, max_branches, ctx);
     cost::check_budget(estimated, ctx)?;
 
-    let starting_recall = recall_substep_for(&req.start, ctx);
-    let goal_recall = recall_substep_for(&req.goal, ctx);
+    let starting_recall = recall_substep_for(&req.start, ctx)?;
+    let goal_recall = recall_substep_for(&req.goal, ctx)?;
 
     let traversal = TraversalStep {
         edge_kinds: default_plan_edge_kinds(),
@@ -51,6 +57,14 @@ pub fn plan_path_inner(req: &PlanRequest, ctx: &PlannerContext) -> Result<PathPl
     let strategy = req.strategy_hint.unwrap_or(PlanStrategy::Auto);
 
     Ok(PathPlan {
+        session_scope: SessionScope(
+            req.session_filter
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        ),
         start: req.start.clone(),
         goal: req.goal.clone(),
         budget: req.budget,
@@ -100,19 +114,19 @@ fn validate(req: &PlanRequest, config: &PlannerConfig) -> Result<(), PlanError> 
     Ok(())
 }
 
-/// Build a `RecallSubStep` for an endpoint expressed as text or
-/// vector. Returns `None` for `ByMemoryId` — that endpoint is already
-/// addressable; no embed/recall needed.
-fn recall_substep_for(state: &PlanState, ctx: &PlannerContext) -> Option<RecallSubStep> {
+/// Build a recall step for text endpoints. Memory IDs need no recall step.
+fn recall_substep_for(
+    state: &PlanState,
+    ctx: &PlannerContext,
+) -> Result<Option<RecallSubStep>, PlanError> {
     let cue_text = match state {
-        PlanState::ByMemoryId(_) => return None,
+        PlanState::ByMemoryId(_) => return Ok(None),
         PlanState::ByText(t) => t.clone(),
-        // For ByVector the executor reads the bytes off the request
-        // frame; the embedding step is unused but we still need a
-        // shard search. We carry an empty text placeholder so the
-        // shape stays uniform; the executor will sidestep the embed
-        // call when it sees the ByVector variant.
-        PlanState::ByVector { .. } => String::new(),
+        PlanState::ByVector { .. } => {
+            return Err(PlanError::Unsupported(
+                "PLAN endpoint ByVector is not supported",
+            ));
+        }
     };
 
     let selectivity = 1.0_f32;
@@ -121,7 +135,7 @@ fn recall_substep_for(state: &PlanState, ctx: &PlannerContext) -> Option<RecallS
         .max((10.0 * cost::over_factor(selectivity)) as usize)
         .min(ctx.config.max_candidates_per_search);
 
-    Some(RecallSubStep {
+    Ok(Some(RecallSubStep {
         embedding: EmbeddingStep {
             text: cue_text,
             cache_lookup: true,
@@ -146,7 +160,7 @@ fn recall_substep_for(state: &PlanState, ctx: &PlannerContext) -> Option<RecallS
             final_top: 10,
             confidence_min: None,
         },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -166,7 +180,6 @@ mod tests {
             },
             strategy_hint: None,
             session_filter: None,
-            request_id: None,
             txn_id: None,
             act_as: None,
             trace: false,
@@ -175,7 +188,26 @@ mod tests {
 
     #[test]
     fn default_request_shape() {
-        let plan = plan_path_inner(&base_request(), &PlannerContext::default()).unwrap();
+        assert_default_request_shape(base_request());
+    }
+
+    #[test]
+    fn empty_session_filter_keeps_default_request_shape() {
+        let mut r = base_request();
+        r.session_filter = Some(Vec::new());
+        assert_default_request_shape(r);
+    }
+
+    fn assert_default_request_shape(req: PlanRequest) {
+        let plan = plan_path_inner(&req, &PlannerContext::default()).unwrap();
+        assert_eq!(
+            plan.session_scope.0,
+            req.session_filter
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<brain_core::SessionId>>()
+        );
         assert!(plan.starting_recall.is_some(), "ByText start → recall");
         assert!(plan.goal_recall.is_some(), "ByText goal → recall");
         assert_eq!(plan.traversal.max_depth, 4);
@@ -183,9 +215,26 @@ mod tests {
         assert_eq!(
             plan.traversal.edge_kinds,
             default_plan_edge_kinds(),
-            "default kinds = [Caused, FollowedBy]"
+            "default kinds = [Caused, FollowedBy, ContinuedBy]"
         );
         assert!(plan.estimated_cost_ms > 0.0);
+    }
+
+    #[test]
+    fn scoped_request_keeps_default_request_shape() {
+        let mut r = base_request();
+        r.session_filter = Some(vec![7]);
+        assert_default_request_shape(r);
+    }
+
+    #[test]
+    fn scoped_memory_id_request_succeeds_without_recall() {
+        let mut r = base_request();
+        r.session_filter = Some(vec![7]);
+        r.start = PlanState::ByMemoryId(MemoryId::from(7u128).raw());
+        let plan = plan_path_inner(&r, &PlannerContext::default()).unwrap();
+        assert!(plan.starting_recall.is_none());
+        assert_eq!(plan.session_scope, SessionScope(vec![7.into()]));
     }
 
     #[test]

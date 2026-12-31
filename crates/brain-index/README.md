@@ -9,16 +9,18 @@ ultimately `brain-server`. Apache-2.0.
 ## What it does
 
 The per-shard retrieval index layer. It wraps `hnsw_rs` for approximate-nearest-
-neighbour search over `VECTOR_DIM` (384, BGE-small) embeddings, with five index
+neighbour search over `VECTOR_DIM` (1024) embeddings, with five index
 variants (memory, entity, statement, hypothetical-question, statement-question)
 plus their lifecycle (build, search, snapshot, rebuild, persistence) and a
 lock-free `arc-swap` two-tier main/pending publication model so reads never
 block on writes: a flush publishes a whole new generation through `ArcSwap`, and
 the generation it displaced is freed by its own `Arc` refcount once the last
 reader holding it is done. It also provides the lexical (BM25) index via
-`tantivy` with a Brain-specific analyzer (URL/code-ID preservation, Porter
-stemming, NFC normalization), a product-quantization (`pq`) path, tombstone
-tracking, and the semantic/lexical/graph retrievers. It is a closed leaf:
+`tantivy` with a Brain-specific analyzer (NFKC normalization with zero-width
+joiners removed, URL/code-ID preservation, full Unicode case folding, Snowball
+stemming in the configured language, oversized terms split into
+`MAX_TOKEN_LEN` chunks), tombstone tracking, and the
+semantic/lexical/graph retrievers. It is a closed leaf:
 vectors in, candidates out — no dependency on `brain-storage` or
 `brain-metadata`.
 
@@ -34,12 +36,10 @@ vectors in, candidates out — no dependency on `brain-storage` or
 | `params` | HNSW knobs (`M=16, ef_construction=200, ef_search=64`) and `VECTOR_DIM`. |
 | `idmap` | Maps internal HNSW ids ↔ Brain ids. |
 | `persistence` / `rebuild` | Snapshot, load, and rebuild lifecycle with rebuild reports. |
-| `pq` | Product-quantization codebook, encoding, and distance tables. |
 | `tantivy_shard` | BM25 lexical index, Brain analyzer/tokenizer, lexical retriever. |
 | `semantic_retriever` | Semantic (ANN) retriever with scope/filter validation. |
 | `graph_retriever` | Entity-graph proximity retriever. |
 | `tombstones` | `TombstoneBitmap` — a bit per id, filtering forgotten entries out of search results rather than deleting their graph nodes. |
-| `arena_reader` | `ArenaReader` trait abstracting vector source (incl. null impl). |
 | `space_vector_source` | `SpaceVectorSource` trait — by-slot full-precision vectors for the single-space brute-force lane, so this crate needs no `brain-storage` dependency. |
 
 ## Where it fits
@@ -54,7 +54,6 @@ Depends only on `brain-core` plus index leaves (`hnsw_rs`, `tantivy`, `arc-swap`
 - Indexing overview: [`../../spec/09_indexing/00_purpose.md`](../../spec/09_indexing/00_purpose.md)
 - HNSW basics & parameters: [`../../spec/09_indexing/01_hnsw_basics.md`](../../spec/09_indexing/01_hnsw_basics.md)
 - HNSW lifecycle: [`../../spec/09_indexing/03_hnsw_lifecycle.md`](../../spec/09_indexing/03_hnsw_lifecycle.md)
-- Product quantization: [`../../spec/09_indexing/07_hnsw_pq.md`](../../spec/09_indexing/07_hnsw_pq.md)
 - Tantivy (lexical) layout: [`../../spec/10_metadata/06_tantivy_layout.md`](../../spec/10_metadata/06_tantivy_layout.md)
 
 ## License

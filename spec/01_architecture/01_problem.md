@@ -40,7 +40,7 @@ Hot memories belong in RAM; cold memories belong on disk. Each store has its own
 
 Each store has its own backup, monitoring, replication, scaling, and failure-mode story. An agent application now requires expertise in four different operational disciplines. Recovery from a partial failure (one store up, another down) is an unsolved problem in most deployments — the application either tolerates inconsistency or refuses requests entirely, neither of which is satisfying.
 
-### 2.6 operations don't compose from CRUD
+### 2.6 Cognitive operations don't compose from CRUD
 
 `PLAN` is not a function of CRUD operations on a vector store. Neither is `REASON`. These operations want native support: they need access to the index structure, the graph, the salience scores, and the working set, all together, in tight loops without round-trips. Implementing them as application code on top of vector-search-and-graph-walk APIs results in slow, brittle approximations.
 

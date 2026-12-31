@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -14,6 +14,14 @@ use crate::error::WorkerError;
 /// At 50 units the scheduler stays responsive even when batch_size is
 /// in the thousands.
 const YIELD_EVERY: usize = 50;
+
+/// Result of servicing mandatory work signalled by a worker notification.
+pub enum NotifiedWork {
+    /// Demand was serviced. The completed unit count is added to `processed_total`.
+    Complete(usize),
+    /// Demand remains and is retried after the scheduler's delay.
+    Retry,
+}
 
 /// each worker has a `run_cycle` the scheduler calls
 /// on its interval, plus stable name + config accessors so the
@@ -43,6 +51,40 @@ pub trait Worker: 'static {
     /// surprise recovery tooling and tests.
     fn skip_first_tick(&self) -> bool {
         false
+    }
+
+    /// Wait for optional input without running a cycle.
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Run on input and explicit wakes without a periodic scheduler timer.
+    fn event_driven(&self) -> bool {
+        false
+    }
+
+    /// Override the periodic scheduler interval for input-driven workers.
+    fn safety_interval(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Return the coalescing receiver for mandatory work, if this worker has one.
+    fn work_notification(&self) -> Option<flume::Receiver<()>> {
+        None
+    }
+
+    /// Service mandatory work independently of optional cycle controls.
+    /// Return `Retry` when demand remains, including on a stale or busy build.
+    fn run_notified_work<'a>(
+        &'a self,
+        _ctx: &'a WorkerContext,
+    ) -> Pin<Box<dyn Future<Output = Result<NotifiedWork, WorkerError>> + 'a>> {
+        Box::pin(async { Ok(NotifiedWork::Complete(0)) })
+    }
+
+    /// Await work that can outlive a cancelled cycle before the stores close.
+    fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async {})
     }
 
     /// Execute one bounded cycle. Returns the number of units
@@ -98,4 +140,37 @@ where
         }
     }
     Ok(processed)
+}
+
+/// Holds the first item received while the scheduler is waiting for input.
+pub struct ReadyQueue<T> {
+    receiver: flume::Receiver<T>,
+    first: std::cell::RefCell<Option<T>>,
+}
+
+impl<T> ReadyQueue<T> {
+    pub fn new(receiver: flume::Receiver<T>) -> Self {
+        Self {
+            receiver,
+            first: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub async fn wait(&self) {
+        if self.first.borrow().is_some() {
+            return;
+        }
+        match self.receiver.recv_async().await {
+            Ok(item) => {
+                self.first.replace(Some(item));
+            }
+            Err(flume::RecvError::Disconnected) => std::future::pending().await,
+        }
+    }
+
+    pub fn pop(&self) -> Option<T> {
+        self.first
+            .take()
+            .or_else(|| self.receiver.try_iter().next())
+    }
 }

@@ -27,27 +27,28 @@ fn round_trip_error(body: ErrorResponse) -> ErrorResponse {
 }
 
 // ---------------------------------------------------------------------------
-// New schema-strictness error variants round-trip.
+// Schema-strictness error variants round-trip.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn predicate_not_in_schema_round_trips() {
     let original = ErrorResponse {
-        code: ErrorCodeWire::PredicateNotInSchema as u16,
-        category: ErrorCategoryWire::Validation as u8,
-        message: "predicate 'acme:ghost' not in active schema v3".into(),
+        code: ErrorCodeWire::PredicateNotInSchema,
+        category: ErrorCategoryWire::Validation,
+        message: "predicate 'acme:ghost' not in active schema".into(),
         details: Some(ErrorDetails {
             field: Some("predicate".into()),
             expected: Some("acme:prefers | acme:dislikes".into()),
             actual: Some("acme:ghost".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };
     let decoded = round_trip_error(original.clone());
     assert_eq!(decoded, original);
-    assert_eq!(decoded.code, ErrorCodeWire::PredicateNotInSchema as u16);
+    assert_eq!(decoded.code, ErrorCodeWire::PredicateNotInSchema);
     // And the wire → in-memory bridge stays in sync.
-    let code: ErrorCode = ErrorCodeWire::try_from(decoded.code).unwrap().into();
+    let code: ErrorCode = decoded.code.into();
     assert_eq!(code, ErrorCode::PredicateNotInSchema);
     assert_eq!(code.category(), ErrorCategory::Validation);
 }
@@ -55,35 +56,72 @@ fn predicate_not_in_schema_round_trips() {
 #[test]
 fn relation_type_not_in_schema_round_trips() {
     let original = ErrorResponse {
-        code: ErrorCodeWire::RelationTypeNotInSchema as u16,
-        category: ErrorCategoryWire::Validation as u8,
-        message: "relation type 'acme:rivals' not in active schema v1".into(),
+        code: ErrorCodeWire::RelationTypeNotInSchema,
+        category: ErrorCategoryWire::Validation,
+        message: "relation type 'acme:rivals' not in active schema".into(),
         details: None,
         retry_after_ms: None,
     };
     let decoded = round_trip_error(original.clone());
     assert_eq!(decoded, original);
-    let code: ErrorCode = ErrorCodeWire::try_from(decoded.code).unwrap().into();
+    let code: ErrorCode = decoded.code.into();
     assert_eq!(code, ErrorCode::RelationTypeNotInSchema);
     assert_eq!(code.category(), ErrorCategory::Validation);
 }
 
 #[test]
+fn space_validation_codes() {
+    for (number, wire, code) in [
+        (
+            0x004D,
+            ErrorCodeWire::SpaceRequired,
+            ErrorCode::SpaceRequired,
+        ),
+        (
+            0x004E,
+            ErrorCodeWire::ExactSpaceUnsupported,
+            ErrorCode::ExactSpaceUnsupported,
+        ),
+    ] {
+        let category = code.category();
+        assert_eq!(category, ErrorCategory::Validation);
+        let encoded = ErrorResponse {
+            code: ErrorCodeWire::from(code),
+            category: ErrorCategoryWire::from(category),
+            message: format!("{code:?}"),
+            details: None,
+            retry_after_ms: None,
+        };
+        let decoded = round_trip_error(encoded);
+        assert_eq!(decoded.code as u16, number);
+        assert_eq!(decoded.category, ErrorCategoryWire::Validation);
+        let decoded_wire = decoded.code;
+        assert_eq!(decoded_wire, wire);
+        assert_eq!(ErrorCode::from(decoded_wire), code);
+    }
+    assert_eq!(
+        ErrorCodeWire::try_from(0x004F),
+        Ok(ErrorCodeWire::InvalidInspectCursor)
+    );
+}
+
+#[test]
 fn cardinality_violation_round_trips() {
     let original = ErrorResponse {
-        code: ErrorCodeWire::CardinalityViolation as u16,
-        category: ErrorCategoryWire::Conflict as u8,
+        code: ErrorCodeWire::CardinalityViolation,
+        category: ErrorCategoryWire::Conflict,
         message: "OneToOne on 'acme:married_to' violated: 2 existing current rows".into(),
         details: Some(ErrorDetails {
             field: Some("relation_type".into()),
             expected: Some("0 or 1".into()),
             actual: Some("2".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };
     let decoded = round_trip_error(original.clone());
     assert_eq!(decoded, original);
-    let code: ErrorCode = ErrorCodeWire::try_from(decoded.code).unwrap().into();
+    let code: ErrorCode = decoded.code.into();
     assert_eq!(code, ErrorCode::CardinalityViolation);
     assert_eq!(code.category(), ErrorCategory::Conflict);
 }
@@ -101,11 +139,11 @@ fn schema_strict_wire_codes_have_stable_reprs() {
 }
 
 // ---------------------------------------------------------------------------
-// Code ↔ wire bridge is a bijection for the three new variants.
+// Code ↔ wire bridge is a bijection for schema errors.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn code_to_wire_and_back_is_identity_for_new_variants() {
+fn code_to_wire_and_back_is_identity_for_schema_errors() {
     for code in [
         ErrorCode::PredicateNotInSchema,
         ErrorCode::RelationTypeNotInSchema,
@@ -149,11 +187,10 @@ fn random_bytes_to_error_response_returns_malformed_not_panic() {
 fn bytes_with_corrupt_middle_return_malformed_not_panic() {
     // Build a real ErrorResponse, encode, then corrupt the middle of
     // the buffer. The CBOR decoder must reject this without
-    // panicking. The decoder must reject malformed structure while the
-    // open integer classification fields remain valid wire values.
+    // panicking.
     let resp = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::InvalidArgument as u16,
-        category: ErrorCategoryWire::Validation as u8,
+        code: ErrorCodeWire::InvalidArgument,
+        category: ErrorCategoryWire::Validation,
         message: "x".repeat(64),
         details: None,
         retry_after_ms: None,
@@ -175,8 +212,8 @@ fn bytes_with_corrupt_middle_return_malformed_not_panic() {
 #[test]
 fn truncated_real_payload_returns_malformed_not_panic() {
     let resp = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::CardinalityViolation as u16,
-        category: ErrorCategoryWire::Conflict as u8,
+        code: ErrorCodeWire::CardinalityViolation,
+        category: ErrorCategoryWire::Conflict,
         message: "long message to force payload size > 16".repeat(8),
         details: None,
         retry_after_ms: None,
@@ -211,13 +248,14 @@ fn malformed_bytes_on_unrelated_opcode_also_returns_structured_error() {
 #[test]
 fn baseline_invalid_argument_round_trip_still_works() {
     let original = ErrorResponse {
-        code: ErrorCodeWire::InvalidArgument as u16,
-        category: ErrorCategoryWire::Validation as u8,
+        code: ErrorCodeWire::InvalidArgument,
+        category: ErrorCategoryWire::Validation,
         message: "top_k out of range".into(),
         details: Some(ErrorDetails {
             field: Some("top_k".into()),
             expected: Some("[1, 1000]".into()),
             actual: Some("5000".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };

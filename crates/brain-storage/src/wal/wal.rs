@@ -10,13 +10,15 @@
 //!   would exceed `max_segment_bytes`. Rollover follows:
 //!   drain current commit → close old segment → create new segment → fsync
 //!   directory → restart committer.
+//! - Forces the installed checkpoint when a rollover pushes retained bytes
+//!   past `max_total_bytes`.
 //!
 //! ## Async on `&self`
 //!
-//! After 9.6a, `Wal::append` is `async fn(&self, ...)`. Single-writer-per-shard
-//! is enforced by living on a single Glommio executor: there's
-//! no cross-thread access, and the borrow checker over the internal
-//! `RefCell<WalInner>` catches any same-task `borrow_mut` reentrance at runtime.
+//! `Wal::append` is `async fn(&self, ...)`. Single-writer-per-shard is
+//! enforced by living on a single Glommio executor: there is no
+//! cross-thread access, and the internal `RefCell<WalInner>` catches any
+//! same-task `borrow_mut` reentrance at runtime.
 //!
 //! **Invariant:** never hold a `RefCell::borrow_mut()` across an `.await`.
 //! The append path borrows briefly to mutate counters + enqueue, drops the
@@ -25,15 +27,19 @@
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
 
+use crate::durable_lsn::{durable, DurableLsn};
 use crate::recovery::WalTail;
-use crate::wal::group_commit::{
-    AppendHandle, CommitError, GroupCommitConfig, GroupCommitter, WalFault,
-};
+use crate::wal::group_commit::{AppendHandle, CommitError, GroupCommitter, WalFault};
+use crate::wal::kinds::WalRecordKind;
 use crate::wal::reader::{WalReadError, WalReader};
 use crate::wal::record::{Lsn, WalRecord};
+#[cfg(feature = "telemetry")]
+use crate::wal::segment::WalBufferFootprint;
 use crate::wal::segment::{WalSegment, WalSegmentError, WAL_SEGMENT_HEADER_LEN};
 use crate::WAL_SEGMENT_SIZE_BYTES;
 
@@ -41,17 +47,46 @@ use crate::WAL_SEGMENT_SIZE_BYTES;
 // Public types.
 // ---------------------------------------------------------------------------
 
+/// Total log bytes a shard retains before the next segment rollover forces
+/// the checkpoint that makes those bytes replaceable. Four segments' worth:
+/// a restart replays at most that much, and a shard that writes steadily
+/// checkpoints once per segment rather than once per snapshot interval.
+pub const WAL_MAX_TOTAL_BYTES: usize = 4 * WAL_SEGMENT_SIZE_BYTES;
+
+/// The future a [`CheckpointBarrier`] returns.
+pub type CheckpointFuture<'a> = Pin<Box<dyn Future<Output = Result<u64, String>> + 'a>>;
+
+/// The checkpoint a shard runs when its log outgrows
+/// [`WalConfig::max_total_bytes`].
+///
+/// One log serves every namespace a shard owns, so a segment stays on disk
+/// until every record in it is recoverable from somewhere other than the
+/// log. The barrier is what makes that true: it reports the LSN that is
+/// recoverable without replay, which is the point up to which segments may
+/// then be retired.
+///
+/// A shard installs exactly one barrier. Retention turns on the single LSN
+/// that barrier reports, so no one namespace decides when the shared log
+/// may shrink.
+pub trait CheckpointBarrier {
+    /// Make every record up to the returned LSN recoverable without the
+    /// log. The returned LSN never decreases across calls.
+    fn checkpoint(&self) -> CheckpointFuture<'_>;
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WalConfig {
-    pub group_commit: GroupCommitConfig,
     pub max_segment_bytes: usize,
+    /// Total retained log bytes, header bytes included, past which a
+    /// segment rollover forces a checkpoint.
+    pub max_total_bytes: usize,
 }
 
 impl Default for WalConfig {
     fn default() -> Self {
         Self {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_SIZE_BYTES,
+            max_total_bytes: WAL_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -59,6 +94,8 @@ impl Default for WalConfig {
 /// Per-shard WAL handle. `!Send` / `!Sync` — lives on one Glommio executor.
 pub struct Wal {
     inner: RefCell<WalInner>,
+    #[cfg(feature = "telemetry")]
+    buffered_bytes: WalBufferFootprint,
     /// Serializes segment rollover. A task performing rollover holds this
     /// permit for the whole (drain old → create new → install new) sequence.
     /// A concurrent appender that also chose rollover blocks on this permit
@@ -77,6 +114,18 @@ struct WalInner {
     segment: SegmentState,
     config: WalConfig,
     fault: Rc<WalFault>,
+    /// Apparent size of every segment in `dir`, header bytes included.
+    retained_bytes: u64,
+    /// Record bytes appended since this handle opened the log. Never
+    /// decreases: retention retires segments, not appends.
+    appended_bytes: u64,
+    /// The checkpoint the shard runs when `retained_bytes` passes
+    /// `config.max_total_bytes`.
+    barrier: Option<Rc<dyn CheckpointBarrier>>,
+    /// Set while the barrier runs. The records a barrier appends for its
+    /// own checkpoint are part of that checkpoint, not a fresh demand for
+    /// one.
+    barrier_running: bool,
 }
 
 /// The active-segment slot.
@@ -167,6 +216,7 @@ impl Wal {
         for entry in fs::read_dir(&dir_path)? {
             let entry = entry?;
             let path = entry.path();
+            // protocol-token: WAL segment file extension
             if path.extension().and_then(|s| s.to_str()) == Some("wal") {
                 return Err(WalError::DirectoryNotEmpty { dir: dir_path });
             }
@@ -176,8 +226,12 @@ impl Wal {
         let segment = WalSegment::create_new(&seg_path, 0, 1, shard_uuid).await?;
         fsync_dir(&dir_path)?;
 
+        #[cfg(feature = "telemetry")]
+        let buffered_bytes = WalBufferFootprint::default();
+        #[cfg(feature = "telemetry")]
+        let segment = segment.with_buffer_meter(buffered_bytes.clone());
         let fault = Rc::new(WalFault::new());
-        let committer = GroupCommitter::start(segment, config.group_commit, fault.clone());
+        let committer = GroupCommitter::start(segment, fault.clone());
 
         Ok(Self {
             inner: RefCell::new(WalInner {
@@ -191,9 +245,22 @@ impl Wal {
                 },
                 config,
                 fault,
+                retained_bytes: WAL_SEGMENT_HEADER_LEN as u64,
+                appended_bytes: 0,
+                barrier: None,
+                barrier_running: false,
             }),
             rollover_lock: glommio::sync::Semaphore::new(1),
+            #[cfg(feature = "telemetry")]
+            buffered_bytes,
         })
+    }
+
+    /// Encoded records still held by the active or draining segment.
+    #[cfg(feature = "telemetry")]
+    #[must_use]
+    pub fn buffered_bytes(&self) -> u64 {
+        self.buffered_bytes.bytes()
     }
 
     #[must_use]
@@ -206,9 +273,7 @@ impl Wal {
         self.inner.borrow().next_lsn
     }
 
-    /// The LSN the next `append` will assign. Subscribe uses this as the
-    /// cutover point `T`: records `[from_lsn, T-1]` are replayed from the
-    /// WAL, records `[T, ∞)` arrive via the live event bus.
+    /// The LSN the next `append` will assign.
     #[must_use]
     pub fn current_tail_lsn(&self) -> u64 {
         self.inner.borrow().next_lsn
@@ -218,9 +283,6 @@ impl Wal {
     /// oldest segment under retention. If the WAL is empty (no segments
     /// at all), returns `next_lsn` so callers see a coherent "nothing
     /// before this point" answer.
-    ///
-    /// Subscribe rejects `from_lsn < oldest_available_lsn()` with
-    /// `SubscriptionLsnTooOld`.
     pub fn oldest_available_lsn(&self) -> Result<u64, WalError> {
         let inner = self.inner.borrow();
         let reader = WalReader::open(&inner.dir, inner.shard_uuid)?;
@@ -233,6 +295,25 @@ impl Wal {
     #[must_use]
     pub fn active_segment_seq(&self) -> u64 {
         self.inner.borrow().active_segment_seq
+    }
+
+    /// Apparent size of every segment this shard's log directory holds,
+    /// header bytes included.
+    #[must_use]
+    pub fn retained_bytes(&self) -> u64 {
+        self.inner.borrow().retained_bytes
+    }
+
+    /// Record bytes appended since this handle opened the log.
+    pub fn appended_bytes(&self) -> u64 {
+        self.inner.borrow().appended_bytes
+    }
+
+    /// Install the checkpoint this log forces once it outgrows
+    /// `max_total_bytes`. A shard installs one barrier for the whole log.
+    /// Without one the log reports the overrun and keeps growing.
+    pub fn install_checkpoint_barrier(&self, barrier: Rc<dyn CheckpointBarrier>) {
+        self.inner.borrow_mut().barrier = Some(barrier);
     }
 
     #[must_use]
@@ -266,7 +347,7 @@ impl Wal {
         let dir_path = dir.as_ref().to_path_buf();
 
         // Enumerate segments via WalReader (it validates every segment's
-        // 4 KB header against shard_uuid + format version + CRC). Pull out
+        // 4 KB header magic, shard UUID, sequence number, and CRC). Pull out
         // only what we need, then drop the reader before opening the
         // segment for async append.
         let segments = {
@@ -326,6 +407,18 @@ impl Wal {
         }
         fsync_dir(&dir_path)?;
 
+        let retained_bytes = segments
+            .iter()
+            .filter(|segment| segment.segment_seq <= tail.segment_seq)
+            .map(|segment| {
+                if segment.segment_seq == tail.segment_seq {
+                    tail.offset
+                } else {
+                    segment.file_size
+                }
+            })
+            .sum();
+
         let bytes_on_disk_pre = (tail.offset as usize) - WAL_SEGMENT_HEADER_LEN;
 
         // Re-open the tail segment for append. Header was already
@@ -340,8 +433,12 @@ impl Wal {
         )
         .await?;
 
+        #[cfg(feature = "telemetry")]
+        let buffered_bytes = WalBufferFootprint::default();
+        #[cfg(feature = "telemetry")]
+        let segment = segment.with_buffer_meter(buffered_bytes.clone());
         let fault = Rc::new(WalFault::new());
-        let committer = GroupCommitter::start(segment, config.group_commit, fault.clone());
+        let committer = GroupCommitter::start(segment, fault.clone());
 
         Ok(Self {
             inner: RefCell::new(WalInner {
@@ -355,9 +452,40 @@ impl Wal {
                 },
                 config,
                 fault,
+                retained_bytes,
+                appended_bytes: 0,
+                barrier: None,
+                barrier_running: false,
             }),
             rollover_lock: glommio::sync::Semaphore::new(1),
+            #[cfg(feature = "telemetry")]
+            buffered_bytes,
         })
+    }
+}
+
+/// Records the committer holds at their assigned LSNs, not yet observed
+/// durable.
+#[must_use = "an Enqueued batch must be awaited; otherwise durability isn't observed"]
+pub struct Enqueued {
+    lsns: Vec<Lsn>,
+    handles: Vec<AppendHandle>,
+}
+
+impl Enqueued {
+    /// The LSNs assigned, in input order.
+    #[must_use]
+    pub fn lsns(&self) -> &[Lsn] {
+        &self.lsns
+    }
+
+    /// Await every record's flush; the durable positions in input order once
+    /// all of them are on stable storage.
+    pub async fn durable(self) -> Result<Vec<DurableLsn>, WalError> {
+        for handle in self.handles {
+            handle.wait().await?;
+        }
+        Ok(self.lsns.into_iter().map(durable).collect())
     }
 }
 
@@ -365,12 +493,38 @@ impl Wal {
 // Wal::append.
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum RetentionOnRollover {
+    ForceCheckpoint,
+    CheckpointInProgress,
+}
+
 impl Wal {
     /// Append `record` to the WAL. The caller's `record.lsn` is overwritten
     /// with the next monotonic LSN. Triggers segment rollover if appending
     /// would exceed `max_segment_bytes`. Refuses writes after the WAL fault
     /// latch is set. Awaits until the record is durable.
-    pub async fn append(&self, mut record: WalRecord) -> Result<Lsn, WalError> {
+    pub async fn append(&self, record: WalRecord) -> Result<Lsn, WalError> {
+        self.append_record(record, RetentionOnRollover::ForceCheckpoint)
+            .await
+    }
+
+    /// Append a marker for a checkpoint already servicing the retention demand.
+    /// Rollover remains durable and cannot recursively enter the barrier.
+    pub async fn append_checkpoint_marker(&self, record: WalRecord) -> Result<Lsn, WalError> {
+        assert!(matches!(
+            record.kind,
+            WalRecordKind::CheckpointBegin | WalRecordKind::CheckpointEnd
+        ));
+        self.append_record(record, RetentionOnRollover::CheckpointInProgress)
+            .await
+    }
+
+    async fn append_record(
+        &self,
+        mut record: WalRecord,
+        retention: RetentionOnRollover,
+    ) -> Result<Lsn, WalError> {
         let record_bytes = record.encoded_len();
 
         // LSN assignment + committer enqueue + counter bump happen in ONE
@@ -415,6 +569,8 @@ impl Wal {
                     active_segment_seq,
                     segment,
                     fault,
+                    retained_bytes,
+                    appended_bytes,
                     ..
                 } = &mut *inner;
                 if let Some(reason) = fault.reason() {
@@ -435,6 +591,8 @@ impl Wal {
                             record.lsn = Lsn(lsn);
                             let handle = committer.append(record.clone())?;
                             *bytes += record_bytes;
+                            *retained_bytes += record_bytes as u64;
+                            *appended_bytes += record_bytes as u64;
                             *next_lsn = lsn + 1;
                             Action::Enqueued { lsn, handle }
                         }
@@ -444,7 +602,14 @@ impl Wal {
 
             match action {
                 Action::Rollover { observed_seq } => {
-                    self.rollover(observed_seq).await?;
+                    match retention {
+                        RetentionOnRollover::ForceCheckpoint => {
+                            self.rollover_and_bound_retention(observed_seq).await?;
+                        }
+                        RetentionOnRollover::CheckpointInProgress => {
+                            self.rollover(observed_seq).await?;
+                        }
+                    }
                     continue;
                 }
                 Action::Enqueued { lsn, handle } => {
@@ -458,25 +623,36 @@ impl Wal {
         }
     }
 
-    /// Append a batch of records under one logical "submit". All records
-    /// hit the committer back-to-back without an `.await` between
-    /// submissions, so the group-commit task accumulates the entire batch
-    /// into a single `fdatasync`. Returns the assigned LSNs in input
-    /// order.
+    /// Append a batch of records under one logical "submit" and await
+    /// their durability. Returns the assigned LSNs in input order. See
+    /// [`Self::enqueue_many`].
+    pub async fn append_many(&self, records: Vec<WalRecord>) -> Result<Vec<Lsn>, WalError> {
+        let durable = self.enqueue_many(records).await?.durable().await?;
+        Ok(durable.into_iter().map(DurableLsn::lsn).collect())
+    }
+
+    /// Assign the next LSNs to `records`, in input order, and hand them to
+    /// the committer back-to-back without an `.await` between submissions,
+    /// so they reach the same flush. Returns once every record is enqueued;
+    /// [`Enqueued::durable`] observes their durability. A caller that
+    /// enqueues batch after batch from one task gets strictly increasing
+    /// LSNs in its own order, and the batches share whichever flushes they
+    /// reach.
     ///
-    /// Empty input is a no-op that returns `Ok(vec![])`.
-    /// A latched WAL rejects the batch without assigning an LSN.
+    /// Empty input enqueues nothing. A latched WAL rejects the batch without
+    /// assigning an LSN to the record it refused.
     ///
     /// Rollovers mid-batch are handled: when the next record would exceed
-    /// the active segment, the in-flight handles are drained durably
+    /// the active segment, the records already enqueued are drained durably
     /// against the *current* segment first, then rollover proceeds, then
-    /// the remaining records target the new segment. A batch that
-    /// straddles a rollover therefore costs one extra fsync (the
-    /// drain-before-rollover one) — still strictly better than the
-    /// per-record path.
-    pub async fn append_many(&self, records: Vec<WalRecord>) -> Result<Vec<Lsn>, WalError> {
+    /// the remaining records target the new segment. This is the one point
+    /// at which enqueueing waits for a sync.
+    pub async fn enqueue_many(&self, records: Vec<WalRecord>) -> Result<Enqueued, WalError> {
         if records.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Enqueued {
+                lsns: Vec::new(),
+                handles: Vec::new(),
+            });
         }
 
         let mut assigned: Vec<Lsn> = Vec::with_capacity(records.len());
@@ -530,7 +706,7 @@ impl Wal {
                         let durable_lsn = h.wait().await?;
                         let _ = durable_lsn;
                     }
-                    self.rollover(observed_seq).await?;
+                    self.rollover_and_bound_retention(observed_seq).await?;
                     pending = Some(record);
                     continue;
                 }
@@ -554,12 +730,18 @@ impl Wal {
                             return Err(WalError::Commit(CommitError::WalBroken(reason)));
                         }
                         let WalInner {
-                            next_lsn, segment, ..
+                            next_lsn,
+                            segment,
+                            retained_bytes,
+                            appended_bytes,
+                            ..
                         } = &mut *inner;
                         match segment {
                             SegmentState::Open { committer, bytes } => {
                                 let h = committer.append(record.clone())?;
                                 *bytes += record_bytes;
+                                *retained_bytes += record_bytes as u64;
+                                *appended_bytes += record_bytes as u64;
                                 *next_lsn = lsn + 1;
                                 Some(h)
                             }
@@ -580,18 +762,16 @@ impl Wal {
             }
         }
 
-        // Await durability for the whole batch. GroupCommitter coalesces
-        // the entire vector into one fsync as long as the records reach
-        // the committer task within the commit_window.
-        for h in handles {
-            let durable_lsn = h.wait().await?;
-            let _ = durable_lsn;
-        }
-
-        Ok(assigned)
+        Ok(Enqueued {
+            lsns: assigned,
+            handles,
+        })
     }
 
-    /// Roll the active segment over to the next one.
+    /// Roll the active segment over to the next one and report whether this
+    /// call performed the rollover. `Ok(false)` means another task already
+    /// rolled past the observed segment; `Ok(true)` means this call installed
+    /// the next segment.
     ///
     /// `observed_seq` is the `active_segment_seq` the caller saw when it
     /// decided a rollover was needed. This makes rollover safe under
@@ -618,7 +798,7 @@ impl Wal {
     /// created, preserving the invariant that every record in a lower-seq
     /// segment is durable before any record lands in a higher-seq one (so
     /// recovery never sees an LSN gap straddling a segment boundary).
-    async fn rollover(&self, observed_seq: u64) -> Result<(), WalError> {
+    async fn rollover(&self, observed_seq: u64) -> Result<bool, WalError> {
         // Step 1: serialize — only one task transitions the segment at a time.
         let _permit = self
             .rollover_lock
@@ -628,20 +808,19 @@ impl Wal {
 
         // Step 2 + 3a: under a short borrow, bail if the segment already
         // rolled, else take the old committer and mark the slot RollingOver.
-        let (old_committer, dir, shard_uuid, new_seq, new_starting_lsn, group_commit_cfg, fault) = {
+        let (old_committer, dir, shard_uuid, new_seq, new_starting_lsn, fault) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(reason) = inner.fault.reason() {
                 return Err(WalError::Commit(CommitError::WalBroken(reason)));
             }
             if inner.active_segment_seq != observed_seq {
                 // Someone rolled past the segment we saw full. Nothing to do.
-                return Ok(());
+                return Ok(false);
             }
             let new_seq = inner.active_segment_seq + 1;
             let new_starting_lsn = inner.next_lsn;
             let dir = inner.dir.clone();
             let shard_uuid = inner.shard_uuid;
-            let group_commit_cfg = inner.config.group_commit;
             let fault = inner.fault.clone();
             // We hold the exclusive permit and the sequence matched, so the
             // slot must be `Open` — no other task can be mid-rollover. A
@@ -663,7 +842,6 @@ impl Wal {
                 shard_uuid,
                 new_seq,
                 new_starting_lsn,
-                group_commit_cfg,
                 fault,
             )
         };
@@ -677,6 +855,8 @@ impl Wal {
         let new_segment =
             WalSegment::create_new(&new_path, new_seq, new_starting_lsn, shard_uuid).await?;
         fsync_dir(&dir)?;
+        #[cfg(feature = "telemetry")]
+        let new_segment = new_segment.with_buffer_meter(self.buffered_bytes.clone());
 
         // Step 3d: install the new committer + advance the sequence under a
         // short borrow. Resetting bytes to 0 is implicit in the fresh
@@ -685,12 +865,74 @@ impl Wal {
         {
             let mut inner = self.inner.borrow_mut();
             inner.segment = SegmentState::Open {
-                committer: GroupCommitter::start(new_segment, group_commit_cfg, fault),
+                committer: GroupCommitter::start(new_segment, fault),
                 bytes: 0,
             };
+            inner.retained_bytes += WAL_SEGMENT_HEADER_LEN as u64;
             inner.active_segment_seq = new_seq;
         }
+        Ok(true)
+    }
+
+    /// Roll the active segment over and, when that rollover pushed the log
+    /// past `max_total_bytes`, force the checkpoint that makes the retained
+    /// bytes replaceable.
+    ///
+    /// The demand is raised by the rollover itself, which has already drained
+    /// the previous segment durably, so the checkpoint never lands inside a
+    /// batch that is still accumulating.
+    async fn rollover_and_bound_retention(&self, observed_seq: u64) -> Result<(), WalError> {
+        if self.rollover(observed_seq).await? {
+            self.force_checkpoint_over_bound().await;
+        }
         Ok(())
+    }
+
+    /// Run the installed barrier once if the log has outgrown
+    /// `max_total_bytes`.
+    ///
+    /// A checkpoint that fails leaves the log over its bound and the next
+    /// rollover asks again; it never refuses the append that raised the
+    /// demand, because that record is already durable in the log and
+    /// refusing it would lose a write the caller was told to expect.
+    async fn force_checkpoint_over_bound(&self) {
+        let barrier = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.barrier_running || inner.retained_bytes <= inner.config.max_total_bytes as u64
+            {
+                return;
+            }
+            match inner.barrier.clone() {
+                Some(barrier) => {
+                    inner.barrier_running = true;
+                    barrier
+                }
+                None => {
+                    tracing::warn!(
+                        retained_bytes = inner.retained_bytes,
+                        max_total_bytes = inner.config.max_total_bytes,
+                        "the log has outgrown its bound and no checkpoint barrier is installed"
+                    );
+                    return;
+                }
+            }
+        };
+
+        let outcome = barrier.checkpoint().await;
+        self.inner.borrow_mut().barrier_running = false;
+
+        match outcome {
+            Ok(durable_lsn) => tracing::info!(
+                durable_lsn,
+                retained_bytes = self.retained_bytes(),
+                "forced a checkpoint: the log had outgrown its bound"
+            ),
+            Err(reason) => tracing::warn!(
+                reason = %reason,
+                retained_bytes = self.retained_bytes(),
+                "the checkpoint the log forced did not complete; the next rollover asks again"
+            ),
+        }
     }
 }
 
@@ -781,9 +1023,10 @@ fn segment_path(dir: &Path, seq: u64) -> PathBuf {
 }
 
 /// `fsync` the parent directory so a recently-created segment file's
-/// directory entry is durable (step 4). Stays sync because
-/// it's a brief metadata sync, and we don't have an io_uring directory-sync
-/// path in Glommio's typed API.
+/// directory entry is durable. Called during rollover, after the new
+/// segment is created and before its committer is installed. Stays sync
+/// because it is a brief metadata sync and Glommio's typed API exposes no
+/// io_uring directory-sync path.
 fn fsync_dir(dir: &Path) -> Result<(), WalError> {
     let cstr = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
         std::io::Error::new(
@@ -819,7 +1062,9 @@ fn fsync_dir(dir: &Path) -> Result<(), WalError> {
 mod tests {
     use super::*;
     use crate::wal::kinds::WalRecordKind;
-    use crate::wal::segment::{glommio_run, FAIL_NEXT_FLUSH_DURABLE};
+    use crate::wal::segment::{glommio_run, FAIL_NEXT_FLUSH_DURABLE, FLUSH_DURABLE_CALLS};
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     fn uuid(byte: u8) -> [u8; 16] {
         [byte; 16]
@@ -840,6 +1085,21 @@ mod tests {
         let mut r = record_with_payload_size(16);
         r.lsn = Lsn(lsn_hint);
         r
+    }
+
+    /// Counts the checkpoints the log forced and reports a durable LSN.
+    struct CountingBarrier {
+        calls: Rc<Cell<usize>>,
+        durable_lsn: u64,
+    }
+
+    impl CheckpointBarrier for CountingBarrier {
+        fn checkpoint(&self) -> CheckpointFuture<'_> {
+            Box::pin(async move {
+                self.calls.set(self.calls.get() + 1);
+                Ok(self.durable_lsn)
+            })
+        }
     }
 
     // ----- Create -------------------------------------------------------
@@ -1004,14 +1264,48 @@ mod tests {
     // ----- Rollover -----------------------------------------------------
 
     #[test]
+    fn batches_enqueued_back_to_back_take_increasing_lsns_and_share_a_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().to_owned();
+        glommio_run(move || async move {
+            let wal = Wal::create_with_config(&p, uuid(9), WalConfig::default())
+                .await
+                .unwrap();
+            let first = wal
+                .enqueue_many(vec![
+                    record_with_payload_size(32),
+                    record_with_payload_size(32),
+                ])
+                .await
+                .unwrap();
+            let second = wal
+                .enqueue_many(vec![record_with_payload_size(32)])
+                .await
+                .unwrap();
+            assert_eq!(first.lsns(), [Lsn(1), Lsn(2)]);
+            assert_eq!(second.lsns(), [Lsn(3)]);
+            let flushes_before = crate::wal::segment::FLUSH_DURABLE_CALLS.with(|c| c.get());
+            assert_eq!(second.durable().await.unwrap(), vec![durable(Lsn(3))]);
+            assert_eq!(
+                first.durable().await.unwrap(),
+                vec![durable(Lsn(1)), durable(Lsn(2))]
+            );
+            let flushes =
+                crate::wal::segment::FLUSH_DURABLE_CALLS.with(|c| c.get()) - flushes_before;
+            assert_eq!(flushes, 1, "both batches reached one flush");
+            wal.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn rollover_when_segment_fills() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_owned();
         let p = path.clone();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
+            ..WalConfig::default()
         };
         glommio_run(move || async move {
             let wal = Wal::create_with_config(&p, uuid(3), cfg).await.unwrap();
@@ -1037,9 +1331,9 @@ mod tests {
         let path = dir.path().to_owned();
         let p = path.clone();
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: WAL_SEGMENT_HEADER_LEN
                 + 2 * record_with_payload_size(64).encoded_len(),
+            ..WalConfig::default()
         };
         glommio_run(move || async move {
             let wal = Wal::create_with_config(&p, uuid(1), cfg).await.unwrap();
@@ -1078,8 +1372,8 @@ mod tests {
         let path = dir.path().to_owned();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
+            ..WalConfig::default()
         };
         glommio_run(move || async move {
             let wal = Wal::create_with_config(&path, uuid(4), cfg).await.unwrap();
@@ -1122,8 +1416,8 @@ mod tests {
         // ~1–2 records per segment forces heavy concurrent rollover contention.
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
+            ..WalConfig::default()
         };
         const PER_TASK: u64 = 50;
         let final_seq = glommio_run(move || async move {
@@ -1183,8 +1477,8 @@ mod tests {
         let path = dir.path().to_owned();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 100;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
+            ..WalConfig::default()
         };
         glommio_run(move || async move {
             let wal = Wal::create_with_config(&path, uuid(5), cfg).await.unwrap();
@@ -1197,6 +1491,117 @@ mod tests {
             assert_eq!(wal.next_lsn(), 1);
             wal.shutdown().await.unwrap();
         });
+    }
+
+    // ----- Retention bound ----------------------------------------------
+
+    #[test]
+    fn rollover_past_total_bound_forces_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        // A bound of exactly the two segment headers the rollover leaves
+        // behind, so only the appended records can carry the log past it.
+        let max_total_bytes = 2 * WAL_SEGMENT_HEADER_LEN;
+        let cfg = WalConfig {
+            max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 200,
+            max_total_bytes,
+        };
+        let checkpoint_count = glommio_run(move || async move {
+            let calls = Rc::new(Cell::new(0usize));
+            let wal = Wal::create_with_config(&path, uuid(50), cfg).await.unwrap();
+            wal.install_checkpoint_barrier(Rc::new(CountingBarrier {
+                calls: calls.clone(),
+                durable_lsn: 2,
+            }));
+            wal.append(record_with_payload_size(64)).await.unwrap();
+            wal.append(record_with_payload_size(64)).await.unwrap();
+            assert!(
+                wal.active_segment_seq() >= 1,
+                "the second record must roll the segment"
+            );
+            assert!(
+                wal.retained_bytes() > max_total_bytes as u64,
+                "the rollover must push retained bytes past the configured bound"
+            );
+            wal.shutdown().await.unwrap();
+            calls.get()
+        });
+        assert_eq!(
+            checkpoint_count, 1,
+            "crossing the total bound must force one checkpoint"
+        );
+    }
+
+    #[test]
+    fn rollover_under_total_bound_does_not_force_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let max_total_bytes = 16 * WAL_SEGMENT_HEADER_LEN;
+        let cfg = WalConfig {
+            max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 200,
+            max_total_bytes,
+        };
+        let checkpoint_count = glommio_run(move || async move {
+            let calls = Rc::new(Cell::new(0usize));
+            let wal = Wal::create_with_config(&path, uuid(51), cfg).await.unwrap();
+            wal.install_checkpoint_barrier(Rc::new(CountingBarrier {
+                calls: calls.clone(),
+                durable_lsn: 2,
+            }));
+            wal.append(record_with_payload_size(64)).await.unwrap();
+            wal.append(record_with_payload_size(64)).await.unwrap();
+            assert!(
+                wal.active_segment_seq() >= 1,
+                "the two records must roll the segment"
+            );
+            assert!(
+                wal.retained_bytes() <= max_total_bytes as u64,
+                "the retained bytes must remain under the configured bound"
+            );
+            wal.shutdown().await.unwrap();
+            calls.get()
+        });
+        assert_eq!(
+            checkpoint_count, 0,
+            "staying under the total bound must not force a checkpoint"
+        );
+    }
+
+    #[test]
+    fn forced_checkpoint_keeps_one_fsync_per_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let rec = record_with_payload_size(64).encoded_len();
+        let cfg = WalConfig {
+            max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 9 * rec,
+            // Exactly the two segment headers the rollover leaves behind, so
+            // the nine records in the filled segment are what cross the bound.
+            max_total_bytes: 2 * WAL_SEGMENT_HEADER_LEN,
+        };
+        let (fsyncs, checkpoints) = glommio_run(move || async move {
+            let calls = Rc::new(Cell::new(0usize));
+            let wal = Wal::create_with_config(&path, uuid(52), cfg).await.unwrap();
+            wal.install_checkpoint_barrier(Rc::new(CountingBarrier {
+                calls: calls.clone(),
+                durable_lsn: 9,
+            }));
+            for _ in 0..9 {
+                wal.append(record_with_payload_size(64)).await.unwrap();
+            }
+            wal.append_many((0..8).map(|_| record_with_payload_size(64)).collect())
+                .await
+                .unwrap();
+            wal.shutdown().await.unwrap();
+            (FLUSH_DURABLE_CALLS.with(|count| count.get()), calls.get())
+        });
+        assert_eq!(
+            checkpoints, 1,
+            "the rollover past the total bound must force exactly one checkpoint"
+        );
+        assert_eq!(
+            fsyncs, 10,
+            "fsyncs must be nine awaited single appends plus one shared batch"
+        );
     }
 
     // ----- Reader -------------------------------------------------------
@@ -1286,6 +1691,88 @@ mod tests {
     }
 
     #[test]
+    fn open_existing_seeds_retained_bytes_from_the_surviving_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let uuid = uuid(60);
+        let record_len = record_with_payload_size(64).encoded_len();
+        let cfg = WalConfig {
+            max_segment_bytes: WAL_SEGMENT_HEADER_LEN + 2 * record_len,
+            ..WalConfig::default()
+        };
+        let create_path = path.clone();
+        glommio_run(move || async move {
+            let wal = Wal::create_with_config(&create_path, uuid, cfg)
+                .await
+                .unwrap();
+            for _ in 0..10 {
+                wal.append(record_with_payload_size(64)).await.unwrap();
+            }
+            wal.shutdown().await.unwrap();
+        });
+
+        let mut segments: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let seq = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+                (seq, path)
+            })
+            .collect();
+        segments.sort_by_key(|(seq, _)| *seq);
+        assert!(
+            segments.len() >= 3,
+            "the seed must include several segments"
+        );
+        let (tail_seq, tail_path) = segments.last().unwrap();
+        let tail_seq = *tail_seq;
+        let tail_path = tail_path.clone();
+        let tail_clean_size = std::fs::metadata(&tail_path).unwrap().len();
+        assert!(tail_clean_size > WAL_SEGMENT_HEADER_LEN as u64);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tail_path)
+                .unwrap();
+            file.write_all(&[0xFF; 32]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let torn_file_size = std::fs::metadata(tail_path).unwrap().len();
+        assert!(torn_file_size > tail_clean_size);
+
+        let expected: u64 = segments
+            .iter()
+            .filter(|(seq, _)| *seq < tail_seq)
+            .map(|(_, path)| std::fs::metadata(path).unwrap().len())
+            .sum::<u64>()
+            + tail_clean_size;
+        assert!(expected > tail_clean_size);
+
+        let reopen_path = path.clone();
+        glommio_run(move || async move {
+            let wal = Wal::open_existing(
+                &reopen_path,
+                uuid,
+                11,
+                WalTail {
+                    segment_seq: tail_seq,
+                    offset: tail_clean_size,
+                },
+                cfg,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wal.retained_bytes(),
+                expected,
+                "a reopened log retains every surviving segment's bytes plus the recovered tail"
+            );
+            wal.shutdown_in_place().await.unwrap();
+        });
+    }
+
+    #[test]
     fn open_existing_on_empty_dir_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_owned();
@@ -1364,8 +1851,8 @@ mod tests {
         let path = dir.path().to_owned();
         let small_cap = WAL_SEGMENT_HEADER_LEN + 200;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: small_cap,
+            ..WalConfig::default()
         };
         glommio_run(move || async move {
             let wal = Wal::create_with_config(&path, uuid(31), cfg).await.unwrap();
@@ -1570,8 +2057,8 @@ mod tests {
             let capacity_bytes = (per_seg * rb as u64) + rng.range(0, rb as u64 - 1);
             let cap = WAL_SEGMENT_HEADER_LEN + capacity_bytes as usize;
             let cfg = WalConfig {
-                group_commit: GroupCommitConfig::default(),
                 max_segment_bytes: cap,
+                ..WalConfig::default()
             };
 
             let task_count = rng.range(4, 8);
@@ -1654,8 +2141,8 @@ mod tests {
             let capacity_bytes = (per_seg * rb as u64) + rng.range(0, rb as u64 - 1);
             let cap = WAL_SEGMENT_HEADER_LEN + capacity_bytes as usize;
             let cfg = WalConfig {
-                group_commit: GroupCommitConfig::default(),
                 max_segment_bytes: cap,
+                ..WalConfig::default()
             };
 
             // 3–5 data appenders + one checkpoint-shaped appender that
@@ -1735,8 +2222,8 @@ mod tests {
         let capacity_bytes = (per_seg * rb as u64) + rng.range(0, rb as u64 - 1);
         let cap = WAL_SEGMENT_HEADER_LEN + capacity_bytes as usize;
         let cfg = WalConfig {
-            group_commit: GroupCommitConfig::default(),
             max_segment_bytes: cap,
+            ..WalConfig::default()
         };
 
         let mut specs = Vec::new();

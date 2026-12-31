@@ -1,11 +1,79 @@
 {
-  "code": 112,
-  "category": 6,
-  "message": "fixed error message",
-  "details": {
-    "field": "top_k",
-    "expected": "[1, 1000]",
-    "actual": "5000"
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 32,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "refused",
+        "code": 112
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
   },
-  "retry_after_ms": null
+  "body": {
+    "code": 112,
+    "category": 6,
+    "message": "fixed error message",
+    "details": {
+      "field": "top_k",
+      "expected": "[1, 1000]",
+      "actual": "5000"
+    },
+    "retry_after_ms": null
+  }
 }

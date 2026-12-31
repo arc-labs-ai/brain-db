@@ -1,0 +1,28 @@
+groups:
+  - name: brain-phase5-recording
+    interval: 30s
+    rules:
+      # Resident memory outside tracked Brain structures, in bytes per instance.
+      - record: brain:memory_unattributed_bytes
+        expr: sum by (instance) (process_memory_resident_bytes{job="brain-server"}) - sum by (instance) (brain_memory_bytes)
+      # One-hour trend in tracked memory, in bytes per second per structure.
+      - record: brain:memory_bytes:deriv1h
+        expr: deriv(brain_memory_bytes[1h])
+      # One-hour trend in unattributed resident memory, in bytes per second per instance.
+      - record: brain:memory_unattributed_bytes:deriv1h
+        expr: deriv(brain:memory_unattributed_bytes[1h])
+      # Five-minute p99 RECALL latency in milliseconds per instance and stage.
+      - record: brain:recall_stage_duration_ms:p99_5m
+        expr: histogram_quantile(0.99, sum by (instance, stage, le) (rate(brain_stage_duration_seconds_bucket{op="recall"}[5m]))) * 1000
+      # Five-minute p99 ENCODE latency in milliseconds per instance and stage.
+      - record: brain:encode_stage_duration_ms:p99_5m
+        expr: histogram_quantile(0.99, sum by (instance, stage, le) (rate(brain_stage_duration_seconds_bucket{op="encode"}[5m]))) * 1000
+      # Five-minute refusals per second per instance and operation.
+      - record: brain:refusals:rate5m
+        expr: sum by (instance, op) (rate(brain_requests_total{outcome="refused"}[5m]))
+      # Five-minute ratio of refusals to requests per instance.
+      - record: brain:refusal_ratio:rate5m
+        expr: sum by (instance) (rate(brain_requests_total{outcome="refused"}[5m])) / clamp_min(sum by (instance) (rate(brain_requests_total[5m])), 1e-9)
+      # Age in seconds of the oldest queued extraction per instance.
+      - record: brain:extraction_queue_oldest_age_seconds:max
+        expr: max by (instance) (brain_extraction_queue_oldest_age_seconds)

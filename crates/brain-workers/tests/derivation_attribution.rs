@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Where one derivation cycle's wall clock goes.
 //!
 //! This harness is paired with `brain_workers::derivation_probe`.
@@ -18,25 +17,24 @@
 //! Run with:
 //!   cargo nextest run -p brain-workers --run-ignored all derivation_attribution
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{ExtractorId, MemoryId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_extractors::{
     resolver::EmbeddingDeps, ExtractorRegistry, LlmExtractor, PatternExtractor,
 };
-use brain_index::{IndexParams, SharedHnsw};
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::llm_cache::LlmCacheDb;
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_protocol::schema::ExtractorTarget;
 use brain_workers::derivation_probe::{self, Stage};
-use brain_workers::{ExtractorKnobs, ExtractorWorker, HypeGenerator, Worker, WorkerContext};
+use brain_workers::{ExtractorKnobs, ExtractorWorker, Worker, WorkerContext};
 use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
 
 // ---------------------------------------------------------------------------
@@ -156,7 +154,7 @@ fn extraction_reply(seed: usize) -> String {
     for i in 0..6 {
         let name = format!("Subject{}_{i}", seed % 64);
         entities.push(format!(
-            r#"{{"name":"{name}","type":"brain:Person","confidence":0.9}}"#
+            r#"{{"name":"{name}","type":"fixture:Person","confidence":0.9}}"#
         ));
         statements.push(format!(
             r#"{{"subject":"{name}","predicate":"brain:works_on","object":"Project{i}","kind":1,"confidence":0.88}}"#
@@ -174,35 +172,41 @@ fn extraction_reply(seed: usize) -> String {
     )
 }
 
-/// A HyPE reply: the generator asks for a list of questions.
-fn hype_reply() -> String {
-    r#"["Who works on the migration?","What did the team decide about retries?","Which service owns the queue?","When did the rollout start?"]"#.into()
-}
-
 // ---------------------------------------------------------------------------
 // Fixture.
 // ---------------------------------------------------------------------------
 
 struct ZeroDispatcher;
 impl Dispatcher for ZeroDispatcher {
-    fn embed(&self, t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        // A content-dependent vector rather than a constant one, so HNSW
-        // search does real distance work instead of collapsing every
-        // neighbour onto one point.
-        let mut v = [0.0f32; VECTOR_DIM];
-        let h = blake3::hash(t.as_bytes());
-        let b = h.as_bytes();
-        for (i, slot) in v.iter_mut().enumerate() {
-            *slot = (b[i % 32] as f32 - 128.0) / 128.0;
-        }
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
-        for slot in &mut v {
-            *slot /= norm;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, t: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            // A content-dependent vector rather than a constant one, so HNSW
+            // search does real distance work instead of collapsing every
+            // neighbour onto one point.
+            let mut v = [0.0f32; VECTOR_DIM];
+            let h = blake3::hash(t.as_bytes());
+            let b = h.as_bytes();
+            for (i, slot) in v.iter_mut().enumerate() {
+                *slot = (b[i % 32] as f32 - 128.0) / 128.0;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            for slot in &mut v {
+                *slot /= norm;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0x5A; 16]
@@ -307,7 +311,7 @@ fn response_schema() -> serde_json::Value {
 }
 
 struct Fixture {
-    _ops: Arc<OpsContext>,
+    _ops: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
@@ -316,29 +320,21 @@ struct Fixture {
     llm_peak_live: Arc<AtomicUsize>,
     llm_admit_wait: Arc<std::sync::atomic::AtomicU64>,
     llm_request_bytes: Arc<std::sync::atomic::AtomicU64>,
-    hype_calls: Arc<AtomicUsize>,
-    hype_peak_live: Arc<AtomicUsize>,
-    hype_admit_wait: Arc<std::sync::atomic::AtomicU64>,
     _tempdir: tempfile::TempDir,
 }
 
 /// Build the whole derivation path: real pattern tier, a classifier tier
 /// whose per-batch forward pass costs `classifier_cost`, a real
-/// `LlmExtractor` over the delayed client, a wired HyPE generator, and the
+/// `LlmExtractor` over the delayed client and the
 /// resolver's embedding path.
 fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duration) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
+
     let embedder: Arc<dyn Dispatcher> = Arc::new(ZeroDispatcher);
-    let executor = ExecutorContext::new(
-        embedder.clone(),
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
-    );
+    let fx = brain_workers::test_support::shard_fixture(tempdir.path(), embedder.clone());
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
 
     // ----- registry ------------------------------------------------------
     let mut registry = ExtractorRegistry::new();
@@ -348,7 +344,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
             ExtractorId::from(1),
             "brain:entity_mentions".into(),
             ExtractorTarget::EntityOrStatement,
-            1,
             &[r"\b([A-Z]\.\s*[A-Z][a-z]+)\b".to_string()],
             0.7,
         )
@@ -375,7 +370,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         ExtractorId::from(3),
         "brain:llm_predicate".into(),
         ExtractorTarget::EntityOrStatement,
-        1,
         Arc::new(brain_llm::FixedResolver::new(
             llm_client as Arc<dyn LlmClient>,
         )),
@@ -391,42 +385,17 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         None,
     )));
 
-    let ops = Arc::new(
+    let ops = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_extractor_registry(registry),
     );
 
-    // ----- hype ----------------------------------------------------------
-    let hype_client = Arc::new(DelayedClient::new(
-        "stand-in/hype",
-        hype_reply(),
-        provider_latency,
-    ));
-    let hype_calls = hype_client.calls.clone();
-    let hype_peak_live = hype_client.peak_live.clone();
-    let hype_admit_wait = hype_client.admitted_after.clone();
-    let hype = HypeGenerator::new(
-        Arc::new(brain_llm::FixedResolver::new(
-            hype_client as Arc<dyn LlmClient>,
-        )),
-        embedder.clone(),
-        Arc::new(PLRwLock::new(
-            brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
-        )),
-        metadata.clone(),
-        Arc::new(PLMutex::new(
-            LlmCacheDb::open(tempdir.path().join("hype_cache.redb")).unwrap(),
-        )),
-        4,
-    );
-
     let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(1024);
     let worker = ExtractorWorker::new(rx)
-        .with_hype(hype)
         .with_embed_deps(EmbeddingDeps {
             hnsw: Arc::new(PLRwLock::new(
                 brain_index::entity_hnsw::EntityHnswIndex::new(
-                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
+                    brain_index::entity_hnsw::EntityHnswParams::default(),
                 )
                 .unwrap(),
             )),
@@ -459,9 +428,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         llm_peak_live,
         llm_admit_wait,
         llm_request_bytes,
-        hype_calls,
-        hype_peak_live,
-        hype_admit_wait,
         _tempdir: tempdir,
     }
 }
@@ -474,7 +440,7 @@ mod classifier {
         ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
     };
 
-    /// Stands in for the GLiNER tier: one CPU-bound forward pass per batch,
+    /// Stands in for the classifier tier: one CPU-bound forward pass per batch,
     /// of a cost the caller sets. It spins rather than sleeps because a
     /// classifier occupies the lane it runs on, which is the property under
     /// test.
@@ -491,10 +457,7 @@ mod classifier {
             ExtractorKind::Classifier
         }
         fn name(&self) -> &str {
-            "brain:gliner"
-        }
-        fn extractor_version(&self) -> u32 {
-            1
+            "brain:classifier"
         }
         fn run<'a>(
             &'a self,
@@ -531,7 +494,6 @@ mod classifier {
 fn enqueue(fx: &Fixture, id: MemoryId, text: &str, queue_it: bool) {
     use brain_core::{MemoryKind, NamespaceId, SessionId};
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-    use brain_metadata::tables::text::TEXTS_TABLE;
 
     let space = SpaceId::derive_from_string("acme", "derivation-attribution");
     let row = MemoryMetadata::new_active(
@@ -541,6 +503,8 @@ fn enqueue(fx: &Fixture, id: MemoryId, text: &str, queue_it: bool) {
         SessionId(0),
         0,
         0,
+        None,
+        brain_core::TrustTier::Observed,
         MemoryKind::Episodic,
         [0u8; 16],
         1.0,
@@ -552,10 +516,19 @@ fn enqueue(fx: &Fixture, id: MemoryId, text: &str, queue_it: bool) {
         let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
         t.insert(&id.to_be_bytes(), &row).unwrap();
     }
-    {
-        let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-        t.insert(&id.to_be_bytes(), text.as_bytes()).unwrap();
-    }
+    let scope = brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
+        .unwrap()
+        .scope();
+    brain_metadata::tables::memory_payload::put_text_self_scoped(
+        &wtxn,
+        fx.metadata
+            .subject_keys(scope)
+            .as_deref()
+            .map(|keys| keys as _),
+        id,
+        text.as_bytes(),
+    )
+    .unwrap();
     if queue_it {
         brain_metadata::extraction_queue_enqueue(&wtxn, id, now_unix_nanos()).unwrap();
     }
@@ -592,9 +565,8 @@ async fn measure_with(
         enqueue(&fx, memory_id(i as u64 + 1), &memory_text(i + 7), true);
     }
 
-    // The cycle's embed calls go through `glommio::executor().spawn_blocking`,
-    // and `glommio::executor()` panics on a thread with no executor set, so the
-    // engine future is polled inside one. `LocalExecutor::run` drives it on this
+    // The engine future is polled inside a glommio executor, as on a shard.
+    // `LocalExecutor::run` drives it on this
     // thread with no `Send`/`'static` bound, keeping the `!Send` fixture borrowed
     // in place. Built before the clock starts: ring setup is not cycle cost.
     let ex = glommio::LocalExecutor::default();
@@ -619,7 +591,6 @@ async fn measure_with(
          prep reservation (this batch shape)={:.2} MiB\n\
          processed={processed}  wall={:.2}s  implied throughput={per_min:.0}/min\n\
          llm calls={} peak concurrent={} worst admit wait={:.1} ms\n\
-         hype calls={} peak concurrent={} worst admit wait={:.1} ms\n\
          probe cycle_total={:.2}s (probe covers {:.1}% of wall)\n{}",
         admission.budget_bytes() as f64 / (1024.0 * 1024.0),
         fx.llm_request_bytes.load(Ordering::SeqCst),
@@ -628,9 +599,6 @@ async fn measure_with(
         fx.llm_calls.load(Ordering::SeqCst),
         fx.llm_peak_live.load(Ordering::SeqCst),
         fx.llm_admit_wait.load(Ordering::SeqCst) as f64 / 1e6,
-        fx.hype_calls.load(Ordering::SeqCst),
-        fx.hype_peak_live.load(Ordering::SeqCst),
-        fx.hype_admit_wait.load(Ordering::SeqCst) as f64 / 1e6,
         total as f64 / 1e9,
         100.0 * total as f64 / wall.as_nanos() as f64,
         derivation_probe::report(),
@@ -650,8 +618,8 @@ async fn cost_per_cycle_as_the_graph_grows() {
     seed_corpus(&fx);
 
     println!(
-        "\ncycle  wall_s  pipeline_ms  tier_llm_ms  apply_ms  hype_ms  context_ms  vocab_ms  \
-         cand_ms  rowfacts_ms  gate_ms  prepadmit_ms  refresh_ms  per_min"
+        "\ncycle  wall_s  pipeline_ms  tier_llm_ms  apply_ms  context_ms  vocab_ms  \
+         cand_ms  rowfacts_ms  gate_ms  prepadmit_ms  per_min"
     );
     // The cycle embeds through `glommio::executor()`, which panics on a thread
     // with no executor set; one `LocalExecutor` drives every cycle on this
@@ -674,20 +642,18 @@ async fn cost_per_cycle_as_the_graph_grows() {
         let wall = wall.elapsed();
         let ms = |s: Stage| derivation_probe::read(s).0 as f64 / 1e6;
         println!(
-            "{cycle:>5}  {:>6.2}  {:>11.1}  {:>11.1}  {:>8.1}  {:>7.1}  {:>10.1}  {:>8.1}  \
-             {:>7.1}  {:>11.1}  {:>7.1}  {:>12.1}  {:>10.1}  {:>7.0}",
+            "{cycle:>5}  {:>6.2}  {:>11.1}  {:>11.1}  {:>8.1}  {:>10.1}  {:>8.1}  \
+             {:>7.1}  {:>11.1}  {:>7.1}  {:>12.1}  {:>7.0}",
             wall.as_secs_f64(),
             ms(Stage::Pipeline),
             ms(Stage::LlmTier),
             ms(Stage::Apply),
-            ms(Stage::HypePass),
             ms(Stage::ContextFetch),
             ms(Stage::Vocabulary),
             ms(Stage::CandidatePredicates),
             ms(Stage::RowFacts),
             ms(Stage::GateProbe),
             ms(Stage::PrepAdmit),
-            ms(Stage::HypeRefresh),
             processed as f64 * 60.0 / wall.as_secs_f64(),
         );
     }
@@ -710,8 +676,23 @@ fn prep_reservation_bytes(batch_size: usize) -> u64 {
     })
 }
 
-/// The byte budget is process-global and first-call-wins, so each budget
-/// needs its own test — nextest gives every test its own process.
+/// Install a sizing table whose derivation budget is `bytes`.
+///
+/// The budget is settled once per process, so each budget this harness
+/// measures needs a test of its own.
+fn install_derivation_budget(bytes: u64) {
+    let bounds = brain_core::bounds::MachineBounds {
+        derivation_budget_bytes: bytes,
+        ..brain_core::bounds::MachineBounds::default()
+    };
+    assert!(
+        brain_core::bounds::install(bounds),
+        "this test owns the process-wide sizing table"
+    );
+}
+
+/// The sizing table is installed once per process, so each budget needs its
+/// own test — nextest gives every test its own process.
 ///
 /// A batch reserves its whole preparation working set and holds it until the
 /// batch finishes, while every provider call inside that batch draws on the
@@ -721,14 +702,14 @@ fn prep_reservation_bytes(batch_size: usize) -> u64 {
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn admission_at_the_machine_floor_budget() {
-    brain_llm::admission::configure(8 * 1024 * 1024);
+    install_derivation_budget(8 * 1024 * 1024);
     println!("{}", measure(32, Duration::ZERO).await);
 }
 
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn admission_at_a_budget_one_batch_nearly_fills() {
-    brain_llm::admission::configure(2 * 1024 * 1024);
+    install_derivation_budget(2 * 1024 * 1024);
     println!("{}", measure(32, Duration::ZERO).await);
 }
 
@@ -740,7 +721,7 @@ async fn admission_at_a_budget_one_batch_nearly_fills() {
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn admission_at_a_budget_one_batch_overruns() {
-    brain_llm::admission::configure(1024 * 1024);
+    install_derivation_budget(1024 * 1024);
     let budget = brain_llm::admission::global().budget_bytes();
     let prep = prep_reservation_bytes(32);
     println!(
@@ -778,9 +759,7 @@ async fn apply_cost_against_graph_size() {
     let fx = build(32, Duration::ZERO, Duration::ZERO);
     seed_corpus(&fx);
 
-    println!(
-        "\nmemories_applied  wall_s  apply_ms  apply_ms_per_memory  hype_ms  context_ms  per_min"
-    );
+    println!("\nmemories_applied  wall_s  apply_ms  apply_ms_per_memory  context_ms  per_min");
     // The cycle embeds through `glommio::executor()`, which panics on a thread
     // with no executor set; one `LocalExecutor` drives every cycle on this
     // thread, outside the per-cycle clock.
@@ -804,11 +783,10 @@ async fn apply_cost_against_graph_size() {
         applied += processed;
         let ms = |s: Stage| derivation_probe::read(s).0 as f64 / 1e6;
         println!(
-            "{applied:>16}  {:>6.2}  {:>8.1}  {:>19.2}  {:>7.1}  {:>10.1}  {:>7.0}",
+            "{applied:>16}  {:>6.2}  {:>8.1}  {:>19.2}  {:>10.1}  {:>7.0}",
             wall.as_secs_f64(),
             ms(Stage::Apply),
             ms(Stage::Apply) / processed.max(1) as f64,
-            ms(Stage::HypePass),
             ms(Stage::ContextFetch),
             processed as f64 * 60.0 / wall.as_secs_f64(),
         );
@@ -833,7 +811,7 @@ async fn the_serial_floor_with_no_provider_latency() {
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn a_prep_reservation_that_fills_the_budget_blocks_its_own_calls() {
-    brain_llm::admission::configure(4 * 1024 * 1024);
+    install_derivation_budget(4 * 1024 * 1024);
     let budget = brain_llm::admission::global().budget_bytes();
     let request = 19_215u64;
     println!("\nbudget={budget} B, one request weighs {request} B");

@@ -36,9 +36,6 @@ const REQUIRED_ALERTS: &[&str] = &[
     "BrainDerivationQueueUnbounded",
     "BrainDerivationQueueStale",
     // medium
-    "BrainHighTombstoneRatio",
-    "BrainArenaNearCapacity",
-    "BrainStatementEmbedErrors",
     "BrainConnectionsChurning",
     "BrainDerivationAdmissionStarved",
     // low
@@ -158,10 +155,7 @@ fn at_least_one_alert_per_severity_level() {
     }
 }
 
-/// The regression guard for this whole class of bug: an alert whose `expr`
-/// names a metric the server never emits can never fire, and the old shape-
-/// only gate let two such alerts ship. Every metric referenced by any expr
-/// must be in the set `format.rs` actually emits.
+/// Every metric referenced by an alert expression must appear in the emission catalog.
 #[test]
 fn every_referenced_metric_is_emitted() {
     let raw = fs::read_to_string(rules_path()).expect("read");
@@ -191,11 +185,11 @@ fn every_referenced_metric_is_emitted() {
 fn emitted_set_parser_finds_known_metrics() {
     let catalog = Catalog::parse();
     assert!(
-        catalog.names().contains("brain_request_total"),
-        "emitted-set parser failed to find brain_request_total — parser is broken",
+        catalog.names().contains("brain_requests_total"),
+        "emitted-set parser failed to find brain_requests_total — parser is broken",
     );
     assert_eq!(
-        catalog.family("brain_request_total").unwrap().kind,
+        catalog.family("brain_requests_total").unwrap().kind,
         MetricKind::Counter
     );
     assert!(

@@ -1,0 +1,12 @@
+{
+  "envelope": {},
+  "body": {
+    "memory_id": 113427455640312821154458202477256070485,
+    "act_as": {
+      "namespace": "tenant",
+      "space": "support-bot:user123",
+      "subject": "reader",
+      "grant": 2
+    }
+  }
+}

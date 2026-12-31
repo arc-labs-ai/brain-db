@@ -431,6 +431,7 @@ mod tests {
 
     fn sample_encode() -> EncodePlan {
         EncodePlan {
+            created_at: None,
             shard: 0,
             idempotency_check: IdempotencyCheckStep {
                 request_id: RequestId::from([0x01; 16]),
@@ -497,6 +498,7 @@ mod tests {
 
     fn sample_path() -> PathPlan {
         PathPlan {
+            session_scope: Default::default(),
             start: PlanState::ByText("origin".into()),
             goal: PlanState::ByText("destination".into()),
             budget: PlanBudget {
@@ -525,6 +527,7 @@ mod tests {
 
     fn sample_reason() -> ReasonPlan {
         ReasonPlan {
+            session_scope: Default::default(),
             observation: ObservationInput::ByText("the cat sat".into()),
             depth: 3,
             confidence_threshold: 0.5,

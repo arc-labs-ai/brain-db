@@ -19,7 +19,7 @@ use hyper::body::Incoming;
 pub struct TestServer {
     addr: SocketAddr,
     handle: ShutdownHandle,
-    join: tokio::task::JoinHandle<brain_http::Result<()>>,
+    join: tokio::task::JoinHandle<brain_http::Result<brain_http::server::ServerStop>>,
 }
 
 impl TestServer {
@@ -42,7 +42,7 @@ impl TestServer {
     pub async fn shutdown(self) -> brain_http::Result<()> {
         self.handle.shutdown();
         match tokio::time::timeout(Duration::from_secs(5), self.join).await {
-            Ok(r) => r.expect("server task did not panic"),
+            Ok(r) => r.expect("server task did not panic").map(|_| ()),
             Err(_) => panic!("server did not shut down in time"),
         }
     }

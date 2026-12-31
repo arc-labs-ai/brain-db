@@ -1,0 +1,11 @@
+{
+  "envelope": {},
+  "body": {
+    "metadata": [
+      1,
+      2,
+      3
+    ],
+    "extraction": "disabled"
+  }
+}

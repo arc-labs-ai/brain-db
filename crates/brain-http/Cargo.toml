@@ -30,7 +30,6 @@ sse = ["dep:tokio"]
 tls = ["dep:tokio-rustls", "server"]
 
 [dependencies]
-brain-core = { path = "../brain-core" }
 
 # Wire stack — see workspace Cargo.toml comments for rationale.
 hyper = { workspace = true }
@@ -58,7 +57,6 @@ base64 = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net", "time", "sync"] }
 tokio-stream = { workspace = true }
-anyhow = { workspace = true }
 http-body-util = { workspace = true }
 # WebSocket tests: client driven via `futures` traits.
 tokio-tungstenite = { workspace = true }

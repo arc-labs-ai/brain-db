@@ -1,27 +1,12 @@
 {
-  "memory_id": 33059591799037110662230,
-  "mode": 0,
-  "request_id": [
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17
-  ],
-  "txn_id": null,
-  "act_as": {
-    "namespace": "tenant-acme",
-    "space": "support-bot:user123"
+  "envelope": {},
+  "body": {
+    "memory_id": 33059591799037110662230,
+    "mode": 0,
+    "txn_id": null,
+    "act_as": {
+      "namespace": "tenant-acme",
+      "space": "support-bot:user123"
+    }
   }
 }

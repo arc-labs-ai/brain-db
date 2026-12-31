@@ -1,82 +1,56 @@
-//! Snapshot restore: verify a bundle, then place its files so the next
-//! shard spawn recovers to the snapshot LSN.
-//!
-//! Brain restores by *placing files, then running normal recovery* — it
-//! does not hot-swap a live shard's mmap or open redb file. The caller
-//! is responsible for stopping the shard (dropping its
-//! [`crate::shard::ShardHandle`] and joining the
-//! [`crate::shard::ShardJoiner`]) **before** calling
-//! [`restore_snapshot`], and for re-spawning it
-//! ([`crate::shard::spawn_shard`]) **after**. The existing WAL-recovery
-//! path then replays the bundled WAL up to `snapshot_lsn` and rebuilds
-//! the HNSW from the restored arena.
-//!
-//! Restore is same-shard only: the bundle's `shard_uuid` must equal the
-//! target shard's UUID. Every bundle file is BLAKE3-
-//! verified against the manifest before anything is overwritten, so a
-//! corrupt bundle is rejected before the live data dir is touched.
+//! Verify a complete backup and place its durable files into an empty or
+//! existing shard root. The caller must stop the shard before placement and can
+//! spawn it afterwards to replay the bundled WAL above its durable point.
 
 #![cfg(target_os = "linux")]
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::num::NonZeroU64;
+use std::path::{Component, Path, PathBuf};
 
-use brain_storage::ShardPaths;
+use brain_metadata::{PlacementState, RowScope, SpacePlacements};
+use brain_storage::layout::SpacePaths;
+use brain_storage::layout::{
+    ARENA_FILE, METADATA_DB_FILE, NAMESPACE_CATALOG_FILE, NS_DIR, SHARD_UUID_FILE, SNAPSHOTS_DIR,
+    SPACE_STAGING_DIR, SPACE_VECTORS_DIR, WAL_DIR, WAL_SEGMENT_EXTENSION,
+};
+use brain_storage::{NamespacePaths, SpaceGenerationPaths};
 
-use crate::shard::snapshot_manifest::{blake3_hex, SnapshotManifest, MANIFEST_FILE};
+use super::snapshot_capture::{generation_root, is_wal_segment};
+use super::snapshot_manifest::{blake3_hex, SnapshotManifest, MANIFEST_FILE};
 
 /// Outcome of a successful restore.
 #[derive(Debug, Clone)]
 pub struct RestoreReport {
-    /// The LSN the restored data is consistent with. After re-spawn,
-    /// recovery replays the bundled WAL up to this LSN.
+    /// The checkpoint's durable replay point.
     pub snapshot_lsn: u64,
-    /// The snapshot's checkpoint id (its directory-name id).
+    /// The snapshot's checkpoint ID.
     pub checkpoint_id: u64,
-    /// Number of WAL segment files placed into the target `wal/` dir.
+    /// Number of WAL segments placed.
     pub wal_segments_placed: usize,
+    /// Number of durable files placed.
+    pub files_placed: usize,
 }
 
-/// Errors restore can surface. All are pre-swap except [`Self::Place`],
-/// which can leave the data dir partially overwritten — the caller must
-/// treat a `Place` error as "shard data dir is now inconsistent, do not
-/// re-spawn until repaired".
+/// Verification errors leave the target untouched. A placement error can
+/// leave a partial tree that must be restored successfully before spawning.
 #[derive(Debug, thiserror::Error)]
 pub enum RestoreError {
-    /// The snapshot directory or its manifest is missing / unreadable.
-    #[error("manifest unreadable at {path}: {source}")]
-    Manifest {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-
-    /// The bundle was taken from a different shard than the target.
+    #[error("manifest unreadable at {}: {source}", path.display())]
+    Manifest { path: PathBuf, source: io::Error },
     #[error("shard_uuid mismatch: bundle is {bundle}, target is {target}")]
     ShardUuidMismatch { bundle: String, target: String },
-
-    /// A bundle file is missing or its size/BLAKE3 doesn't match the
-    /// manifest. The data dir has NOT been modified.
     #[error("integrity check failed for {file}: {detail}")]
     Integrity { file: String, detail: String },
-
-    /// A filesystem error while placing files into the data dir. The
-    /// data dir may be partially overwritten.
+    #[error("snapshot bundle is missing {file}")]
+    Incomplete { file: String },
     #[error("placing {file}: {source}")]
-    Place {
-        file: String,
-        source: std::io::Error,
-    },
+    Place { file: String, source: io::Error },
 }
 
-/// Verify a snapshot bundle's integrity without touching the target.
-///
-/// Reads the manifest, confirms the `shard_uuid` matches, then re-hashes
-/// every bundle file and compares size + BLAKE3 against the manifest.
-/// Returns the parsed manifest on success.
-///
-/// # Errors
-///
-/// [`RestoreError::Manifest`], [`RestoreError::ShardUuidMismatch`], or
-/// [`RestoreError::Integrity`].
+/// Verify shard identity, file integrity and the presence of required files.
 pub fn verify_snapshot(
     snapshot_dir: &Path,
     target_shard_uuid: [u8; 16],
@@ -84,150 +58,374 @@ pub fn verify_snapshot(
     let manifest_path = snapshot_dir.join(MANIFEST_FILE);
     let manifest =
         SnapshotManifest::read_from(&manifest_path).map_err(|source| RestoreError::Manifest {
-            path: manifest_path.clone(),
+            path: manifest_path,
             source,
         })?;
 
-    let target_hex = hex_lower(&target_shard_uuid);
+    let target_hex = uuid::Uuid::from_bytes(target_shard_uuid)
+        .simple()
+        .to_string();
     if manifest.shard_uuid != target_hex {
         return Err(RestoreError::ShardUuidMismatch {
-            bundle: manifest.shard_uuid.clone(),
+            bundle: manifest.shard_uuid,
             target: target_hex,
         });
     }
 
-    for (rel, digest) in &manifest.files {
-        let path = snapshot_dir.join(rel);
-        let meta = std::fs::metadata(&path).map_err(|e| RestoreError::Integrity {
-            file: rel.clone(),
-            detail: format!("stat failed: {e}"),
-        })?;
-        if meta.len() != digest.size {
-            return Err(RestoreError::Integrity {
-                file: rel.clone(),
-                detail: format!("size {} != manifest {}", meta.len(), digest.size),
-            });
+    for (relative, digest) in &manifest.files {
+        let mut path = snapshot_dir.to_path_buf();
+        let mut components = Path::new(relative).components().peekable();
+        if relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+            // protocol-token: Brain's data layout name
+            || Path::new(relative).starts_with(SNAPSHOTS_DIR)
+        {
+            return Err(integrity(relative, "invalid relative bundle path"));
         }
-        let actual = blake3_hex(&path).map_err(|e| RestoreError::Integrity {
-            file: rel.clone(),
-            detail: format!("hash failed: {e}"),
-        })?;
-        if actual != digest.blake3 {
-            return Err(RestoreError::Integrity {
-                file: rel.clone(),
-                detail: format!("blake3 {actual} != manifest {}", digest.blake3),
-            });
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return Err(integrity(relative, "invalid relative bundle path"));
+            };
+            path.push(name);
+            let meta = fs::symlink_metadata(&path).map_err(|e| integrity(relative, e))?;
+            if components.peek().is_some() {
+                if !meta.is_dir() {
+                    return Err(integrity(relative, "path component is not a directory"));
+                }
+            } else if !meta.is_file() || meta.len() != digest.size {
+                return Err(integrity(
+                    relative,
+                    "expected a regular file of the manifest size",
+                ));
+            }
+        }
+        if blake3_hex(&path).map_err(|e| integrity(relative, e))? != digest.blake3 {
+            return Err(integrity(relative, "BLAKE3 does not match manifest"));
         }
     }
 
+    let files = manifest.files.keys().cloned().collect();
+    require_complete(snapshot_dir, &files)?;
     Ok(manifest)
 }
 
-/// Restore `snapshot_dir` into the shard data directory rooted at
-/// `target_root`.
-///
-/// **The shard must be stopped before this is called and re-spawned
-/// after** — see the module docs. The function:
-///
-/// 1. Verifies the bundle ([`verify_snapshot`]) — UUID match + BLAKE3 of
-///    every file. Nothing is overwritten if verification fails.
-/// 2. Removes the target's existing `wal/` segments so a stale tail
-///    can't shadow the restored one, then re-creates an empty `wal/`.
-/// 3. Reflink-copies `arena.bin`, `metadata.redb`, and each bundled WAL
-///    segment into their `ShardPaths` locations.
-///
-/// HNSW is intentionally not placed — it's rebuilt on the next spawn
-/// from the restored arena.
-///
-/// # Errors
-///
-/// Any [`RestoreError`]. A [`RestoreError::Place`] means the data dir
-/// may be partially written; do not re-spawn until repaired.
+/// Require the substrate, every catalogued namespace control store and the
+/// publication and records files of each Active generation.
+pub fn require_complete(
+    bundle_root: &Path,
+    manifest_files: &BTreeSet<String>,
+) -> Result<(), RestoreError> {
+    for file in [SHARD_UUID_FILE, METADATA_DB_FILE, ARENA_FILE] {
+        require_file(manifest_files, file)?;
+    }
+    if !manifest_files
+        .iter()
+        .any(|file| is_wal_segment(Path::new(file)))
+    {
+        return Err(RestoreError::Incomplete {
+            file: format!("{WAL_DIR}/*.{WAL_SEGMENT_EXTENSION}"),
+        });
+    }
+    if !manifest_files.contains(NAMESPACE_CATALOG_FILE) {
+        if manifest_files
+            .iter()
+            // protocol-token: Brain's data layout name
+            .any(|file| Path::new(file).starts_with(NS_DIR))
+        {
+            require_file(manifest_files, NAMESPACE_CATALOG_FILE)?;
+        }
+        return Ok(());
+    }
+
+    let root = fs::canonicalize(bundle_root).map_err(|e| integrity(NAMESPACE_CATALOG_FILE, e))?;
+    let catalog =
+        brain_storage::load_catalog(&root).map_err(|e| integrity(NAMESPACE_CATALOG_FILE, e))?;
+    for entry in catalog {
+        let namespace = NamespacePaths::at(&root, entry.uuid);
+        let metadata = namespace.metadata_db();
+        let relative = relative_name(&root, &metadata)?;
+        require_file(manifest_files, relative)?;
+
+        // A crash image may need redb repair. Confine the writable open
+        // and any repair to a private copy alongside the bundle.
+        let parent = root
+            .parent()
+            .ok_or_else(|| integrity(relative, "bundle has no parent"))?;
+        let temporary = tempfile::tempdir_in(parent).map_err(|e| integrity(relative, e))?;
+        let copy = temporary.path().join(METADATA_DB_FILE);
+        brain_storage::reflink_or_copy(&metadata, &copy).map_err(|e| integrity(relative, e))?;
+        let db = redb::Database::open(copy).map_err(|e| integrity(relative, e))?;
+        let placements = SpacePlacements::new(&db, entry.uuid, NonZeroU64::MIN)
+            .map_err(|e| integrity(relative, e))?;
+        // An unused namespace can have no placement tables yet.
+        placements
+            .initialize()
+            .map_err(|e| integrity(relative, e))?;
+        let namespace_id = brain_core::NamespaceId::from(entry.id);
+        {
+            use redb::ReadableDatabase;
+            let read = db.begin_read().map_err(|e| integrity(relative, e))?;
+            for space in
+                namespace_spaces(&read, namespace_id).map_err(|e| integrity(relative, e))?
+            {
+                require_segments(
+                    &root,
+                    manifest_files,
+                    relative,
+                    &read,
+                    RowScope::new(namespace_id, space),
+                    &namespace.space(space),
+                )?;
+            }
+        }
+        let mut after = None;
+        loop {
+            let (page, next) = placements
+                .placement_page(after, SpacePlacements::MAX_PAGE_SIZE)
+                .map_err(|e| integrity(relative, e))?
+                .into_parts();
+            for placement in page {
+                if matches!(placement.state(), PlacementState::Active(_)) {
+                    let generation =
+                        SpaceGenerationPaths::new(&root, &namespace, placement.intent().identity())
+                            .map_err(|e| integrity(relative, e))?;
+                    for required in [generation.publication_record(), generation.records()] {
+                        require_file(manifest_files, relative_name(&root, &required)?)?;
+                    }
+                    let records = generation.records();
+                    let store = relative_name(&root, &records)?;
+                    let frames = SpacePaths {
+                        root: generation.root().to_path_buf(),
+                    };
+                    let scope = RowScope::new(namespace_id, placement.intent().identity().space());
+                    with_store_image(&root, &records, store, |read| {
+                        require_segments(&root, manifest_files, store, read, scope, &frames)
+                    })?;
+                }
+            }
+            let Some(next) = next else { break };
+            after = Some(next);
+        }
+    }
+    Ok(())
+}
+
+/// The spaces a namespace control store records.
+fn namespace_spaces(
+    read: &redb::ReadTransaction,
+    namespace: brain_core::NamespaceId,
+) -> Result<Vec<brain_core::SpaceId>, redb::Error> {
+    use brain_metadata::tables::space::{space_range_bounds, SPACES_TABLE};
+    use redb::ReadableTable;
+
+    let table = match read.open_table(SPACES_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let (first, last) = space_range_bounds(namespace.raw());
+    let spaces = table
+        .range(first..=last)?
+        .map(|row| {
+            let key = row?.0.value();
+            let mut space = [0; 16];
+            space.copy_from_slice(&key[4..]);
+            Ok(brain_core::SpaceId::from(space))
+        })
+        .collect();
+    spaces
+}
+
+/// Every vector segment a pointer in the captured store names is in the
+/// bundle, so no restored row points at bytes the backup left behind.
+fn require_segments(
+    root: &Path,
+    manifest_files: &BTreeSet<String>,
+    store: &str,
+    read: &redb::ReadTransaction,
+    scope: RowScope,
+    frames: &SpacePaths,
+) -> Result<(), RestoreError> {
+    let segments = brain_metadata::frames::referenced_segments(read, scope)
+        .map_err(|e| integrity(store, e))?;
+    for segment in segments {
+        let path = frames.vector_segment(segment);
+        require_file(manifest_files, relative_name(root, &path)?)?;
+    }
+    Ok(())
+}
+
+/// Read a captured store. An image that needs redb repair is repaired in a
+/// private copy beside the bundle, never in place.
+fn with_store_image<T>(
+    root: &Path,
+    image: &Path,
+    name: &str,
+    read: impl FnOnce(&redb::ReadTransaction) -> Result<T, RestoreError>,
+) -> Result<T, RestoreError> {
+    use redb::ReadableDatabase;
+
+    match redb::ReadOnlyDatabase::open(image) {
+        Ok(db) => read(&db.begin_read().map_err(|e| integrity(name, e))?),
+        Err(redb::DatabaseError::RepairAborted) => {
+            let parent = root
+                .parent()
+                .ok_or_else(|| integrity(name, "bundle has no parent"))?;
+            let temporary = tempfile::tempdir_in(parent).map_err(|e| integrity(name, e))?;
+            let copy = temporary.path().join(METADATA_DB_FILE);
+            brain_storage::reflink_or_copy(image, &copy).map_err(|e| integrity(name, e))?;
+            let db = redb::Database::open(copy).map_err(|e| integrity(name, e))?;
+            read(&db.begin_read().map_err(|e| integrity(name, e))?)
+        }
+        Err(error) => Err(integrity(name, error)),
+    }
+}
+
+fn relative_name<'p>(root: &Path, path: &'p Path) -> Result<&'p str, RestoreError> {
+    path.strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| integrity(&path.display().to_string(), "invalid shard-relative path"))
+}
+
+fn require_file(files: &BTreeSet<String>, path: &str) -> Result<(), RestoreError> {
+    if files.contains(path) {
+        Ok(())
+    } else {
+        Err(RestoreError::Incomplete {
+            file: path.to_owned(),
+        })
+    }
+}
+
+fn integrity(file: &str, detail: impl std::fmt::Display) -> RestoreError {
+    RestoreError::Integrity {
+        file: file.to_owned(),
+        detail: detail.to_string(),
+    }
+}
+
+/// Verify the bundle and replace the offline shard's durable tree.
 pub fn restore_snapshot(
     snapshot_dir: &Path,
     target_root: &Path,
     target_shard_uuid: [u8; 16],
 ) -> Result<RestoreReport, RestoreError> {
     let manifest = verify_snapshot(snapshot_dir, target_shard_uuid)?;
+    let snapshot_dir = fs::canonicalize(snapshot_dir).map_err(|e| place(snapshot_dir, e))?;
+    let mut created = BTreeSet::new();
+    // Include missing ancestors so a new shard root survives a crash.
+    for dir in target_root
+        .ancestors()
+        .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+    {
+        if let Some(parent) = dir.parent() {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            created.insert(parent.to_path_buf());
+        }
+    }
+    fs::create_dir_all(target_root).map_err(|e| place(target_root, e))?;
+    let root = fs::canonicalize(target_root).map_err(|e| place(target_root, e))?;
+    if root.starts_with(&snapshot_dir)
+        || (snapshot_dir.starts_with(&root) && !snapshot_dir.starts_with(root.join(SNAPSHOTS_DIR)))
+    {
+        return Err(place(
+            &root,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source bundle overlaps the replaced target tree",
+            ),
+        ));
+    }
+    for entry in fs::read_dir(&root).map_err(|e| place(&root, e))? {
+        let entry = entry.map_err(|e| place(&root, e))?;
+        // protocol-token: Brain's data layout name
+        if entry.file_name() == SNAPSHOTS_DIR {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| place(&path, e))?;
+        let result = if kind.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        result.map_err(|e| place(&path, e))?;
+    }
 
-    let paths = ShardPaths::at(target_root);
-    let target_wal_dir = paths.wal_dir();
-
-    // Clear the existing WAL tail. The bundled WAL is authoritative for
-    // the snapshot LSN; leaving stale segments would let recovery replay
-    // post-snapshot records (or fail the contiguity check on mixed
-    // segment_seq ranges).
-    if target_wal_dir.exists() {
-        for entry in std::fs::read_dir(&target_wal_dir).map_err(|source| RestoreError::Place {
-            file: "wal/".to_string(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| RestoreError::Place {
-                file: "wal/".to_string(),
-                source,
-            })?;
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("wal") {
-                std::fs::remove_file(&p).map_err(|source| RestoreError::Place {
-                    file: format!("rm {}", p.display()),
-                    source,
-                })?;
+    let mut directories = BTreeSet::new();
+    let mut wal_segments_placed = 0;
+    for relative in manifest.files.keys().map(Path::new) {
+        let dst = root.join(relative);
+        if let Some(parent) = relative.parent() {
+            ensure_layout_dir(&root, parent, &mut directories)?;
+        }
+        brain_storage::reflink_or_copy(&snapshot_dir.join(relative), &dst)
+            .map_err(|e| place(relative, e))?;
+        sync(&dst)?;
+        if is_wal_segment(relative) {
+            wal_segments_placed += 1;
+        }
+        if let Some(generation) = generation_root(relative) {
+            // A generation may have no vector files or staged incarnation.
+            ensure_layout_dir(&root, &generation.join(SPACE_VECTORS_DIR), &mut directories)?;
+            if let Some(space) = generation.parent().and_then(Path::parent) {
+                ensure_layout_dir(&root, &space.join(SPACE_STAGING_DIR), &mut directories)?;
             }
         }
     }
-    std::fs::create_dir_all(&target_wal_dir).map_err(|source| RestoreError::Place {
-        file: "wal/".to_string(),
-        source,
-    })?;
-
-    let mut wal_segments_placed = 0usize;
-    for rel in manifest.files.keys() {
-        let src = snapshot_dir.join(rel);
-        let dst = if rel == "arena.bin" {
-            paths.arena()
-        } else if rel == "metadata.redb" {
-            paths.metadata_db()
-        } else if let Some(seg) = rel.strip_prefix("wal/") {
-            wal_segments_placed += 1;
-            target_wal_dir.join(seg)
-        } else {
-            // Unknown bundle entry — skip rather than place it somewhere
-            // arbitrary. Manifests only carry the three known kinds.
-            continue;
-        };
-        brain_storage::reflink_or_copy(&src, &dst).map_err(|source| RestoreError::Place {
-            file: rel.clone(),
-            source,
-        })?;
+    // Descendants sort after their parents, so sync them first.
+    for dir in directories.iter().rev() {
+        sync(&root.join(dir))?;
     }
-
-    // Place shard.uuid if the bundle carries it. Restore is same-UUID
-    // only (verified above), so the target's existing shard.uuid already
-    // matches; this is belt-and-suspenders for bundles copied to a
-    // freshly-laid-out data dir.
-    let bundle_uuid = snapshot_dir.join(brain_storage::layout::SHARD_UUID_FILE);
-    if bundle_uuid.exists() {
-        brain_storage::reflink_or_copy(&bundle_uuid, &paths.shard_uuid()).map_err(|source| {
-            RestoreError::Place {
-                file: brain_storage::layout::SHARD_UUID_FILE.to_string(),
-                source,
-            }
-        })?;
+    sync(&root)?;
+    for dir in created.iter().rev() {
+        sync(dir)?;
     }
 
     Ok(RestoreReport {
         snapshot_lsn: manifest.snapshot_lsn,
         checkpoint_id: manifest.checkpoint_id,
         wal_segments_placed,
+        files_placed: manifest.files.len(),
     })
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+fn ensure_layout_dir(
+    root: &Path,
+    relative: &Path,
+    directories: &mut BTreeSet<PathBuf>,
+) -> Result<(), RestoreError> {
+    if relative.as_os_str().is_empty() || directories.contains(relative) {
+        return Ok(());
     }
-    s
+    let path = root.join(relative);
+    fs::create_dir_all(&path).map_err(|e| place(&path, e))?;
+    for dir in relative
+        .ancestors()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        directories.insert(dir.to_path_buf());
+    }
+    Ok(())
+}
+
+fn sync(path: &Path) -> Result<(), RestoreError> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| place(path, e))
+}
+
+fn place(path: &Path, source: io::Error) -> RestoreError {
+    RestoreError::Place {
+        file: path.display().to_string(),
+        source,
+    }
 }
 
 #[cfg(test)]
@@ -235,16 +433,22 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    use crate::shard::snapshot_bundle::NewSnapshotManifest as _;
     use crate::shard::snapshot_manifest::FileDigest;
+    use brain_storage::ShardPaths;
 
     fn write_bundle(dir: &Path, uuid: [u8; 16]) -> SnapshotManifest {
-        std::fs::create_dir_all(dir.join("wal")).unwrap();
-        std::fs::write(dir.join("arena.bin"), b"arena-bytes").unwrap();
-        std::fs::write(dir.join("metadata.redb"), b"redb-bytes").unwrap();
-        std::fs::write(dir.join("wal/0000000000.wal"), b"wal-seg-0").unwrap();
+        let paths = ShardPaths::at(dir);
+        std::fs::create_dir_all(paths.wal_dir()).unwrap();
+        std::fs::write(paths.arena(), b"arena-bytes").unwrap();
+        std::fs::write(paths.metadata_db(), b"redb-bytes").unwrap();
+        std::fs::write(paths.shard_uuid(), uuid).unwrap();
+        // The WAL file name encodes the starting segment sequence.
+        let wal = format!("{WAL_DIR}/0000000000.{WAL_SEGMENT_EXTENSION}");
+        std::fs::write(dir.join(&wal), b"wal-seg-0").unwrap();
 
         let mut files = BTreeMap::new();
-        for rel in ["arena.bin", "metadata.redb", "wal/0000000000.wal"] {
+        for rel in [ARENA_FILE, METADATA_DB_FILE, SHARD_UUID_FILE, &wal] {
             let p = dir.join(rel);
             files.insert(
                 rel.to_string(),
@@ -254,13 +458,15 @@ mod tests {
                 },
             );
         }
-        let m = SnapshotManifest {
-            snapshot_lsn: 123,
-            checkpoint_id: 4,
-            shard_uuid: hex_lower(&uuid),
-            taken_at_unix_nanos: 99,
+        // Distinct fixture values identify the replay point, checkpoint and capture time.
+        let m = SnapshotManifest::new(
+            123,
+            4,
+            uuid::Uuid::from_bytes(uuid).simple().to_string(),
+            99,
             files,
-        };
+            false,
+        );
         m.write_to(&dir.join(MANIFEST_FILE)).unwrap();
         m
     }
@@ -310,15 +516,22 @@ mod tests {
         let snap = tmp.path().join("snap");
         let target = tmp.path().join("shard-0");
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
-        write_bundle(&snap, uuid);
+        let manifest = write_bundle(&snap, uuid);
         brain_storage::ensure_dirs(&target).unwrap();
+        let snapshots = target.join(SNAPSHOTS_DIR);
+        fs::create_dir(&snapshots).unwrap();
+        fs::write(target.join(SPACE_VECTORS_DIR), b"stale").unwrap();
         // Pre-existing stale WAL segment that must be cleared.
         std::fs::write(target.join("wal/0000000009.wal"), b"stale").unwrap();
 
         let report = restore_snapshot(&snap, &target, uuid).expect("restore");
         assert_eq!(report.snapshot_lsn, 123);
         assert_eq!(report.checkpoint_id, 4);
+        // The fixture has one WAL segment.
         assert_eq!(report.wal_segments_placed, 1);
+        assert_eq!(report.files_placed, manifest.files.len());
+        assert!(snapshots.is_dir());
+        assert!(!target.join(SPACE_VECTORS_DIR).exists());
 
         let paths = ShardPaths::at(&target);
         assert_eq!(std::fs::read(paths.arena()).unwrap(), b"arena-bytes");
@@ -353,5 +566,40 @@ mod tests {
             std::fs::read(ShardPaths::at(&target).arena()).unwrap(),
             b"original-arena"
         );
+    }
+
+    #[test]
+    fn restore_refuses_a_bundle_missing_a_required_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = tmp.path().join("bundle");
+        let target = tmp.path().join("target");
+        let uuid = *uuid::Uuid::now_v7().as_bytes();
+        let mut manifest = write_bundle(&snap, uuid);
+        manifest.files.remove(METADATA_DB_FILE).unwrap();
+        fs::remove_file(snap.join(METADATA_DB_FILE)).unwrap();
+        manifest.write_to(&snap.join(MANIFEST_FILE)).unwrap();
+
+        let error = restore_snapshot(&snap, &target, uuid).unwrap_err();
+        assert!(matches!(error, RestoreError::Incomplete { file } if file == METADATA_DB_FILE));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn restore_refuses_a_manifest_path_outside_the_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = tmp.path().join("bundle");
+        let target = tmp.path().join("target");
+        let uuid = *uuid::Uuid::now_v7().as_bytes();
+        let mut manifest = write_bundle(&snap, uuid);
+        let outside = format!("../{ARENA_FILE}");
+        fs::copy(snap.join(ARENA_FILE), snap.join(&outside)).unwrap();
+        manifest
+            .files
+            .insert(outside.clone(), manifest.files[ARENA_FILE].clone());
+        manifest.write_to(&snap.join(MANIFEST_FILE)).unwrap();
+
+        let error = restore_snapshot(&snap, &target, uuid).unwrap_err();
+        assert!(matches!(error, RestoreError::Integrity { file, .. } if file == outside));
+        assert!(!target.exists());
     }
 }

@@ -1,10 +1,8 @@
 //! In-memory extractor registry.
 //!
-//! One per shard. Built from the `EXTRACTORS_TABLE` rows on shard
-//! open and refreshed whenever `SCHEMA_UPLOAD` lands. Reads only —
-//! write access is the shard executor's responsibility. Extraction is
-//! always-on (C0): every registered extractor runs, with no per-tier
-//! enable/disable gate.
+//! The shard registers configured extractors on open and refreshes the registry
+//! on schema upload. Canonical assertion detection uses the active schema's
+//! typed label groups.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,9 +22,7 @@ impl ExtractorRegistry {
         Self::default()
     }
 
-    /// Register an extractor. Replaces any prior entry with the same id
-    /// (used when a `SCHEMA_UPLOAD` bumps `extractor_version` — the
-    /// registry swaps in the new impl).
+    /// Register an extractor, replacing any entry with the same id.
     pub fn register(&mut self, ext: Arc<dyn Extractor>) {
         let id = ext.id();
         self.by_id.insert(id, ext);
@@ -37,10 +33,7 @@ impl ExtractorRegistry {
         self.by_id.get(&id)
     }
 
-    /// Iterate every registered extractor. Order is unspecified; the
-    /// dispatcher applies its own ordering rules (e.g. dependency
-    /// topology). Extraction is always-on (C0), so every registered
-    /// extractor is enabled — there is no per-tier gate to filter on.
+    /// Iterate every registered extractor in unspecified order.
     pub fn iter_enabled(&self) -> impl Iterator<Item = &Arc<dyn Extractor>> {
         self.by_id.values()
     }
@@ -85,9 +78,6 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
-        fn extractor_version(&self) -> u32 {
-            1
-        }
         fn run<'a>(
             &'a self,
             _ctx: &'a ExtractionContext<'a>,
@@ -130,8 +120,11 @@ mod tests {
     #[test]
     fn re_register_replaces_impl() {
         let mut r = ExtractorRegistry::new();
-        r.register(stub(1, "v1"));
-        r.register(stub(1, "v2"));
-        assert_eq!(r.lookup(ExtractorId::from(1)).unwrap().name(), "v2");
+        r.register(stub(1, "test:first"));
+        r.register(stub(1, "test:replacement"));
+        assert_eq!(
+            r.lookup(ExtractorId::from(1)).unwrap().name(),
+            "test:replacement"
+        );
     }
 }

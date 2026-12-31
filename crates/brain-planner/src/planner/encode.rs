@@ -13,6 +13,7 @@
 //! 7. Edges
 //! 8. Response
 
+use brain_core::edges::edge::EdgeWeight;
 use brain_core::{EdgeKind, MemoryId, MemoryKind, RequestId, SessionId};
 use brain_protocol::envelope::request::EncodeRequest;
 
@@ -41,32 +42,37 @@ pub const DEFAULT_ENCODE_KIND: MemoryKind = MemoryKind::Episodic;
 /// send; the router owns it now.
 pub const DEFAULT_ENCODE_SALIENCE: f32 = 0.5;
 
-/// Build the per-operation ENCODE plan struct for a request.
-///
-/// ENCODE now carries only client *intent* (text / context / when).
-/// The mechanical decisions — kind, salience, dedup, edges — are made
-/// server-side here, not read off the request. The plan therefore
-/// always reports the policy kind/salience, dedup on, and no edges.
+/// Plan ENCODE with the utterance as embedding input and the session as its
+/// write context. Source context belongs to the memory record.
 pub fn plan_encode_inner(
     req: &EncodeRequest,
+    request_id: RequestId,
     ctx: &PlannerContext,
 ) -> Result<EncodePlan, PlanError> {
     validate_text(&req.text)?;
 
-    // Edges are a server concern now (auto/temporal-edge workers wire
-    // them post-commit); a text encode never carries client edges.
+    // Edges are a server concern: the auto-edge and succession stages wire
+    // them post-commit, so a text encode never carries client edges.
     let estimated = cost::cost_encode(/* cache_hit */ false, /* edges */ 0);
     cost::check_budget(estimated, ctx)?;
 
     Ok(EncodePlan {
         shard: 0,
-        idempotency_check: IdempotencyCheckStep {
-            request_id: RequestId::from(req.request_id),
-        },
+        idempotency_check: IdempotencyCheckStep { request_id },
         embedding: EmbeddingStep {
             text: req.text.clone(),
             cache_lookup: true,
         },
+        created_at: req
+            .source_context
+            .as_ref()
+            .and_then(|source| source.created_at.as_ref())
+            .map(|time| time.validate())
+            .transpose()
+            .map_err(|error| PlanError::InvalidParameters {
+                field: "source_context.created_at",
+                reason: error.to_string(),
+            })?,
         context_resolution: ContextResolutionStep::Explicit(SessionId::from(req.session_id)),
         allocation: SlotAllocationStep {
             arena_grow_if_needed: true,
@@ -100,7 +106,7 @@ pub fn plan_encode_inner(
 ///
 /// The check was `text.is_empty()`, a BYTE test, so `" "` passed it. A
 /// single space then travelled the whole write path: it was embedded into a
-/// 384-dimension vector, persisted, indexed, and linked into the graph by
+/// `VECTOR_DIM`-dimension vector, persisted, indexed, and linked into the graph by
 /// the auto-edge router. The result is a memory that can be recalled and
 /// cannot say anything — it occupies an id, a vector slot and edges while
 /// carrying no content for any of them to be about.
@@ -167,13 +173,11 @@ pub fn validate_vector_direct(
             ),
         });
     }
-    for (i, (_, _, weight)) in edges.iter().enumerate() {
-        if !weight.is_finite() {
-            return Err(PlanError::InvalidParameters {
-                field: "edges[].weight",
-                reason: format!("edge {i} weight {weight} is not finite"),
-            });
-        }
+    for (i, &(_, kind, weight)) in edges.iter().enumerate() {
+        EdgeWeight::new(weight, kind).map_err(|err| PlanError::InvalidParameters {
+            field: "edges[].weight",
+            reason: format!("edge {i}: {err}"),
+        })?;
     }
     Ok(())
 }
@@ -181,14 +185,14 @@ pub fn validate_vector_direct(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::{Attachment, SourceContext, SourceContextParts};
 
     fn base_request() -> EncodeRequest {
         EncodeRequest {
             text: "hello".into(),
             session_id: 42,
-            request_id: [1u8; 16],
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: None,
             wait: brain_protocol::ops::memory::WaitMode::Ack,
             allow_duplicates: false,
@@ -197,8 +201,34 @@ mod tests {
 
     #[test]
     fn happy_path_plan_shape() {
-        let plan = plan_encode_inner(&base_request(), &PlannerContext::default()).unwrap();
+        let mut request = base_request();
+        let source = SourceContext::new(
+            SourceContextParts {
+                created_at: None,
+                creator: None,
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: vec![Attachment {
+                    media_type: "image/png".into(),
+                    text: "source caption".into(),
+                }],
+                lang: Some("en-US".into()),
+                region: None,
+                segments: Vec::new(),
+            },
+            &request.text,
+        )
+        .unwrap();
+        request.source_context = Some((&source).into());
+        let plan = plan_encode_inner(
+            &request,
+            RequestId::from([1u8; 16]),
+            &PlannerContext::default(),
+        )
+        .unwrap();
         assert_eq!(plan.shard, 0);
+        assert_eq!(plan.embedding.text, request.text);
         match plan.context_resolution {
             ContextResolutionStep::Explicit(id) => assert_eq!(id, SessionId(42)),
             other => panic!("expected Explicit, got {other:?}"),
@@ -219,7 +249,12 @@ mod tests {
     /// the server policy, never client-supplied machinery.
     #[test]
     fn router_defaults_are_applied() {
-        let plan = plan_encode_inner(&base_request(), &PlannerContext::default()).unwrap();
+        let plan = plan_encode_inner(
+            &base_request(),
+            RequestId::from([1u8; 16]),
+            &PlannerContext::default(),
+        )
+        .unwrap();
         assert_eq!(plan.wal_append.kind, DEFAULT_ENCODE_KIND);
         assert!((plan.wal_append.salience_initial - DEFAULT_ENCODE_SALIENCE).abs() < f32::EPSILON);
         assert!(plan.deduplicate, "text encode dedup is always on");
@@ -230,7 +265,7 @@ mod tests {
     fn empty_text_is_rejected() {
         let mut r = base_request();
         r.text = String::new();
-        match plan_encode_inner(&r, &PlannerContext::default()) {
+        match plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, .. }) => assert_eq!(field, "text"),
             other => panic!("expected InvalidParameters[text], got {other:?}"),
         }
@@ -252,7 +287,7 @@ mod tests {
         ] {
             let mut r = base_request();
             r.text = blank.to_string();
-            match plan_encode_inner(&r, &PlannerContext::default()) {
+            match plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()) {
                 Err(PlanError::InvalidParameters { field, reason }) => {
                     assert_eq!(field, "text", "{blank:?}");
                     assert!(
@@ -278,7 +313,9 @@ mod tests {
     fn text_with_surrounding_whitespace_is_accepted() {
         let mut r = base_request();
         r.text = "  a real memory  ".to_string();
-        assert!(plan_encode_inner(&r, &PlannerContext::default()).is_ok());
+        assert!(
+            plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()).is_ok()
+        );
         assert!(
             validate_text(" x ").is_ok(),
             "one real character is content"
@@ -289,7 +326,7 @@ mod tests {
     fn oversize_text_is_rejected() {
         let mut r = base_request();
         r.text = "a".repeat(MAX_TEXT_BYTES + 1);
-        match plan_encode_inner(&r, &PlannerContext::default()) {
+        match plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, reason }) => {
                 assert_eq!(field, "text");
                 assert!(reason.contains("MAX_TEXT_BYTES"));
@@ -341,14 +378,30 @@ mod tests {
     }
 
     #[test]
-    fn vector_direct_non_finite_edge_weight_is_rejected() {
+    fn vector_direct_rejects_invalid_edge_weights() {
         let cfg = PlannerConfig::default();
-        let edges = [(MemoryId::from(1u128), EdgeKind::References, f32::NAN)];
-        match validate_vector_direct("hello", MemoryKind::Episodic, 0.5, &edges, &cfg) {
-            Err(PlanError::InvalidParameters { field, .. }) => {
-                assert_eq!(field, "edges[].weight");
+        for weight in [f32::NAN, 1e30, -0.5] {
+            let edges = [(MemoryId::from(1u128), EdgeKind::References, weight)];
+            match validate_vector_direct("hello", MemoryKind::Episodic, 0.5, &edges, &cfg) {
+                Err(PlanError::InvalidParameters { field, reason }) => {
+                    assert_eq!(field, "edges[].weight");
+                    assert!(reason.starts_with("edge 0: weight "));
+                }
+                other => panic!("expected InvalidParameters[edges[].weight], got {other:?}"),
             }
-            other => panic!("expected InvalidParameters[edges.weight], got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vector_direct_accepts_negative_contradiction_weight() {
+        let edges = [(MemoryId::from(1u128), EdgeKind::Contradicts, -0.5)];
+        validate_vector_direct(
+            "hello",
+            MemoryKind::Episodic,
+            0.5,
+            &edges,
+            &PlannerConfig::default(),
+        )
+        .unwrap();
     }
 }

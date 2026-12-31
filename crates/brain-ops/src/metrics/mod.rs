@@ -16,9 +16,7 @@
 //! loading a small number of atomics.
 //!
 //! Worker families live one-per-file under this module; shared
-//! histogram machinery + label arrays live in [`histograms`]. The
-//! `crate::worker_metrics` alias (in `lib.rs`) preserves the
-//! pre-split external import path.
+//! histogram machinery + label arrays live in [`histograms`].
 //!
 //! The `read_degrade` family is process-global because the read projections
 //! that feed it hold no shard handle.
@@ -28,16 +26,11 @@ pub mod auto_edge;
 pub mod causal_edge;
 pub mod confidence_sweep;
 pub mod extractor;
-pub mod forget_cascade;
 pub mod histograms;
-pub mod llm;
 pub mod llm_cache;
 pub mod query;
 pub mod read_degrade;
 pub mod retriever;
-pub mod schema_migration;
-pub mod statement_embed;
-pub mod temporal_edge;
 pub mod write_stage;
 pub mod writer;
 
@@ -49,13 +42,11 @@ pub use extractor::{
     ExtractorItemKind, ExtractorMetrics, ExtractorMetricsSnapshot, ResolverOutcome, TierKind,
     TierStatus,
 };
-pub use forget_cascade::{ForgetCascadeMetrics, ForgetCascadeMetricsSnapshot};
 pub use histograms::{
     WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, DEFAULT_CYCLE_BUCKETS_SECONDS,
     DEFAULT_NEIGHBOURS_BUCKETS, ITEM_KIND_LABELS, RESOLVER_OUTCOME_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS,
 };
-pub use llm::{LlmCacheMetrics, LlmCacheMetricsSnapshot, LlmCacheModelCounts};
 pub use llm_cache::{LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot};
 pub use query::{
     QueryMetrics, QueryMetricsSnapshot, QueryOutcome, QUERY_FUSION_K_BUCKETS,
@@ -69,9 +60,6 @@ pub use retriever::{
     RetrieverKind, RetrieverMetrics, RetrieverMetricsSnapshot, RETRIEVER_LABELS,
     RETRIEVER_LATENCY_MS_BUCKETS,
 };
-pub use schema_migration::{SchemaMigrationMetrics, SchemaMigrationMetricsSnapshot};
-pub use statement_embed::{StatementEmbedMetrics, StatementEmbedMetricsSnapshot};
-pub use temporal_edge::{TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason};
 pub use write_stage::{
     WriteStage, WriteStageMetrics, WriteStageMetricsSnapshot, HNSW_INSERT_MS_BUCKETS,
     REDB_COMMIT_MS_BUCKETS, TANTIVY_INDEX_MS_BUCKETS, WAL_APPEND_MS_BUCKETS, WRITE_STAGE_LABELS,

@@ -1,0 +1,25 @@
+{
+  "envelope": {},
+  "body": {
+    "statement_id": [
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146,
+      146
+    ],
+    "new_tier": 3,
+    "reason_message": "a curator vouched for it after review"
+  }
+}

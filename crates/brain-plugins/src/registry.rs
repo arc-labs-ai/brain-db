@@ -1,18 +1,17 @@
 //! Plugin registry.
 //!
-//! Holds the compile-time-registered enrichers and connectors. One
-//! registry per shard; the host builds the registry at shard open and
-//! hands an `Arc<PluginRegistry>` to the writer.
+//! Holds the compile-time-registered enrichers and connectors, one
+//! registry per shard. No shard constructs one — see the crate docs.
 //!
-//! All plugin invocations go through this type so the host's panic
-//! catcher, tracing instrumentation, and fail-open policy are applied
-//! uniformly. Plugins MUST NOT be called directly.
+//! Every plugin invocation goes through this type, so the panic catcher,
+//! tracing instrumentation and fail-open policy are applied uniformly.
+//! Plugins MUST NOT be called directly.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use brain_core::SpaceId;
+use brain_core::{contain, SpaceId};
 use brain_extractors::enricher_hook::{EnricherHook, EnricherHookOutcome};
 use brain_extractors::framework::item::ExtractedItem;
 
@@ -25,13 +24,12 @@ use crate::errors::{PluginError, PluginResult};
 ///
 /// Enrichers receive `&mut Vec<ExtractedItem>` and may push freely; a
 /// misbehaving (or hostile) enricher could grow the vector without
-/// bound and exhaust the writer's Glommio shard. The host caps the
-/// batch after each enricher runs: anything past this ceiling is
-/// truncated and logged, matching the pipeline's fail-open policy (a
-/// contract-violating plugin degrades the batch, it never aborts the
-/// write). A single encode realistically yields dozens to low hundreds
-/// of items, so this leaves generous headroom while still bounding a
-/// runaway enricher.
+/// bound and exhaust the writer's Glommio shard. This registry caps the
+/// batch after each enricher runs: anything past the ceiling is
+/// truncated and logged, so a contract-violating plugin degrades the
+/// batch and never aborts the write. A single encode realistically
+/// yields dozens to low hundreds of items, so 10 000 leaves generous
+/// headroom while still bounding a runaway enricher.
 pub const MAX_ENRICHER_BATCH_ITEMS: usize = 10_000;
 
 /// One outcome row returned by [`PluginRegistry::run_enrichers`].
@@ -48,8 +46,7 @@ pub struct EnricherOutcome {
 ///
 /// Construction is two-phase: `new()` returns an empty registry,
 /// then each `register_*` call validates uniqueness and runs the
-/// plugin's `initialize` hook. Once all plugins are in, wrap in an
-/// `Arc` and hand it to the writer.
+/// plugin's `initialize` hook.
 #[derive(Default)]
 pub struct PluginRegistry {
     enrichers: Vec<Arc<dyn EnricherPlugin>>,
@@ -65,9 +62,8 @@ impl PluginRegistry {
         }
     }
 
-    /// Register an enricher. Calls `initialize(config)`; if that
-    /// errors, the plugin is rejected and the registry is left
-    /// unchanged.
+    /// Register an enricher after successful initialization.
+    /// Initialization errors and panics reject registration.
     ///
     /// Enrichers execute in registration order, so order matters when
     /// one plugin depends on the side effects of another.
@@ -80,7 +76,7 @@ impl PluginRegistry {
         if self.enrichers.iter().any(|p| p.plugin_id() == id) {
             return Err(PluginError::DuplicateId { plugin_id: id });
         }
-        plugin.initialize(config)?;
+        call_plugin(id, || plugin.initialize(config))?;
         tracing::info!(plugin_id = %id, name = %plugin.plugin_name(), "enricher registered");
         self.enrichers.push(plugin);
         Ok(())
@@ -88,6 +84,7 @@ impl PluginRegistry {
 
     /// Register a connector. Connectors are keyed by `plugin_id` so
     /// callers can route to a specific one.
+    /// Initialization errors and panics reject registration.
     pub fn register_connector(
         &mut self,
         plugin: Arc<dyn ConnectorPlugin>,
@@ -97,7 +94,7 @@ impl PluginRegistry {
         if self.connectors.contains_key(id) {
             return Err(PluginError::DuplicateId { plugin_id: id });
         }
-        plugin.initialize(config)?;
+        call_plugin(id, || plugin.initialize(config))?;
         tracing::info!(plugin_id = %id, name = %plugin.plugin_name(), "connector registered");
         self.connectors.insert(id.to_string(), plugin);
         Ok(())
@@ -105,9 +102,9 @@ impl PluginRegistry {
 
     /// Invoke every registered enricher in registration order.
     ///
-    /// The pipeline runs fail-open: a plugin that errors or panics is
-    /// logged and skipped; the next plugin still runs against the
-    /// items the failing plugin left behind. The returned vector has
+    /// Fail-open: a plugin that errors or panics is logged and skipped,
+    /// and the next plugin still runs against the items the failing
+    /// plugin left behind. The returned vector has
     /// one entry per enricher, in registration order — successful or
     /// not — so the caller can fold metrics + audit rows.
     pub fn run_enrichers(&self, input: EnricherInput<'_>) -> Vec<EnricherOutcome> {
@@ -131,32 +128,24 @@ impl PluginRegistry {
                 now_unix_nanos,
             };
 
-            // Panic catcher — plugins are third-party code; a panic
-            // here must not poison the writer's executor. The pipeline
-            // continues with un-enriched items (fail-open).
-            let result =
-                std::panic::catch_unwind(AssertUnwindSafe(|| plugin.enrich(per_plugin_input)));
-
-            let outcome = match result {
-                Ok(Ok(out)) => Ok(out),
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        plugin_id = %plugin_id,
-                        error = %e,
-                        "enricher returned error; pipeline continues fail-open"
-                    );
-                    Err(e)
-                }
-                Err(panic) => {
-                    let message = panic_message(&panic);
+            let result = call_plugin(plugin_id, || plugin.enrich(per_plugin_input));
+            match &result {
+                Err(PluginError::Panicked { message, .. }) => {
                     tracing::warn!(
                         plugin_id = %plugin_id,
                         message = %message,
                         "enricher panicked; pipeline continues fail-open"
                     );
-                    Err(PluginError::Panicked { plugin_id, message })
                 }
-            };
+                Err(e) => {
+                    tracing::warn!(
+                        plugin_id = %plugin_id,
+                        error = %e,
+                        "enricher returned error; pipeline continues fail-open"
+                    );
+                }
+                Ok(_) => {}
+            }
 
             // Enforce the per-batch ceiling after every plugin so the
             // cumulative enricher chain cannot grow the vector without
@@ -174,23 +163,20 @@ impl PluginRegistry {
                 items.truncate(MAX_ENRICHER_BATCH_ITEMS);
             }
 
-            outcomes.push(EnricherOutcome {
-                plugin_id,
-                result: outcome,
-            });
+            outcomes.push(EnricherOutcome { plugin_id, result });
         }
 
         outcomes
     }
 
-    /// Fetch from one specific connector. Connector errors propagate
-    /// (the connector scheduler decides retry policy). Panics are
-    /// caught and surfaced as [`PluginError::Panicked`].
+    /// Fetch from one specific connector. Connector errors propagate to
+    /// the caller; panics are caught and surfaced as
+    /// [`PluginError::Panicked`].
     ///
     /// `req.max_items` is a hard cap: a connector that returns more than
-    /// it requested is in contract violation. The host enforces the cap
-    /// itself (truncate-and-warn, fail-open) so an over-eager or hostile
-    /// connector cannot flood the encode pipeline with an unbounded
+    /// was requested is in contract violation, and this method enforces
+    /// the cap itself (truncate-and-warn, fail-open) so an over-eager or
+    /// hostile connector cannot hand back an unbounded
     /// `Vec<ConnectorItem>`.
     pub fn fetch_from_connector(
         &self,
@@ -203,9 +189,8 @@ impl PluginRegistry {
             .ok_or_else(|| PluginError::ConnectorNotFound { id: id.to_string() })?;
         let plugin_id = plugin.plugin_id();
         let max_items = req.max_items;
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| plugin.fetch(req)));
-        match result {
-            Ok(Ok(mut resp)) => {
+        match call_plugin(plugin_id, || plugin.fetch(req)) {
+            Ok(mut resp) => {
                 let cap = max_items as usize;
                 if resp.items.len() > cap {
                     let dropped = resp.items.len() - cap;
@@ -219,21 +204,20 @@ impl PluginRegistry {
                 }
                 Ok(resp)
             }
-            Ok(Err(e)) => Err(e),
-            Err(panic) => {
-                let message = panic_message(&panic);
-                tracing::warn!(
-                    plugin_id = %plugin_id,
-                    message = %message,
-                    "connector panicked"
-                );
-                Err(PluginError::Panicked { plugin_id, message })
+            Err(e) => {
+                if let PluginError::Panicked { message, .. } = &e {
+                    tracing::warn!(
+                        plugin_id = %plugin_id,
+                        message = %message,
+                        "connector panicked"
+                    );
+                }
+                Err(e)
             }
         }
     }
 
-    /// Enricher ids in registration order — used by `EXTRACTOR_LIST`
-    /// over the wire and by admin tools.
+    /// Enricher ids in registration order.
     #[must_use]
     pub fn enricher_ids(&self) -> Vec<&'static str> {
         self.enrichers.iter().map(|p| p.plugin_id()).collect()
@@ -263,11 +247,11 @@ impl PluginRegistry {
         self.connectors.len()
     }
 
-    /// Call `shutdown` on every registered plugin. Errors are logged
-    /// but do not propagate.
+    /// Call `shutdown` on every registered plugin, logging errors and
+    /// panics and continuing with the remaining plugins.
     pub fn shutdown_all(&self) {
         for plugin in &self.enrichers {
-            if let Err(e) = plugin.shutdown() {
+            if let Err(e) = call_plugin(plugin.plugin_id(), || plugin.shutdown()) {
                 tracing::warn!(
                     plugin_id = %plugin.plugin_id(),
                     error = %e,
@@ -276,7 +260,7 @@ impl PluginRegistry {
             }
         }
         for plugin in self.connectors.values() {
-            if let Err(e) = plugin.shutdown() {
+            if let Err(e) = call_plugin(plugin.plugin_id(), || plugin.shutdown()) {
                 tracing::warn!(
                     plugin_id = %plugin.plugin_id(),
                     error = %e,
@@ -285,6 +269,24 @@ impl PluginRegistry {
             }
         }
     }
+}
+
+fn call_plugin<T>(
+    plugin_id: &'static str,
+    call: impl FnOnce() -> PluginResult<T>,
+) -> PluginResult<T> {
+    contain(|| {
+        std::panic::catch_unwind(AssertUnwindSafe(call)).map_err(|payload| {
+            PluginError::Panicked {
+                plugin_id,
+                message: panic_message(&payload),
+            }
+        })?
+    })
+    .map_err(|panic| PluginError::Panicked {
+        plugin_id,
+        message: panic.to_string(),
+    })?
 }
 
 /// Bridge to the pipeline's `EnricherHook` trait. Letting the
@@ -356,13 +358,12 @@ mod tests {
 
     fn em(text: &str) -> ExtractedItem {
         ExtractedItem::EntityMention(EntityMention {
-            entity_type_qname: "brain:Person".into(),
+            entity_type_qname: "fixture:Person".into(),
             text: text.into(),
             start: 0,
             end: text.len(),
             confidence: 0.5,
             extractor_id: 1,
-            extractor_version: 1,
         })
     }
 

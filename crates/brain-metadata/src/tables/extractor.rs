@@ -29,13 +29,14 @@ pub const EXTRACTORS_TABLE: TableDefinition<'static, u32, ExtractorDefinition> =
 /// The mark is a singleton because [`EXTRACTORS_TABLE`] is keyed on the bare
 /// id: one id space is shared by every namespace and space in the store.
 ///
-/// A store written before the mark existed has no row. The allocator then
-/// seeds the mark from the highest live id, so numbering continues above the
-/// extractors already on disk.
+/// The row is written with the store's first extractor id. A store with no
+/// row has issued none; one with no row but extractor rows, or audit rows in
+/// [`EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE`](crate::tables::audit::EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE),
+/// lost it, and the allocator refuses it.
 pub const EXTRACTOR_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
     TableDefinition::new("extractor_id_high_water");
 
-/// `extractors_by_scope` — secondary index for `("namespace:name", space)
+/// `extractors_by_scope` — secondary index for `(space, "namespace:name")
 /// → ExtractorId`.
 ///
 /// An extractor is a rule about how text becomes structure, and two
@@ -45,9 +46,9 @@ pub const EXTRACTOR_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
 /// [`crate::tables::scope::SPACE_BASE`] is the tenant-wide declaration every
 /// space falls back to.
 ///
-/// Keyed qname-first so every space's entry for one name is a contiguous
-/// range, which is what makes removing a row's whole index cheap.
-pub const EXTRACTORS_BY_SCOPE_TABLE: TableDefinition<'static, (&str, [u8; 16]), u32> =
+/// Keyed by space first so one space's declarations are a contiguous range
+/// a space erase removes without traversing another space's.
+pub const EXTRACTORS_BY_SCOPE_TABLE: TableDefinition<'static, ([u8; 16], &str), u32> =
     TableDefinition::new("extractors_by_scope");
 
 /// A registered extractor. `(namespace, name)` is unique within a
@@ -119,6 +120,7 @@ mod tests {
     use super::*;
     use crate::tables::fresh_db;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn extractor_definition_round_trips_through_redb_preserving_fields() {
@@ -142,7 +144,7 @@ mod tests {
         {
             let mut t = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
             t.insert(
-                &(ex.qname().as_str(), crate::tables::scope::SPACE_BASE),
+                &(crate::tables::scope::SPACE_BASE, ex.qname().as_str()),
                 &ex.extractor_id,
             )
             .unwrap();
@@ -158,7 +160,7 @@ mod tests {
 
         let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
         let id_from_idx = idx
-            .get(&("acme:person_mentions", crate::tables::scope::SPACE_BASE))
+            .get(&(crate::tables::scope::SPACE_BASE, "acme:person_mentions"))
             .unwrap()
             .unwrap()
             .value();

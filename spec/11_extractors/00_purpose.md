@@ -1,6 +1,6 @@
 # 11. Extractors
 
-> **TL;DR.** Three-tier pipeline that derives Entities, Statements, and Relations from Memories. **Extractors are always wired** — every shard runs them on every ENCODE regardless of whether a user schema is declared. All three tiers run **asynchronously** in the per-shard extractor worker — ENCODE enqueues the memory and acknowledges, then the worker runs pattern (regex, tens of microseconds, free) → classifier (pinned model, milliseconds, cheap) → LLM (cached, hundreds of milliseconds to seconds, dollar-significant) over it, with per-call cost accounting, schema-validated output, and a per-call cache keyed by `(input_hash, extractor_version, model_version)`. Spend is **tracked, never rationed** — the key is the tenant's. A failing memory retries under a bounded, widening budget and then gives up with a durable terminal audit row rather than retrying forever. No extractor output exists when ENCODE returns. Persistence is **per-entity gated**: an extracted entity / statement / relation whose type exists in some active schema namespace is persisted; one whose type is undeclared is silently dropped (extraction is best-effort). All three tiers are always-on (no per-tier enable flag — extraction is architectural, like the embedder); a tier that fails to load at shard spawn → `ShardError::ExtractorInitFailed`. All tiers are required to be idempotent. Built-in extractors ship for common entity types, temporal expressions, and basic relations.
+> **TL;DR.** Three-tier pipeline that derives Entities, Statements, and Relations from Memories. **Extractors are always wired** — every shard runs them on every ENCODE regardless of whether a user schema is declared. All three tiers run **asynchronously** in the per-shard extractor worker — ENCODE enqueues the memory and acknowledges, then the worker runs pattern (regex, tens of microseconds, free) → classifier (pinned model, milliseconds, cheap) → LLM (cached, hundreds of milliseconds to seconds, dollar-significant) over it, with per-call cost accounting, schema-validated output, and a per-call cache keyed on four components — `(input_hash, extractor_id, model_id, credential_scope)`. Spend is **tracked, never rationed** — the key is the tenant's. A failing memory retries under a bounded, widening budget and then gives up with a durable terminal audit row rather than retrying forever. No extractor output exists when ENCODE returns. Persistence is **per-entity gated**: an extracted entity / statement / relation whose type exists in some active schema namespace is persisted; one whose type is undeclared is silently dropped (extraction is best-effort). All three tiers are always-on (no per-tier enable flag — extraction is architectural, like the embedder); a tier that fails to load at shard spawn → `ShardError::ExtractorInitFailed`. All tiers are required to be idempotent. Built-in extractors ship for common entity types, temporal expressions, and basic relations.
 
 ## Status
 
@@ -14,9 +14,13 @@
 
 ## What this spec defines
 
-The three-tier extractor pipeline that turns raw Memory text into typed Entities, Statements, and Relations: pattern matching (Tier 1) → GLiNER classifier (Tier 2) → LLM (Tier 3). Includes the resolver gauntlet (surface name → `EntityId`), per-extraction audit, idempotency cache, prompt-caching scaffolding, and the plugin surface (enricher + connector hooks).
+The three-tier extractor pipeline that turns raw Memory text into typed Entities, Statements, and Relations: pattern matching (Tier 1) → classifier (Tier 2) → LLM (Tier 3). Includes the resolver gauntlet (surface name → `EntityId`), per-extraction audit, idempotency cache, prompt-caching scaffolding, and the plugin surface (enricher + connector hooks).
 
-The pipeline's design goal: **reject ~80-90% of naive candidates before storage**. The cheaper tiers handle the bulk; the LLM tier only sees what survives. This is the cost moat against extract-everything-via-LLM systems.
+### A design goal, not a measurement
+
+The pipeline is **designed to reject the large majority of naive candidates before storage** — the target is on the order of 80-90%. The cheaper tiers handle the bulk; the LLM tier only sees what survives. That is the cost moat against extract-everything-via-LLM systems.
+
+**This figure has not been measured.** It is a design target for the pipeline, not an observed rejection rate, and it must not be quoted anywhere as one — not as "junk rejection ~90%", not as a benchmark result, not in customer-facing material. Until the rejection rate is measured on a named corpus and that measurement is published with its methodology, the only honest statement is that the pipeline is built to reject most candidates cheaply.
 
 ## Always-on, persistence-gated
 
@@ -31,7 +35,11 @@ ENCODE → extract (pattern → classifier → LLM tiers per config)
              → drop silently (best-effort)
 ```
 
-The seeded `brain:` system namespace already declares the common entity types (Person, Place, Organization) the built-in extractors target, so even shards without any user `SCHEMA_UPLOAD` produce useful typed-graph rows. Adding a user namespace declaring `Project` (say) extends the persisted set — extracted Person candidates still land via `brain:Person`, and extracted Project candidates now also land via `acme:Project`.
+The system schema supplies span detector prompts for named people, organisations
+or groups, places, things or products, date or time expressions, and quantities.
+The detector reads the effective schema's prompts for each attempt. Users can
+add or override labels and declare entity types for their domain.
+
 
 ### All tiers are always-on (no gate)
 
@@ -40,7 +48,7 @@ populates the typed graph that reads fuse, so a write with extraction disabled w
 leave graph-backed reads silently incoherent; extraction is therefore architectural
 (always-on), like the embedder and write-time HyPE, not a deploy-time toggle.
 
-- A tier that fails to load at shard spawn (pattern regex compile error, classifier model file missing / weights corrupt) is a hard spawn failure: `ShardError::ExtractorInitFailed { tier, source }`. The shard refuses to start rather than running with a quietly-missing tier. The classifier's model (GLiNER) is a hard boot requirement, exactly like the embedder, and the shipped image bundles it for that reason.
+- A pattern initialization failure is a hard shard spawn failure. The extraction worker starts on demand, verifies the configured bundle on its first batch, and returns a retryable error on a load failure.
 - **The LLM tier's credential is not a boot-time concern.** It is resolved *per namespace*, from Brain's own credential store, at the moment a request names its namespace — so the serving credential is not knowable at startup and a keyless boot is the correct shape: no shard refuses to start over a missing tenant key. Two things do happen at startup — opening the credential store and loading its sealing key is fatal, because a server that came up unable to hold a credential would accept registrations it could not persist; and extractor materialization probes the system namespace so a deployment with no key at all still gets an operator diagnostic, registering the extractor degraded with a reason rather than failing per write. See §"The LLM tier's credential" below.
 - There is no `has_llm_extractor` planning input and no `[extractors.<tier>].enabled` config. `GET_CAPABILITIES` (§04/03) reports extraction as always-live.
 
@@ -94,7 +102,7 @@ Rotation needs no coordination: the id of the key that sealed a row travels in t
 
 ### Every LLM consumer resolves the same way
 
-There is no privileged consumer of a *credential*. Write-time HyPE, the extractor's LLM tier, the entity disambiguator's second-opinion pass, and the consolidation summarizer's `llm` backend all resolve through the same `LlmCredentialResolver`, keyed by the namespace of the data they are about to act on. The summarizer's `ollama` backend is the one exception, and it is not one in substance: it calls an operator-run local endpoint that takes no key, so there is no authority to resolve and no tenant to bill.
+There is no privileged consumer of a *credential*. Write-time HyPE, the extractor's LLM tier, the entity disambiguator's second-opinion pass, and consolidation all resolve through the same `LlmCredentialResolver`, keyed by the namespace of the data they are about to act on.
 
 A consumer that cannot name a namespace cannot make an LLM call. That is the intended consequence: if a piece of work is not attributable to a tenant, there is no one whose key should pay for it.
 
@@ -127,17 +135,21 @@ Because the store is local, a definitive answer costs one point read and needs n
 
 A namespace with no registered key is not a boot-time concern. It is a **refused write**: the gate reads the local store before any derivation runs, gets a definitive answer, and returns `LlmCredentialMissing` with a reason the tenant can act on. HyPE and extraction both need the key, so admitting the write would store text with no questions, entities or statements — stored-looking, and quietly degrading recall.
 
-The per-stage report — `StageOutcome::Failed` with a reason on the `StageCompleted` event — carries the *other* case: a write that was admitted and then degraded, which is an unresolvable credential or a deployment with no credential store at all.
+When an admitted write degrades because its credential is unresolved or the
+deployment has no credential store, the encode trace reports
+`EncodeTraceStageStatus::Failed` with the stage's reason. The lifecycle
+journal reports `Failed{stage, cause}` and then `Halted` after outstanding
+work drains.
 
 ### Cache isolation
 
-The LLM response cache is keyed by `(input_hash, extractor_id, extractor_version, model)`, a tuple with no tenant component. Sharing a row across credentials means one tenant's key pays for a completion another tenant then gets free. A **credential scope** therefore enters the cache key, derived from the namespace that registered the credential — never from the key itself, which is hashed into persisted rows and shown in diagnostics.
+The LLM response cache is keyed by `(input_hash, extractor_id, model)`, a tuple with no tenant component. Sharing a row across credentials means one tenant's key pays for a completion another tenant then gets free. A **credential scope** therefore enters the cache key, derived from the namespace that registered the credential — never from the key itself, which is hashed into persisted rows and shown in diagnostics.
 
 It is **never derived from key material**, and under this invariant it could not be: no key material exists in the process to derive it from. The scope is hashed into persisted rows and surfaces in diagnostics, so even if a key were available it would be the wrong input — the rule and the structure agree, which is what makes it hold.
 
 The scope is placed **last** in the key so the TTL sweeper can still resolve a hint back to a prefix range.
 
-There is no cache migration. A cache file written before per-namespace credentials is **refused, not adopted**: its rows cannot say which credential paid for them, so serving them is exactly the cross-tenant reuse the scope exists to prevent.
+The cache reader requires a credential-scoped key for every entry.
 
 ## Purpose
 
@@ -190,8 +202,8 @@ Limitations: regex is brittle. Can't handle paraphrase, declension, or semantic 
 ```
 define extractor reporting_lines {
     kind: classifier
-    target: relation reports_to
-    model: "brain-reporting-line-classifier-v3"
+    target: relation managed_by
+    model: "brain-reporting-line-classifier"
     feature_extraction: builtin     # builtin | custom_function_id
     confidence_threshold: 0.8
     trigger: on encode where memory.text matches ".*report.*to.*|.*manager.*"
@@ -199,16 +211,18 @@ define extractor reporting_lines {
 ```
 
 Classifier semantics:
-- A pinned, deterministic model. Could be a fine-tuned BERT-like, a small LSTM, or a logistic regression. The model lives in `models/` directory of Brain.
-- Inputs: memory text + extracted features (NER results, etc.).
-- Output: structured prediction with confidence.
-- Determinism: pinned weights + pinned tokenizer + pinned random seed → identical output across runs.
+- A pinned model bundle with its tokenizer and checkpoint. The shipped image installs it under `/opt/brain/models/<model>`.
+- Inputs: the memory text, plus the label set for this call — the entity-type names the active schema declares.
+- Output: scored spans above the acceptance floor, as entity mentions.
+- Determinism: pinned weights and pinned tokenizer → identical output across runs.
 
 Cost: bounded by model size and CPU. Typically 1-10 ms per memory on a CPU. It runs in the background extractor worker (after the pattern tier), never on the ENCODE path.
 
-The tier is **live in v1.0** — both the entity-mention head and the statement-kind head (Fact / Preference / Event) run a real forward pass over the shared GLiNER encoder. Earlier phases shipped the head wired but degraded; v1.0 is the first cut where the statement-kind classification gate fires before the LLM tier on the hot path.
+**The tier emits entity mentions and nothing else.** There is no statement-kind head: no second head shares the extraction encoder, and no forward pass predicts Fact / Preference / Event. Statement kinds are decided by rule, not by a model. Nor does this tier gate anything "on the hot path" — the whole pipeline runs after the write is acknowledged, so no extractor decision is on a caller's path at all.
 
-Limitations: needs training data. Brain doesn't train classifiers; users bring pre-trained models (or use defaults shipped with Brain for common cases like NER and sentiment).
+Two conditions register the tier **degraded**: no model path configured or a load failure, and a model with an empty entity-type snapshot, which leaves nothing to classify against. Each dispatch then returns a skip that names which of the two it was. Not being configured is not a failure — no inference was attempted, so nothing was dropped.
+
+Limitations: the tier can only find entity types it is told to look for, so a type absent from every active schema is invisible to it. It needs no training data and Brain trains nothing — that is the point of a zero-shot model, and it is why adding an entity type takes a schema upload rather than a retrain.
 
 ## LLM extractors
 
@@ -239,7 +253,7 @@ LLM semantics:
 - The LLM is called via a pluggable backend: API (Anthropic, OpenAI) or local (llama.cpp, vLLM).
 - Output must validate against the declared JSON schema. If it doesn't, retry once (with the validation error in the prompt). If still invalid, drop and log.
 - Output is parsed into Entities/Statements/Relations per the target declaration.
-- Result is cached by `(input_hash, extractor_version, model_version)`.
+- Result is cached by `(input_hash, model_version)`.
 
 Cost: dollar-significant, and **tracked rather than capped**. Brain is BYOK — the key that pays belongs to the tenant — so no figure refuses a call. Each call's actual cost is priced from the provider's reported token usage and recorded on the memory's audit row; see [`./01_extractor_tiers.md`](./01_extractor_tiers.md) §22 for the rate table, the two durable spend stores, and the `cost_budget:` field the grammar accepts but nothing enforces.
 
@@ -257,13 +271,12 @@ All three extractor kinds are required to be idempotent under their declared inp
 fn extract(memory: &Memory, extractor: &Extractor) -> ExtractionResult
 ```
 
-Inputs: `(memory.id, memory.text_hash, extractor.id, extractor.version, schema.version)`.
+Inputs: `(memory.id, memory.text_hash, extractor.id, schema.version)`.
 
 Outputs: the same set of Entities, Statements, Relations, with identical IDs (if the resolution paths are deterministic).
 
 Brain uses this to support:
 - Replay: re-run an extractor over a memory; if anything is missing, fill in.
-- Migration: re-run a new extractor version; results compared to old; supersession applied.
 
 For LLM extractors, idempotency is enforced via cache. If the cache is dropped or expired, the LLM may produce a slightly different output, which is treated as supersession.
 
@@ -276,7 +289,6 @@ struct ExtractionAudit {
     id: AuditId,
     memory_id: MemoryId,
     extractor_id: ExtractorId,
-    extractor_version: u32,
     schema_version: u32,
     started_at: u64,
     completed_at: u64,
@@ -309,7 +321,6 @@ What *is* bounded is work, not money: a memory whose extraction keeps failing wa
 trigger: on encode where memory.kind = episodic
 trigger: on encode where memory.text matches ".*meeting.*"
 trigger: on demand                    # not triggered by writes; user invokes
-trigger: on schema_change             # run on schema upgrades for migration
 trigger: periodic at "0 0 * * *"      # cron, for batch jobs
 ```
 
@@ -319,9 +330,9 @@ Multiple triggers per extractor are AND-ed. Brain evaluates them in the worker l
 
 1. **Declared**: schema uploaded; extractor registered.
 2. **Active**: triggers fire; extractor runs.
-3. **Updated**: schema reuploaded with modified extractor (e.g., new prompt). Version bumps. Old outputs flagged stale. Migration plan generated.
+3. **Updated**: a schema revision can change an extractor definition for subsequent runs.
 4. **Disabled**: extractor set inactive in schema. Stops running. Existing outputs retained.
-5. **Removed**: extractor deleted from schema. Outputs retained or tombstoned per migration plan.
+5. **Removed**: extraction stops for a declaration outside the active schema.
 
 ## Built-in extractors
 

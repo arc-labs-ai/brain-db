@@ -12,43 +12,36 @@ description = "The Brain cognitive substrate server."
 name = "brain-server"
 path = "src/main.rs"
 
-[[bench]]
-name = "embed_contention"
-harness = false
-
-[[bench]]
-name = "embed_batch_window"
-harness = false
-
-[[bench]]
-name = "write_path_concurrency"
-harness = false
-
 [features]
-default = []
-# Feature-gated LLM summarizers. Both pull `reqwest` (with rustls-tls,
-# reusing the connection layer's vendored stack). Default off: the
-# substrate works without consolidation.
-# The LLM-backed summarizer reuses brain-llm's provider clients, so it
-# needs no HTTP stack of its own.
-summarizer-llm = []
-summarizer-ollama = ["reqwest"]
+# Opt-in cross-encoder rerank; the default build loads no reranker.
+rerank = ["dep:brain-rerank", "brain-ops/rerank"]
+default = ["telemetry"]
+telemetry = ["brain-telemetry/telemetry", "brain-storage/telemetry", "dep:reqwest"]
+wal-crash-test-hooks = []
+# Test-only seams: a pinnable request clock, a held processing lag and a held
+# Committing window (`shard::deterministic_hooks`). Off in every real build.
+deterministic-test-hooks = []
 
 [dependencies]
 # The import set is kept minimal so this crate compiles on non-Linux hosts.
 brain-crypto = { path = "../brain-crypto" }
+brain-blocking = { path = "../brain-blocking" }
 brain-core = { path = "../brain-core" }
 
-anyhow.workspace = true
 arc-swap.workspace = true
 base64.workspace = true
 blake3.workspace = true
 flume.workspace = true
+# `getrlimit` for the open-files limit the descriptor budget is a share of.
+libc.workspace = true
 parking_lot.workspace = true
+ciborium.workspace = true
+serde_bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
 thiserror.workspace = true
+time.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -65,22 +58,27 @@ uuid.workspace = true
 # (config, routing).
 [target.'cfg(target_os = "linux")'.dependencies]
 glommio.workspace = true
+backtrace.workspace = true
+perf-event-open.workspace = true
 brain-protocol = { path = "../brain-protocol" }
+brain-telemetry = { path = "../brain-telemetry" }
 brain-storage = { path = "../brain-storage" }
 brain-metadata = { path = "../brain-metadata" }
 brain-extractors = { path = "../brain-extractors" }
 # Shard startup builds the LLM model router + per-shard cache.
 brain-llm = { path = "../brain-llm" }
 brain-index = { path = "../brain-index" }
+tantivy.workspace = true
 brain-embed = { path = "../brain-embed" }
 brain-planner = { path = "../brain-planner" }
 brain-ops = { path = "../brain-ops" }
-brain-rerank = { path = "../brain-rerank" }
+brain-rerank = { path = "../brain-rerank", optional = true }
 brain-workers = { path = "../brain-workers" }
 # `extract --backfill` walks `memories` + `texts` redb tables directly
 # inside the shard executor (avoiding the cost of a full dispatch
 # round-trip for what is a maintenance op).
 redb = { workspace = true }
+tempfile.workspace = true
 # The admin server is built on brain-http (hyper-based).
 brain-http = { path = "../brain-http", features = ["server"] }
 # Hyper types referenced directly from admin handlers + the metrics
@@ -97,7 +95,18 @@ rustls.workspace = true
 rustls-pemfile.workspace = true
 socket2.workspace = true
 
+futures-lite = { workspace = true }
+
+# A minted key's raw secret is held in a wrapper that clears itself on
+# drop, matching how brain-metadata holds tenant provider keys.
+zeroize.workspace = true
+
 [dev-dependencies]
+brain-planner = { path = "../brain-planner", features = ["proof-test-observer"] }
+# Tests open fixture stores and shards through each crate's `test_support`.
+brain-metadata = { path = "../brain-metadata", features = ["test-support"] }
+brain-workers = { path = "../brain-workers", features = ["test-support"] }
+brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk", rev = "515188a50c1a161d364a280c4caccd4c4241e1d5", default-features = false }
 tempfile.workspace = true
 tokio = { workspace = true, features = [
   "rt",
@@ -110,6 +119,7 @@ proptest.workspace = true
 # Connection layer integration tests need to drive a TLS client over the
 # wire protocol directly.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+brain-metadata = { path = "../brain-metadata", features = ["lexical-projection-work", "test-hooks"] }
 tokio-rustls.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
@@ -118,3 +128,8 @@ rcgen.workspace = true
 redb.workspace = true
 brain-storage = { path = "../brain-storage" }
 tracing.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "space_exchange_recall"
+harness = false

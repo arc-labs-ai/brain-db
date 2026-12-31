@@ -4,13 +4,13 @@ What can go wrong with the concurrency model and how Brain handles it.
 
 ## 1. Reader sees stale state
 
-**Failure mode.** A reader's snapshot of HNSW (or other published state) is older than the writer's current state.
+**Failure mode.** A reader holds a published index generation older than the one now current.
 
-**Detection.** This isn't a failure — it's the protocol's eventual consistency. Detection isn't necessary.
+**Detection.** Not a failure, and not even a staleness window for writes: a reader searches the published generation **merged with the pending buffer**, so a vector written after that generation was published is still found. Publication is a structure-and-cost concern, not a visibility gate.
 
-**Response.** None. The reader returns results consistent with the snapshot. Subsequent reads see fresher state once the next publication happens.
+**Response.** None. The reader's generation is immutable for as long as it holds it, which is the guarantee rather than a limitation.
 
-**Operator action.** None. If the staleness window is too wide, tune the publication interval.
+**Operator action.** None, and **there is no publication interval to tune** — nothing publishes on a timer. The one visibility lag that is real is lexical, not semantic: a memory's tantivy entry waits on the group commit (`[index] tantivy_commit_ms`, 1 s), which is why a write-then-recall returns the new memory 47 times in 57 rather than always.
 
 ## 2. Writer can't make progress
 
@@ -43,11 +43,11 @@ What can go wrong with the concurrency model and how Brain handles it.
 **Detection.** The writer task's publish operation returns an error.
 
 **Response.**
-- The writer continues with the old state.
-- New writes go to the pending buffer; will be included in the next publication.
-- Logs an error.
+- The old generation stays published and keeps serving. A publish happens only on success, so a failed one changes nothing.
+- The pending buffer is **not** drained, so nothing that was waiting to be folded in is lost. Writes keep landing in it and keep being searched.
+- The maintenance worker records the error (`brain_worker_errors_total{worker="hnsw_maintenance"}`) and retries on its next five-minute cycle.
 
-**Operator action.** Address memory pressure. Brain may degrade gracefully (writes queue up) until memory is freed.
+**Operator action.** Address memory pressure. **Nothing bounds a rebuild's memory** — there is no cap and no abort path — so under sustained pressure the rebuild keeps failing on that cadence. The pending tier grows meanwhile and is brute-forced on every search, so read latency degrades gradually rather than reads failing. Pausing the worker stops the retry loop; `POST /v1/rebuild-ann` forces an attempt.
 
 ## 5. Cross-task race condition
 
@@ -56,9 +56,11 @@ What can go wrong with the concurrency model and how Brain handles it.
 **Detection.** Hard. Manifests as wrong results, data inconsistency, panics, or memory corruption.
 
 **Response.**
-- Brain has invariant checks that fire on inconsistencies.
-- Severe cases (memory corruption) cause panics.
-- Less severe cases (slight data drift) are logged.
+- Memory corruption is not reachable through Brain's own concurrency primitives: no structure is mutated in place under a reader, and no `unsafe` deferred destruction exists to get wrong. A race here produces a wrong answer, not a dangling pointer.
+- Rust's type system carries most of the enforcement: the writer handle is deliberately not `Clone`, and `OpsContext` is `!Send`, so neither a second writer nor a cross-thread reach is expressible.
+- Counter drift specifically is detected and repaired, by the counter-reconciliation worker. Any nonzero repair rate is a bug signal.
+
+**There is no general invariant-check layer** that fires on inconsistency, and no runtime assertion behind the one-writer rule (§9).
 
 **Operator action.** Report the bug. Restart the shard.
 
@@ -66,14 +68,11 @@ What can go wrong with the concurrency model and how Brain handles it.
 
 **Failure mode.** Two tasks each hold a resource the other needs; both wait forever.
 
-**Detection.** Tasks are stuck; no progress.
+**Detection.** Tasks are stuck and no progress is made. For a worker, `brain_worker_last_run_unixtime` stagnates. For a request task, there is no signal at all.
 
-**Response.**
-- Task-level timeouts fire after the configured limit (default 30 sec).
-- The stuck task is cancelled.
-- Other tasks continue.
+**Response.** **None.** There is no task-level timeout, no configured limit, and no cancellation of a stuck task — those do not exist anywhere in the tree. A deadlocked shard stays deadlocked until the process is restarted.
 
-**Operator action.** Investigate. Brain's design uses few locks (one writer per shard, lock-free reads); deadlocks should be rare. The one that is structurally reachable is §9 — an await inside the write transaction. Each is a bug to fix.
+**Operator action.** Restart the shard, then investigate. Brain's design uses few locks (one writer per shard, lock-free reads), so a classical two-lock deadlock has little surface. The one that is structurally reachable is §9 — an await inside the write transaction — and it is a hang rather than a slow path. Code review of the transaction body is the only thing standing in front of it.
 
 ## 7. Reader starvation
 
@@ -146,11 +145,11 @@ let lock = mutex.lock().await;
 expensive_op().await;          // expensive_op needs the lock too. Deadlock.
 ```
 
-**Detection.** Tasks stuck; timeouts fire.
+**Detection.** Tasks stuck, with no timeout to fire and nothing to report it (§6).
 
-**Response.** Timeout cancels the task.
+**Response.** None at runtime. The task waits forever and holds whatever it holds.
 
-**Operator action.** Code review and tests catch these. They're bugs to fix.
+**Operator action.** Code review and tests catch these ahead of time; that is the whole of the defence. Note that Brain avoids blocking locks almost entirely, so the realistic shape of this bug here is §9's — a yield inside a region whose correctness depends on not yielding — rather than a mutex cycle.
 
 ## 12. Glommio executor crash
 
@@ -159,47 +158,42 @@ expensive_op().await;          // expensive_op needs the lock too. Deadlock.
 **Detection.** All tasks on the shard stop; no progress.
 
 **Response.**
-- Brain's main thread observes the shard going dark.
-- Auto-restart of the shard's executor (in some configurations).
-- Otherwise: the shard is offline; manual intervention needed.
+- The shard's request channel closes, its receive loop exits, and the shard is gone until the process restarts.
+- **There is no auto-restart**, in any configuration: nothing supervises a shard's executor and nothing respawns one.
+- A shard that dies *during spawn* is caught: readiness is signalled only once the WAL is open, and an executor thread exiting before it signalled fails the spawn rather than leaving a dead shard serving requests.
+- Durability is unaffected. On restart, recovery replays the WAL from the checkpoint's `durable_lsn`, and the watermark's contiguous-prefix property means nothing acked is skipped.
 
-**Operator action.** Investigate via logs. Restart Brain process if the shard's executor can't be revived.
+**Operator action.** Restart the Brain process and investigate via logs. A single shard cannot be revived on its own.
 
-## 13. CPU pinning failure
+## 13. CPU pinning is not used
 
-**Failure mode.** Glommio can't pin to the assigned CPU (e.g., the CPU is offline, taskset constraints).
+**Brain does not pin shards to cores.** Every shard's executor is created with `Placement::Unbound`, so the OS schedules its thread on whatever core is free, and there is no pinning failure mode to handle.
 
-**Detection.** Glommio reports an error during executor creation.
+`Placement::Fixed` is not reachable from configuration: it was available only through a spawn-config field that defaulted to none, that the spawn path never set, and that no configuration key fed — so no deployment could ask for a pinned shard.
 
-**Response.**
-- The shard fails to start.
-- Logs an error.
+The consequence for capacity planning: a shard is a thread, not a reserved core. Treat shard count as thread count.
 
-**Operator action.** Adjust CPU pinning configuration. Linux's `lscpu` shows available CPUs.
+Operator-selectable pinning is a design goal, not shipped.
 
-## 14. NUMA traversal
+## 14. NUMA placement is not managed
 
-**Failure mode.** Despite CPU pinning, memory accesses cross NUMA domains. Latency rises ~3×.
+**There is no NUMA-aware code in Brain.** Nothing pins memory allocation to an executor's node, nothing detects a cross-domain access, and nothing warns about one — Glommio's own facilities for this are not used, because the executor is unbound in the first place (§13).
 
-**Detection.** Performance regression; NUMA-aware monitoring tools (numastat).
+On a multi-socket host, memory and the thread touching it may therefore end up in different domains, and the cost of that would show as a latency regression with no signal from Brain naming the cause. Diagnosing it means external tooling (`numastat`), and mitigating it means constraining the whole process from outside — a `taskset` or a cpuset around Brain, not a Brain setting.
 
-**Response.**
-- Brain pins memory allocation to the same NUMA node as the executor (Glommio supports this).
-- If misconfigured, Brain logs warnings.
+NUMA-aware placement is a design goal, not shipped.
 
-**Operator action.** Configure shard placement to keep CPU and memory on the same NUMA domain.
+## 15. Shard count versus core count
 
-## 15. The "too many shards" problem
+**Failure mode.** More shards than cores, so shard threads contend for CPU.
 
-**Failure mode.** Brain is configured with more shards than CPU cores; some shards share cores.
-
-**Detection.** Per-shard latency varies; some shards are slower.
+**Detection.** Per-shard latency varies; some shards are slower than others.
 
 **Response.**
-- Glommio handles shared cores fairly.
-- Throughput per shared shard is roughly half.
+- The OS scheduler arbitrates, since nothing is pinned (§13). Brain does nothing about it.
+- Each shard still has its own executor, arena, WAL, metadata store and index, so correctness is unaffected — only throughput per shard.
 
-**Operator action.** Match shard count to core count. Brain's recommended ratio is one shard per core.
+**Operator action.** Keep `[storage] shard_count` at or below the core count; one shard per core is the intended ratio. Note that this is a *thread* count, not a reservation: background workers share each shard's thread with its request path rather than getting cores of their own, so there is no separate pool to budget for.
 
 ## 16. Recovery from concurrency-related crashes
 
@@ -215,12 +209,16 @@ expensive_op().await;          // expensive_op needs the lock too. Deadlock.
 
 ## 17. The "concurrent maintenance" subtlety
 
-**Failure mode.** A maintenance worker (e.g., HNSW rebuild) and a regular operation conflict.
+**Failure mode.** A maintenance worker (an index rebuild, a snapshot) and a regular operation overlap.
 
-**Detection.** Tested for in CI; production should not see issues.
+**Detection.** Not a failure. Nothing needs to be detected.
 
-**Response.**
-- Maintenance operations explicitly coordinate with ongoing work.
-- Atomic publication via ArcSwap ensures readers either see pre-maintenance or post-maintenance state, never both.
+**Response.** There is no coordination to run, and **that is the design** rather than a gap:
 
-**Operator action.** None.
+- A rebuild publishes a whole new generation through `ArcSwap`, so a reader sees the pre-rebuild generation or the post-rebuild one, never a mixture, and never a structure being edited underneath it.
+- A snapshot takes an `ArcSwap` load with no writer locking. It captures whichever generation it loaded; a rebuild publishing concurrently produces a generation the in-flight snapshot simply does not see. **Neither waits on the other**, and neither pauses writes.
+- Mid-rebuild writes are not lost: their inserts are in the pending buffer, which the publish folds in (see [`02_writer_model.md`](02_writer_model.md)).
+
+What *does* couple them is the thread, not correctness: a rebuild is CPU on the same executor, under the worker queue's 250-share allowance, and it is one indivisible unit that neither `max_runtime` nor the share split can interrupt.
+
+**Operator action.** None. Size the shard for the memory peak of §10.

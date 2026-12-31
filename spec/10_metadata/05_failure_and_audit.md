@@ -1,6 +1,6 @@
 # 10.05 Failure Modes and Audit
 
-> **TL;DR.** Metadata-store failure modes (redb file corruption, transaction abort, lock contention, schema-version mismatch) and the audit-table layout (extraction audit, resolution audit, merge log) that records every operationally-significant event.
+> **TL;DR.** Metadata-store failure modes (redb file corruption, transaction abort, lock contention, typed store admission failure) and the audit-table layout (extraction audit, resolution audit, merge log) that records every operationally-significant event.
 
 ## Failure Modes
 
@@ -75,19 +75,11 @@ What can go wrong with the metadata store and how Brain responds.
 
 **Operator action.** Investigate disk. May need to restore from backup if the corruption is widespread.
 
-## 6. Schema version mismatch
+## 6. Store admission failure
 
-**Failure mode.** The metadata file's storage format version is not the one this binary writes.
-
-**Detection.** On open, Brain reads the single version row from `__schema_meta` and compares it to its own (see [`02_table_layout.md`](02_table_layout.md) §6).
-
-**Response.** Brain refuses to open, in either direction, with a distinct error for each:
-- A **newer** file: the binary is older than the data it is being pointed at. The message names both versions and says to upgrade the substrate or restore from a compatible backup.
-- An **older** file: the message names both versions and says to delete the data directory and restart for a fresh database.
-
-Refusal is the whole design. There is no migration registry and no migration tool, so an older file has nowhere to go; opening it anyway is worse than refusing, because the failures it produces do not announce themselves as version problems. A `memory_artifacts` bundle that does not parse resolves to the default, so the inspect view of every stored memory comes back blank with nothing logged, and an rkyv row that does not resolve panics the reader — which the admin audit query and the audit sweeper both are.
-
-**Operator action.** For a newer file, upgrade Brain or point it at a file this binary wrote. For an older file, start from an empty data directory; there is nothing to migrate and nothing to recover in place.
+An invalid metadata store identity, scope or typed table definition refuses
+admission. The failure identifies the affected store. See
+[Store admission](02_table_layout.md#6-store-admission).
 
 ## 7. Open-time index construction failure
 
@@ -96,7 +88,7 @@ Refusal is the whole design. There is no migration registry and no migration too
 **Detection.** The error propagates out of the open path before the transaction commits.
 
 **Response.**
-- The open-time write transaction aborts, so the version stamp, the table materialization and the index rows all roll back together. The file is byte-identical to what it was before the open attempt.
+- The open-time write transaction aborts, so the table materialization and the index rows all roll back together. The file is byte-identical to what it was before the open attempt.
 - Brain refuses to start.
 
 These indexes are derived data, rebuilt from the primary rows exactly as the in-RAM indexes are, and the rebuild is idempotent — a no-op once the index holds a row. So a retry is free and a partial build is not a state the file can be left in.
@@ -220,7 +212,7 @@ These indexes are derived data, rebuilt from the primary rows exactly as the in-
 - If the deployment uses replication or snapshots, the operator restores.
 - Otherwise: data is lost.
 
-**Operator action.** Restore from snapshot. Brain doesn't have built-in replication in v1.
+**Operator action.** Restore from snapshot. Brain doesn't have built-in replication.
 
 ## 18. The error-reporting discipline
 
@@ -266,13 +258,12 @@ pub struct ExtractionAudit {
     pub audit_id_bytes: [u8; 16],       // UUIDv7
     pub memory_id_bytes: [u8; 16],
     pub extractor_id: u32,
-    pub extractor_version: u32,
     pub schema_version: u32,
     pub started_at_unix_nanos: u64,
     pub completed_at_unix_nanos: u64,
     pub status: u8,                     // extraction_status::*
     pub status_reason: String,          // empty on SUCCESS
-    pub outputs: Vec<OutputRef>,        // ≤ OUTPUTS_CAP (64); overflow → follow-on row (post-v1)
+    pub outputs: Vec<OutputRef>,        // ≤ OUTPUTS_CAP (64)
     pub cost_micro_usd: u64,            // 0 for pattern + classifier; the LLM tier fills it
     pub model_metadata: Vec<u8>,        // rkyv-archived blob; empty for non-LLM
     pub input_hash: [u8; 32],           // BLAKE3 of memory.text
@@ -411,7 +402,7 @@ Entity-merge history, and the record unmerge replays in reverse.
 
 ```rust
 pub const MERGE_LOG_TABLE:
-    TableDefinition<'static, (u64, [u8; 16]), MergeRecord> =
+    TableDefinition<'static, (u32, [u8; 16], u64, [u8; 16]), MergeRecord> =
     TableDefinition::new("merge_log");
 
 pub struct MergeRecord {
@@ -421,36 +412,46 @@ pub struct MergeRecord {
     pub merged_at_unix_nanos: u64,
     pub grace_period_until_unix_nanos: u64,
     pub confidence: f32,
-    pub reason: String,
+    pub reason: String,                                  // capped at 4 KiB
     pub actor_kind: u8,                                  // actor_kind::*
     pub actor_space_bytes: [u8; 16],
-    pub aliases_added: Vec<String>,                      // what the merged entity contributed
-    pub trigrams_added: Vec<[u8; 3]>,
-    pub attribute_conflicts: Vec<AttributeConflictRecord>,
     pub statements_rerouted: u32,
     pub relations_rerouted: u32,
-    pub mention_count_added: u32,
-    pub rerouted_statements: Vec<StatementReroute>,
+    pub rerouted_statements: Vec<StatementReroute>,      // row reroutes and every moved chain key
     pub rerouted_relations: Vec<RelationReroute>,
-    pub survivor_attributes_before: Vec<u8>,
+    pub settled_relations: Vec<RelationSettlement>,
+    pub rerouted_contests: Vec<ContestReroute>,
+    pub resettled_cells: Vec<CellResettle>,
+    pub moved_classes: Vec<ClassMove>,
     pub finalized: u8,
     pub unmerged_at_unix_nanos: u64,
     pub unmerged_by_actor_kind: u8,
     pub unmerged_by_space_bytes: [u8; 16],
 }
+
+pub struct StatementReroute {
+    pub statement_id_bytes: [u8; 16],
+    pub subject_changed: u8,                             // 1 iff the subject was re-pointed
+    pub object_changed: u8,                              // 1 iff the object Entity(merged) was re-pointed
+    pub old_version: u32,                                // pre-merge chain version
+    pub new_version: u32,                                // post-merge chain version
+    pub chain_root_bytes: [u8; 16],
+}
 ```
 
-The key is `(timestamp_unix_nanos, merge_id_bytes)`, so the table traverses in merge order and a grace-period unmerge can find the merges it may still reverse by range rather than by scan.
+The key is `(namespace_id, space_id, timestamp_unix_nanos, merge_id_bytes)`, so one space's merges are contiguous and traverse in merge order and a grace-period unmerge can find the merges it may still reverse by range rather than by scan.
 
-The row is not a summary. It carries the **exact per-row diff** a merge applied, because unmerge replays it rather than recomputing it: which aliases and trigrams the merged entity contributed, the survivor's attribute blob as it stood before, and per re-routed record the old and new version plus the chain root, so a statement's version-keyed chain row can be rewritten back to exactly where it was. Recomputing instead would have to re-derive symmetric relation canonicalisation and re-guess which of two coexisting values the merge had chosen.
+The row is not a summary. It carries the **exact per-row diff** a merge applied, because unmerge replays it rather than recomputing it. `rerouted_statements` records every statement chain key the merge moved, each with its chain root and its pre-merge and post-merge version — including chain-only entries whose statement row was already reclaimed but whose key the chain kept; both change flags are clear on such an entry. The list holds at most `MERGE_REROUTE_MAX_STATEMENTS` (4096) entries; a merge whose reverse record would need more is refused with `BoundExceeded` before any key moves, and a chain version that would pass `u32::MAX` is refused rather than saturated onto another key. Unmerge moves exactly the recorded keys back to their pre-merge versions. `statements_rerouted` counts only the statement rows the merge re-pointed. `rerouted_relations` records each relation's old and new endpoints, `settled_relations` each relation moved off its slot, with its holder and its pre-merge `superseded_by` and `valid_to`, `rerouted_contests` and `resettled_cells` the contest and currency changes in the survivor's cells, and `moved_classes` each class tag moved onto the survivor. Recomputing instead would have to re-derive symmetric relation canonicalisation and re-guess which of two coexisting values the merge had chosen.
 
-`actor_kind` is `SYSTEM` 0 (the resolver or a background worker) or `SPACE` 1 (an operator acting over the wire), with `actor_space_bytes` naming the space in the latter case. `AttributeConflictRecord` records each conflicting attribute with the `policy` that decided it — `SURVIVOR_WINS` 1, `MERGED_WINS` 2, `NEWEST_WINS` 3, `CONCAT_TEXT` 4, `REJECT_MERGE` 5 — and the `outcome` that followed: `KEPT_SURVIVOR` 1, `REPLACED_WITH_MERGED` 2, `CONCATENATED` 3. Both byte sets are stable.
+`actor_kind` is `SYSTEM` 0 (the resolver or a background worker) or `SPACE` 1 (an operator acting over the wire), with `actor_space_bytes` naming the space in the latter case. The byte values are stable.
+
+Unmerge finds the merged entity's live audit through `active_merge_by_entity`, which maps `(namespace, space, merged_entity)` to `(timestamp, merge_id)`. A merge writes the entry, and an unmerge or space erase removes it. A symmetric relation's reroute counts the endpoints the merge still owns. When an unmerge returns an endpoint, every still-active merge above it in the chain gives up one claim for that relation, so unmerging in any order restores each endpoint to its owner.
 
 ### 5.1 `ENTITY_MERGE_AUDIT_OVERFLOW`
 
 ```rust
 pub const ENTITY_MERGE_AUDIT_OVERFLOW:
-    TableDefinition<'static, ([u8; 16], u32), MergeAuditOverflow> =
+    TableDefinition<'static, (u32, [u8; 16], [u8; 16], u32), MergeAuditOverflow> =
     TableDefinition::new("entity_merge_audit_overflow");
 
 pub struct MergeAuditOverflow {
@@ -459,7 +460,7 @@ pub struct MergeAuditOverflow {
 }
 ```
 
-Keyed `(merge_id_bytes, chunk)`. A merge of two heavily-referenced entities re-routes more ids than belong inline in one `MergeRecord`, so the id lists spill here in chunks and the primary row stays a bounded read for every merge that did not need them.
+Keyed `(namespace_id, space_id, merge_id_bytes, chunk)`. No merge writes this table: a merge carries its reroute lists inline in its `MergeRecord`, bounded by `MERGE_REROUTE_MAX_STATEMENTS`. The table is declared and a space erase removes its scope's rows.
 
 ## 5a. `MERGE_REVIEW_QUEUE_TABLE`
 
@@ -490,7 +491,7 @@ pub struct MergeReviewProposal {
 
 Above the band the resolver auto-merges; below it, the candidate would be dropped and the signal lost. Parking the proposal takes the third option: the write proceeds under a freshly minted entity so nothing blocks, and a periodic worker re-checks the proposal as the entity HNSW grows. The two `last_recheck_*` fields are what make that re-check a decision rather than a guess — they say what the cosine was the last time anyone looked, and when.
 
-`status` is stable at `PENDING` 0, `AUTO_APPLIED` 1, `APPROVED` 2, `REJECTED` 3, `EXPIRED` 4, and `proposal_tier` at `EXACT` 1, `ALIAS` 2, `EMBEDDING` 3, `LLM` 4. Recording the proposing tier is what lets an operator read the signal's strength rather than only its score.
+`status` is stable at `PENDING` 0, `AUTO_APPLIED` 1, `APPROVED` 2, `REJECTED` 3, `EXPIRED` 4, `DISMISSED` 5, and `proposal_tier` at `EXACT` 1, `ALIAS` 2, `EMBEDDING` 3, `LLM` 4. Recording the proposing tier is what lets an operator read the signal's strength rather than only its score.
 
 The secondary index keys `(status_byte, proposal_id)` directly on the status byte, so the worker's "find pending" and an admin's "list pending" are the same range scan over `(PENDING, _)` instead of a read of every proposal.
 
@@ -503,8 +504,12 @@ Per [`./00_purpose.md`](./00_purpose.md) §"Retention":
 | `EXTRACTOR_AUDIT_TABLE` + indexes | 90 days |
 | `ENTITY_RESOLUTION_AUDIT_TABLE` | 90 days |
 | `MERGE_LOG_TABLE` | Forever |
+| `ENTITY_MERGE_AUDIT_OVERFLOW` | Forever (follows its merge row) |
+| `STATEMENT_CONTRADICTION_AUDIT_TABLE` | Forever |
 | `EXTRACTOR_PIPELINE_AUDIT_TABLE` | Forever |
 | `LLM_SPEND_TABLE` | Forever |
+
+The contradiction audit has no sweeper at all — it is not in the sweep path, so its rows accumulate for the life of the shard.
 
 The last two are not retention candidates, for different reasons.
 A pipeline audit row (§3) is load-bearing state, not a log: it is the
@@ -525,14 +530,14 @@ on a separate table and are never swept.
 Per the performance budgets in
 [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
 
-| Operation | p50 | p99 |
+| Operation | p50 target | p99 target |
 |---|---|---|
 | Audit-row write (primary + 3 indexes, single wtxn) | 200 µs | 1 ms |
 | `audit_by_memory(mem_id, limit=100)` | 500 µs | 2 ms |
 | `audit_by_extractor(ext_id, limit=100)` | 500 µs | 2 ms |
 | `audit_recent_failures(since, limit=100)` | 1 ms | 5 ms |
 
-Verified by the audit-table criterion bench.
+**Both columns are targets.** `crates/brain-metadata/benches/audit_ops.rs` exercises these operations under criterion, which reports a distribution for a microbenchmark in isolation — it is not a served-traffic percentile. No p99 for any of these has been measured on a running deployment.
 
 ## 8. Sample query
 

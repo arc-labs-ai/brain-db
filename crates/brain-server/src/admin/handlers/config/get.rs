@@ -1,4 +1,4 @@
-//! `GET /v1/config[?key=...]` — read the loaded config (or a subtree).
+//! `GET /v1/config[?key=...]` — read the effective config (or a subtree).
 //!
 //! Spec uses dotted paths like `workers.decay.interval`. We serialize
 //! the config to a `serde_json::Value`, walk by segment, and return
@@ -19,10 +19,11 @@ use hyper::body::Incoming;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::admin::handlers::config::walk;
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
+
+use super::walk;
 
 /// Object keys whose values are secrets and must never be serialized to a
 /// client. Matched case-insensitively, at any depth.
@@ -86,7 +87,13 @@ pub async fn get(
 ) -> brain_http::Result<Response<ResponseBody>> {
     let query_str = req.uri().query().unwrap_or("").to_owned();
     let key = query::config_key(&query_str).map(|s| s.to_owned());
-    let cfg_json = match serde_json::to_value(state.config.as_ref()) {
+    let boot = state.config.as_ref();
+    let effective = state.live_config().map(|live| {
+        let mut config = boot.clone();
+        live.overlay(&mut config);
+        config
+    });
+    let cfg_json = match serde_json::to_value(effective.as_ref().unwrap_or(boot)) {
         Ok(mut v) => {
             // Redact on the full tree BEFORE any subtree walk, so
             // `?key=llm.api_key` cannot bypass it.
@@ -95,7 +102,7 @@ pub async fn get(
         }
         Err(e) => {
             warn!(error = %e, "config serialize failed");
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config serialize failed\n",
             ));
@@ -106,7 +113,7 @@ pub async fn get(
         Some(path) => match walk(&cfg_json, path) {
             Some(v) => v.clone(),
             None => {
-                return Ok(text_response(
+                return Ok(error_response(
                     StatusCode::NOT_FOUND,
                     &format!("unknown config key `{path}`\n"),
                 ));
@@ -115,7 +122,12 @@ pub async fn get(
     };
     let body = match serde_json::to_string(&value) {
         Ok(s) => s + "\n",
-        Err(_) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "encode\n")),
+        Err(_) => {
+            return Ok(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encode\n",
+            ))
+        }
     };
     Ok(json_response(StatusCode::OK, body))
 }

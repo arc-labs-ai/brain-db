@@ -17,7 +17,9 @@
 //! the live writer's submit loop, and WAL recovery on shard startup.
 //! Same function, same wtxn type, exactly the same effects.
 
-use redb::WriteTransaction;
+use brain_metadata::db::MetadataReopenCause;
+use brain_metadata::StatementWriteTransaction;
+use brain_planner::executor::writer::WriteRefusal;
 
 use crate::write::{Phase, PhaseAck, Write};
 
@@ -25,7 +27,6 @@ pub mod edge;
 pub mod encode_helpers;
 pub mod entity;
 pub mod memory;
-pub mod reclaim;
 pub mod registry;
 pub mod relation;
 pub mod schema;
@@ -64,29 +65,28 @@ pub enum ApplyError {
     #[error("schema admission failed: {0}")]
     SchemaAdmission(String),
 
-    /// The caller asked for something that conflicts with state already
-    /// committed — a duplicate canonical name being the live case.
-    ///
-    /// Distinct from [`ApplyError::Metadata`] on purpose. Both originate in
-    /// the same helpers, but this one is the caller's doing and retrying it
-    /// unchanged can never succeed, whereas `Metadata` is the engine's own
-    /// fault and may well be transient. Collapsing the two tells a client to
-    /// retry forever against a request that is permanently refused.
+    /// The requested change is incompatible with committed state.
     #[error("conflict: {0}")]
     Conflict(String),
 
-    /// The phase carries input the apply layer refuses: an undeclared type, an
-    /// endpoint of the wrong entity type, or a supersede whose shape does not
-    /// match its target. Distinct from [`ApplyError::Metadata`] for the same
-    /// reason [`ApplyError::Conflict`] is — this one is the caller's doing and
-    /// no retry of the same request can succeed, whereas `Metadata` is our own
-    /// fault and may well be transient.
+    /// The phase was rejected by a domain rule.
+    #[error(transparent)]
+    Refused(WriteRefusal),
+
+    /// The phase carries input that violates an apply rule.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
     /// Underlying brain-metadata helper returned an error.
     #[error("metadata helper: {0}")]
     Metadata(String),
+
+    /// The space's stats index refused the change: it is corrupt beyond the
+    /// in-transaction rebuild, or the row change would move a memory between
+    /// spaces or slots. A redb failure inside the index is a
+    /// [`Self::Storage`] instead.
+    #[error("space stats: {0}")]
+    SpaceStats(#[source] brain_metadata::space_stats::SpaceStatsError),
 
     /// Phase encoded a target / payload combination the apply function
     /// doesn't accept (e.g. `Supersede(Statement, Relation)`).
@@ -128,9 +128,26 @@ impl ApplyError {
             Self::Invariant(_) => "invariant",
             Self::SchemaAdmission(_) => "schema_admission",
             Self::Conflict(_) => "conflict",
+            Self::Refused(_) => "refused",
             Self::InvalidRequest(_) => "invalid_request",
             Self::Metadata(_) => "metadata",
+            Self::SpaceStats(_) => "space_stats",
             Self::PhaseMisShape(_) => "phase_mis_shape",
+        }
+    }
+}
+
+impl From<brain_metadata::space_stats::SpaceStatsError> for ApplyError {
+    /// A redb failure keeps its retry classification; every other stats
+    /// failure keeps its type.
+    fn from(error: brain_metadata::space_stats::SpaceStatsError) -> Self {
+        use brain_metadata::space_stats::SpaceStatsError as E;
+        match error {
+            E::Storage(e) => Self::storage("space stats", &e),
+            E::Table(e) => Self::storage("space stats", &e),
+            E::Transaction(e) => Self::storage("space stats", &e),
+            E::Commit(e) => Self::storage("space stats", &e),
+            other => Self::SpaceStats(other),
         }
     }
 }
@@ -139,12 +156,9 @@ impl ApplyError {
 ///
 /// Deliberately coarser than redb's own taxonomy, which splits its failures
 /// across four overlapping enums. The only question any consumer asks is
-/// whether re-running the identical write could ever produce a different
-/// outcome; the three deterministic kinds are kept apart because an operator
-/// responds to each differently — restore the file, shrink the payload, fix
-/// the code. `Transient` is the fallback for anything unclassified, so a redb
-/// variant nobody has mapped costs a retry rather than permanently abandoning
-/// the work.
+/// whether re-running the identical write could produce a different outcome
+/// on the open handle. Each terminal class identifies the required response.
+/// Unclassified failures are `Transient`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageFault {
     /// redb reports the on-disk state as damaged. No retry succeeds; the file
@@ -156,23 +170,25 @@ pub enum StorageFault {
     /// The code asked redb for something it refuses on every attempt against
     /// this database: a table opened at the wrong key/value types, a table
     /// opened twice in one write transaction, a changed type definition, a
-    /// table that does or does not exist, an invalid savepoint, or a file
-    /// format needing a manual upgrade. An engine or migration defect.
+    /// table that does or does not exist, an invalid savepoint, a file format
+    /// needing a manual upgrade, a transaction poisoned by a leaked table, a
+    /// key type whose ordering is not total, or an operation the storage
+    /// backend does not implement. An engine defect.
     Misuse,
-    /// I/O, a closed database, a poisoned lock, or a transaction still held by
-    /// a live reader. A later attempt may succeed.
+    /// Terminal for the open metadata handle. The database must be reopened.
+    ReopenRequired(MetadataReopenCause),
+    /// I/O, a poisoned lock, or a transaction still held by a live reader.
+    /// A later attempt may succeed.
     Transient,
 }
 
 impl StorageFault {
-    /// Whether retrying the failed work can ever produce a different outcome.
-    ///
-    /// Callers that permanently abandon work — rather than re-queueing it —
-    /// gate on this. Only `Transient` is retryable, which makes every
-    /// unclassified failure retryable by construction.
+    /// Whether the fault warrants permanently abandoning the failed work.
+    /// Transient faults and faults that require reopening the store leave the
+    /// work eligible for retry.
     #[must_use]
     pub fn is_deterministic(self) -> bool {
-        !matches!(self, Self::Transient)
+        !matches!(self, Self::Transient | Self::ReopenRequired(_))
     }
 }
 
@@ -182,6 +198,7 @@ impl std::fmt::Display for StorageFault {
             Self::Corrupted => "corrupted",
             Self::ValueTooLarge => "value_too_large",
             Self::Misuse => "misuse",
+            Self::ReopenRequired(_) => "reopen_required",
             Self::Transient => "transient",
         };
         f.write_str(s)
@@ -205,9 +222,12 @@ impl RedbFault for redb::StorageError {
         match self {
             Self::Corrupted(_) => StorageFault::Corrupted,
             Self::ValueTooLarge(_) => StorageFault::ValueTooLarge,
-            Self::Io(_) | Self::PreviousIo | Self::DatabaseClosed | Self::LockPoisoned(_) => {
-                StorageFault::Transient
+            Self::PreviousIo => StorageFault::ReopenRequired(MetadataReopenCause::PreviousIo),
+            Self::DatabaseClosed => {
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed)
             }
+            Self::Io(_) | Self::Backend(_) | Self::LockPoisoned(_) => StorageFault::Transient,
+            Self::Unsupported => StorageFault::Misuse,
             // redb marks this enum `#[non_exhaustive]`, so a wildcard is
             // required. An unrecognised failure is treated as retryable: a
             // misclassification then costs retries rather than abandoning
@@ -221,10 +241,10 @@ impl RedbFault for redb::TableError {
     fn storage_fault(&self) -> StorageFault {
         match self {
             Self::Storage(e) => e.storage_fault(),
-            Self::TableTypeMismatch { .. }
+            Self::TableTypeMismatch(_)
             | Self::TableIsMultimap(_)
             | Self::TableIsNotMultimap(_)
-            | Self::TypeDefinitionChanged { .. }
+            | Self::TypeDefinitionChanged(_)
             | Self::TableDoesNotExist(_)
             | Self::TableExists(_)
             | Self::TableAlreadyOpen(..) => StorageFault::Misuse,
@@ -251,8 +271,18 @@ impl RedbFault for redb::CommitError {
     fn storage_fault(&self) -> StorageFault {
         match self {
             Self::Storage(e) => e.storage_fault(),
+            Self::TransactionPoisoned => StorageFault::Misuse,
             // Required by `#[non_exhaustive]`; unknown failures stay retryable.
             _ => StorageFault::Transient,
+        }
+    }
+}
+
+impl RedbFault for brain_metadata::tables::memory::SaidAtIndexError {
+    fn storage_fault(&self) -> StorageFault {
+        match self {
+            Self::Table(error) => error.storage_fault(),
+            Self::Storage(error) => error.storage_fault(),
         }
     }
 }
@@ -262,15 +292,22 @@ impl RedbFault for redb::Error {
         match self {
             Self::Corrupted(_) => StorageFault::Corrupted,
             Self::ValueTooLarge(_) => StorageFault::ValueTooLarge,
-            Self::TableTypeMismatch { .. }
+            Self::TableTypeMismatch(_)
             | Self::TableIsMultimap(_)
             | Self::TableIsNotMultimap(_)
-            | Self::TypeDefinitionChanged { .. }
+            | Self::TypeDefinitionChanged(_)
             | Self::TableDoesNotExist(_)
             | Self::TableExists(_)
             | Self::TableAlreadyOpen(..)
             | Self::InvalidSavepoint
-            | Self::UpgradeRequired(_) => StorageFault::Misuse,
+            | Self::UpgradeRequired(_)
+            | Self::TransactionPoisoned
+            | Self::Unsupported
+            | Self::UnorderedKey => StorageFault::Misuse,
+            Self::PreviousIo => StorageFault::ReopenRequired(MetadataReopenCause::PreviousIo),
+            Self::DatabaseClosed => {
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed)
+            }
             // `redb::Error` is `#[non_exhaustive]`, and its remaining known
             // variants are lock, durability and savepoint-lifecycle states a
             // later attempt can clear. Anything redb adds lands here too,
@@ -329,7 +366,7 @@ impl From<redb::CommitError> for ApplyError {
 // dispatch
 // ---------------------------------------------------------------------------
 
-/// Apply one [`Phase`] against the writer's [`WriteTransaction`].
+/// Apply one [`Phase`] against the writer's [`StatementWriteTransaction`].
 ///
 /// `write` is the parent [`Write`] — handed in so apply functions
 /// have access to `space_id`, `started_at_unix_nanos`, and the
@@ -337,25 +374,67 @@ impl From<redb::CommitError> for ApplyError {
 ///
 /// The match is exhaustive — adding a `Phase` variant fails to compile
 /// here until a matching apply function is wired.
+/// `store` is the namespace store this write lands in, handed in so an
+/// apply function can reach the key sources the row it writes needs: the
+/// entity key source for anything that touches a name (the row holds none),
+/// and the space key source for a registry row that provisions a space.
 pub fn dispatch(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
+    store: &brain_metadata::MetadataDb,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
+    /// The entity keys of the write's space, which a name-touching phase
+    /// needs. A space with none is in the same state a purged space is in,
+    /// and refuses the write.
+    fn required(
+        store: &brain_metadata::MetadataDb,
+        scope: brain_metadata::RowScope,
+        phase: &Phase,
+    ) -> Result<brain_metadata::SpaceEntityKeys, ApplyError> {
+        store.entity_keys(scope).map_err(|e| {
+            ApplyError::Metadata(format!(
+                "phase {} needs the entity key source: {e}",
+                phase.tag()
+            ))
+        })
+    }
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    let optional = || store.entity_keys(scope).ok();
     match phase {
-        Phase::UpsertMemory { .. } => memory::apply_upsert_memory(wtxn, phase, write),
-        Phase::UpsertEntity { .. } => entity::apply_upsert_entity(wtxn, phase, write),
-        Phase::UpsertStatement { .. } => statement::apply_upsert_statement(wtxn, phase, write),
-        Phase::UpsertRelation { .. } => relation::apply_upsert_relation(wtxn, phase, write),
+        Phase::UpsertMemory { .. } => memory::apply_upsert_memory(
+            wtxn,
+            store.space_keys(),
+            // A memory's text seals under the subject the row names, so the
+            // write needs the subject key source exactly as a name-touching
+            // phase does. A space with none refuses the write rather than
+            // storing the text in the clear.
+            &*required(store, scope, phase)?,
+            phase,
+            write,
+        ),
+        Phase::UpsertEntity { .. } => {
+            entity::apply_upsert_entity(wtxn, &*required(store, scope, phase)?, phase, write)
+        }
+        Phase::UpsertStatement { .. } => statement::apply_upsert_statement(
+            wtxn,
+            optional().as_deref().map(|keys| keys as _),
+            phase,
+            write,
+        ),
+        // The qualified relation row and its graph postings share one write transaction.
+        Phase::UpsertRelation { .. } => relation::apply_upsert_relation(
+            wtxn,
+            optional().as_deref().map(|keys| keys as _),
+            phase,
+            write,
+        ),
         Phase::UpsertSchema { .. } => schema::apply_upsert_schema(wtxn, phase, write),
         Phase::Link { .. } => edge::apply_link(wtxn, phase, write),
         Phase::Unlink { .. } => edge::apply_unlink(wtxn, phase, write),
         Phase::Tombstone { target, .. } => match target {
-            crate::write::TombstoneTarget::Memory { .. } => {
-                memory::apply_tombstone_memory(wtxn, phase, write)
-            }
             crate::write::TombstoneTarget::Entity(_) => {
-                entity::apply_tombstone_entity(wtxn, phase, write)
+                entity::apply_tombstone_entity(wtxn, &*required(store, scope, phase)?, phase, write)
             }
             crate::write::TombstoneTarget::Statement(_) => {
                 statement::apply_tombstone_statement(wtxn, phase, write)
@@ -364,30 +443,39 @@ pub fn dispatch(
                 relation::apply_tombstone_relation(wtxn, phase, write)
             }
         },
-        Phase::RestoreMemory { .. } => memory::apply_restore_memory(wtxn, phase, write),
         Phase::Supersede { target, .. } => match target {
-            crate::write::SupersedeTarget::Statement(_) => {
-                statement::apply_supersede_statement(wtxn, phase, write)
-            }
-            crate::write::SupersedeTarget::Relation(_) => {
-                relation::apply_supersede_relation(wtxn, phase, write)
-            }
+            crate::write::SupersedeTarget::Statement(_) => statement::apply_supersede_statement(
+                wtxn,
+                optional().as_deref().map(|keys| keys as _),
+                phase,
+                write,
+            ),
+            crate::write::SupersedeTarget::Relation(_) => relation::apply_supersede_relation(
+                wtxn,
+                optional().as_deref().map(|keys| keys as _),
+                phase,
+                write,
+            ),
         },
-        Phase::UpdateSalience { .. } => memory::apply_update_salience(wtxn, phase, write),
-        Phase::UpdateKind { .. } => memory::apply_update_kind(wtxn, phase, write),
-        Phase::UpdateSession { .. } => memory::apply_update_session(wtxn, phase, write),
-        Phase::UpdateEmbedding { .. } => memory::apply_update_embedding(wtxn, phase, write),
-        Phase::UpdateEntity { .. } => entity::apply_update_entity(wtxn, phase, write),
-        Phase::RenameEntity { .. } => entity::apply_rename_entity(wtxn, phase, write),
+        Phase::ResolveConflict { .. } => statement::apply_resolve_conflict(wtxn, phase, write),
+        Phase::VoidStatement { .. } => statement::apply_void_statement(wtxn, phase, write),
+        Phase::RetierStatement { .. } => statement::apply_retier_statement(wtxn, phase, write),
+        Phase::UpdateEntity { .. } => {
+            entity::apply_update_entity(wtxn, &*required(store, scope, phase)?, phase, write)
+        }
+        Phase::RenameEntity { .. } => {
+            entity::apply_rename_entity(wtxn, &*required(store, scope, phase)?, phase, write)
+        }
         Phase::UnmergeEntities { .. } => entity::apply_unmerge_entities(wtxn, phase, write),
         Phase::MergeEntities { .. } => entity::apply_merge_entities(wtxn, phase, write),
         Phase::ApproveMerge { .. } => entity::apply_approve_merge(wtxn, phase, write),
         Phase::RejectMerge { .. } => entity::apply_reject_merge(wtxn, phase, write),
-        Phase::ReclaimSlots { .. } => reclaim::apply_reclaim_slots(wtxn, phase, write),
-        Phase::SpaceCreate { .. } => registry::apply_space_create(wtxn, phase, write),
-        Phase::SpaceDelete { .. } => registry::apply_space_delete(wtxn, phase, write),
-        Phase::SessionCreate { .. } => registry::apply_session_create(wtxn, phase, write),
-        Phase::SessionDelete { .. } => registry::apply_session_delete(wtxn, phase, write),
+        Phase::SpaceCreate { .. } => {
+            registry::apply_space_create(wtxn, store.space_keys(), phase, write)
+        }
+        Phase::SpaceDelete { .. } => {
+            registry::apply_space_delete(wtxn, store.aids(), store.space_keys(), phase, write)
+        }
     }
 }
 
@@ -454,13 +542,45 @@ mod tests {
             ),
             (
                 ApplyError::storage("MEMORIES get", &redb::StorageError::DatabaseClosed),
-                StorageFault::Transient,
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed),
             ),
         ];
         for (err, expected) in cases {
             match err {
                 ApplyError::Storage { fault, .. } => assert_eq!(fault, expected),
                 other => panic!("expected Storage, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn redb_reopen_required_preserves_cause() {
+        const OPERATION: &str = "metadata operation";
+        let cases: [(fn() -> redb::StorageError, MetadataReopenCause); 2] = [
+            (
+                || redb::StorageError::PreviousIo,
+                MetadataReopenCause::PreviousIo,
+            ),
+            (
+                || redb::StorageError::DatabaseClosed,
+                MetadataReopenCause::DatabaseClosed,
+            ),
+        ];
+        for (storage_error, cause) in cases {
+            let errors = [
+                ApplyError::storage(OPERATION, &storage_error()),
+                ApplyError::storage(OPERATION, &redb::Error::from(storage_error())),
+                ApplyError::storage(OPERATION, &redb::TransactionError::from(storage_error())),
+                ApplyError::storage(OPERATION, &redb::CommitError::from(storage_error())),
+                ApplyError::storage(OPERATION, &redb::TableError::Storage(storage_error())),
+            ];
+            for error in errors {
+                let ApplyError::Storage { fault, detail } = error else {
+                    panic!("expected Storage, got {error:?}");
+                };
+                assert_eq!(fault, StorageFault::ReopenRequired(cause));
+                assert!(!fault.is_deterministic());
+                assert!(detail.starts_with("metadata operation: "), "{detail}");
             }
         }
     }

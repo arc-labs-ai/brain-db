@@ -28,6 +28,19 @@ metrics_addr = "0.0.0.0:9091"
 # refused fail-closed; loopback is a second layer rather than the only one.
 admin_addr = "127.0.0.1:9092"
 
+# A loopback peer on the cleartext data-plane port may not register a provider
+# key here: a same-host forwarder (socat, `kubectl port-forward`) would make
+# every remote client look like a loopback peer. Keys are accepted over TLS only.
+loopback_confidential = false
+
+# How long a request may take when its client sends no `timeout_ms` of its own;
+# every wait it causes ends by then. Matches the HTTP edge's request timeout.
+request_deadline_ms = 30000
+
+# Target time for replaying the log on restart. Each shard polls every half of
+# this budget and derives its checkpoint threshold from replay rate and checkpoint cost.
+boot_replay_budget_ms = 5000
+
 # TLS on the data-plane listener. Off: the image carries no certificate, and
 # `enabled = true` without both PEM paths is refused at boot rather than serving
 # plaintext. Mount a pair and point these at it, or terminate TLS in the proxy in
@@ -46,12 +59,51 @@ data_dir = "/var/lib/brain/data"
 # route by shard.
 shard_count = 4
 
+# The key tree below this deployment's key-encryption key: every space key,
+# every subject data key, and the signed destruction log a keystore is opened
+# against. Omit the section and the deployment holds NO KEY MATERIAL — it
+# provisions no space and serves no entity graph, naming that cause at boot.
+#
+# `dir` is the only key to what `data_dir` holds. Memory text, analyzed
+# terms, aid question text and entity display names are sealed with no
+# plaintext fallback, so a data directory that outlives its keystore is
+# permanently unreadable. The loss is silent: a boot that finds `dir` empty
+# mints a fresh tree rather than refusing, leaving new spaces writable while
+# every space that already existed refuses every write. `dir` therefore sits
+# inside `data_dir` — one volume carries the keys and the rows they open.
+#
+# `replica_dir` holds the destruction log, which records a destruction BEFORE
+# the key is destroyed and which a keystore refuses to open behind. It is a
+# replica: it carries the proof when the store is gone, so it is mounted
+# separately from `dir` and never on the same volume. Mount it
+# onto storage the engine cannot delete from: the engine's only right on it
+# is append, and a record there cannot be removed by the party the proof is
+# against. A second Docker volume on this host is a development convenience,
+# not separate custody — separate custody is an immutable bucket under a
+# retention lock, mounted here by the operator.
+[keystore]
+dir = "/var/lib/brain/data/keystore"
+replica_dir = "/var/lib/brain/destruction-log"
+# 64 hex characters. Unset, it is created in `dir` on first boot. Back it up:
+# every destruction receipt a tenant holds verifies against its verifier.
+# signing_seed = "..."
+
+# Enable only for deployments that use local model endpoints.
+[egress]
+allow_local_base_url = false
+
 [shard]
-# 1 GiB arena per shard ≈ 660K vectors at 1600 B/slot.
+# 1 GiB arena per shard ≈ 16.7M slots at 64 B/slot. A slot holds occupancy,
+# a slot generation, an embedding-model fingerprint and timestamps — no
+# embedding, which lives sealed in redb.
 # Override via BRAIN__SHARD__ARENA_CAPACITY_BYTES=4GiB at runtime.
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "64MiB"
-wal_retention_segments = 16      # 1 GiB WAL retention per shard
+# A write embedding pass still open past the 90th percentile this shard has
+# observed for passes of its size sends one identical pass through the same
+# embedder; the first answer is used. At most this percent of passes send one.
+# 0 sends no hedge.
+write_embed_hedge_percent = 10
 
 [hnsw]
 # Defaults trade recall against latency and memory; change deliberately.
@@ -69,17 +121,52 @@ ef_search = 64
 # one hand-authored set (+2/12 supporting contexts) and did nothing for a
 # larger generated one, which is not enough to justify a new default.
 # ef_factor = 1
+# Pending-index capacity per shard (minimum 1000). Vectors, tombstones, and
+# outstanding reservations all count toward this limit.
+# pending_capacity = 1024
 
 [embedder]
-# BGE-small-en-v1.5 (384-dim). Ships inside the image at
-# /opt/brain/models/bge-small-en-v1.5, which the image's
-# BRAIN_EMBED_MODEL_DIR already points at. There is no download path and
-# no egress at boot; to run a different BERT-shaped model, mount it and
-# override that variable.
-model = "bge-small-en-v1.5"
-cache_size = 10000
-batch_size = 32
-batch_window_ms = 5
+kind = "openai"
+# `kind` explicitly selects the embedder. With `kind = "openai"`, this table
+# declares the host, which may be the vendor, a forwarding or
+# rate-limiting proxy, a gateway, or a local vLLM or Ollama. Whatever answers
+# there must answer the OpenAI embeddings shape.
+#
+# Declaring one on a deployment that already holds data refuses every write
+# and returns no semantic results, unless the endpoint's rows measure into the
+# vector space the arena already bound: an arena binds its embedding model on
+# first boot and every layer above enforces that binding. Otherwise it needs a
+# fresh data directory or a full re-embed.
+#
+# The table holds no key: `key_env` is the name of an environment variable and
+# `key_file` is a path, and exactly one of the two must be set. A provider key
+# is never a value in this file.
+#
+# `base_url` must be HTTPS unless development egress is enabled. A
+# private address is still a network and is refused.
+#
+# The key is bound to the base_url it was first used with. Editing that URL in
+# place is refused at startup, naming both hosts: obtain a key from the new
+# host and set it in this table's key source.
+#
+# At every boot the endpoint embeds three fixed inputs twice at full width.
+# The first boot records the measured rows and binds the arena to their
+# vector space. Later boots compare the measured rows to that binding.
+# A short-width request also checks that the statement embedding agrees
+# with the full-width prefix. An unavailable or inconsistent probe refuses boot.
+#
+# `dimensions` is the lane width the endpoint is asked to answer in, and it must
+# equal the width the build was compiled for: the arena slot, memory_vectors,
+# the HNSW graph and the ENCODE_VECTOR_DIRECT wire contract are all sized for
+# that one figure, so a value that disagrees is refused at load, naming both.
+# A width the model named above does not answer in is refused at load as well,
+# naming the widths it does serve, so a mistyped width is not discovered by a
+# refused boot.
+#
+dimensions = 1024
+model = "text-embedding-3-small"
+key_env = "BRAIN_EMBED_OPENAI_KEY"
+base_url = "https://api.openai.com/v1"
 
 # There is no [llm] provider key, here or anywhere: each namespace registers
 # its own at run time through LLM_CREDENTIAL_PUT and Brain seals it in the
@@ -95,19 +182,16 @@ batch_window_ms = 5
 # one: HyPE and extraction both need it, so storing the memory would leave it
 # ungrounded. See config/dev.toml's [llm] block for the full explanation.
 
-# The one [llm] field an operator may set is the model id extraction falls
-# back to when a registered credential does not name one. Unset by default,
-# in which case the credential's own model decides.
+# Provider requests use the model stored on the namespace credential.
+# Set the model when registering the credential with LLM_CREDENTIAL_PUT.
 # [llm]
-# model = "gpt-4o-mini"
+# model = "gpt-6-luna"
 #
-#   -e BRAIN__LLM__MODEL=gpt-4o-mini
+#   -e BRAIN__LLM__MODEL=gpt-6-luna
 
 [admin]
-# Operator admin secret gating the /v1/* admin HTTP plane (key mint /
-# revoke / stats). The admin listener refuses to start without it. Override
-# with BRAIN__ADMIN__TOKEN; never reuse this placeholder in production.
-token = "docker-admin-token"
+# Required operator secret for every /v1/* admin HTTP request.
+# Supply a nonblank token via BRAIN__ADMIN__TOKEN.
 
 [monitoring.logging]
 level = "info"
@@ -128,14 +212,16 @@ endpoint = ""
 service_name = "brain-server"
 
 [workers]
+# Backup bundle cadence in seconds. The hourly default is 60 × 60 seconds.
+snapshot_interval_sec = 3600
 # Maintenance-worker cadences, in seconds: the sleep between one worker's
 # cycles. A worker takes its cadence when it is registered and keeps it for the
 # life of the process, so changing one of these needs a restart. Omitting a key
 # leaves the built-in cadence in place. Each value must be >= 1; a zero is
 # refused at boot. Most operators never touch these.
 #
-# `access_boost` is a twelfth maintenance worker with no key here — its tick is
-# a property of the build.
+# The access-boost worker uses its built-in cadence. The replay checkpoint is
+# driven by `[server] boot_replay_budget_ms`.
 #
 # `hnsw_maintenance_interval_sec` is how often a shard's tombstone ratio is
 # CHECKED, not how often the index is reclaimed. Above 0.30 the check rebuilds
@@ -143,16 +229,13 @@ service_name = "brain-server"
 # rebuild is due, so a workload sitting in that band reclaims nothing however
 # often it is checked.
 decay_interval_sec = 3600
-consolidation_interval_sec = 300
 hnsw_maintenance_interval_sec = 300
 idempotency_cleanup_interval_sec = 3600
 slot_reclamation_interval_sec = 600
 wal_retention_interval_sec = 60
 edge_scrub_interval_sec = 1800
 counter_reconciliation_interval_sec = 3600
-statistics_update_interval_sec = 300
 embedder_cache_eviction_interval_sec = 60
-snapshot_interval_sec = 3600
 
 # per-shard AutoEdgeWorker. Derives SimilarTo edges from
 # HNSW knn after each ENCODE. Every field defaults if the section
@@ -171,19 +254,13 @@ channel_capacity = 1024
 [workers.extractor]
 interval_ms = 1000
 drain_per_cycle = 32
-# Memories bundled into one classifier forward pass. The GLiNER backbone GEMM
-# dominates per-encode latency; 8 amortises it to roughly a fifth of the
-# per-memory cost on a CPU host. Bounded above by drain_per_cycle — a micro-batch
-# is min(batch_size, the cycle's remaining budget). Per shard, so the four shards
-# above each get their own batch rather than sharing this one.
-batch_size = 8
+# batch_size is the derivation fan-out: provider calls one micro-batch issues at
+# once. Left unset it is resolved from the shard's request lane, which is the
+# resource a wider fan-out was measured to saturate, and reported at
+# GET /v1/bounds. Set the extraction worker batch cap separately with
+# [extraction.worker] batch_max.
 channel_capacity = 1024
 skip_already_extracted = true
-# Re-extract a namespace's already-committed memories on a new schema upload.
-# Policy: off, because one SCHEMA_UPLOAD against a large corpus becomes one paid
-# LLM call per affected memory with no operator in the loop. POST
-# /v1/extract/backfill runs the same work deliberately.
-reextract_on_schema_change = false
 # Apply/gate infra-failure attempts one memory gets before extraction is
 # abandoned with a durable FAILURE audit row. Policy; the same per-item cap the
 # backfill worker gives up at, so both paths abandon together.
@@ -200,22 +277,16 @@ max_item_attributable_failures = 5
 # included. Derived: outage coverage ÷ the capped retry interval — 48h ÷ 1h.
 max_transient_attempts = 48
 
-[workers.temporal_edge]
+[workers.succession]
 enabled = true
-interval_ms = 100
-batch_size = 256
-# Temporal window: how far back a predecessor may be and still earn a
-# `FollowedBy` edge, and the span the decay weight is measured against.
+# Succession window: how far apart two neighbours' event times may lie and
+# still earn a `FollowedBy` link, and the span the decay weight is measured
+# against.
 # 30 minutes covers the natural pauses inside one conversational session,
 # so consecutive turns stay chained instead of fragmenting.
 window_seconds = 1800
 weight_min = 0.1
-channel_capacity = 1024
 cross_session = false
-# Cosine floor for the topical gate: below it a candidate predecessor is dropped,
-# so adjacency alone cannot chain unrelated memories. Policy, deliberately
-# permissive — it cuts unrelated pairs rather than re-ranking related ones.
-topical_threshold = 0.4
 
 [workers.causal_edge]
 enabled = true
@@ -286,27 +357,15 @@ channel_capacity = 1024
 # Deploy-time read-path tuning. Every field defaults to the value shown and
 # the section may be omitted; see dev.toml for full field documentation.
 [retrieval]
-# Rank-fusion strategy: "rrf" (score-scale-invariant), "relative", "zscore".
-fusion_method = "rrf"
-# HyPE joins the semantic lane as its own RRF rank list rather than a
-# non-displacing append.
-hype_rrf = false
 # Scale the memory probe's ef_search by index occupancy.
 ef_occupancy_scaling = false
-# Relative-drop autocut of the ranked result tail.
-autocut = false
-
-# Calibrated precision on the read path: how much cross-lane agreement a RECALL
-# answer must carry before it commits rather than abstains. Both floors sit at 0,
-# which never abstains and never trims. Policy: whether a wrong answer reads worse
-# than no answer is measured per corpus, so the image's value declines to decide
-# it.
-[precision]
-# Minimum cross-lane support (0..=5) the uncommitted lead must carry to commit.
-commit_min_support = 0
-# Minimum support a member needs to join a Many answer's committed set rather
-# than stay as retained context.
-many_min_support = 0
+# Stemming language for the lexical lane's word tokens, or "none" for no
+# stemming. Unsegmented scripts are always character bigrams, never stemmed.
+lexical_language = "english"
+# A recall's query embed still open after this many milliseconds sends one
+# identical request through the same embedder; the first vector back is used.
+# 0 sends no hedge. About the hosted embedder's p90 answer time.
+query_embed_hedge_ms = 450
 
 [rerank]
 # Cross-encoder rerank is NOT part of this release. Off, and stated explicitly
@@ -318,28 +377,15 @@ many_min_support = 0
 # this false.
 enabled = false
 
-[summarizer]
-# Consolidation worker is a no-op until a backend is wired. Build with
-# --features summarizer-llm (bills each tenant's own registered credential)
-# or summarizer-ollama (a locally hosted model) and set this accordingly.
-backend = "disabled"
-
-# Extractor pipeline — per-tier tuning. Extraction itself is always-on;
-# there is no per-tier on/off gate.
-[extractors.classifier]
-# The GLiNER NER model ships inside the image. Set explicitly rather than
-# left to XDG auto-discovery, which resolves against the runtime user's
-# home and lands on a path nothing mounts — the classifier tier then loads
-# nothing and extraction quietly drops a whole tier.
-#
-# Point this at your own directory to use a different GLiNER build; it must
-# contain pytorch_model.bin, gliner_config.json, tokenizer.json, config.json.
-model_path = "/opt/brain/models/gliner-small-v2.1"
-
-# GLiNER post-sigmoid acceptance floor for a candidate span. Lower admits
-# more spans and more noise; the LLM tier and the resolver gauntlet are what
-# a loose floor then has to be filtered by.
-# threshold = 0.5
+# The extraction worker and model bundle ship in the image.
+[extraction.worker]
+mode = "worker"              # worker | disabled
+model = "gliner2.5-multi-v1"
+idle_timeout_sec = 300
+threads = 0                  # use the cores left after shards
+batch_max = 16
+max_inflight_batches = 2
+memory_limit_mb = 512
 
 # Entity-resolution gauntlet. Tier-3 cosine floor for matching a mention
 # against an existing entity's aliases: below it the mention opens a new
@@ -347,21 +393,16 @@ model_path = "/opt/brain/models/gliner-small-v2.1"
 # [extractors.resolver]
 # embed_threshold = 0.78
 
-# The LLM tier is always-on; this only sizes its calls.
 [extractors.llm]
-# Output-token ceiling for one extraction call. The tier asks for a memory's
-# whole typed graph as a single JSON document, so the ceiling scales with how
-# much the memory says, not how long it is — and hitting it truncates the JSON
-# mid-token, landing the memory with entities but no statements and no
-# relations. 4096 fits a dense paragraph (eight entities with their statements
-# and relations) with headroom. Raise it when `response truncated at max_tokens`
-# appears in the extractor log, and raise it further on a reasoning model, whose
-# thinking tokens come out of this same budget.
-max_tokens = 4096
-
-# Write-time hypothetical-question generation. Mandatory and always-on —
-# there is no enable/disable flag, and the credential resolves per namespace
-# from the credential store like the LLM tier. num_questions sizes each
-# call's output and the per-memory question vectors it adds to the index.
-# [extractors.hype]
-# num_questions = 6
+# Compose defaults to the serving model's output limit. Anthropic retrieves it
+# on first authenticated use. OpenAI applies its limit when the field is omitted.
+# A positive override caps both visible output and reasoning tokens.
+# max_tokens = 32000
+#
+# Extraction defaults to high effort on Anthropic and low reasoning effort on
+# OpenAI, where the model supports configurable effort.
+# Keys are the exact model IDs registered with tenant credentials.
+# [extractors.llm.models.anthropic_effort]
+# "claude-sonnet-5-5" = "medium"
+# [extractors.llm.models.openai_reasoning_effort]
+# "gpt-6.2-sol" = "medium"
