@@ -12,8 +12,12 @@
 //! One run per generation drains the pending changes. Triggers during a run
 //! coalesce into one further run.
 //!
-//! A refused, unprojectable, unwritable or unrecordable publication consumes
-//! an attempt per change when the failure can be recorded. A publication the
+//! A refused, unprojectable, unwritable or uncompletable publication consumes
+//! an attempt per change when the failure can be recorded, and runs again
+//! once the retry backoff for its changes' failed attempts has passed, or
+//! earlier on the indexer's next announcement or the space's next admission;
+//! one whose failure could not be recorded consumes none and runs again after
+//! the backoff's first delay, or earlier on those triggers. A publication the
 //! indexer did not take consumes none and waits for the indexer's next
 //! announcement. A publication the space's lane refused consumes none and
 //! runs again once the lane's retry hint has passed, or earlier on the
@@ -37,6 +41,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use brain_core::deadline::ServiceDeadline;
+use brain_core::retry_backoff::RetryBackoff;
 use brain_metadata::PendingLexicalChange;
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
@@ -78,6 +83,9 @@ struct State {
     /// Tells the retry task that a parked publication's retry time moved
     /// earlier; dropped when the close begins, which ends the task.
     rearm: Option<flume::Sender<()>>,
+    /// How long a publication that failed an attempt waits before it runs
+    /// again with no other trigger.
+    retry_backoff: RetryBackoff,
     stopped: bool,
     #[cfg(test)]
     finished: usize,
@@ -85,8 +93,8 @@ struct State {
 
 /// Generations whose publication stopped with changes still pending and waits
 /// to run again. Every entry runs again on the statement indexer's next
-/// announcement; an entry the space's lane refused also runs once its retry
-/// time has passed. One entry per generation, at most one per resident
+/// announcement; an entry the space's lane refused, or whose publication
+/// failed, also runs once its retry time has passed. One entry per generation, at most one per resident
 /// generation, holding the earliest retry time it was given.
 ///
 /// Also tracks each generation its lane refused until it publishes a page,
@@ -333,6 +341,22 @@ impl State {
         }
     }
 
+    /// Park `space`'s publication until `at`, or earlier on the indexer's next
+    /// announcement, and wake the retry task when `at` became its retry time.
+    fn retry_at(&mut self, space: SpaceIdentity, key: SlotKey, at: Instant) {
+        if !self.parked.retry_at(space, key, at) {
+            return;
+        }
+        if let Some(rearm) = &self.rearm {
+            match rearm.try_send(()) {
+                Ok(()) | Err(flume::TrySendError::Full(())) => {}
+                Err(flume::TrySendError::Disconnected(())) => {
+                    tracing::debug!("lexical publisher retry task stopped");
+                }
+            }
+        }
+    }
+
     /// Start every queued publication run.
     fn start_pending(&mut self) -> Vec<PublicationRun> {
         let pending: Vec<_> = self
@@ -364,6 +388,7 @@ impl LexicalPublisher {
                 run_guard: Some(run_guard),
                 wake: None,
                 rearm: None,
+                retry_backoff: RetryBackoff::default(),
                 stopped: false,
                 #[cfg(test)]
                 finished: 0,
@@ -493,18 +518,29 @@ impl LexicalPublisher {
         }
         let now = Instant::now();
         let report = state.parked.refused(space, now);
-        if !state.parked.retry_at(space, key, now + retry_after) {
-            return Some(report);
-        }
-        if let Some(rearm) = &state.rearm {
-            match rearm.try_send(()) {
-                Ok(()) | Err(flume::TrySendError::Full(())) => {}
-                Err(flume::TrySendError::Disconnected(())) => {
-                    tracing::debug!("lexical publisher retry task stopped");
-                }
-            }
-        }
+        state.retry_at(space, key, now + retry_after);
         Some(report)
+    }
+
+    /// A publication of `space`, the space `key` names, failed and left
+    /// changes queued for another attempt, the most of them having failed
+    /// `attempts` attempts, none when the failure could not be recorded: the
+    /// publication runs again once the retry backoff for `attempts` has
+    /// passed, or earlier on the indexer's next announcement or the space's
+    /// next admission. Dropped once the close has begun.
+    pub fn attempt_failed(&self, space: SpaceIdentity, key: SlotKey, attempts: u32) {
+        let mut state = self.state.lock();
+        if state.stopped {
+            return;
+        }
+        let delay = Duration::from_nanos(state.retry_backoff.delay_nanos(attempts));
+        state.retry_at(space, key, Instant::now() + delay);
+    }
+
+    /// Pace the retries of failed publications by `backoff`.
+    #[cfg(test)]
+    pub fn set_retry_backoff(&self, backoff: RetryBackoff) {
+        self.state.lock().retry_backoff = backoff;
     }
 
     /// A page of `space`'s publication published: answers how long it had

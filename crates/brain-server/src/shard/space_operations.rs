@@ -2264,7 +2264,7 @@ impl SpaceOperations {
         let outcomes = match recorded {
             Ok(outcomes) => outcomes,
             Err(record_error) => {
-                self.lexical_publisher.awaits_indexer(identity, key);
+                self.lexical_publisher.attempt_failed(identity, key, 0);
                 tracing::warn!(
                     namespace = key.namespace().raw(),
                     space = %key.space().0,
@@ -2272,8 +2272,8 @@ impl SpaceOperations {
                     %error,
                     %record_error,
                     "statement lexical publication failed and the failure could not be recorded; \
-                     its changes stay pending for the statement indexer's next announcement or \
-                     the space's next admission",
+                     its changes stay pending for the retry backoff, the statement indexer's next \
+                     announcement or the space's next admission",
                 );
                 return;
             }
@@ -2297,7 +2297,8 @@ impl SpaceOperations {
             }
         }
         if summary.retrying > 0 {
-            self.lexical_publisher.awaits_indexer(identity, key);
+            self.lexical_publisher
+                .attempt_failed(identity, key, summary.attempt);
         }
         summary.log(key, error);
         if abandoned.changes > 0 {
@@ -2843,8 +2844,8 @@ impl LexicalFailureSummary {
             max_attempts = MAX_LEXICAL_PUBLICATION_ATTEMPTS,
             %error,
             "statement lexical publication failed; retrying changes are published again after \
-             the statement indexer's next announcement or the space's next admission, a halted \
-             change halts its write",
+             the retry backoff, the statement indexer's next announcement or the space's next \
+             admission, a halted change halts its write",
         );
     }
 }

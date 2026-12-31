@@ -96,8 +96,9 @@ fn finish(output: Predictions) -> Value {
     serde_json::to_value(output.finish()).expect("serialize outputs")
 }
 
-/// `(start, end, label_id, score)` of every span in one group's result.
-fn spans_of(result: &Value, memory: usize, group: usize) -> Vec<(u64, u64, u64, f64)> {
+/// `(start, end, label_id, score)` of every span in one group's result, the
+/// score in the model's own f32.
+fn spans_of(result: &Value, memory: usize, group: usize) -> Vec<(u64, u64, u64, f32)> {
     let group = &result[memory]["groups"][group];
     group["spans"]
         .as_array()
@@ -108,7 +109,7 @@ fn spans_of(result: &Value, memory: usize, group: usize) -> Vec<(u64, u64, u64, 
                 span["start"].as_u64().unwrap(),
                 span["end"].as_u64().unwrap(),
                 span["label_id"].as_u64().unwrap(),
-                span["score"].as_f64().unwrap(),
+                span["score"].as_f64().unwrap() as f32,
             )
         })
         .collect()
@@ -182,7 +183,7 @@ mod span_decode {
         let lee = text.find("Lee").unwrap() as u64;
         assert_eq!(
             spans_of(&result, 0, 0),
-            [(lee, text.len() as u64, 7, 0.9f32 as f64)]
+            [(lee, text.len() as u64, 7, 0.9f32)]
         );
     }
 
@@ -254,7 +255,7 @@ mod span_decode {
         // The appended-period span and the exact span name one span, at the higher score.
         let cafe = text.find("Cafe").unwrap() as u64;
         let cafe = spans.iter().find(|span| span.0 == cafe).unwrap();
-        assert_eq!(cafe.3, 0.85f32 as f64);
+        assert_eq!(cafe.3, 0.85f32);
     }
 
     /// One memory with two label groups and a sibling memory; the first group's
@@ -328,12 +329,12 @@ mod span_decode {
             assert_eq!(err["retryable"], true, "{case}");
             assert_eq!(
                 spans_of(&result, 0, 1),
-                [(15, 19, 2, 0.9f32 as f64)],
+                [(15, 19, 2, 0.9f32)],
                 "{case}: the sibling group keeps its span"
             );
             assert_eq!(
                 spans_of(&result, 1, 0),
-                [(0, 3, 1, 0.9f32 as f64)],
+                [(0, 3, 1, 0.9f32)],
                 "{case}: the sibling memory keeps its span"
             );
         }
@@ -344,7 +345,7 @@ mod span_decode {
         let result = decode_with_bad_span(entity("Lee", (8, 11), 0.7), "person");
         assert_eq!(
             spans_of(&result, 0, 0),
-            [(0, 3, 1, 0.9f32 as f64), (8, 11, 1, 0.7f32 as f64)]
+            [(0, 3, 1, 0.9f32), (8, 11, 1, 0.7f32)]
         );
     }
 
@@ -374,7 +375,7 @@ mod span_decode {
             );
             assert_eq!(
                 spans_of(&finish(output), 0, 0),
-                [(8, 11, 4, 0.9f32 as f64)],
+                [(8, 11, 4, 0.9f32)],
                 "{first} then {second}"
             );
         }

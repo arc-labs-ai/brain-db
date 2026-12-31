@@ -149,6 +149,14 @@ pub struct LlmExtractorInner {
 /// bills for each attempt.
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 
+/// The windows of one memory composed at once for a tenant holding `share`
+/// calls of its key's window: the share, never more than one call plus the
+/// waiters the key queues per slot, and at least one.
+fn window_parallelism_within(share: usize) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(share.min(1 + WAITERS_PER_SLOT))
+        .unwrap_or(std::num::NonZeroUsize::MIN)
+}
+
 /// Composes one assertion window under the namespace's provider credential.
 pub struct LlmComposer<'a> {
     resolver: &'a dyn LlmCredentialResolver,
@@ -185,9 +193,9 @@ impl ComposePort for LlmComposer<'_> {
     /// their windows together never queue more calls than the key admits as
     /// waiters, and a window waits for a slot instead of being refused.
     fn window_parallelism(&self) -> std::num::NonZeroUsize {
-        let share = brain_llm::providers::pool::namespace_slots(self.namespace).capacity();
-        std::num::NonZeroUsize::new(share.min(1 + WAITERS_PER_SLOT))
-            .unwrap_or(std::num::NonZeroUsize::MIN)
+        window_parallelism_within(
+            brain_llm::providers::pool::namespace_slots(self.namespace).capacity(),
+        )
     }
 
     fn compose<'a>(

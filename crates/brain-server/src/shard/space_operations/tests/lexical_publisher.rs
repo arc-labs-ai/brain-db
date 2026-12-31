@@ -37,11 +37,13 @@ use super::*;
 
 /// The statement indexer as a space owner reaches it: the publications it
 /// received and when, whether it goes down after a number of publications,
-/// dropping every later one unanswered, whether it refuses every publication with a commit failure, whether it is
+/// dropping every later one unanswered, whether it refuses every publication, or a number of
+/// the first ones, with a commit failure, whether it is
 /// severed, losing every op as a crash loses its queued batch, and whether
 /// it holds the next publication until it is let through.
 struct IndexerLink {
     refusing: AtomicBool,
+    refusals_left: AtomicUsize,
     severed: AtomicBool,
     publications: AtomicUsize,
     down_after: AtomicUsize,
@@ -54,6 +56,7 @@ impl Default for IndexerLink {
     fn default() -> Self {
         Self {
             refusing: AtomicBool::new(false),
+            refusals_left: AtomicUsize::new(0),
             severed: AtomicBool::new(false),
             publications: AtomicUsize::new(0),
             down_after: AtomicUsize::new(usize::MAX),
@@ -76,6 +79,25 @@ impl IndexerLink {
         let link = Arc::new(Self::default());
         link.refusing.store(true, Ordering::SeqCst);
         link
+    }
+
+    /// A link to an indexer that refuses its first `publications` and takes
+    /// every later one.
+    fn refusing_first(publications: usize) -> Arc<Self> {
+        let link = Arc::new(Self::default());
+        link.refusals_left.store(publications, Ordering::SeqCst);
+        link
+    }
+
+    /// Whether the publication arriving now is refused.
+    fn refuses(&self) -> bool {
+        self.refusing.load(Ordering::SeqCst)
+            || self
+                .refusals_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
     }
 
     fn recover(&self) {
@@ -147,7 +169,7 @@ impl IndexerLink {
                 }
             }
             let op = match op {
-                StatementTextOp::Tracked(publication) if self.refusing.load(Ordering::SeqCst) => {
+                StatementTextOp::Tracked(publication) if self.refuses() => {
                     publication.refuse(StatementPublicationError::Commit);
                     continue;
                 }
@@ -1230,6 +1252,69 @@ fn failed_publication_is_retried_when_the_indexer_resumes_without_another_write(
         );
         assert_eq!(settled.pipeline.summary(), PipelineSummary::Settled);
         assert_eq!(settled.events().last(), Some(&WriteEvent::Settled));
+        lexical.stop().await;
+    });
+}
+
+/// A publication that failed an attempt runs again once the retry backoff
+/// for that attempt has passed, with no further write, admission or
+/// announcement of the indexer: the statement becomes searchable and the
+/// write settles.
+#[test]
+fn failed_publication_runs_again_after_its_retry_backoff_with_no_other_trigger() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let backoff = Duration::from_millis(300);
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = IndexerLink::refusing_first(1);
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.owner.lexical_publisher.set_retry_backoff(
+            brain_core::retry_backoff::RetryBackoff::new(backoff, backoff).unwrap(),
+        );
+        lexical.reopen_space(&fixture).await;
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settled = loop {
+            let settlement = lexical.settlement(&fixture, fixture.memory(1)).await;
+            if settlement.lexical() == PipelineStageState::Completed {
+                break settlement;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the failed publication never ran again: {:?}",
+                settlement.lexical_events()
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(
+            matches!(
+                settled.lexical_events().as_slice(),
+                [
+                    WriteEvent::Queued(_),
+                    WriteEvent::Started(_),
+                    WriteEvent::Retrying(_),
+                    WriteEvent::Started(_),
+                    WriteEvent::Completed { .. }
+                ]
+            ),
+            "{:?}",
+            settled.lexical_events()
+        );
+        assert_eq!(settled.pipeline.summary(), PipelineSummary::Settled);
+        let arrivals = link.arrivals();
+        assert_eq!(arrivals.len(), 2, "one refused publication and one retry");
+        assert!(
+            arrivals[1].saturating_duration_since(arrivals[0]) >= backoff,
+            "the retry waited for its backoff"
+        );
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the retried statement is searchable"
+        );
         lexical.stop().await;
     });
 }

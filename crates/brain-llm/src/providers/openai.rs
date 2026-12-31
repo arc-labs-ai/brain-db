@@ -1320,6 +1320,7 @@ mod tests {
         let (base, seen, server) =
             reasoning_refusal_endpoint("effort-scope", reasoning_error("unsupported_value")).await;
         let model = "gpt-6-luna";
+        crate::egress::enable_test_development();
         let pool = ClientPool::new(1, 1, 1, 1 << 20, Duration::from_secs(60));
         let client = |purpose| {
             pool.completion_client_for(
