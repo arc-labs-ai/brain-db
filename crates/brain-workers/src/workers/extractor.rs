@@ -3077,16 +3077,20 @@ const MAX_DETECT_GROUP_WINDOWS: usize = 4096;
 struct SpaceStageTimeouts {
     detect: Duration,
     compose: Duration,
+    step: Duration,
     window_tokens: usize,
 }
 
 impl SpaceStageTimeouts {
     /// The composition shares two provider read-idle bounds across admission,
     /// all windows, and follow-up calls. A composition without a valid result
-    /// at that deadline takes the retry ladder.
+    /// at that deadline takes the retry ladder. Every step of a run that
+    /// awaits the owner or the blocking pool is held to one composition
+    /// request bound.
     const DEFAULT: Self = Self {
         detect: Duration::from_secs(60),
         compose: brain_llm::PROVIDER_READ_IDLE.saturating_mul(2),
+        step: brain_llm::PROVIDER_READ_IDLE.saturating_mul(2),
         window_tokens: brain_extractors::framework::assertion_stages::DEFAULT_COMPOSE_WINDOW_TOKENS
             as usize,
     };
@@ -3098,10 +3102,10 @@ impl SpaceStageTimeouts {
         self.compose.saturating_mul(2)
     }
 
-    /// Every step of a run that awaits the owner or the blocking pool is
-    /// held to one composition request bound.
+    /// The bound on every step of a run that awaits the owner or the
+    /// blocking pool.
     fn step(self) -> Duration {
-        self.compose
+        self.step
     }
 }
 
@@ -18582,7 +18586,7 @@ define kind audit_entry {
 
         fn stalled_commit_env(texts: &[&str]) -> (Env, StalledCommits) {
             let mut env = setup(None);
-            env.worker.space_stage_timeouts.compose = Duration::from_millis(200);
+            env.worker.space_stage_timeouts.step = Duration::from_millis(200);
             let inputs = texts
                 .iter()
                 .zip(1..)
@@ -18645,7 +18649,7 @@ define kind audit_entry {
                 "The pharmacist in Kyoto refilled the insulin order for Mr. Sato",
                 "Northwind invoiced Contoso 12,500 USD for the March audit",
             ]);
-            env.worker.space_stage_timeouts.compose = Duration::from_secs(600);
+            env.worker.space_stage_timeouts.step = Duration::from_secs(600);
             let shutdown = Arc::clone(&env.ctx.shutdown);
             glommio::LocalExecutor::default().run(async {
                 let started = Instant::now();
@@ -20953,13 +20957,15 @@ define kind audit_entry {
                 .is_some_and(|retry| retry.due() > 0));
         }
 
-        /// One composition waits at most two provider read-idle bounds, and a
-        /// run's horizon is two compositions.
+        /// One composition waits at most two provider read-idle bounds, every
+        /// owner step of a run at most one composition, and a run's horizon
+        /// is two compositions.
         #[test]
         fn the_compose_request_bound_is_two_provider_read_idle_bounds() {
             let timeouts = SpaceStageTimeouts::DEFAULT;
             assert_eq!(timeouts.compose, Duration::from_secs(300));
             assert_eq!(timeouts.compose, brain_llm::PROVIDER_READ_IDLE * 2);
+            assert_eq!(timeouts.step(), timeouts.compose);
             assert_eq!(timeouts.run_horizon(), Duration::from_secs(600));
         }
 
@@ -22171,6 +22177,9 @@ define kind audit_entry {
         /// A permanent LLM failure settles the memory as abandoned, and a
         /// refused member's graph is replaced by an abandonment naming the
         /// refusal in a follow-up batch, while the rest of its batch commits.
+        /// A result commits as soon as it is ready, so the refused member's
+        /// batch holds the members ready before its commit; a member ready
+        /// after it commits once, behind the abandonment.
         #[test]
         fn space_drain_permanent_failure_commits_abandoned() {
             let env = setup(Some(ComposeFailure::LimitExceeded));
@@ -22192,18 +22201,23 @@ define kind audit_entry {
             let report = phase(&env, &port);
             assert_eq!(report.settled, 2);
             assert_eq!(report.abandoned, 1);
-            assert_eq!(report.batches, 2);
-            assert_eq!(
-                port.batches(),
+            let batches = port.batches();
+            let abandonment = vec![Member {
+                memory_id: MemoryId::pack(7, 2, 1),
+                abandoned: Some("assertion admission failed".into()),
+                entities: 0,
+            }];
+            let expected = if batches[0].len() == 2 {
+                vec![vec![complete_member(2), complete_member(3)], abandonment]
+            } else {
                 vec![
-                    vec![complete_member(2), complete_member(3)],
-                    vec![Member {
-                        memory_id: MemoryId::pack(7, 2, 1),
-                        abandoned: Some("assertion admission failed".into()),
-                        entities: 0,
-                    }],
-                ],
-            );
+                    vec![complete_member(2)],
+                    abandonment,
+                    vec![complete_member(3)],
+                ]
+            };
+            assert_eq!(batches, expected);
+            assert_eq!(report.batches, batches.len());
             assert!(port.queued(target()).is_empty());
         }
 
@@ -22212,16 +22226,21 @@ define kind audit_entry {
         fn space_drain_unanswered_members_stay_ahead_of_later_work() {
             let mut env = setup(None);
             env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(64));
-            let (_composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2), input(3)])],
             );
             port.answer_limit.set(Some(1));
             glommio::LocalExecutor::default().run(async {
+                // Both memories compose; their results are ready together,
+                // so one commit carries both and the owner answers the first.
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
+                poll_until(cycle.as_mut(), || composer.active.get() == 2).await;
+                assert_eq!(sorted(&composer.started), [1, 2]);
                 release[&2].try_send(Ok(())).unwrap();
                 release[&1].try_send(Ok(())).unwrap();
-                let report = run_phase(&env, &port, || 0).await;
+                let report = cycle.await;
                 assert_eq!((report.settled, report.deferred), (1, 2));
             });
             assert_eq!(
