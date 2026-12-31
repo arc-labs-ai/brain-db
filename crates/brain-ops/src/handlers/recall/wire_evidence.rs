@@ -366,8 +366,7 @@ fn checked_recall_path(edges: impl IntoIterator<Item = Option<PathEdgeWire>>) ->
 /// A set with an open member has unknown completeness, so the frame's
 /// evidence is not complete.
 pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
-    let (sets, omitted) = sets::frame_sets(evidence, frame);
-    frame.sets = sets;
+    sets::attach_frame_sets(evidence, frame);
     if evidence
         .sets()
         .sets()
@@ -375,9 +374,6 @@ pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
         .any(brain_planner::executor::RecalledSet::has_open_member)
     {
         frame.evidence_complete = false;
-    }
-    if let Some(trace) = &mut frame.trace {
-        trace.diagnostics.omitted_evidence = omitted;
     }
 }
 

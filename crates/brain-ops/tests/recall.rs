@@ -3204,13 +3204,6 @@ fn cbor_len<T: serde::Serialize>(value: &T) -> usize {
     brain_protocol::ops::memory::encoded_len(value)
 }
 
-/// The encoded frame as it would be sent without its sets.
-fn without_sets(frame: &RecallResponseFrame) -> usize {
-    let mut rest = frame.clone();
-    rest.sets = Default::default();
-    cbor_len(&rest)
-}
-
 #[test]
 fn a_set_larger_than_the_page_lists_every_member_past_it_with_an_exact_total() {
     run_in_glommio(|| async {
@@ -3252,8 +3245,7 @@ proptest::proptest! {
                 .await
                 .unwrap();
             assert!(
-                without_sets(&frame)
-                    + cbor_len(&frame.sets)
+                cbor_len(&frame)
                     + brain_ops::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES
                     <= brain_protocol::MAX_PAYLOAD_BYTES
             );

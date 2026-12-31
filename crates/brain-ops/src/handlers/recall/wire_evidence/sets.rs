@@ -3,9 +3,10 @@
 //! Each set the executor read is built whole: every member it lists, each
 //! with every occurrence earliest first. The frame then carries as much of
 //! them as fits one response payload beside everything else it holds
-//! ([`Sets::fitted`]): the protocol's payload bound less the recall envelope
-//! reserve and the encoded frame. What does not fit is counted in the totals
-//! and marked `budget`.
+//! ([`RecallResponseFrame::fit_sets`]): the whole encoded frame, its sets
+//! field included, stays within the protocol's payload bound less the recall
+//! envelope reserve. What does not fit is counted in the totals and marked
+//! `budget`.
 //!
 //! A member's evidence is the rank of a page hit whose memory tells it, when
 //! there is one, else the quote of its first occurrence. A member the
@@ -16,51 +17,40 @@ use brain_metadata::sets::{ListedMember, MemberRole, SetReading};
 use brain_planner::executor::claim_text::{claim_modality, ClaimLabels};
 use brain_planner::executor::{RecallEvidence, RecalledSet};
 use brain_protocol::ops::memory::{
-    encoded_len, EvidenceBoundError, HitClaim, MemberEvidenceWire, MemberRoleWire,
-    RecallResponseFrame, RecallTraceEvidencePart, SetMemberWire, SetOccurrenceWire,
-    SetOccurrencesWire, SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire,
-    SetView, Sets,
+    EvidenceBoundError, HitClaim, MemberEvidenceWire, MemberRoleWire, RecallResponseFrame,
+    RecallTraceEvidencePart, SetMemberWire, SetOccurrenceWire, SetOccurrencesWire,
+    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
 };
 
 use super::{claim_kind, claim_sources, claim_value, currency, entity_ref, relation};
 use crate::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES;
 
-/// The sets `frame` can carry, or the part a fault left out: sets the
-/// executor could not read are omitted whole. `frame` holds every other part
-/// of the response, so the sets get exactly what its payload has left.
-pub fn frame_sets(
-    evidence: &RecallEvidence,
-    frame: &RecallResponseFrame,
-) -> (Sets, Vec<RecallTraceEvidencePart>) {
+/// Lists in `frame` the sets it can carry, and records in its trace the part
+/// a fault left out: sets the executor could not read are omitted whole.
+/// `frame` holds every other part of the response, so the sets get exactly
+/// what its payload has left ([`RecallResponseFrame::fit_sets`]).
+pub fn attach_frame_sets(evidence: &RecallEvidence, frame: &mut RecallResponseFrame) {
     let mut omitted = Vec::new();
     if evidence.omitted().claims {
         omitted.push(RecallTraceEvidencePart::Claims);
     }
-    if evidence.omitted().sets {
+    let views = if evidence.omitted().sets {
         omitted.push(RecallTraceEvidencePart::Sets);
-        return (Sets::default(), omitted);
-    }
-    // The frame as sent adds the sets and, when traced, the omitted parts.
-    let omissions = if frame.trace.is_some() {
-        encoded_len(&[
-            RecallTraceEvidencePart::Claims,
-            RecallTraceEvidencePart::Sets,
-        ])
+        Vec::new()
     } else {
-        0
-    };
-    let budget = brain_protocol::MAX_PAYLOAD_BYTES
-        .saturating_sub(RECALL_ENVELOPE_RESERVE_BYTES)
-        .saturating_sub(encoded_len(frame))
-        .saturating_sub(omissions);
-    match views(evidence, &frame.memories) {
-        Ok(views) => (Sets::fitted(views, budget), omitted),
-        Err(error) => {
+        views(evidence, &frame.memories).unwrap_or_else(|error| {
             tracing::warn!(error = %error, "recall sets refused by the wire shape; sets omitted");
             omitted.push(RecallTraceEvidencePart::Sets);
-            (Sets::default(), omitted)
-        }
+            Vec::new()
+        })
+    };
+    if let Some(trace) = &mut frame.trace {
+        trace.diagnostics.omitted_evidence = omitted;
     }
+    frame.fit_sets(
+        views,
+        brain_protocol::MAX_PAYLOAD_BYTES.saturating_sub(RECALL_ENVELOPE_RESERVE_BYTES),
+    );
 }
 
 /// Every set the executor read whose spans are labelled, whole.
