@@ -18,12 +18,18 @@
 //! earlier on the indexer's next announcement or the space's next admission;
 //! one whose failure could not be recorded consumes none and runs again after
 //! the backoff's first delay, or earlier on those triggers. A publication the
-//! indexer did not take consumes none and waits for the indexer's next
-//! announcement. A publication the space's lane refused consumes none and
-//! runs again once the lane's retry hint has passed, or earlier on the
-//! indexer's next announcement or the space's next admission; a refused retry
-//! waits for the new hint. Exhausted changes fail their obligations or are
-//! abandoned when no write is waiting on them.
+//! indexer did not take, and a run that ended without finding its
+//! generation's changes drained (a lane step expired or dropped, a generation
+//! not resident or not readable), consume none and run again after the
+//! backoff's first delay, or earlier on the indexer's next announcement or the
+//! space's next admission. A publication the space's lane refused consumes
+//! none and runs again once the lane's retry hint has passed, or earlier on
+//! those triggers; a refused retry waits for the new hint. Exhausted changes
+//! fail their obligations or are abandoned when no write is waiting on them.
+//!
+//! No pending change waits on a later write: a run ends either having read no
+//! pending change of its generation, or with the generation parked on a
+//! retry time the retry task wakes for.
 //!
 //! A generation's first lane refusal since it last published a page warns,
 //! and so does each further refusal that finds it parked past one more
@@ -92,10 +98,10 @@ struct State {
 }
 
 /// Generations whose publication stopped with changes still pending and waits
-/// to run again. Every entry runs again on the statement indexer's next
-/// announcement; an entry the space's lane refused, or whose publication
-/// failed, also runs once its retry time has passed. One entry per generation, at most one per resident
-/// generation, holding the earliest retry time it was given.
+/// to run again. Every entry runs again once its retry time has passed, or
+/// earlier on the statement indexer's next announcement. One entry per
+/// generation, at most one per resident generation, holding the earliest
+/// retry time it was given.
 ///
 /// Also tracks each generation its lane refused until it publishes a page,
 /// across the retries that take its entry: when it was first refused, how
@@ -113,7 +119,7 @@ pub struct ParkedPublications {
 #[derive(Clone, Copy)]
 struct Parked {
     key: SlotKey,
-    retry_at: Option<Instant>,
+    retry_at: Instant,
 }
 
 /// A generation its lane refused that has published no page since.
@@ -174,31 +180,29 @@ impl ParkedPublications {
         }
     }
 
-    /// Park `space`'s publication until the indexer's next announcement. A
-    /// retry time it already holds is kept.
-    pub fn await_indexer(&mut self, space: SpaceIdentity, key: SlotKey) {
-        self.entries
-            .entry(space)
-            .and_modify(|parked| parked.key = key)
-            .or_insert(Parked {
-                key,
-                retry_at: None,
-            });
-    }
-
     /// Park `space`'s publication until `at`, or the indexer's next
     /// announcement if that comes first. Answers whether `at` is now the
     /// entry's retry time, which is the earlier of `at` and the one it held.
     pub fn retry_at(&mut self, space: SpaceIdentity, key: SlotKey, at: Instant) -> bool {
-        let parked = self.entries.entry(space).or_insert(Parked {
-            key,
-            retry_at: None,
-        });
+        let parked = self
+            .entries
+            .entry(space)
+            .or_insert(Parked { key, retry_at: at });
         parked.key = key;
-        match parked.retry_at {
-            Some(held) if held <= at => false,
-            _ => {
-                parked.retry_at = Some(at);
+        if parked.retry_at < at {
+            return false;
+        }
+        parked.retry_at = at;
+        true
+    }
+
+    /// Park `space`'s publication until `at` unless it is parked already, on
+    /// whatever retry time it holds. Answers whether it was parked now.
+    pub fn park_unless_parked(&mut self, space: SpaceIdentity, key: SlotKey, at: Instant) -> bool {
+        match self.entries.entry(space) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Parked { key, retry_at: at });
                 true
             }
         }
@@ -275,13 +279,9 @@ impl ParkedPublications {
         self.stalls.len()
     }
 
-    /// The earliest retry time of any entry; `None` when every entry waits
-    /// for the indexer alone.
+    /// The earliest retry time of any entry; `None` when none is parked.
     pub fn next_retry(&self) -> Option<Instant> {
-        self.entries
-            .values()
-            .filter_map(|parked| parked.retry_at)
-            .min()
+        self.entries.values().map(|parked| parked.retry_at).min()
     }
 
     /// Take the entries whose retry time is at or before `now`.
@@ -289,7 +289,7 @@ impl ParkedPublications {
         let due: Vec<_> = self
             .entries
             .iter()
-            .filter(|(_, parked)| parked.retry_at.is_some_and(|at| at <= now))
+            .filter(|(_, parked)| parked.retry_at <= now)
             .map(|(space, parked)| (*space, parked.key))
             .collect();
         for (space, _) in &due {
@@ -344,9 +344,18 @@ impl State {
     /// Park `space`'s publication until `at`, or earlier on the indexer's next
     /// announcement, and wake the retry task when `at` became its retry time.
     fn retry_at(&mut self, space: SpaceIdentity, key: SlotKey, at: Instant) {
-        if !self.parked.retry_at(space, key, at) {
-            return;
+        if self.parked.retry_at(space, key, at) {
+            self.rearm();
         }
+    }
+
+    /// The retry backoff's first delay from now.
+    fn first_retry(&self) -> Instant {
+        Instant::now() + Duration::from_nanos(self.retry_backoff.delay_nanos(0))
+    }
+
+    /// Wake the retry task: a parked publication's retry time moved earlier.
+    fn rearm(&self) {
         if let Some(rearm) = &self.rearm {
             match rearm.try_send(()) {
                 Ok(()) | Err(flume::TrySendError::Full(())) => {}
@@ -492,12 +501,29 @@ impl LexicalPublisher {
     }
 
     /// A publication of `space`, the space `key` names, did not complete and
-    /// its changes stay pending: the statement indexer's next announcement
-    /// publishes them again.
-    pub fn awaits_indexer(&self, space: SpaceIdentity, key: SlotKey) {
+    /// its changes may stay pending, with no attempt consumed: it runs again
+    /// once the retry backoff's first delay has passed, or earlier on the
+    /// statement indexer's next announcement or the space's next admission. A
+    /// retry time it already holds is kept when earlier. Dropped once the
+    /// close has begun.
+    pub fn retry_later(&self, space: SpaceIdentity, key: SlotKey) {
+        self.attempt_failed(space, key, 0);
+    }
+
+    /// A publication run of `space`, the space `key` names, ended without
+    /// reading that its generation holds no pending change. Unless it is
+    /// parked already, on a lane's retry hint or a failed attempt's backoff,
+    /// it runs again once the retry backoff's first delay has passed, or
+    /// earlier on the statement indexer's next announcement or the space's
+    /// next admission. Dropped once the close has begun.
+    pub fn unsettled(&self, space: SpaceIdentity, key: SlotKey) {
         let mut state = self.state.lock();
-        if !state.stopped {
-            state.parked.await_indexer(space, key);
+        if state.stopped {
+            return;
+        }
+        let at = state.first_retry();
+        if state.parked.park_unless_parked(space, key, at) {
+            state.rearm();
         }
     }
 
@@ -745,10 +771,13 @@ async fn publish(owner: Weak<SpaceOperations>, run: PublicationRun) {
     } = run;
     let space = admission.identity.space();
     loop {
-        publish_open(&owner, &admission).await;
+        let ended = publish_open(&owner, &admission).await;
         let Some(operations) = owner.upgrade() else {
             return;
         };
+        if ended == RunEnd::Unsettled {
+            operations.lexical_publisher.unsettled(space, admission.key);
+        }
         match operations.lexical_publisher.end(space) {
             Some(next) => admission = next,
             None => break,
@@ -760,9 +789,21 @@ async fn publish(owner: Weak<SpaceOperations>, run: PublicationRun) {
     }
 }
 
-async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
-    if !holds_open(owner, admission).await {
-        return;
+/// How one publication run of a generation ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunEnd {
+    /// It read that the generation holds no pending change, or the owner is
+    /// gone.
+    Drained,
+    /// It ended with changes possibly pending: a lane step was refused,
+    /// expired or dropped, a publication failed, or the generation was not
+    /// resident or readable. The generation must be parked on a retry time.
+    Unsettled,
+}
+
+async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> RunEnd {
+    if let Some(ended) = holds_open(owner, admission).await {
+        return ended;
     }
     let mut after = None;
     loop {
@@ -773,8 +814,9 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
         .await;
         let (page, tracked) = match dispatched {
             Some(Ok(Some(dispatched))) => dispatched,
-            Some(Ok(None)) | None => return,
-            Some(Err(failure)) => return stopped(owner, admission, &failure),
+            Some(Ok(None)) => return RunEnd::Drained,
+            None => return RunEnd::Unsettled,
+            Some(Err(failure)) => return stopped(admission, &failure),
         };
         let next = page.next;
         let searchable = tracked.searchable().await;
@@ -786,12 +828,12 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
         .await;
         match settled {
             Some(Ok(())) => resumed(owner, admission),
-            None => return,
-            Some(Err(failure)) => return stopped(owner, admission, &failure),
+            None => return RunEnd::Unsettled,
+            Some(Err(failure)) => return stopped(admission, &failure),
         }
         match next {
             Some(last) => after = Some(last),
-            None => return,
+            None => return RunEnd::Drained,
         }
     }
 }
@@ -965,29 +1007,26 @@ async fn pending_change_count(owner: &Weak<SpaceOperations>, admission: &Admissi
     }
 }
 
-/// The publication run of `admission`'s generation stopped on `failure`; the
-/// indexer's next announcement or the space's next admission resumes it.
-fn stopped(owner: &Weak<SpaceOperations>, admission: &Admission, failure: &PublicationFailure) {
-    if let Some(operations) = owner.upgrade() {
-        operations
-            .lexical_publisher
-            .awaits_indexer(admission.identity.space(), admission.key);
-    }
+/// The publication run of `admission`'s generation stopped on `failure`, its
+/// retry time already set unless the failure left no change to retry; a
+/// later page may still be pending, so the run is unsettled.
+fn stopped(admission: &Admission, failure: &PublicationFailure) -> RunEnd {
     tracing::debug!(
         space_id = %admission.identity.space().space().0,
         %failure,
-        "lexical publication stopped; the indexer's next announcement or \
-         the space's next admission resumes it",
+        "lexical publication stopped; its retry time, the indexer's next \
+         announcement or the space's next admission resumes it",
     );
+    RunEnd::Unsettled
 }
 
-/// Whether the resident generation holds a pending change, read off its
-/// lane. A generation with none takes no lane job and changes no lane
-/// counter. A generation whose records cannot be read now is marked failed,
-/// so the indexer's next announcement checks it again.
-async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> bool {
+/// `None` when the resident generation holds a pending change, read off its
+/// lane; else how the run ends. A generation with none takes no lane job and
+/// changes no lane counter. A generation not resident now, or whose records
+/// cannot be read now, ends the run unsettled, so it is checked again.
+async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> Option<RunEnd> {
     let Some(operations) = owner.upgrade() else {
-        return false;
+        return Some(RunEnd::Drained);
     };
     let space = admission.identity.space();
     let Some(published) = operations
@@ -995,24 +1034,22 @@ async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> boo
         .resident(admission.key)
         .filter(|published| published.identity() == space)
     else {
-        return false;
+        return Some(RunEnd::Unsettled);
     };
     match operations
         .pending_lexical_changes(published, None, Lsn(u64::MAX), 1)
         .await
     {
-        Ok(open) => !open.is_empty(),
+        Ok(open) if open.is_empty() => Some(RunEnd::Drained),
+        Ok(_) => None,
         Err(error) => {
-            operations
-                .lexical_publisher
-                .awaits_indexer(space, admission.key);
             tracing::debug!(
                 space_id = %space.space().0,
                 %error,
-                "pending lexical changes could not be read; the indexer's next \
-                 announcement checks them again",
+                "pending lexical changes could not be read; its retry time or the \
+                 indexer's next announcement checks them again",
             );
-            false
+            Some(RunEnd::Unsettled)
         }
     }
 }

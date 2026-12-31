@@ -226,6 +226,10 @@ pub struct SpaceOperations {
     wal_sync_marker: Option<PathBuf>,
     #[cfg(test)]
     stops_before_lexical_publication: bool,
+    /// Lexical publication steps the lane refuses as expired before running
+    /// them, as a lane queued past their deadline refuses them.
+    #[cfg(test)]
+    expired_lexical_steps: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     stops_before_statement_visibility_ack: bool,
     /// Ends every disk probe's share once its chunk round is read.
@@ -564,6 +568,8 @@ impl SpaceOperations {
             wal_sync_marker: None,
             #[cfg(test)]
             stops_before_lexical_publication: false,
+            #[cfg(test)]
+            expired_lexical_steps: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             stops_before_statement_visibility_ack: false,
             #[cfg(test)]
@@ -1398,6 +1404,9 @@ impl SpaceOperations {
             LaneJob::Write(group) => self.run_write(key, slot, group).await,
             LaneJob::Retire(retire) => self.run_retire(key, slot, retire).await,
             LaneJob::Stats(step) => step.run(slot).await,
+            LaneJob::Lexical(step) if self.expires_lexical_step() => step.refuse(
+                OpError::Overloaded("lexical publication step expired in its lane".into()),
+            ),
             LaneJob::Lexical(step) => step.run(self, key, slot).await,
             LaneJob::TermSummary(step) => step.run(self, slot).await,
             LaneJob::DiskIvf(step) => step.run(self, slot).await,
@@ -2212,15 +2221,15 @@ impl SpaceOperations {
             }
             Err(PublicationFailure::Deferred(error)) => {
                 self.lexical_publisher
-                    .awaits_indexer(published.identity(), key);
+                    .retry_later(published.identity(), key);
                 tracing::debug!(
                     namespace = key.namespace().raw(),
                     space = %key.space().0,
                     changes = members.len(),
                     %error,
                     "statement lexical publication deferred; its changes stay pending, with no \
-                     attempt consumed, until the statement indexer's next announcement or the \
-                     space's next admission",
+                     attempt consumed, until the retry backoff's first delay, the statement \
+                     indexer's next announcement or the space's next admission",
                 );
                 Err(PublicationFailure::Deferred(error))
             }
@@ -2323,6 +2332,23 @@ impl SpaceOperations {
 
     #[cfg(not(test))]
     fn stops_before_lexical_publication(&self) -> bool {
+        false
+    }
+
+    /// Whether the lane refuses this lexical publication step as expired.
+    #[cfg(test)]
+    fn expires_lexical_step(&self) -> bool {
+        self.expired_lexical_steps
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+    }
+
+    #[cfg(not(test))]
+    fn expires_lexical_step(&self) -> bool {
         false
     }
 

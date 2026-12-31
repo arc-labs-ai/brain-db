@@ -1319,6 +1319,71 @@ fn failed_publication_runs_again_after_its_retry_backoff_with_no_other_trigger()
     });
 }
 
+/// A publication whose lane step expires in the lane's queue before it
+/// starts runs again on the retry backoff, with no further write, admission
+/// or announcement of the indexer: it starts, the statement becomes
+/// searchable and the write settles.
+#[test]
+fn publication_whose_lane_step_expired_starts_and_settles_with_no_other_trigger() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let backoff = Duration::from_millis(300);
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.owner.lexical_publisher.set_retry_backoff(
+            brain_core::retry_backoff::RetryBackoff::new(backoff, backoff).unwrap(),
+        );
+        lexical.reopen_space(&fixture).await;
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        lexical
+            .owner
+            .expired_lexical_steps
+            .store(1, Ordering::SeqCst);
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settled = loop {
+            let settlement = lexical.settlement(&fixture, fixture.memory(1)).await;
+            if settlement.lexical() == PipelineStageState::Completed {
+                break settlement;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the queued publication never started: {:?}",
+                settlement.lexical_events()
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            lexical.owner.expired_lexical_steps.load(Ordering::SeqCst),
+            0,
+            "the lane expired the publication's first step"
+        );
+        assert!(
+            matches!(
+                settled.lexical_events().as_slice(),
+                [
+                    WriteEvent::Queued(_),
+                    WriteEvent::Started(_),
+                    WriteEvent::Completed { .. }
+                ]
+            ),
+            "{:?}",
+            settled.lexical_events()
+        );
+        assert_eq!(settled.pipeline.summary(), PipelineSummary::Settled);
+        assert_eq!(link.publications(), 1, "one publication, after the retry");
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the statement is searchable"
+        );
+        lexical.stop().await;
+    });
+}
+
 /// Each announcement of the indexer retries a failed publication once; one
 /// the indexer refuses at every attempt halts its write after the last, and
 /// later announcements attempt it no more.
@@ -2455,16 +2520,15 @@ fn parked_spaces(fixture: &Fixture) -> [(SpaceIdentity, SlotKey); 2] {
     })
 }
 
-/// A publication refused by its lane is due at its retry time and not
-/// before; one waiting for the indexer alone is never due by time.
+/// Every parked publication is due at its retry time and not before; the
+/// earliest one is due first.
 #[test]
 fn parked_publication_is_due_at_its_retry_time_and_not_before() {
     let fixture = Fixture::new();
     let [(refused, refused_key), (deferred, deferred_key)] = parked_spaces(&fixture);
     let now = Instant::now();
     let mut parked = ParkedPublications::new(2, ServiceDeadline::DEFAULT);
-    parked.await_indexer(deferred, deferred_key);
-    assert_eq!(parked.next_retry(), None, "the indexer alone retries it");
+    assert!(parked.park_unless_parked(deferred, deferred_key, now + Duration::from_millis(90)));
     assert!(parked.retry_at(refused, refused_key, now + Duration::from_millis(44)));
 
     assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(44)));
@@ -2472,7 +2536,9 @@ fn parked_publication_is_due_at_its_retry_time_and_not_before() {
     let due = parked.take_due(now + Duration::from_millis(44));
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].0, refused);
-    assert_eq!(parked.count(), 1, "the indexer-only entry stays parked");
+    assert_eq!(parked.count(), 1, "the later entry stays parked");
+    assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(90)));
+    assert_eq!(parked.take_due(now + Duration::from_millis(90)).len(), 1);
     assert_eq!(parked.next_retry(), None);
 }
 
@@ -2493,15 +2559,16 @@ fn refused_retry_parks_again_with_the_earliest_retry_time() {
 
     assert!(parked.retry_at(space, key, now + Duration::from_millis(120)));
     assert_eq!(parked.next_retry(), Some(now + Duration::from_millis(120)));
-    parked.await_indexer(space, key);
+    assert!(!parked.park_unless_parked(space, key, now + Duration::from_millis(10)));
     assert_eq!(
         parked.next_retry(),
         Some(now + Duration::from_millis(120)),
-        "a deferral keeps the retry time"
+        "an unsettled run keeps the retry time it was parked on"
     );
 }
 
-/// The indexer's announcement takes every parked publication, timed or not.
+/// The indexer's announcement takes every parked publication before its
+/// retry time.
 #[test]
 fn announcement_takes_every_parked_publication_before_its_retry_time() {
     let fixture = Fixture::new();
@@ -2512,7 +2579,11 @@ fn announcement_takes_every_parked_publication_before_its_retry_time() {
         refused_key,
         Instant::now() + Duration::from_secs(60),
     );
-    parked.await_indexer(deferred, deferred_key);
+    parked.park_unless_parked(
+        deferred,
+        deferred_key,
+        Instant::now() + Duration::from_secs(5),
+    );
     let mut taken: Vec<_> = parked
         .take_all()
         .into_iter()
