@@ -121,6 +121,43 @@ async fn recall_trace_is_opt_in_and_scoped_to_the_requested_space() {
     server.stop().await;
 }
 
+/// Each memory a recall weighed, with its score before and after weighing.
+fn weighed(answer: &RecallResponseFrame) -> Vec<(u128, u64, Option<u64>)> {
+    answer
+        .trace
+        .as_ref()
+        .expect("requested trace")
+        .diagnostics
+        .scores
+        .iter()
+        .map(|score| {
+            (
+                score.memory_id,
+                score.before_weight.to_bits(),
+                score.after_weight.map(f64::to_bits),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_recall_on_an_unchanged_snapshot_is_repeatable_as_the_clock_advances() {
+    let data = tempfile::tempdir().expect("isolated storage");
+    let (server, mut client, _) = boot(data.path()).await;
+    direct_corpus(&mut client, 5).await;
+    let first = recall(&mut client, request(SPACE, 5, false)).await;
+    assert!(!weighed(&first).is_empty());
+    for _ in 0..2 {
+        // Long enough for salience read at the wall clock to decay by more
+        // than an f32 step.
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        let again = recall(&mut client, request(SPACE, 5, false)).await;
+        assert_eq!(ids(&again), ids(&first));
+        assert_eq!(weighed(&again), weighed(&first));
+    }
+    server.stop().await;
+}
+
 /// A turn whose composed fact names two people and the declared predicate.
 const TURN: &str = "A. Alder catalogued cobalt with B. Birch at the observatory.";
 /// The composed fact's subject.

@@ -105,6 +105,18 @@ fn seed_rebuild_input(data: &Path, vector: &[f32; brain_core::VECTOR_DIM]) -> Me
         1_700_000_000_000_000_000,
     );
     let write = metadata.write_txn().unwrap();
+    // The namespace store's space is provisioned there, which mints the space
+    // key its unattributed payloads are sealed under.
+    brain_metadata::registry::space_create(
+        &write,
+        metadata.space_keys(),
+        namespace.raw(),
+        SPACE.id(),
+        SPACE.name.to_owned(),
+        1_700_000_000_000_000_000,
+        None,
+    )
+    .expect("provision the space in the namespace store");
     write
         .open_table(MEMORIES_TABLE)
         .unwrap()

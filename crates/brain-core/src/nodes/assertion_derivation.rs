@@ -662,7 +662,9 @@ fn sort_ordinals<T>(rows: &mut [T], ordinal: impl Fn(&T) -> u32) -> Result<(), D
 pub enum DetectFailure {
     Deferred,
     Deadline,
-    Provider,
+    /// No detector could run: none is configured for the shard, or the
+    /// classifier failed in a way another attempt may not repeat.
+    Unavailable,
     InvalidOutput,
     LimitExceeded,
 }
@@ -673,7 +675,7 @@ pub enum ComposeFailure {
     Deadline,
     /// The provider refused the request in a way no retry can change: a
     /// rejected or absent key, no balance, or a request it will not serve.
-    Provider,
+    ProviderRefused,
     /// The provider failed transiently: a server error, a transport fault or
     /// an interrupted stream. Another attempt may succeed.
     Unavailable,
@@ -721,6 +723,134 @@ pub enum AdmitFailure {
     Deadline,
     StaleAttempt,
     OwnerRefused,
+}
+
+/// What another attempt can do about a failed derivation stage. Every stage
+/// failure has exactly one class; the extraction worker retries by it and the
+/// owner names a settled failure's cause by it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureClass {
+    /// The stage did not run to a verdict under backpressure; the attempt is
+    /// not spent.
+    Deferred,
+    /// Another attempt may succeed; it spends one attempt of the budget.
+    Retryable,
+    /// The provider refused the call; every attempt would be refused.
+    ProviderRefused,
+    /// The input cannot be derived as given; every attempt would fail.
+    InvalidInput,
+}
+
+impl FailureClass {
+    /// Whether another attempt would repeat the failure.
+    pub fn is_terminal(self) -> bool {
+        match self {
+            Self::Deferred | Self::Retryable => false,
+            Self::ProviderRefused | Self::InvalidInput => true,
+        }
+    }
+}
+
+impl DetectFailure {
+    pub fn class(self) -> FailureClass {
+        match self {
+            Self::Deferred => FailureClass::Deferred,
+            Self::Deadline | Self::Unavailable | Self::InvalidOutput => FailureClass::Retryable,
+            Self::LimitExceeded => FailureClass::InvalidInput,
+        }
+    }
+}
+
+impl ComposeFailure {
+    pub fn class(self) -> FailureClass {
+        match self {
+            Self::Deferred => FailureClass::Deferred,
+            Self::Deadline | Self::Unavailable | Self::InvalidOutput => FailureClass::Retryable,
+            Self::ProviderRefused => FailureClass::ProviderRefused,
+            Self::LimitExceeded | Self::Declined => FailureClass::InvalidInput,
+        }
+    }
+}
+
+impl AdmitFailure {
+    pub fn class(self) -> FailureClass {
+        match self {
+            Self::Deferred => FailureClass::Deferred,
+            Self::Deadline => FailureClass::Retryable,
+            Self::StaleAttempt | Self::OwnerRefused => FailureClass::InvalidInput,
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_class_tests {
+    use super::{AdmitFailure, ComposeFailure, DetectFailure, FailureClass};
+
+    /// Each table names every variant through an exhaustive match, so a new
+    /// variant does not compile until it is classified here.
+    #[test]
+    fn every_stage_failure_has_its_class() {
+        use FailureClass::{Deferred, InvalidInput, ProviderRefused, Retryable};
+
+        for failure in [
+            DetectFailure::Deferred,
+            DetectFailure::Deadline,
+            DetectFailure::Unavailable,
+            DetectFailure::InvalidOutput,
+            DetectFailure::LimitExceeded,
+        ] {
+            let expected = match failure {
+                DetectFailure::Deferred => Deferred,
+                DetectFailure::Deadline => Retryable,
+                DetectFailure::Unavailable => Retryable,
+                DetectFailure::InvalidOutput => Retryable,
+                DetectFailure::LimitExceeded => InvalidInput,
+            };
+            assert_eq!(failure.class(), expected, "{failure:?}");
+        }
+        for failure in [
+            ComposeFailure::Deferred,
+            ComposeFailure::Deadline,
+            ComposeFailure::ProviderRefused,
+            ComposeFailure::Unavailable,
+            ComposeFailure::InvalidOutput,
+            ComposeFailure::LimitExceeded,
+            ComposeFailure::Declined,
+        ] {
+            let expected = match failure {
+                ComposeFailure::Deferred => Deferred,
+                ComposeFailure::Deadline => Retryable,
+                ComposeFailure::ProviderRefused => ProviderRefused,
+                ComposeFailure::Unavailable => Retryable,
+                ComposeFailure::InvalidOutput => Retryable,
+                ComposeFailure::LimitExceeded => InvalidInput,
+                ComposeFailure::Declined => InvalidInput,
+            };
+            assert_eq!(failure.class(), expected, "{failure:?}");
+        }
+        for failure in [
+            AdmitFailure::Deferred,
+            AdmitFailure::Deadline,
+            AdmitFailure::StaleAttempt,
+            AdmitFailure::OwnerRefused,
+        ] {
+            let expected = match failure {
+                AdmitFailure::Deferred => Deferred,
+                AdmitFailure::Deadline => Retryable,
+                AdmitFailure::StaleAttempt => InvalidInput,
+                AdmitFailure::OwnerRefused => InvalidInput,
+            };
+            assert_eq!(failure.class(), expected, "{failure:?}");
+        }
+        for (class, terminal) in [
+            (Deferred, false),
+            (Retryable, false),
+            (ProviderRefused, true),
+            (InvalidInput, true),
+        ] {
+            assert_eq!(class.is_terminal(), terminal, "{class:?}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

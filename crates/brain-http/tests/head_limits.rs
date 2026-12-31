@@ -23,7 +23,7 @@ const HEADER_LIMIT: usize = 4 * 1024;
 struct LimitedServer {
     addr: SocketAddr,
     handle: ShutdownHandle,
-    join: JoinHandle<brain_http::Result<()>>,
+    join: JoinHandle<brain_http::Result<brain_http::server::ServerStop>>,
 }
 
 impl LimitedServer {

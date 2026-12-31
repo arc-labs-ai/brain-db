@@ -486,8 +486,13 @@ impl StorageBackend for BudgetedFile {
 /// A namespace store could not be admitted under the configured limits.
 #[derive(thiserror::Error, Debug)]
 pub enum StoreAdmission {
+    /// Every slot holds a store in use or a failed close, and none is closing.
     #[error("namespace store capacity of {capacity} is saturated")]
     Saturated { capacity: NonZeroUsize },
+    /// A slot was closing or opening, and none came free before the
+    /// request's deadline.
+    #[error("no namespace store slot of {capacity} was released before the request deadline")]
+    Deadline { capacity: NonZeroUsize },
     #[error(transparent)]
     Budget(#[from] CacheRefusal),
 }

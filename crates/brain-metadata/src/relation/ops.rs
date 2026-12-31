@@ -1028,7 +1028,20 @@ pub fn relation_create_ordered(
         to_insert.to_entity = b;
     }
 
+    // A projected relation is identified by its type, its source and target
+    // in that order, its canonical predicate and roles, and its
+    // qualification: the same fact projected again by another memory is the
+    // current relation it names, which that memory then evidences too. A
+    // reciprocal statement fills the roles the other way round and stays its
+    // own relation.
     if projected {
+        let endpoints = Some((to_insert.from_entity, to_insert.to_entity));
+        if let Some(existing) = find_active_relation(wtxn, scope, &to_insert, |row| {
+            row.entity_endpoints() == endpoints && has_same_qualification(row, &to_insert)
+        })? {
+            attribute(wtxn, scope, existing, attribution)?;
+            return Ok((existing, None));
+        }
         insert_new_relation(
             wtxn,
             scope,
@@ -1669,26 +1682,10 @@ fn current_relations_keyed(
     from: EntityId,
     to: EntityId,
 ) -> Result<Vec<(RelationId, RelationMetadata)>, RelationOpError> {
-    let anchor = NodeRef::Entity(from);
-    let target = NodeRef::Entity(to);
-
-    let mut prefix = anchor.to_bytes().to_vec();
-    EdgeKindRef::Typed(relation_type).encode_into(&mut prefix);
-    let mut hi = prefix.clone();
-    hi.extend_from_slice(&[0xFF; 17 + 16]);
-
     let table = wtxn.open_table(EDGES_TABLE)?;
     let sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
     let mut found = Vec::new();
-    for entry in table.range(prefix.as_slice()..=hi.as_slice())? {
-        let (k, _) = entry?;
-        let key = edge::EdgeKey::decode(k.value())?;
-        if key.from != anchor
-            || !matches!(key.kind, EdgeKindRef::Typed(rt) if rt == relation_type)
-            || key.to != target
-        {
-            continue;
-        }
+    for key in typed_pair_edge_keys(&table, relation_type, from, to)? {
         let Some(meta) = sidecar.get(&key.disambiguator)?.map(|g| g.value()) else {
             continue;
         };
@@ -1702,6 +1699,28 @@ fn current_relations_keyed(
         }
     }
     Ok(found)
+}
+
+/// Every edge key of `relation_type` from `from` to `to`, in every scope. The
+/// lookup is one exact range over `(from, kind, to)`: it reads only the edges
+/// between that pair, however many edges of the type `from` has.
+fn typed_pair_edge_keys(
+    edges: &impl ReadableTable<&'static [u8], EdgeData>,
+    relation_type: RelationTypeId,
+    from: EntityId,
+    to: EntityId,
+) -> Result<Vec<edge::EdgeKey>, RelationOpError> {
+    let (low, high) = edge::EdgeKey::pair_range(
+        NodeRef::Entity(from),
+        EdgeKindRef::Typed(relation_type),
+        NodeRef::Entity(to),
+    );
+    let mut keys = Vec::new();
+    for entry in edges.range(low.as_slice()..=high.as_slice())? {
+        let (k, _) = entry?;
+        keys.push(edge::EdgeKey::decode(k.value())?);
+    }
+    Ok(keys)
 }
 
 /// Sets where the window of relation `id` ends: at `end`, or open when `end`
@@ -4518,6 +4537,69 @@ mod tests {
         assert!(
             relation_get(&rtxn, new_id).unwrap().is_none(),
             "no replacement row may be stamped into the victim scope"
+        );
+    }
+
+    /// A hub entity's relation to one target is found by reading only the
+    /// edges between that pair, however many edges of the type the hub has.
+    #[test]
+    fn keyed_relation_lookup_reads_only_the_pair_edges_of_a_hub() {
+        let (_dir, mut db) = open_db();
+        let knows = intern_type(&mut db, "knows", Cardinality::ManyToMany, false);
+        let likes = intern_type(&mut db, "likes", Cardinality::ManyToMany, false);
+        let hub = make_entity(&mut db, "hub");
+        let target = make_entity(&mut db, "target");
+        let stranger = make_entity(&mut db, "stranger");
+        for i in 0..64 {
+            let spoke = make_entity(&mut db, &format!("spoke {i}"));
+            create_in_session(
+                &mut db,
+                brain_core::SessionId::NONE,
+                &fresh_rel(knows, hub, spoke, false),
+            );
+        }
+        let wanted = create_in_session(
+            &mut db,
+            brain_core::SessionId::NONE,
+            &fresh_rel(knows, hub, target, false),
+        );
+        create_in_session(
+            &mut db,
+            brain_core::SessionId::NONE,
+            &fresh_rel(likes, hub, target, false),
+        );
+
+        let wtxn = db.write_txn().unwrap();
+        let edges = wtxn.open_table(EDGES_TABLE).unwrap();
+        let touched = typed_pair_edge_keys(&edges, knows, hub, target).unwrap();
+        assert_eq!(
+            touched.len(),
+            1,
+            "the lookup reads only the edge between the pair"
+        );
+        assert_eq!(touched[0].disambiguator, wanted.to_bytes());
+        assert!(typed_pair_edge_keys(&edges, knows, hub, stranger)
+            .unwrap()
+            .is_empty());
+        drop(edges);
+
+        let found: Vec<RelationId> =
+            current_relations_keyed(&wtxn, test_scope(), knows, hub, target)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+        assert_eq!(found, vec![wanted]);
+        assert!(
+            current_relations_keyed(&wtxn, test_scope(), knows, hub, stranger)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            current_relations_keyed(&wtxn, test_scope(), knows, target, hub)
+                .unwrap()
+                .is_empty(),
+            "the lookup is keyed from the source to the target"
         );
     }
 

@@ -21,7 +21,8 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest, SpaceDeleteRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    EncodeRequest, ErrorCategoryWire, ErrorCodeWire, Frame, Opcode, RecallRequest, WaitMode,
+    EncodeRequest, ErrorCategoryWire, ErrorCodeWire, Frame, Opcode, RecallRequest,
+    SpaceStatusRequest, WaitMode,
 };
 use brain_server::config::{self, KeystoreConfig};
 use brain_server::shard::keys::{self, CustodyReplica, KeystoreKeySources};
@@ -38,7 +39,7 @@ use tokio::sync::Notify;
 mod support_derived;
 mod support_harness;
 
-use support_derived::{read_one_frame, Client, Space, FLAG_EOS};
+use support_derived::{read_one_frame, Client, Space, FLAG_EOS, POLL_DEADLINE};
 use support_harness::{start_with_real_keystore, Server};
 
 const NAMESPACE: &str = "custody-recovery";
@@ -97,6 +98,29 @@ impl Native {
             matches!(&reply, ResponseBody::SpaceCreate(r) if r.created),
             "{reply:?}"
         );
+    }
+
+    /// Wait until the connection's space has no write or derivation work
+    /// outstanding.
+    async fn wait_quiescent(&mut self) {
+        tokio::time::timeout(POLL_DEADLINE, async {
+            loop {
+                let status = self
+                    .call(RequestBody::SpaceStatus(SpaceStatusRequest {
+                        act_as: None,
+                    }))
+                    .await;
+                match status {
+                    ResponseBody::SpaceStatus(status) if status.quiescent => return,
+                    ResponseBody::SpaceStatus(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    other => panic!("SPACE_STATUS failed: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the space becomes quiescent");
     }
 
     async fn call_under_pressure(&mut self, request: impl Fn() -> RequestBody) -> ResponseBody {
@@ -828,7 +852,8 @@ async fn assert_hot_destruction_quarantines_and_recovers() {
     // the erasure it logged.
     assert_write_and_recall(&mut client).await;
     // The failed erasure reached no space and issued no receipt; the operator
-    // runs it again once custody is restored.
+    // runs it again once custody is restored, on a quiescent namespace.
+    client.wait_quiescent().await;
     let (status, erased) = admin(
         &server,
         "/v1/erasure",
@@ -931,6 +956,19 @@ async fn reanchor_records_signed_loss_and_preserves_earlier_receipts() {
     eraser
         .encode(erased_space, subject_name, "Private material to erase")
         .await;
+    // The erasure runs on a quiescent namespace: no derivation work holds the
+    // shard's write budget it reserves against.
+    tokio::time::timeout(POLL_DEADLINE, async {
+        while !eraser
+            .space_status(erased_space, subject_name)
+            .await
+            .quiescent
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the erased subject's space becomes quiescent");
     let subject =
         SubjectId::derive_from_string(NAMESPACE, SpaceId::from(erased_space.id()), subject_name)
             .unwrap();
@@ -1297,7 +1335,7 @@ async fn write_held_batch(fixture: &Fixture) -> Vec<u64> {
     let mut client = fixture.connect(&server).await;
     let mut lsns = Vec::new();
     for text in HELD_TEXTS {
-        let reply = client.call(encode_text(text)).await;
+        let reply = client.call_under_pressure(|| encode_text(text)).await;
         let ResponseBody::Encode(encoded) = reply else {
             panic!(
                 "could not write crash fixture: {reply:?}; warnings: {:?}",

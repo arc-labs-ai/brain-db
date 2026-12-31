@@ -162,11 +162,16 @@ fn a_rotated_space_key_keeps_derived_names_and_memories_readable_after_reopen() 
         let (owner, drain) = fixture.owner();
         let caller = subject_caller(&fixture, fixture.first);
         let (person, lsn) = derive_person(&fixture, &owner, &drain).await;
+        assert!(terms_cover_records(&owner, first_key(&fixture)).await);
 
         let rotated = rotate(&fixture, &owner, &drain, fixture.first, lsn).await;
         let RotationApplied::Rotated { rotated, tags } = rotated else {
             panic!("the space's key rotates: {rotated:?}");
         };
+        assert!(
+            terms_cover_records(&owner, first_key(&fixture)).await,
+            "a key rotation keeps the term rows covering the records"
+        );
         assert_eq!((rotated.from_generation, rotated.to_generation), (1, 2));
         assert!(tags.rewritten > 0, "the person's tags are re-keyed");
         assert_eq!(

@@ -1673,10 +1673,12 @@ impl<J: LaneWork> SpaceRegistry<J> {
             let admitted = self.residency.lock().admit(identity);
             match admitted {
                 Ok(SpaceStoreAdmission::Start(attempt)) => return Ok(attempt),
+                // The generation is still charged to a slot that has left
+                // the map and has not yet begun to drain, or to an open that
+                // has not yet published: the open waits for that charge to
+                // move, as it does for a draining one.
                 Ok(SpaceStoreAdmission::Opening | SpaceStoreAdmission::Resident) => {
-                    return Err(OpenFailure::Refused(OpError::Internal(
-                        "space generation is already charged to another slot".into(),
-                    )))
+                    return Err(OpenFailure::Exhausted)
                 }
                 // An earlier generation of this space is still draining, or
                 // every cold-open slot is taken: eviction frees neither.

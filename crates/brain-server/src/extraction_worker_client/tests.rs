@@ -68,7 +68,12 @@ fn fixture_with_config(
 }
 
 fn receive(listener: &UnixListener) -> (TimedStream, Vec<u8>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    receive_within(listener, Duration::from_secs(5))
+}
+
+/// The next request the fake worker accepts within `timeout`, read whole.
+fn receive_within(listener: &UnixListener, timeout: Duration) -> (TimedStream, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
     let stream = loop {
         remaining(deadline).expect("fake worker received no request");
         match listener.accept() {
@@ -897,10 +902,13 @@ fn restart_policy_process_fault_is_immediate_then_bounded_until_success() {
     for millis in [250, 500, 1000, 2000, 4000, 8000, 8000] {
         policy.failed(now, RestartCause::ProcessFault);
         let retry = now + Duration::from_millis(millis);
-        assert!(matches!(
+        assert_eq!(
             policy.check(retry - Duration::from_millis(1)),
-            Err(ExtractorError::ClassifierUnavailable { .. })
-        ));
+            Err(RestartBackoff {
+                cause: RestartCause::ProcessFault,
+                retry_after: Duration::from_millis(1),
+            })
+        );
         assert!(policy.check(retry).is_ok());
         now = retry;
     }
@@ -917,10 +925,13 @@ fn restart_policy_model_unavailable_has_separate_bounded_backoff() {
     for millis in [250, 500, 1000, 2000, 4000, 8000, 8000] {
         policy.failed(now, RestartCause::ModelUnavailable);
         let retry = now + Duration::from_millis(millis);
-        assert!(matches!(
+        assert_eq!(
             policy.check(retry - Duration::from_millis(1)),
-            Err(ExtractorError::InferenceFailed { .. })
-        ));
+            Err(RestartBackoff {
+                cause: RestartCause::ModelUnavailable,
+                retry_after: Duration::from_millis(1),
+            })
+        );
         assert!(policy.check(retry).is_ok());
         now = retry;
     }
@@ -932,8 +943,85 @@ fn restart_policy_model_unavailable_has_separate_bounded_backoff() {
     assert!(policy.check(now + RESTART_BACKOFF).is_ok());
 }
 
+#[test]
+fn a_restart_refusal_keeps_its_cause_kind_and_names_the_backoff_left() {
+    let retry_after = Duration::from_millis(1500);
+    let process = RestartBackoff {
+        cause: RestartCause::ProcessFault,
+        retry_after,
+    }
+    .into_error();
+    assert!(
+        matches!(&process, ExtractorError::ClassifierUnavailable { code: "internal", reason }
+            if reason.contains("retry after 1500 ms")),
+        "{process:?}"
+    );
+    let model = RestartBackoff {
+        cause: RestartCause::ModelUnavailable,
+        retry_after,
+    }
+    .into_error();
+    assert!(
+        matches!(&model, ExtractorError::InferenceFailed { reason }
+            if reason.contains("retry after 1500 ms")),
+        "{model:?}"
+    );
+}
+
+#[test]
+fn a_retired_worker_schedules_its_restart_when_the_failure_is_observed() {
+    let mut command = Command::new("/bin/sleep");
+    command.arg("60");
+    let mut process = Process {
+        worker: Some(Worker {
+            child: command.spawn().unwrap(),
+            generation: 1,
+            retiring: false,
+        }),
+        generation: 1,
+        restart: RestartPolicy::default(),
+    };
+    process.retire(RestartCause::ModelUnavailable).unwrap();
+    let observed = Instant::now();
+    let refused = process.restart.check(observed).unwrap_err();
+    assert_eq!(refused.cause, RestartCause::ModelUnavailable);
+    assert!(refused.retry_after <= RESTART_BACKOFF, "{refused:?}");
+    assert!(
+        process
+            .restart
+            .check(Instant::now() + RESTART_BACKOFF)
+            .is_ok(),
+        "the restart is due one backoff after the failure, before any reap"
+    );
+    let metrics = ExtractionWorkerMetrics::new();
+    wait_for_reap(&mut process, &metrics);
+    assert!(
+        process
+            .restart
+            .check(Instant::now() + RESTART_BACKOFF)
+            .is_ok(),
+        "reaping the retired worker schedules no second backoff"
+    );
+}
+
+/// Reaps the killed worker of `process`.
+fn wait_for_reap(process: &mut Process, metrics: &ExtractionWorkerMetrics) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process.worker.is_some() {
+        assert!(Instant::now() < deadline, "the killed worker is reaped");
+        process.refresh(metrics).unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A worker whose model is unavailable fails the memory's detection and every
+/// failure is counted. The first failure keeps the write queued as one durable
+/// detection catch-up that spends no apply attempt and calls no provider; the
+/// catch-up detects the same memory again after its backoff. A failed catch-up
+/// spends the write's one attempt, so the write settles failed and leaves the
+/// queue; the catch-up and the failure are each recorded once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn model_unavailable_counts_failures_and_settles_queue() {
+async fn an_unavailable_model_queues_a_free_detection_catch_up_whose_failure_spends_the_budget() {
     use crate::classifier_native_fixture::{
         generation_records, queued,
         support_harness::{
@@ -942,11 +1030,29 @@ async fn model_unavailable_counts_failures_and_settles_queue() {
         wal_extractions, Client, NAMESPACE, TARGET,
     };
 
+    /// The catch-up's retry backoff and the worker's restart backoff, with room.
+    const CATCH_UP_WITHIN: Duration = Duration::from_secs(20);
+
+    fn answer_model_unavailable(stream: TimedStream, request: &Received) {
+        send_response(
+            stream,
+            &Response {
+                batch_id: request.batch_id,
+                ok: None,
+                err: Some(Failure {
+                    code: Code::ModelUnavailable,
+                    retryable: false,
+                    _message: "bundle unreadable".into(),
+                }),
+            },
+        );
+    }
+
     let (_socket_dir, listener, client) = fixture(NonZeroUsize::MIN);
     let worker = Arc::new(client);
     let dir = tempfile::tempdir().unwrap();
     // Detection runs inside composition, so the namespace holds a chat
-    // provider; a failed detection settles before any provider call.
+    // provider; a failed detection is recorded before any provider call.
     let server = start_with_real_keystore_classifier_and_provider(
         dir.path(),
         stub_dispatcher(),
@@ -970,60 +1076,57 @@ async fn model_unavailable_counts_failures_and_settles_queue() {
     .await;
     let mut native = Client::connect(&server).await;
     native.create_space(TARGET).await;
-    let mut ids = Vec::new();
+    let id = native
+        .encode(TARGET, "Ada met Grace in London.")
+        .await
+        .memory_id;
 
-    for expected in 1..=2 {
-        wait_until(Duration::from_secs(5), || {
-            let mut process = worker.inner.process.lock();
-            process.refresh(&worker.inner.metrics).unwrap();
-            process.worker.is_none() && process.restart.check(Instant::now()).is_ok()
-        })
-        .await;
-        ids.push(
-            native
-                .encode(
-                    TARGET,
-                    &format!("Ada met Grace in London. Note {expected}."),
-                )
-                .await
-                .memory_id,
-        );
+    for (expected, within) in [(1, Duration::from_secs(5)), (2, CATCH_UP_WITHIN)] {
         tokio::task::block_in_place(|| {
-            let (stream, bytes) = receive(&listener);
+            let (stream, bytes) = receive_within(&listener, within);
             let request: Received = ciborium::from_reader(bytes.as_slice()).unwrap();
-            send_response(
-                stream,
-                &Response {
-                    batch_id: request.batch_id,
-                    ok: None,
-                    err: Some(Failure {
-                        code: Code::ModelUnavailable,
-                        retryable: false,
-                        _message: "bundle unreadable".into(),
-                    }),
-                },
-            );
+            let [item] = request.items.as_slice() else {
+                panic!("detection asks for its one memory");
+            };
+            assert_eq!(u128::from_be_bytes(item.memory_id), id);
+            answer_model_unavailable(stream, &request);
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while worker.inner.metrics.model_load_failures.get() != expected
-                || backlog_depth(server.admin_addr).await != 0
-            {
+        let counted = tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.inner.metrics.model_load_failures.get() != expected {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .expect("model failures must settle within the single-attempt budget");
+        .await;
+        assert!(counted.is_ok(), "model failure {expected} is counted");
         let mut metrics = String::new();
         worker.inner.metrics.expose(&mut metrics);
         let sample = format!("brain_extraction_worker_model_load_failures_total {expected}");
         assert!(metrics.lines().any(|line| line == sample));
+        if expected == 1 {
+            assert_eq!(
+                backlog_depth(server.admin_addr).await,
+                1,
+                "a failed first detection keeps its write queued without spending its attempt"
+            );
+        }
     }
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        while backlog_depth(server.admin_addr).await != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "a failed catch-up spends the write's one attempt and settles it"
+    );
     drop(native);
     server.stop().await;
     assert_eq!(queued(&generation_records(dir.path(), TARGET)), 0);
     assert_eq!(
         wal_extractions(dir.path()),
-        ids.into_iter().map(|id| (id, 1)).collect()
+        [(id, 2)].into_iter().collect(),
+        "one catch-up record and one failed settlement"
     );
 }
 

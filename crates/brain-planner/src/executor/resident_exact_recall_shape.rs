@@ -35,28 +35,47 @@
 //!      by the cue. A claim of an entity whose floor separates nothing is
 //!      admitted only when a lane set one of its memories apart.
 //!
+//!    A lane-admitted memory is exactly bound when a lane reached it through
+//!    a structural binding to the cue (an entity, alias, key or claim the cue
+//!    resolves to: [`Exact`](super::statements::AdmissionEvidence::Exact)),
+//!    and similar otherwise.
 //!    With admitted members the answer groups are the member claims, scored
-//!    by topic; otherwise each admitted lane candidate is its own group,
-//!    scored by its weighted fused score with each lane vote ranked at the
-//!    best rank its lane gave that raw score: candidates a lane scored alike
-//!    share their place in it, so only weighing or another lane can set one
-//!    of them apart, never its position in the tie. No group is `none`. One group, or a top group
-//!    above the floor of the other groups' scores while those scores have a
-//!    measurable spread, is `single`. Anything else is `multi`: other groups
-//!    without a measurable spread separate none of the groups, and a next
-//!    group scoring exactly as the top one does is not separated from it.
+//!    by topic, followed by one group for each exactly bound lane-admitted
+//!    memory that backs no member claim, in the lane-admitted order
+//!    (candidates some lane set apart, then those admitted unjudged, each
+//!    part in weighted order). Such a memory is a competing answer: it is
+//!    evidence of the cue's subject as exact as a member claim, and no
+//!    member claim accounts for it. Its group carries no score, since a
+//!    fused score and a topic score measure different things and never
+//!    separate one another's groups. A similar memory never contradicts a
+//!    member claim: it forms no group and decides nothing about the shape.
+//!    Without admitted members each admitted
+//!    lane candidate is its own group, scored by its weighted fused score
+//!    with each lane vote ranked at the best rank its lane gave that raw
+//!    score: candidates a lane scored alike share their place in it, so only
+//!    weighing or another lane can set one of them apart, never its position
+//!    in the tie. No group is `none`. With admitted members the answer is
+//!    `single` only when every exactly bound lane-admitted memory is
+//!    evidence of the top member claim: one in any other group, member or
+//!    not, competes with it, and the answer is `multi`. Otherwise one group,
+//!    or a top group above the floor of the other groups' scores while those
+//!    scores have a measurable spread, is `single`. Anything else is
+//!    `multi`: other groups without a measurable spread separate none of the
+//!    groups, and another group scoring at least as the top one does, in
+//!    whatever place the lane order left it, is not separated from it.
 //! 2. **Bound.** The page holds only what the shape admits. `single` holds
 //!    the answering group's evidence: the bound fact's memories, the claim's
 //!    memories, or the one memory; when the bound intent's proof already
 //!    placed the answer's evidence, the ranked page adds nothing. `multi` holds every admitted
-//!    member's memories, members by topic first, then every admitted lane
-//!    candidate in weighted order. Each memory the page holds brings, right
-//!    behind it, the memories of its cell's history that weighing placed
+//!    member's memories, members by topic first, then every other
+//!    lane-admitted memory, in the lane-admitted order. Each memory the
+//!    page holds brings, right behind it, the memories of its cell's history that weighing placed
 //!    behind it: the earlier claims its current claim displaced, which a
 //!    question about the earlier value is answered by. `none` holds nothing.
 //!    No other candidate
 //!    ever fills the page: a walk answer or an answered-question head is on
-//!    the page only when it is admitted itself. With a said-at window, the
+//!    the page only when a lane admitted it, and beside an admitted member
+//!    it competes with the member only when exactly bound. With a said-at window, the
 //!    page's memories said inside it, or evidencing a claim that occurred
 //!    inside it, then come before its other memories, each part keeping its
 //!    order; each memory's cell history still follows it. This ordering
@@ -76,6 +95,12 @@
 //! strongest answering memories from it and then from the rest of the
 //! weighed candidates in weighted order. The shape and the cap decide only
 //! what is returned; a page size never changes a judgement.
+//!
+//! **Precision.** Scores within computation precision are equal
+//! ([`same_score`]): every comparison the shape makes (a lane's uniform
+//! scores, a floor, a spread, a group tied with the top) treats them as one
+//! score, so numeric noise never decides a shape and a repeated recall
+//! shapes the same candidates the same way.
 
 use std::collections::{HashMap, HashSet};
 
@@ -86,6 +111,35 @@ use super::membership::{HeldClaim, Membership, MembershipAdmission, TopicFloor};
 use crate::plan::recall::EvidenceNeed;
 use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::Retriever;
+
+/// The rounding steps between the exact value of a shape score and the
+/// `f32` the shape compares. A weighted candidate's score is its fused rank
+/// score times its weight: the memory's salience at the read time and its
+/// usage prior are each narrowed to `f32` once, its withdrawn share is
+/// stored as an `f32`, and the weighted score is narrowed to `f32` once
+/// more; the products between them are taken in `f64`, whose rounding lies
+/// far below these. A raw lane score is one `f32` the lane computed from the
+/// same stored inputs every time, so it has no more steps than this.
+const SCORE_ROUNDINGS: f32 = 4.0;
+
+/// The relative difference below which two shape scores are equal: each
+/// rounding step moves a score by at most half an `f32` epsilon of its
+/// magnitude, so two scores of one exact value differ by at most
+/// [`SCORE_ROUNDINGS`] epsilons of the larger magnitude.
+const SCORE_PRECISION: f32 = SCORE_ROUNDINGS * f32::EPSILON;
+
+/// Whether `left` and `right` are one score: they differ by no more than
+/// the precision of their own computation.
+#[must_use]
+pub fn same_score(left: f32, right: f32) -> bool {
+    left == right || (left - right).abs() <= SCORE_PRECISION * left.abs().max(right.abs())
+}
+
+/// Whether `score` lies above `bound` by more than computation precision.
+#[must_use]
+pub fn above(score: f32, bound: f32) -> bool {
+    score > bound && !same_score(score, bound)
+}
 
 /// How much memory answers a cue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +285,21 @@ impl ShapeAccount {
     }
 }
 
+/// How the lanes reached their candidates, beyond what their votes carry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaneReach {
+    exactly_bound: HashSet<MemoryId>,
+}
+
+impl LaneReach {
+    /// `exactly_bound`: the memories a lane reached through a structural
+    /// binding to the cue.
+    #[must_use]
+    pub fn new(exactly_bound: HashSet<MemoryId>) -> Self {
+        Self { exactly_bound }
+    }
+}
+
 /// One retrieval lane's relevance judgement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LaneFloor {
@@ -287,19 +356,72 @@ impl ShapedPage {
 
 /// One answer group: a member claim's memories or one lane memory, with the
 /// score its relevance is judged by.
-struct Group {
-    memories: Vec<MemoryId>,
-    score: Option<f32>,
-    statement: Option<StatementId>,
-    /// A member claim under a relation the cue binds: a bound fact.
-    bound: bool,
+enum Group {
+    /// An admitted member claim's held memories, scored by its topic.
+    Member {
+        statement: StatementId,
+        memories: Vec<MemoryId>,
+        topic: Option<f32>,
+        /// The claim is under a relation the cue binds: a bound fact.
+        bound: bool,
+        /// One of its memories is exactly bound and some lane admitted it.
+        exact: bool,
+    },
+    /// An exactly bound lane-admitted memory that backs no member claim. It
+    /// carries no score: a fused score never separates topic-scored groups.
+    Competing { memory: MemoryId },
+    /// A lane-admitted memory of a recall without admitted members, scored
+    /// by its untied weighted fused score.
+    Lane {
+        memory: MemoryId,
+        score: f32,
+        /// The memory is exactly bound.
+        exact: bool,
+    },
+}
+
+impl Group {
+    fn memories(&self) -> &[MemoryId] {
+        match self {
+            Self::Member { memories, .. } => memories,
+            Self::Competing { memory } | Self::Lane { memory, .. } => std::slice::from_ref(memory),
+        }
+    }
+
+    fn score(&self) -> Option<f32> {
+        match self {
+            Self::Member { topic, .. } => *topic,
+            Self::Competing { .. } => None,
+            Self::Lane { score, .. } => Some(*score),
+        }
+    }
+
+    fn statement(&self) -> Option<StatementId> {
+        match self {
+            Self::Member { statement, .. } => Some(*statement),
+            Self::Competing { .. } | Self::Lane { .. } => None,
+        }
+    }
+
+    fn bound_fact(&self) -> bool {
+        matches!(self, Self::Member { bound: true, .. })
+    }
+
+    /// Holds an exactly bound memory some lane admitted.
+    fn exact(&self) -> bool {
+        match self {
+            Self::Member { exact, .. } | Self::Lane { exact, .. } => *exact,
+            Self::Competing { .. } => true,
+        }
+    }
 }
 
 /// Shapes and bounds `ranks`, the recall's weighted candidates in weighted
 /// order fused with smoothing `rrf_k`, from `membership`, the
 /// `(holder, earlier)` cell `history` weighing placed, what the plan
-/// bound; the memories `in_window` of the recall's said-at window (empty
-/// without one) then lead the bounded page.
+/// bound, and how the lanes reached their candidates (`reach`); the
+/// memories `in_window` of the recall's said-at window (empty without one)
+/// then lead the bounded page.
 #[must_use]
 pub fn shape(
     ranks: Vec<FusedItem>,
@@ -307,6 +429,7 @@ pub fn shape(
     history: &[(MemoryId, MemoryId)],
     bound: BoundAnswer,
     rrf_k: u32,
+    reach: &LaneReach,
     in_window: &HashSet<MemoryId>,
 ) -> ShapedPage {
     let tie_ranks = tie_ranks(&ranks);
@@ -329,6 +452,11 @@ pub fn shape(
                 .filter(|memory| !judged.contains(memory) && unjudged.contains(memory)),
         )
         .collect();
+    let exact_admitted: HashSet<MemoryId> = lane_admitted
+        .iter()
+        .copied()
+        .filter(|memory| reach.exactly_bound.contains(memory))
+        .collect();
     let held: HashSet<MemoryId> = ranks
         .iter()
         .filter_map(|item| match item.id {
@@ -347,39 +475,54 @@ pub fn shape(
                     .iter()
                     .any(|citation| judged.contains(&citation.memory))
         })
-        .map(|(claim, admission)| Group {
-            bound: admission == MembershipAdmission::SlotBound,
-            memories: claim
+        .map(|(claim, admission)| {
+            let memories: Vec<MemoryId> = claim
                 .citations
                 .iter()
                 .map(|citation| citation.memory)
                 .filter(|memory| held.contains(memory))
-                .collect(),
-            score: claim.topic,
-            statement: Some(claim.statement),
+                .collect();
+            Group::Member {
+                bound: admission == MembershipAdmission::SlotBound,
+                exact: memories
+                    .iter()
+                    .any(|memory| exact_admitted.contains(memory)),
+                memories,
+                topic: claim.topic,
+                statement: claim.statement,
+            }
         })
         .collect();
-    member_groups.sort_by(|left, right| by_score(left.score, right.score));
+    member_groups.sort_by(|left, right| by_score(left.score(), right.score()));
     let member_count = member_groups.len() as u64;
 
-    let groups = if member_groups.is_empty() {
+    let groups: Vec<Group> = if member_groups.is_empty() {
         lane_admitted
             .iter()
-            .map(|&memory| Group {
-                memories: vec![memory],
-                score: lane
-                    .iter()
-                    .find(|(id, _)| *id == memory)
-                    .map(|&(_, score)| score),
-                statement: None,
-                bound: false,
+            .filter_map(|&memory| {
+                let &(_, score) = lane.iter().find(|(id, _)| *id == memory)?;
+                Some(Group::Lane {
+                    memory,
+                    score,
+                    exact: exact_admitted.contains(&memory),
+                })
             })
             .collect()
     } else {
+        let backed: HashSet<MemoryId> = member_groups
+            .iter()
+            .flat_map(|group| group.memories().iter().copied())
+            .collect();
+        let competing: Vec<Group> = lane_admitted
+            .iter()
+            .filter(|memory| exact_admitted.contains(memory) && !backed.contains(memory))
+            .map(|&memory| Group::Competing { memory })
+            .collect();
+        member_groups.extend(competing);
         member_groups
     };
 
-    let bound_fact = groups.iter().position(|group| group.bound);
+    let bound_fact = groups.iter().position(Group::bound_fact);
     let (shape, basis, answering) = match bound {
         BoundAnswer::Combined => (RecallShape::Multi, ShapeBasis::Intent, None),
         BoundAnswer::Lookup { answered: true } => (RecallShape::Single, ShapeBasis::Intent, None),
@@ -393,7 +536,7 @@ pub fn shape(
 
     let mut admitted: Vec<MemoryId> = groups
         .iter()
-        .flat_map(|group| group.memories.iter().copied())
+        .flat_map(|group| group.memories().iter().copied())
         .collect();
     if member_count > 0 {
         admitted.extend(lane_admitted.iter().copied());
@@ -403,13 +546,13 @@ pub fn shape(
         RecallShape::Single => (
             answering
                 .and_then(|at| groups.get(at))
-                .map(|group| group.memories.clone())
+                .map(|group| group.memories().to_vec())
                 .unwrap_or_default(),
             HashSet::new(),
         ),
         RecallShape::Multi => (
             admitted.clone(),
-            groups.iter().filter_map(|group| group.statement).collect(),
+            groups.iter().filter_map(Group::statement).collect(),
         ),
     };
     let mut seen = HashSet::new();
@@ -472,16 +615,48 @@ fn with_history(memories: Vec<MemoryId>, history: &[(MemoryId, MemoryId)]) -> Ve
 /// The best rank each lane gave each raw score it voted, keyed by lane and
 /// the score's bits.
 fn tie_ranks(ranks: &[FusedItem]) -> HashMap<(Retriever, u32), u32> {
+    let mut votes: Vec<(Retriever, f32, u32)> = ranks
+        .iter()
+        .flat_map(|item| &item.contributing)
+        .filter(|vote| vote.raw_score.is_finite())
+        .map(|vote| (vote.retriever, vote.raw_score, vote.rank))
+        .collect();
+    votes.sort_by(|left, right| {
+        lane_order(left.0)
+            .cmp(&lane_order(right.0))
+            .then(right.1.total_cmp(&left.1))
+    });
     let mut best: HashMap<(Retriever, u32), u32> = HashMap::new();
-    for vote in ranks.iter().flat_map(|item| &item.contributing) {
-        if vote.raw_score.is_finite() {
-            let rank = best
-                .entry((vote.retriever, vote.raw_score.to_bits()))
-                .or_insert(vote.rank);
-            *rank = (*rank).min(vote.rank);
+    // Runs of one lane's scores, highest first, each within precision of the
+    // run's first score: the run shares its best rank.
+    let mut start = 0;
+    while start < votes.len() {
+        let (retriever, head, _) = votes[start];
+        let end = votes[start..]
+            .iter()
+            .position(|&(lane, score, _)| lane != retriever || !same_score(head, score))
+            .map_or(votes.len(), |run| start + run);
+        let rank = votes[start..end]
+            .iter()
+            .map(|&(_, _, rank)| rank)
+            .min()
+            .unwrap_or(u32::MAX);
+        for &(lane, score, _) in &votes[start..end] {
+            best.insert((lane, score.to_bits()), rank);
         }
+        start = end;
     }
     best
+}
+
+/// A fixed order of the retrieval lanes, grouping one lane's votes.
+fn lane_order(retriever: Retriever) -> u8 {
+    match retriever {
+        Retriever::Semantic => 0,
+        Retriever::Lexical => 1,
+        Retriever::Graph => 2,
+        Retriever::Statement => 3,
+    }
 }
 
 /// `item`'s weighted fused score with each lane vote's reciprocal rank taken
@@ -575,10 +750,19 @@ fn admit_lane(scores: &[(MemoryId, f32)]) -> LaneAdmission {
                 .filter(move |&(other, _)| other != at)
                 .map(|(_, &(_, score))| score)
         };
-        let uniform = rest().reduce(|left, right| if left == right { left } else { f32::NAN });
+        let uniform = rest()
+            .reduce(f32::max)
+            .zip(rest().reduce(f32::min))
+            .map(|(high, low)| {
+                if same_score(high, low) {
+                    high
+                } else {
+                    f32::NAN
+                }
+            });
         match (uniform, TopicFloor::of(rest())) {
             (None, _) => admitted.push(memory),
-            (Some(value), _) if !value.is_nan() && score >= value => admitted.push(memory),
+            (Some(value), _) if !value.is_nan() && !above(value, score) => admitted.push(memory),
             (_, Some(floor)) if floor.admits(score) => admitted.push(memory),
             (_, Some(floor)) if floor.spread() => {
                 return LaneAdmission {
@@ -603,15 +787,25 @@ fn admit_lane(scores: &[(MemoryId, f32)]) -> LaneAdmission {
     }
 }
 
-/// The shape the admitted `groups` (most relevant first) evidence.
+/// The shape the admitted `groups` (member claims first, most relevant
+/// first) evidence.
 fn evidence_shape(groups: &[Group]) -> RecallShape {
     match groups {
         [] => RecallShape::None,
         [_] => RecallShape::Single,
-        [top, next, ..] if top.score.is_some() && top.score == next.score => RecallShape::Multi,
+        [Group::Member { .. }, rest @ ..] if rest.iter().any(Group::exact) => RecallShape::Multi,
+        [top, rest @ ..]
+            if top.score().is_some_and(|top| {
+                rest.iter()
+                    .filter_map(Group::score)
+                    .any(|score| !above(top, score))
+            }) =>
+        {
+            RecallShape::Multi
+        }
         [top, rest @ ..] => {
-            let scores: Option<Vec<f32>> = rest.iter().map(|group| group.score).collect();
-            match (top.score, scores.and_then(TopicFloor::of)) {
+            let scores: Option<Vec<f32>> = rest.iter().map(Group::score).collect();
+            match (top.score(), scores.and_then(TopicFloor::of)) {
                 (Some(score), Some(floor)) if floor.spread() && floor.admits(score) => {
                     RecallShape::Single
                 }

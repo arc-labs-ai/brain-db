@@ -9,6 +9,27 @@ use super::*;
 
 const MEMORIES: u64 = 32;
 const CUE: &str = "zephyr quokka marimba";
+/// The memories the test cites: slots `1..=CITED`.
+const CITED: u64 = 2;
+
+/// Slot `slot`'s embedding: each cited memory leans toward the cue, the first more, so a
+/// scan of the whole space sets the cited memories apart from the rest; every other memory
+/// points its own way. The fixture embedder answers every cue with `VECTOR`.
+fn embedding(slot: u64) -> [f32; brain_core::VECTOR_DIM] {
+    let lean = if slot <= CITED {
+        4.0 - slot as f32 * 0.25
+    } else {
+        0.0
+    };
+    let norm = VECTOR.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
+    let mut vector = distinct_vector(slot);
+    vector
+        .iter_mut()
+        .zip(VECTOR)
+        .for_each(|(lane, toward)| *lane += lean * toward / norm);
+    let norm = vector.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
+    vector.map(|lane| lane / norm)
+}
 
 fn measured_owner(fixture: &Fixture) -> (Arc<SpaceOperations>, flume::Receiver<WalAppendMessage>) {
     let (owner, drain) = fixture.owner();
@@ -166,7 +187,7 @@ fn entity_filtered_recall_matches_a_scan_as_citations_change_and_after_reopen() 
                 &owner,
                 &drain,
                 (slot, Some(subject)),
-                distinct_vector(slot).map(|lane| lane + VECTOR[0]),
+                embedding(slot),
             )
             .await;
         }

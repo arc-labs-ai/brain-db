@@ -284,10 +284,12 @@ async fn admission_preserves_three_fallback_levels() {
     assert_eq!(linked.len(), 2);
     assert!(linked.contains(&(GenericRelationSlot::Object, endpoints[1])));
     assert!(linked.contains(&(GenericRelationSlot::Recipient, endpoints[2])));
-    // The declared edge and the open assertion's two labelled relations.
+    // The declared edge and one labelled relation per pair of the open
+    // assertion's entity roles: module to alert, module to dock and alert to
+    // dock.
     assert_eq!(
         relations_with_evidence(&txn, scope, memory).unwrap().len(),
-        3
+        4
     );
     // The declared fact projects a statement; the open fact projects one for
     // each value it states for its subject: the relayed alert and the dock.

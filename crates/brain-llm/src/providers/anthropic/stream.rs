@@ -43,9 +43,24 @@ enum Event {
 
 /// The `type` field of an SSE event.
 #[derive(Deserialize)]
-struct EventType<'a> {
-    #[serde(rename = "type", borrow)]
-    kind: std::borrow::Cow<'a, str>,
+struct EventType {
+    #[serde(rename = "type")]
+    kind: EventKind,
+}
+
+/// The event types the reassembly reads; any other type is `Other`.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EventKind {
+    MessageStart,
+    ContentBlockStart,
+    ContentBlockDelta,
+    ContentBlockStop,
+    MessageDelta,
+    MessageStop,
+    Error,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -88,12 +103,12 @@ impl Event {
     /// itself.
     fn decode(data: &[u8]) -> Result<Self, serde_json::Error> {
         let EventType { kind } = serde_json::from_slice(data)?;
-        Ok(match kind.as_ref() {
-            "message_start" => {
+        Ok(match kind {
+            EventKind::MessageStart => {
                 let MessageStartFields { message } = serde_json::from_slice(data)?;
                 Self::MessageStart { message }
             }
-            "content_block_start" => {
+            EventKind::ContentBlockStart => {
                 let ContentBlockStartFields {
                     index,
                     content_block,
@@ -103,24 +118,24 @@ impl Event {
                     content_block,
                 }
             }
-            "content_block_delta" => {
+            EventKind::ContentBlockDelta => {
                 let ContentBlockDeltaFields { index, delta } = serde_json::from_slice(data)?;
                 Self::ContentBlockDelta { index, delta }
             }
-            "content_block_stop" => {
+            EventKind::ContentBlockStop => {
                 let ContentBlockStopFields { index } = serde_json::from_slice(data)?;
                 Self::ContentBlockStop { index }
             }
-            "message_delta" => {
+            EventKind::MessageDelta => {
                 let MessageDeltaFields { delta, usage } = serde_json::from_slice(data)?;
                 Self::MessageDelta { delta, usage }
             }
-            "message_stop" => Self::MessageStop,
-            "error" => {
+            EventKind::MessageStop => Self::MessageStop,
+            EventKind::Error => {
                 let ErrorFields { error } = serde_json::from_slice(data)?;
                 Self::Error { error }
             }
-            _ => Self::Other,
+            EventKind::Other => Self::Other,
         })
     }
 }
@@ -289,6 +304,21 @@ mod tests {
         assert_eq!(message.content[0].text, "hello");
         assert_eq!(message.usage.input_tokens, Some(12));
         assert_eq!(message.usage.output_tokens, Some(7));
+    }
+
+    /// An error event decodes to the provider's fault, read from the same
+    /// bytes whatever number representation the JSON parser is built with.
+    #[test]
+    fn an_error_event_decodes_to_the_providers_fault() {
+        let mut assembly = Assembly::default();
+        let Some(Outcome::Error(fault)) = feed(
+            &mut assembly,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded","retry":1.5}}"#,
+        ) else {
+            panic!("an error event ends the stream with the provider's fault");
+        };
+        assert_eq!(fault.kind, "overloaded_error");
+        assert_eq!(fault.message, "Overloaded");
     }
 
     /// An event without a `type` is not an event.

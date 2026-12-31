@@ -40,6 +40,7 @@ pub use statements::{
 use std::collections::{BTreeMap, HashSet};
 use std::marker::PhantomData;
 
+use crate::records_frontier::advance_next_lsn;
 use crate::space_stats::{record_resident_cardinality, ResidentCardinality};
 use brain_core::similarity_calibration::{pair_draw, pair_key, SimilarityPopulation};
 use brain_core::{EntityId, EntityTypeId, NamespaceId, SubjectId, VECTOR_DIM};
@@ -1954,14 +1955,6 @@ fn vector_from_bytes(bytes: &[u8]) -> Option<Box<[f32; VECTOR_DIM]>> {
         *value = f32::from_le_bytes(*lane);
     }
     Some(out)
-}
-
-/// Moves the generation's next LSN past `lsn`; it never moves back.
-fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceEntityVectorsError> {
-    let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-    let current = table.get(&())?.map_or(0, |value| value.value());
-    table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
-    Ok(())
 }
 
 fn identity_bytes(identity: SpaceIdentity) -> [u8; 48] {

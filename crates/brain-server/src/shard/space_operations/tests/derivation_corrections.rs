@@ -98,6 +98,198 @@ fn detection_catch_up_remains_queued_through_owner_restart() {
     });
 }
 
+/// The extraction worker's own decision settles a write awaiting detection
+/// catch-up through the real adapter and owner. A terminal composition
+/// failure settles it at once as a permanent provider failure; a detection
+/// that stays unavailable is retried on the configured backoff until the
+/// attempt budget is spent, then settles as retries exhausted. Either way
+/// the catch-up obligation and the queue row are released.
+#[test]
+fn the_worker_settles_a_write_it_gives_up_on_during_detection_catch_up() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use brain_core::nodes::assertion_derivation::{
+        ComposeFailure, ComposedAssertions, DetectFailure, DetectedSpans,
+    };
+    use brain_core::retry_backoff::RetryBackoff;
+    use brain_extractors::framework::assertion_stages::{
+        ComposeInput, ComposePort, DetectInput, DetectPort, StageFuture, StageOutput,
+    };
+    use brain_metadata::{read_events, read_pipeline, FailureCause, ReportedStage, WriteEvent};
+    use brain_workers::workers::extractor::ExtractorRetryPolicy;
+    use brain_workers::workers::SpaceDerivationPort;
+    use brain_workers::{ExtractorWorker, Worker, WorkerContext};
+
+    use super::super::adapters::SpaceDerivationAdapter;
+
+    /// Detection fails with `failure` for its first `failures` runs.
+    struct Detector {
+        runs: Cell<u32>,
+        failures: u32,
+        failure: DetectFailure,
+    }
+
+    impl DetectPort for Detector {
+        fn detect<'a>(
+            &'a self,
+            input: DetectInput<'a>,
+        ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
+            Box::pin(async move {
+                let run = self.runs.get();
+                self.runs.set(run + 1);
+                if run < self.failures {
+                    return Err(self.failure);
+                }
+                input.complete(Vec::new())
+            })
+        }
+    }
+
+    /// A provider that refuses every composition.
+    struct RefusingComposer {
+        runs: Cell<u32>,
+    }
+
+    impl ComposePort for RefusingComposer {
+        fn compose<'a>(
+            &'a self,
+            _input: ComposeInput<'a>,
+        ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>> {
+            self.runs.set(self.runs.get() + 1);
+            Box::pin(async { Err(ComposeFailure::ProviderRefused) })
+        }
+    }
+
+    const BUDGET: u32 = 3;
+
+    for (detect_failures, detect_failure, cause, detections, compositions) in [
+        // One unavailable detection records catch-up; the caught-up attempt
+        // then meets a provider refusal and settles at once.
+        (
+            1,
+            DetectFailure::Deadline,
+            FailureCause::PermanentProviderFailure,
+            2,
+            1,
+        ),
+        // The recording attempt plus every budgeted catch-up attempt fails.
+        (
+            u32::MAX,
+            DetectFailure::Unavailable,
+            FailureCause::RetryExhausted,
+            1 + BUDGET,
+            0,
+        ),
+    ] {
+        let fixture = Fixture::with_assertion_schema();
+        run_on_shard(move || async move {
+            let first = target(&fixture, fixture.first);
+            let (owner, drain) = fixture.owner();
+            encode(&fixture, &owner, &drain, 1, 2).await;
+            let id = fixture.memory(1);
+
+            let detector = Rc::new(Detector {
+                runs: Cell::new(0),
+                failures: detect_failures,
+                failure: detect_failure,
+            });
+            let composer = Rc::new(RefusingComposer { runs: Cell::new(0) });
+            let policy = ExtractorRetryPolicy {
+                max_apply_attempts_per_memory: BUDGET,
+                backoff: RetryBackoff::new(Duration::from_millis(1), Duration::from_millis(4))
+                    .unwrap(),
+                ..ExtractorRetryPolicy::default()
+            };
+            let (_queue, queued) = flume::unbounded();
+            let worker = ExtractorWorker::new(queued)
+                .with_space_stages(
+                    Rc::clone(&detector) as Rc<dyn DetectPort>,
+                    Rc::clone(&composer) as Rc<dyn ComposePort>,
+                )
+                .with_space_derivation(Rc::new(SpaceDerivationAdapter::new(owner.clone()))
+                    as Rc<dyn SpaceDerivationPort>)
+                .with_retry_policy(policy);
+            let root = tempfile::tempdir().unwrap();
+            let shard = brain_workers::test_support::shard_fixture(
+                root.path(),
+                Arc::new(NativeFixtureEmbedder::default()),
+            );
+            let ctx = WorkerContext {
+                ops: Rc::new(
+                    brain_ops::test_support::ops_context_for_tests_owning_tempdir(shard.executor),
+                ),
+                shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            let delivering = glommio::spawn_local({
+                let owner = owner.clone();
+                let drain = drain.clone();
+                async move {
+                    let mut lsn = 3;
+                    while let Ok(message) = drain.recv_async().await {
+                        deliver(message, &owner, Lsn(lsn));
+                        lsn += 1;
+                    }
+                }
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while owner.derivation_backlog().depth() != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the worker never settled the write"
+                );
+                worker.run_cycle(&ctx).await.unwrap();
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+            }
+            drop(delivering);
+
+            assert_eq!(detector.runs.get(), detections, "{cause:?}");
+            assert_eq!(composer.runs.get(), compositions, "{cause:?}");
+            assert_eq!(owner.derivation_backlog().catch_up_pending(), Some(0));
+            assert!(owner
+                .clone()
+                .derivation_tracked_inputs(first, vec![id])
+                .await
+                .unwrap()
+                .is_empty());
+
+            let key = SlotKey::new(first.namespace(), first.space()).unwrap();
+            let read = owner
+                .published(key, JobClass::Foreground, None)
+                .await
+                .unwrap()
+                .read()
+                .unwrap();
+            let failure = read
+                .records()
+                .with_scoped_snapshot(unavailable, |txn, _| {
+                    let (_, journal) = read_events(txn, 0, 1024).map_err(unavailable)?.into_parts();
+                    let write = journal
+                        .iter()
+                        .find_map(|item| match item.event() {
+                            WriteEvent::Queued(obligation)
+                                if obligation.stage().reported() == ReportedStage::Extraction
+                                    && obligation.item() == id.to_be_bytes() =>
+                            {
+                                Some(item.write())
+                            }
+                            _ => None,
+                        })
+                        .expect("the write queued the memory's extraction");
+                    Ok(read_pipeline(txn, write)
+                        .map_err(unavailable)?
+                        .and_then(|pipeline| pipeline.failure()))
+                })
+                .unwrap()
+                .expect("the write reports its extraction failure");
+            assert_eq!(failure.stage(), ReportedStage::Extraction);
+            assert_eq!(failure.cause(), cause);
+            owner.close().await;
+        });
+    }
+}
+
 /// Commit one member's settlement at `lsn` and return its outcome.
 async fn commit(
     owner: &Arc<SpaceOperations>,

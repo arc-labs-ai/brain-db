@@ -1778,9 +1778,10 @@ mod shutdown {
 
     const IN_FLIGHT: Space = Space::new("edges", "shutdown-in-flight");
 
-    /// On shutdown an in-flight request is still answered before its
-    /// connection closes, an idle established connection gets EOF, and the
-    /// listener accepts nothing once its accept loop returned.
+    /// On shutdown the listener accepts nothing more, an idle established
+    /// connection gets EOF, an in-flight request is still answered before its
+    /// connection closes, and the listener's stop returns only once that
+    /// connection has ended.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_in_flight_request_is_answered_before_the_connection_closes_on_shutdown() {
         let data = tempfile::tempdir().expect("data directory");
@@ -1797,25 +1798,31 @@ mod shutdown {
             .expect("REASON reached the embedder");
 
         server.trigger.signal();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !server.listener_handle.is_finished() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the accept loop did not return on shutdown"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         assert!(
             closes_within(&mut idle.stream, Duration::from_secs(2)).await,
             "an idle connection is closed on shutdown"
         );
-        match TcpStream::connect(server.data_plane_addr).await {
-            Err(_) => {}
-            Ok(mut late) => assert!(
-                closes_within(&mut late, Duration::from_secs(1)).await,
-                "a connect after shutdown is not served"
-            ),
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match TcpStream::connect(server.data_plane_addr).await {
+                Err(_) => break,
+                Ok(mut late) => {
+                    assert!(
+                        closes_within(&mut late, Duration::from_secs(1)).await,
+                        "a connect after shutdown is not served"
+                    );
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the listener still accepts after shutdown"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
         }
+        assert!(
+            !server.listener_handle.is_finished(),
+            "the listener's stop returned while a request was still in flight"
+        );
 
         gate.release.add_permits(1);
         busy.expect_reason_reply(stream_id).await;
@@ -1823,6 +1830,14 @@ mod shutdown {
             closes_within(&mut busy.stream, Duration::from_secs(2)).await,
             "the busy connection closes once its last reply is out"
         );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !server.listener_handle.is_finished() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the listener's stop did not return once its last connection ended"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         server.stop().await;
     }
 

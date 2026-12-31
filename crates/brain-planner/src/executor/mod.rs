@@ -42,7 +42,8 @@ pub use context::{
 pub use error::ExecError;
 pub use ivf_probe::{
     ChunkRead, Done, ExactSimilarities, ListStep, ListsRead, Planned, ProbeCandidates, ProbeError,
-    ProbeOutcome, ProbeSamples, RerankRows, RoundTiming, RowRead, RowRefused, RowsRead,
+    ProbeOutcome, ProbeSamples, RerankRows, RerankStep, Reranking, RoundTiming, RowRead,
+    RowRefused, RowsRead,
 };
 pub use path::{execute_path, execute_path_stream, path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};

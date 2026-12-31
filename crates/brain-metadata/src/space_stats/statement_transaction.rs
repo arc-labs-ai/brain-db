@@ -65,6 +65,61 @@ fn frontier_stamp((published, empty_frame): StoredRecordFrontier) -> Option<Reco
     }
 }
 
+/// `frontier` after a record at `lsn`, committed at `committed_at`, settles
+/// without a logical publication, or `None` when the frontier already covers
+/// `lsn`. The clock takes the later of its time and the record's.
+fn clock_frame(
+    frontier: StoredRecordFrontier,
+    lsn: Lsn,
+    committed_at: u64,
+) -> Option<StoredRecordFrontier> {
+    let wal = lsn.raw();
+    let incoming = RecordStamp::new(committed_at, wal, 0);
+    let effective = match frontier_stamp(frontier) {
+        Some(previous) => previous.followed_by(incoming)?,
+        None => incoming,
+    };
+    Some((frontier.0, Some((effective.recorded_at(), wal))))
+}
+
+/// The commit time of the newest record `txn`'s snapshot of `scope` covers,
+/// in Unix nanoseconds: the published head's clock, carried by every record
+/// that publishes or settles a clock-only frame. Zero before any record.
+/// Never earlier than the head of any older snapshot.
+pub fn published_head_time(txn: &ReadTransaction, scope: RowScope) -> Result<u64, StorageError> {
+    let table = match txn.open_table(RECORD_PUBLICATIONS) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+        Err(error) => return Err(storage_error(error)),
+    };
+    let stored = table.get(space_key(scope.namespace_id, scope.space_id_bytes))?;
+    Ok(stored
+        .and_then(|value| frontier_stamp(value.value()))
+        .map_or(0, RecordStamp::recorded_at))
+}
+
+/// Settles the record at `lsn`, committed at `committed_at`, as a clock-only
+/// frame of `scope` in `txn`: it changes no versioned row, and moves the
+/// published head's clock to the record's commit time. A position the
+/// frontier already covers changes nothing, so replay is idempotent.
+pub fn publish_clock_frame(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    lsn: Lsn,
+    committed_at: u64,
+) -> Result<(), StorageError> {
+    let mut table = txn.open_table(RECORD_PUBLICATIONS).map_err(storage_error)?;
+    let key = space_key(scope.namespace_id, scope.space_id_bytes);
+    let stored = table
+        .get(key)?
+        .map(|value| value.value())
+        .unwrap_or_default();
+    if let Some(frontier) = clock_frame(stored, lsn, committed_at) {
+        table.insert(key, frontier)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct RecordPublication {
     scope: RowScope,
@@ -374,6 +429,38 @@ impl StatementWriteTransaction {
         self
     }
 
+    /// Files `memory`'s stored answered questions as a term source of this
+    /// records commit: their analyzed terms replace the memory's question
+    /// terms and count in its document while it is active. A commit not
+    /// enrolled in a term advance leaves the term rows behind the records
+    /// until a rebuild counts them.
+    #[cfg(target_os = "linux")]
+    pub fn file_answered_questions<'q>(
+        &self,
+        scope: RowScope,
+        memory: MemoryId,
+        questions: impl IntoIterator<Item = &'q str>,
+    ) -> Result<(), StorageError> {
+        let result = (|| {
+            if let Some(advance) = self.generation_terms.as_deref() {
+                let mut analyzed = Vec::new();
+                let mut terms = BTreeSet::new();
+                for question in questions {
+                    analyzed.clear();
+                    advance.analyzer.terms(question, &mut analyzed);
+                    terms.extend(analyzed.iter().map(|term| advance.key.digest(term)));
+                }
+                crate::tables::lexical_postings::file_answered_question_terms(
+                    &self.txn, memory, &terms,
+                )?;
+            }
+            GenerationTermSources::touch_memory(&self.txn, scope, memory)
+        })();
+        result
+            .map_err(storage_error)
+            .inspect_err(|_| self.failed.set(true))
+    }
+
     fn record_statement_change(&self, row: &StatementMetadata) {
         if let Some(changes) = &self.changed_statements {
             changes
@@ -382,13 +469,20 @@ impl StatementWriteTransaction {
                 .insert(StatementId::from_bytes(row.statement_id_bytes));
         }
         #[cfg(target_os = "linux")]
-        if let Some(advance) = &self.generation_terms {
-            if row.scope() == advance.scope {
-                advance
-                    .facts
-                    .borrow_mut()
-                    .entry(row.statement_id())
-                    .or_default();
+        match &self.generation_terms {
+            Some(advance) => {
+                if row.scope() == advance.scope {
+                    advance
+                        .facts
+                        .borrow_mut()
+                        .entry(row.statement_id())
+                        .or_default();
+                }
+            }
+            None => {
+                if GenerationTermSources::record_untracked(&self.txn).is_err() {
+                    self.failed.set(true);
+                }
             }
         }
     }
@@ -459,11 +553,7 @@ impl StatementWriteTransaction {
         let lsn = self
             .next_fixture_position(scope)
             .expect("fixture WAL position");
-        self.txn
-            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
-            .expect("next LSN table")
-            .insert(&(), &lsn.raw().saturating_add(1))
-            .expect("advance next LSN");
+        crate::records_frontier::advance_next_lsn(&self.txn, lsn).expect("advance next LSN");
         lsn
     }
 
@@ -612,15 +702,9 @@ impl StatementWriteTransaction {
         {
             return Err(storage_error(RecordPublicationError::NonemptyFrame).into());
         }
-        let frontier = self.stored_record_frontier(scope)?;
-        let wal = lsn.raw();
-        let incoming = RecordStamp::new(prepared_at, wal, 0);
-        let effective = match frontier_stamp(frontier) {
-            Some(previous) => match previous.followed_by(incoming) {
-                Some(effective) => effective,
-                None => return Ok(()),
-            },
-            None => incoming,
+        let Some(frontier) = clock_frame(self.stored_record_frontier(scope)?, lsn, prepared_at)
+        else {
+            return Ok(());
         };
         #[cfg(target_os = "linux")]
         if let Some(advance) = self.generation_terms.take() {
@@ -632,7 +716,7 @@ impl StatementWriteTransaction {
                 GenerationTermSources::finish(&self.txn).map_err(storage_error)?;
             }
         }
-        self.write_record_frontier(scope, (frontier.0, Some((effective.recorded_at(), wal))))?;
+        self.write_record_frontier(scope, frontier)?;
         self.txn.commit()
     }
 

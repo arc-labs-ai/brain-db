@@ -46,10 +46,11 @@ use crate::AnalyzerFingerprint;
 
 mod generation_terms;
 pub use generation_terms::{
-    apply_generation_term_deltas, generation_term_frontier, generation_term_key_changed,
-    generation_terms_cover, records_lexical_frontier, GenerationTermApply,
-    GenerationTermContribution, GenerationTermDelta, GenerationTermError, GenerationTermReader,
-    GenerationTermRebuild,
+    answered_question_terms, apply_generation_term_deltas, carry_generation_term_frontier,
+    erase_answered_question_terms, file_answered_question_terms, generation_term_frontier,
+    generation_term_key_changed, generation_terms_cover, records_lexical_frontier,
+    written_answered_question_terms, GenerationTermApply, GenerationTermContribution,
+    GenerationTermDelta, GenerationTermError, GenerationTermReader, GenerationTermRebuild,
 };
 
 #[cfg(target_os = "linux")]

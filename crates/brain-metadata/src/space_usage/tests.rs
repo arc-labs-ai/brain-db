@@ -725,3 +725,40 @@ fn the_reader_answers_the_empty_row_for_an_uncounted_memory() {
         SpaceMemoryUsage::default()
     );
 }
+
+#[test]
+fn feedback_moves_the_published_head_time_and_recall_hits_leave_it() {
+    let fx = fixture();
+    let [memory] = fx.seed(&[1])[..] else {
+        unreachable!()
+    };
+    let head =
+        || crate::space_stats::published_head_time(&fx.db.read_txn().unwrap(), fx.scope).unwrap();
+    assert_eq!(head(), 0, "nothing committed");
+
+    fx.commit(&fx.hits(1, T0 + 5, &[(memory, 1)]), 3).unwrap();
+    assert_eq!(head(), 0, "recall hits change no recall weight");
+
+    let feedback = fx.feedback(9, 9, &[(memory, UsageVerdict::Used)]);
+    fx.commit(&feedback, 4).unwrap();
+    assert_eq!(head(), T0);
+    fx.commit(&feedback, 4).unwrap();
+    assert_eq!(head(), T0, "replaying the record leaves the head time");
+
+    let earlier = SpaceUsageBatch::feedback(
+        fx.target(T0 - 1),
+        RequestId::from([10; 16]),
+        [10; 32],
+        &[UsageFeedback {
+            memory,
+            verdict: UsageVerdict::NotUsed,
+        }],
+    )
+    .unwrap();
+    fx.commit(&earlier, 5).unwrap();
+    assert_eq!(
+        head(),
+        T0,
+        "a later record stamped earlier never moves it back"
+    );
+}

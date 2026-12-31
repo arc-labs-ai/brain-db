@@ -119,9 +119,42 @@ async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eight_concurrent_creates_in_distinct_namespaces() {
     const CLIENTS: u8 = 8;
-    let machine = brain_server::machine::probe(Some(8 * 1024 * 1024 * 1024), Some(65_536), None, 1);
+    // The machine is pinned whole, cores included: four cores keep fewer
+    // blocking lanes than there are creates, and the shard holds one
+    // publication cache per lane it keeps. The creates beyond that wait for a
+    // released cache instead of being refused or growing the envelope.
+    let machine = brain_core::bounds::Probe {
+        cores: Some(4),
+        ..brain_server::machine::probe(Some(8 * 1024 * 1024 * 1024), Some(65_536), None, 1)
+    };
     let bounds = brain_core::bounds::resolve(&machine, &brain_core::bounds::Overrides::default());
     assert!(brain_core::bounds::install(bounds));
+    let consumer = brain_core::CacheConsumer::SpacePublicationPageCaches;
+    let per_cache = bounds.space_publication_cache_bytes_per_store;
+    let shard_bounds = brain_core::bounds::MachineBounds {
+        shards: 1,
+        ..bounds
+    };
+    let boot = brain_server::machine::reserve_boot_memory(None, &shard_bounds)
+        .expect("the one-shard layout fits");
+    let envelope = boot
+        .runtime_envelope(0, consumer)
+        .expect("publication envelope");
+    let caches = envelope.ceiling().bytes().expect("a fixed envelope") / per_cache;
+    assert_eq!(caches, bounds.blocking_lanes_min as u64);
+    assert!(
+        caches < u64::from(CLIENTS),
+        "{caches} publication caches must be fewer than {CLIENTS} creates for creates to wait"
+    );
+    assert!(bounds.blocking_lanes_ceiling > bounds.blocking_lanes_min);
+    // The envelope admits no more caches than it holds, however many lanes
+    // the pool grows to.
+    let held: Vec<_> = (0..caches)
+        .map(|_| envelope.reserve(consumer, per_cache).expect("a cache fits"))
+        .collect();
+    assert!(envelope.reserve(consumer, per_cache).is_err());
+    drop(held);
+    drop(boot);
     let dir = tempfile::tempdir().expect("data dir");
     let server = support_harness::start_with_real_keystore(dir.path()).await;
     let mut clients = Vec::with_capacity(usize::from(CLIENTS));

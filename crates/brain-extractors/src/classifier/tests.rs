@@ -285,7 +285,10 @@ fn unavailable_classifier_returns_typed_failure() {
     });
     let ext = detector(model, 0.5);
     let schema = entity_schema(&[("fixture:Person", "person name")]);
-    assert_eq!(detect(&ext, &schema, "Alice"), Err(DetectFailure::Provider));
+    assert_eq!(
+        detect(&ext, &schema, "Alice"),
+        Err(DetectFailure::Unavailable)
+    );
 }
 
 #[test]

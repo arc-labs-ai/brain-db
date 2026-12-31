@@ -1,16 +1,12 @@
 #![cfg(target_os = "linux")]
 
-//! The memory-text lane reads a memory's row once per recall. While the
-//! space's text index has not covered every write, a postings traversal
-//! checks the index and reads only the rows of the writes it has not covered.
-//! Once the index covers every write in the recall's snapshot, its hits are
-//! the lane's matches: the lane walks no posting and reads no row beyond the
-//! hits it hands on.
+//! The memory-text lane's work is proportional to the cue terms' postings,
+//! not to the space: it walks each posting of the cue's terms once, reads the
+//! row of each memory a posting names once, and reads no row of a memory
+//! without a cue term. With no transaction overlay it reads no pending row.
 
 mod support_derived;
 mod support_harness;
-
-use std::time::Duration;
 
 use brain_protocol::ops::memory::{
     MemoryListStateWire, RecallResponseFrame, RecallTraceLane, RecallTraceRetriever,
@@ -27,9 +23,6 @@ const MATCHING: usize = 48;
 /// Memories without the cue's term.
 const OTHERS: usize = 3 * MATCHING;
 const CUE: &str = "lantern";
-/// How long the space's text index may take to cover the writes in a debug
-/// build.
-const COVERED_WITHIN: Duration = Duration::from_secs(120);
 
 fn recall(cue: &str) -> RequestBody {
     RequestBody::Recall(RecallRequest {
@@ -72,23 +65,18 @@ fn lexical_lane(frame: &RecallResponseFrame) -> &RecallTraceRetriever {
         .expect("a memory-text lane")
 }
 
-/// A `name=value` counter of the lane's status detail.
-fn counter(lane: &RecallTraceRetriever, name: &str) -> Option<String> {
+/// A `name=value` count of the lane's status detail.
+fn count(lane: &RecallTraceRetriever, name: &str) -> u64 {
     lane.status_detail
         .split([' ', '|'])
         .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
-        .map(str::to_owned)
-}
-
-fn count(lane: &RecallTraceRetriever, name: &str) -> u64 {
-    counter(lane, name)
         .unwrap_or_else(|| panic!("no {name} in {:?}", lane.status_detail))
         .parse()
         .expect("a count")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recall_over_a_covered_snapshot_walks_no_posting_and_reads_no_row_it_answered() {
+async fn a_recall_walks_only_the_cue_terms_postings_and_reads_only_the_rows_they_name() {
     let data = tempfile::tempdir().expect("isolated storage");
     let server = support_harness::start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[SPACE.namespace]).await;
@@ -105,30 +93,32 @@ async fn a_recall_over_a_covered_snapshot_walks_no_posting_and_reads_no_row_it_a
     }
     client.wait_settled(SPACE, SUBJECT).await;
 
-    let covered = tokio::time::timeout(COVERED_WITHIN, async {
-        loop {
-            let frame = match client.call(recall(CUE)).await {
-                (_, ResponseBody::Recall(frame)) => frame,
-                (opcode, other) => panic!("RECALL failed: opcode={opcode:#06x} {other:?}"),
-            };
-            let lane = lexical_lane(&frame).clone();
-            let partitioned = counter(&lane, "source").as_deref() == Some("partitioned");
-            if partitioned
-                && lane.candidate_count as usize == MATCHING
-                && count(&lane, "predicate_evaluations") == 0
-                && count(&lane, "posting_entries") == 0
-            {
-                return lane;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("once the text index covers every write, a recall walks no posting");
+    let frame = match client.call(recall(CUE)).await {
+        (_, ResponseBody::Recall(frame)) => frame,
+        (opcode, other) => panic!("RECALL failed: opcode={opcode:#06x} {other:?}"),
+    };
+    let lane = lexical_lane(&frame);
     assert_eq!(
-        count(&covered, "source_rows"),
+        lane.candidate_count as usize, MATCHING,
+        "the lane ranks every matching memory: {:?}",
+        lane.status_detail
+    );
+    assert_eq!(
+        count(lane, "posting_entries"),
+        MATCHING as u64,
+        "the lane walks each posting of the cue's term once, none other: {:?}",
+        lane.status_detail
+    );
+    assert_eq!(
+        count(lane, "predicate_evaluations"),
+        MATCHING as u64,
+        "the lane reads each matching row once and no row of the {OTHERS} others: {:?}",
+        lane.status_detail
+    );
+    assert_eq!(
+        count(lane, "source_rows"),
         0,
-        "no traversal reads a row: {:?}",
-        covered.status_detail
+        "a recall outside a transaction reads no pending row: {:?}",
+        lane.status_detail
     );
 }

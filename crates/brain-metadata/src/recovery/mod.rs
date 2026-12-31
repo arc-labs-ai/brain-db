@@ -39,11 +39,14 @@ use brain_storage::wal::payload::{
     EdgePayload, EncodePayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
     RelationSupersedePayload, RelationTombstonePayload, UnlinkPayload, WalPayload,
 };
-use redb::{ReadableTable, WriteTransaction};
+#[cfg(test)]
+use redb::ReadableTable;
+use redb::WriteTransaction;
 
 use crate::checkpoint_progress::CheckpointState;
 use crate::db::MetadataDb;
 use crate::tables::edge::{derived_by, EdgeData, EdgeKey};
+#[cfg(test)]
 use crate::tables::next_lsn::NEXT_LSN_TABLE;
 use crate::tables::scope::RowScope;
 
@@ -184,11 +187,8 @@ impl MetadataDb {
         wtxn: &WriteTransaction,
         lsn: u64,
     ) -> Result<(), MetadataSinkError> {
-        let mut t = wtxn.open_table(NEXT_LSN_TABLE).map_err(transient)?;
-        let current = t.get(&()).map_err(transient)?.map_or(0, |a| a.value());
-        let next = lsn.saturating_add(1).max(current);
-        t.insert(&(), &next).map_err(transient)?;
-        Ok(())
+        crate::records_frontier::advance_next_lsn(wtxn, brain_storage::wal::Lsn(lsn))
+            .map_err(transient)
     }
 
     /// Bump `next_lsn` in its own transaction. Used by variants whose
@@ -1254,6 +1254,58 @@ mod tests {
         )
         .unwrap();
         SpaceTransactionPayload::decode(&group.encode_to_bytes()).unwrap()
+    }
+
+    /// Encode and forget each move the space's published head time to the
+    /// record's commit time and never back, and replaying the same records
+    /// into a fresh store publishes identical head times.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn encode_and_forget_publish_the_head_commit_time_identically_on_replay() {
+        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
+
+        let run = |path: &std::path::Path| {
+            let (db, pin, active) = open_lifecycle_records(path);
+            let ns = scope_of(1).0;
+            let scope = crate::RowScope::new(ns, pin.identity().space());
+            let head =
+                || crate::space_stats::published_head_time(&db.read_txn().unwrap(), scope).unwrap();
+            let mut heads = vec![head()];
+            let encode = sample_encode(1, 1);
+            let id = encode.memory_id;
+            lifecycle_encode(&db, &pin, active, 1, TS, encode);
+            heads.push(head());
+            let apply = |lsn, at, member| {
+                let group = lifecycle_group(&pin, lsn, at, member);
+                pin.commit_space_transaction_without_keys(&db, ns, active, Lsn(lsn), &group)
+                    .unwrap();
+            };
+            let forget = || {
+                SpaceTransactionOperation::forget(
+                    forget_payload(id, 2, ForgetMode::Soft, 1),
+                    [2; 32],
+                    TS + 7,
+                )
+                .unwrap()
+            };
+            apply(2, TS + 7, forget());
+            heads.push(head());
+            apply(2, TS + 7, forget());
+            heads.push(head());
+            apply(
+                3,
+                TS - 5,
+                SpaceTransactionOperation::restore(restore_payload(id, 3, 1), [3; 32], TS - 5)
+                    .unwrap(),
+            );
+            heads.push(head());
+            heads
+        };
+        let live = tempfile::tempdir().unwrap();
+        let heads = run(live.path());
+        assert_eq!(heads, [0, TS, TS + 7, TS + 7, TS + 7]);
+        let replayed = tempfile::tempdir().unwrap();
+        assert_eq!(run(replayed.path()), heads);
     }
 
     #[cfg(target_os = "linux")]

@@ -985,12 +985,13 @@ impl ReceiptProjection for CompleteReceipt {
     type Rows<T> = brain_protocol::ops::assertion_read::InspectPage<T>;
     type Error = brain_protocol::ops::assertion_read::AssertionReadError;
 
-    fn rows<T, U: serde::Serialize>(
+    fn counted<T, U: serde::Serialize>(
         &mut self,
         _collection: brain_protocol::ops::assertion_read::InspectCollection,
         rows: &[T],
+        total: u32,
         project: impl FnMut(&T) -> U,
     ) -> Result<Self::Rows<U>, Self::Error> {
-        Self::Rows::new(rows.iter().map(project).collect(), rows.len() as u32, None)
+        Self::Rows::new(rows.iter().map(project).collect(), total, None)
     }
 }

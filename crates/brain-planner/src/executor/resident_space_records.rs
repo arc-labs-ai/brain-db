@@ -231,6 +231,10 @@ pub enum ResidentSpaceRecordsError {
     /// this read opened it: the generation is draining. Nothing was read.
     #[error("space search index: {0}")]
     SearchWithdrawn(#[source] brain_index::LexicalError),
+    /// The statement documents published when the recall's snapshot opened
+    /// could not be pinned beside it. Nothing was read.
+    #[error("published statement documents: {0}")]
+    PublishedStatements(#[source] brain_index::LexicalError),
     #[error("lexical postings: {0}")]
     LexicalPostings(#[from] LexicalPostingsError),
     #[error("the membership recount must cover this recall's generation and WAL frontier")]
@@ -2950,6 +2954,12 @@ impl ResidentSpaceRead {
     #[must_use]
     pub fn identity(&self) -> SpaceIdentity {
         self.resident.identity()
+    }
+
+    /// The namespace and space this generation's rows belong to.
+    #[must_use]
+    pub fn scope(&self) -> RowScope {
+        RowScope::new(self.resident.records.namespace, self.identity().space())
     }
 
     pub fn pin_snapshot(&self) -> Result<PinnedRecordsSnapshot, ResidentSpaceRecordsError> {

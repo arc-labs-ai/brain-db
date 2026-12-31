@@ -328,7 +328,7 @@ mod probe {
         match reason {
             ComposeFailure::Deferred => "deferred",
             ComposeFailure::Deadline => "deadline",
-            ComposeFailure::Provider => "provider",
+            ComposeFailure::ProviderRefused => "provider_refused",
             ComposeFailure::Unavailable => "unavailable",
             ComposeFailure::InvalidOutput => "invalid_output",
             ComposeFailure::LimitExceeded => "limit_exceeded",

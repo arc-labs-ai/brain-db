@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tokio::sync::Notify;
 
 /// Shared admission state. Cheap to clone — every clone shares one set of
 /// counters, so the gate can be held by the accept loop and read elsewhere.
@@ -37,14 +36,11 @@ struct GateInner {
     total: AtomicUsize,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     rejected: AtomicU64,
-    drained: Notify,
 }
 
 impl GateInner {
     fn release_global(&self) {
-        if self.total.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.drained.notify_waiters();
-        }
+        self.total.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -59,7 +55,6 @@ impl ConnectionGate {
                 total: AtomicUsize::new(0),
                 per_ip: Mutex::new(HashMap::new()),
                 rejected: AtomicU64::new(0),
-                drained: Notify::new(),
             }),
         }
     }
@@ -111,19 +106,6 @@ impl ConnectionGate {
                 Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
-        }
-    }
-
-    /// Waits until no connections remain. Call after admission has stopped
-    /// to ensure the gate stays drained.
-    pub async fn drained(&self) {
-        loop {
-            let mut wake = std::pin::pin!(self.inner.drained.notified());
-            wake.as_mut().enable();
-            if self.live_total() == 0 {
-                return;
-            }
-            wake.await;
         }
     }
 

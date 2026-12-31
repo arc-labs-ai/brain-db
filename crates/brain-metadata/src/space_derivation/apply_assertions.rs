@@ -65,7 +65,7 @@ use super::assertion_projection::{
 };
 use super::edge_ends::EdgeEnds;
 use super::{
-    assertion_projection, citation_text_error, documents, entity_name, hype, live_entity_in,
+    assertion_projection, citation_text_error, documents, entity_name, live_entity_in,
     memory_links, open_source_text, record_relation_supersession, relation_request, restatement,
     schema_rebuild_error, source_str, statement_objects, table_error, AssertionPredecessor,
     CommittedObject, DerivationHistory, DerivedDocumentPath, DerivedSearchDocument, GraphRows,
@@ -1212,10 +1212,11 @@ pub fn apply_prepared_assertion_set(
         }
 
         let mut primary = None;
-        let edge_sense = match (assertion.predicate(), effects.edges.is_empty()) {
-            (Some(sense), false) => {
-                Some((sense, open_vocabulary.sense(txn, derivation, sense, at)?))
-            }
+        // A fact's edges are keyed by its canonical predicate: wordings filed
+        // under one predicate state one relation between the same entities in
+        // the same role, and the label keeps each wording's sense as detail.
+        let edge_sense = match (assertion.predicate(), canonical, effects.edges.is_empty()) {
+            (Some(sense), Some(canonical), false) => Some((sense, canonical)),
             _ => None,
         };
         let mut sense_type = None;
@@ -1363,16 +1364,17 @@ pub fn apply_prepared_assertion_set(
         .iter()
         .filter_map(|&(entity, span)| span.slice(text).ok().map(|words| (entity, words)));
     propose_short_form_merges(txn, cited, &declared, at)?;
-    rows.search_documents.extend(hype::replace_hype_questions(
-        txn,
-        derivation.identity,
-        scope,
-        memory,
-        text,
-        derivation.subject,
-        keys,
-        &set.questions,
-    )?);
+    rows.search_documents
+        .extend(super::publish_answered_questions(
+            txn,
+            derivation.identity,
+            scope,
+            memory,
+            text,
+            derivation.subject,
+            keys,
+            &set.questions,
+        )?);
     for alias in aliases {
         let span = alias.span();
         span.slice(text)
@@ -1995,21 +1997,6 @@ impl OpenVocabulary {
                 None => self.predicate(txn, derivation, sense, at)?,
             },
         }))
-    }
-
-    /// The predicate sense used by a graph edge, independent of the cell
-    /// holding a property's value.
-    fn sense(
-        &self,
-        txn: &WriteTransaction,
-        derivation: &SpaceDerivation,
-        sense: &brain_core::nodes::AssertionPredicate,
-        at: u64,
-    ) -> Result<PredicateId, SpaceDerivationError> {
-        match sense.resolution() {
-            PredicateResolution::Declared(id) => Ok(id),
-            PredicateResolution::Open => self.predicate(txn, derivation, sense, at),
-        }
     }
 }
 

@@ -1131,7 +1131,8 @@ pub mod schema_generation_id {
 enum DetectFailureCodec {
     Deferred,
     Deadline,
-    Provider,
+    #[serde(rename = "provider")]
+    Unavailable,
     InvalidOutput,
     LimitExceeded,
 }
@@ -1141,7 +1142,8 @@ enum DetectFailureCodec {
 enum ComposeFailureCodec {
     Deferred,
     Deadline,
-    Provider,
+    #[serde(rename = "provider")]
+    ProviderRefused,
     Unavailable,
     InvalidOutput,
     LimitExceeded,

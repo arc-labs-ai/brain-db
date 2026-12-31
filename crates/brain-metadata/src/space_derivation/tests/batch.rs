@@ -327,3 +327,27 @@ proptest::proptest! {
         proptest::prop_assert_eq!(opened, entry);
     }
 }
+
+fn head_time(db: &crate::MetadataDb) -> u64 {
+    crate::space_stats::published_head_time(&db.read_txn().unwrap(), scope()).unwrap()
+}
+
+#[test]
+fn a_statement_derivation_moves_the_published_head_time_to_its_commit_time() {
+    let (_dir, db, batch) = three();
+    let earlier = db.write_txn().unwrap();
+    crate::space_stats::publish_clock_frame(&earlier, scope(), Lsn(2), AT - 10).unwrap();
+    earlier.commit().unwrap();
+    assert_eq!(head_time(&db), AT - 10);
+
+    commit_batch(&db, &batch, 9).unwrap();
+    assert_eq!(head_time(&db), AT);
+    // A repeat settles as a clock-only frame at its own commit time.
+    commit_batch(&db, &batch, 12).unwrap();
+    assert_eq!(head_time(&db), AT);
+    // A later record stamped earlier never moves the head time back.
+    let later = db.write_txn().unwrap();
+    crate::space_stats::publish_clock_frame(&later, scope(), Lsn(13), AT - 100).unwrap();
+    later.commit().unwrap();
+    assert_eq!(head_time(&db), AT);
+}

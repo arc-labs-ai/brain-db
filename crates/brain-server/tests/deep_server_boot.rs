@@ -368,24 +368,63 @@ mod boot {
         });
         assert_eq!(exit.code(), Some(0), "{}", brain.transcript());
 
-        let drained = brain.messages("connections drained");
-        assert_eq!(drained.len(), 1, "{}", brain.transcript());
-        let fields = &drained[0]["fields"];
-        assert!(fields["at_signal"].is_u64());
-        assert_eq!(fields["remaining"].as_u64(), Some(0));
-        assert!(fields["elapsed_ms"].is_u64());
+        // Every listener bound at boot logs its own stop, in the reverse of
+        // the order it was bound, and every listener stops before any shard.
+        let listener = |line: &serde_json::Value| -> (String, String) {
+            let fields = &line["fields"];
+            (
+                fields["role"].as_str().expect("listener role").to_owned(),
+                fields["addr"].as_str().expect("listener addr").to_owned(),
+            )
+        };
+        let mut bound: Vec<(String, String)> = brain
+            .messages("listener bound")
+            .iter()
+            .map(listener)
+            .collect();
+        let stopped = brain.messages("listener stopped");
+        for line in &stopped {
+            let fields = &line["fields"];
+            assert!(fields["connections"].is_u64(), "{}", brain.transcript());
+            assert_eq!(
+                fields["cancelled"].as_u64(),
+                Some(0),
+                "{}",
+                brain.transcript()
+            );
+            assert!(fields["elapsed_ms"].is_u64(), "{}", brain.transcript());
+        }
+        let stopped_listeners: Vec<(String, String)> = stopped.iter().map(listener).collect();
+        bound.reverse();
+        assert_eq!(bound.len(), 3, "{}", brain.transcript());
+        assert_eq!(stopped_listeners, bound, "{}", brain.transcript());
+        let data = &stopped[0]["fields"];
+        assert_eq!(data["role"].as_str(), Some("data"));
+        assert_eq!(
+            data["connections"].as_u64(),
+            Some(1),
+            "{}",
+            brain.transcript()
+        );
+        assert!(data["tasks"].is_u64());
 
-        let drain_index = brain
+        let last_listener_index = brain
             .seen
             .iter()
-            .position(|line| json_with_message(line, "connections drained").is_some())
-            .expect("connection drain logged");
+            .rposition(|line| json_with_message(line, "listener stopped").is_some())
+            .expect("listener stop logged");
+        let shard_index = brain
+            .seen
+            .iter()
+            .position(|line| json_with_message(line, "shard stopped").is_some())
+            .expect("shard stop logged");
         let stop_index = brain
             .seen
             .iter()
             .position(|line| json_with_message(line, "brain-server stopped").is_some())
             .expect("server stop logged");
-        assert!(drain_index < stop_index, "{}", brain.transcript());
+        assert!(last_listener_index < shard_index, "{}", brain.transcript());
+        assert!(shard_index < stop_index, "{}", brain.transcript());
     }
 
     #[test]

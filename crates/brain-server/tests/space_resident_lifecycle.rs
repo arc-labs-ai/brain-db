@@ -33,7 +33,9 @@ use brain_metadata::{
 };
 use brain_ops::clock::TxnClock;
 use brain_ops::forget::handle_forget;
-use brain_ops::test_support::{keyed_ops_context_for_tests, run_in_glommio};
+use brain_ops::test_support::{
+    keyed_ops_context_for_tests, lexical_dirs_for_tests, run_in_glommio, tantivy_for_tests,
+};
 use brain_ops::txn::TxnAuthority;
 use brain_ops::{OpError, TxnId, TxnStore};
 use brain_planner::executor::{
@@ -121,6 +123,15 @@ impl Fixture {
             &self.ring,
             NonZeroU64::new(4).unwrap(),
         )
+    }
+
+    /// The fixture's lexical retriever: its spaces are addressed through the
+    /// fixture's own catalog, and no generation of them has a lexical index.
+    fn lexical_retriever(&self) -> Arc<dyn brain_index::LexicalRetriever> {
+        tantivy_for_tests(lexical_dirs_for_tests(
+            Arc::clone(&self.catalog),
+            std::iter::empty(),
+        ))
     }
 
     fn selection_bytes(&self, sibling: &Published) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -2605,12 +2616,14 @@ mod byo_recall {
                 bound,
                 [20; 16],
                 NonZeroUsize::MIN,
+                brain_llm::EgressPolicy::Hosted,
             );
             let cue_cache =
                 brain_embed::CueCache::new(16 * brain_embed::ENTRY_BYTES as u64, NonZeroUsize::MIN)
                     .unwrap();
             let ctx = ops
                 .ctx
+                .with_lexical_retriever(space.lexical_retriever())
                 .with_llm_credentials(Some(credentials))
                 .with_embed_provider_registry(Some(provider.clone()))
                 .with_embed_key_probe(Some(provider))
@@ -2775,7 +2788,9 @@ fn exact_recall_analysis_preserves_results() {
     let resident = fixture.open(&published);
     let operation = resident.try_read(identity).unwrap();
     let root = TempDir::new().unwrap();
-    let ctx = keyed_ops_context_for_tests(Arc::new(RecallObservationEmbedder), root.path()).ctx;
+    let ctx = keyed_ops_context_for_tests(Arc::new(RecallObservationEmbedder), root.path())
+        .ctx
+        .with_lexical_retriever(fixture.lexical_retriever());
     let caller = brain_ops::RequestCaller::from_scope(
         identity.space(),
         [0; 16],
@@ -2784,18 +2799,20 @@ fn exact_recall_analysis_preserves_results() {
         u32::MAX,
     );
 
-    // RECALL reads salience at the request time. The rows were created at the
-    // epoch with salience 0.5, so they have decayed to the salience floor: a
-    // request floor at it admits them, and 0.25 drops them although their
-    // initial salience clears it.
-    let decayed = brain_metadata::space_usage::SALIENCE_FLOOR;
+    // RECALL reads salience at its snapshot's time, never the wall clock. The
+    // rows were created at the epoch with salience 0.5 and the snapshot's
+    // newest record is no later, so they score undecayed: a request floor at
+    // their initial salience admits them, and any floor above it drops them.
+    const UNDECAYED_SALIENCE: f32 = 0.5;
+    let lowest_floor = brain_metadata::space_usage::SALIENCE_FLOOR;
     for (cue, floor, expected_memories) in [
-        ("orchard", decayed, 2),
-        ("orchard", 0.25, 0),
+        ("orchard", lowest_floor, 2),
+        ("orchard", UNDECAYED_SALIENCE, 2),
+        ("orchard", 0.75, 0),
         ("orchard", 1.0, 0),
-        ("!!!", decayed, 2),
-        (FALLBACK_CUE, decayed, 2),
-        ("", decayed, 0),
+        ("!!!", lowest_floor, 2),
+        (FALLBACK_CUE, lowest_floor, 2),
+        ("", lowest_floor, 0),
     ] {
         let execute = |trace| {
             let request = RecallRequest {
@@ -2886,9 +2903,13 @@ fn exact_recall_analysis_preserves_results() {
             );
         };
         // The salience floor is not a row filter: ranking weighs each fused hit
-        // and drops those whose salience at the read time is below it.
+        // and drops those whose salience at the snapshot time is below it.
         let accepted = written;
-        let weighed = if floor > decayed { 0 } else { accepted };
+        let weighed = if floor > UNDECAYED_SALIENCE {
+            0
+        } else {
+            accepted
+        };
         let lexical = if cue == "!!!" { 0 } else { accepted };
         let lexical_estimate = lexical_estimate(cue);
         if cue == "!!!" {
@@ -7237,7 +7258,6 @@ fn event_graph_inputs<'a>(
     ExactRecallInputs::new("orchard", query.vector, query.threshold).with_passage_search(
         Some(keys),
         &|_, _| true,
-        None,
         &[],
         None,
         true,
@@ -8318,6 +8338,7 @@ mod native_encode_owner {
             let mut cfg = config::Config::for_tests();
             cfg.storage.data_dir = root.path().to_owned();
             cfg.rerank.enabled = false;
+            cfg.egress.allow_local_base_url = true;
             let cfg = ShardSpawnConfig::from_config(&cfg, deps)
                 .unwrap()
                 .with_generation_custody(Some(custody))

@@ -516,6 +516,13 @@ impl SpaceUsageBatch {
             self.target.identity.space().into(),
         )
     }
+
+    /// Whether counting the batch changes what a recall weighs. Feedback
+    /// moves a memory's prior and its salience anchor; recall hits move
+    /// only counters no score reads.
+    fn changes_recall_weights(&self) -> bool {
+        matches!(self.origin, UsageOrigin::Request { .. })
+    }
 }
 
 fn implicit_digest(entries: &[UsageEntry]) -> [u8; 32] {
@@ -598,9 +605,11 @@ pub fn check_space_usage(
 }
 
 /// Counts `batch` and writes its receipt, advances the generation's next LSN
-/// past `lsn`, and commits `txn` as one atomic step. A request id already on
-/// record changes nothing but the next LSN; under other content it is
-/// corruption and nothing commits.
+/// past `lsn`, and commits `txn` as one atomic step. Feedback also moves the
+/// space's published head clock to the batch's time, so a recall over the
+/// counted snapshot scores at or after it. A request id already on record
+/// changes nothing but the next LSN; under other content it is corruption
+/// and nothing commits.
 pub fn commit_space_usage(
     txn: WriteTransaction,
     batch: &SpaceUsageBatch,
@@ -617,11 +626,15 @@ pub fn commit_space_usage(
             SpaceUsageOutcome::Applied(answer)
         }
     };
-    {
-        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-        let current = table.get(&())?.map_or(0, |value| value.value());
-        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
+    if batch.changes_recall_weights() {
+        crate::space_stats::publish_clock_frame(
+            &txn,
+            batch.scope(),
+            lsn,
+            batch.target.at_unix_nanos,
+        )?;
     }
+    crate::records_frontier::advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(outcome)
 }

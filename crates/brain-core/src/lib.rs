@@ -52,6 +52,7 @@ pub mod nodes;
 pub mod provider_status;
 pub mod resolution;
 pub mod retrieval_config;
+pub mod retry_backoff;
 pub mod similarity_calibration;
 mod text;
 pub mod time;
@@ -64,7 +65,9 @@ pub use fault_containment::{
     abort_on_uncontained_panics, contain, forward_panics, ContainedPanic, PanicSite,
 };
 pub use leading_zero_lanes::LeadingZeroLanes;
-pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
+pub use memory_budget::{
+    CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget, QueueRefusal, QueuedReservation,
+};
 pub use retrieval_config::{Bm25Config, RetrievalTuning};
 pub use text::{
     is_default_ignorable, on_grapheme_boundaries, stands_as_words, stands_as_words_by, word_ranges,

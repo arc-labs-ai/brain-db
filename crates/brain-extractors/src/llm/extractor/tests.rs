@@ -2370,12 +2370,12 @@ fn compose_outcomes_separate_a_provider_refusing_service_from_a_declined_reply()
     );
     assert_eq!(
         compose_provider_failure(LlmError::QuotaExhausted),
-        ComposeFailure::Provider
+        ComposeFailure::ProviderRefused
     );
     // A refused key can never succeed; a server error may on another attempt.
     assert_eq!(
         compose_provider_failure(LlmError::Auth { provider: "openai" }),
-        ComposeFailure::Provider
+        ComposeFailure::ProviderRefused
     );
     assert_eq!(
         compose_provider_failure(LlmError::ProviderError {
@@ -2395,7 +2395,7 @@ fn compose_outcomes_separate_a_provider_refusing_service_from_a_declined_reply()
         compose_provider_failure(LlmError::SchemaTooLarge {
             schema: "assertions".into()
         }),
-        ComposeFailure::Provider
+        ComposeFailure::ProviderRefused
     );
     billed.truncated = false;
     assert_eq!(

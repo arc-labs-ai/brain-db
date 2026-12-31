@@ -798,8 +798,9 @@ pub fn reserve_boot_memory(
         C::StatsRebuildScans,
         bounds.stats_rebuild_scan_cache_capacity(&metadata)?,
     );
-    // Each blocking lane a shard keeps can open one temporary publication
-    // database.
+    // A shard holds one publication cache per blocking lane it always keeps.
+    // A publication that finds none free waits for one, so the envelope stays
+    // this size however far the pool grows.
     let publication = size(
         C::SpacePublicationPageCaches,
         bounds.space_publication_cache_bytes_per_store,
@@ -2320,6 +2321,43 @@ mod tests {
         let refusal = reserve_boot_memory(small, &bounds).expect_err("minimum layout does not fit");
         assert_eq!(refusal.consumer(), C::MetadataPageCaches);
         assert!(refusal.available() < refusal.requested());
+    }
+
+    /// A shard's publication envelope holds one cache per blocking lane it
+    /// always keeps, not per lane its pool can grow to, so a small box with
+    /// several shards still boots; publications beyond it wait for a cache.
+    #[test]
+    fn publication_envelope_holds_the_minimum_lanes_and_boots_one_gib_with_four_shards() {
+        use brain_core::CacheConsumer as C;
+        let available = Some(GIB);
+        for cores in [4, 8, 16] {
+            let bounds = brain_core::bounds::resolve(
+                &brain_core::bounds::Probe {
+                    cores: Some(cores),
+                    ..probe(available, None, None, 4)
+                },
+                &brain_core::bounds::Overrides::default(),
+            );
+            assert_eq!(bounds.shards, 4);
+            assert!(bounds.blocking_lanes_ceiling > bounds.blocking_lanes_min);
+            let boot = reserve_boot_memory(available, &bounds)
+                .unwrap_or_else(|refusal| panic!("{cores} cores at 1 GiB, 4 shards: {refusal}"));
+            let per_cache = bounds.space_publication_cache_bytes_per_store;
+            for shard in 0..bounds.shards {
+                let envelope = boot
+                    .runtime_envelope(shard, C::SpacePublicationPageCaches)
+                    .expect("shard envelope");
+                assert_eq!(
+                    envelope.ceiling().bytes(),
+                    Some(per_cache * bounds.blocking_lanes_min as u64)
+                );
+            }
+            assert_eq!(
+                boot.granted(C::SpacePublicationPageCaches),
+                per_cache * bounds.blocking_lanes_min as u64 * bounds.shards as u64
+            );
+            assert!(boot.reserved_bytes() <= GIB);
+        }
     }
 
     /// Every shard's resident spaces are reserved at the most its registry

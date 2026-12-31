@@ -33,6 +33,9 @@ struct TermTables {
     forward: MultimapTableDefinition<'static, MemoryKey, TermKey>,
     inverted: MultimapTableDefinition<'static, TermKey, MemoryKey>,
     frequencies: TableDefinition<'static, TermKey, u64>,
+    /// The analyzed terms of each memory's stored answered questions, held
+    /// while the memory is forgotten softly so a restore counts them again.
+    questions: MultimapTableDefinition<'static, MemoryKey, TermKey>,
 }
 
 const LIVE: TermTables = TermTables {
@@ -40,18 +43,21 @@ const LIVE: TermTables = TermTables {
     forward: MultimapTableDefinition::new("lexical_generation_term_forward"),
     inverted: MultimapTableDefinition::new("lexical_generation_term_inverted"),
     frequencies: TableDefinition::new("lexical_generation_term_document_frequencies"),
+    questions: MultimapTableDefinition::new("lexical_generation_term_question_forward"),
 };
 const STAGED: TermTables = TermTables {
     points: TableDefinition::new("lexical_generation_term_rebuild_counts"),
     forward: MultimapTableDefinition::new("lexical_generation_term_rebuild_forward"),
     inverted: MultimapTableDefinition::new("lexical_generation_term_rebuild_inverted"),
     frequencies: TableDefinition::new("lexical_generation_term_rebuild_frequencies"),
+    questions: MultimapTableDefinition::new("lexical_generation_term_rebuild_question_forward"),
 };
 const RETIRED: TermTables = TermTables {
     points: TableDefinition::new("lexical_generation_term_retired_counts"),
     forward: MultimapTableDefinition::new("lexical_generation_term_retired_forward"),
     inverted: MultimapTableDefinition::new("lexical_generation_term_retired_inverted"),
     frequencies: TableDefinition::new("lexical_generation_term_retired_frequencies"),
+    questions: MultimapTableDefinition::new("lexical_generation_term_retired_question_forward"),
 };
 
 #[cfg(test)]
@@ -132,7 +138,9 @@ fn covered_frontier(txn: &ReadTransaction) -> Result<Option<Lsn>, GenerationTerm
     }
 }
 
-/// Body memberships admitted by an independent recount of the pinned records frontier.
+/// Memberships of memory documents (body, attachment descriptions and
+/// answered questions) and of their live facts' derived texts, as one
+/// records snapshot holds them.
 pub struct GenerationTermReader<'txn> {
     key: Option<LexicalTermKey>,
     forward: ReadOnlyMultimapTable<MemoryKey, TermKey>,
@@ -144,7 +152,7 @@ pub struct GenerationTermReader<'txn> {
 
 impl<'txn> GenerationTermReader<'txn> {
     /// Admit the term rows only if both posting directions and document
-    /// frequencies agree with every analyzed body membership at `through`.
+    /// frequencies agree with every analyzed membership at `through`.
     /// The recount can cover records past the term frontier when the corpus
     /// has stayed the same. Speaker memberships belong to their own index.
     pub fn after_recount<'term>(
@@ -192,11 +200,46 @@ impl<'txn> GenerationTermReader<'txn> {
         Ok(reader)
     }
 
+    /// The term rows of exactly the records `txn` holds, or `None` when they
+    /// do not cover them: their frontier is not the records frontier, their
+    /// basis is not the space's term key and `fingerprint`, or a rebuild is
+    /// staged. Covered rows are maintained in the records' own commits, so
+    /// every count they answer is the count of `txn`'s records.
+    pub fn at_records_frontier(
+        txn: &'txn ReadTransaction,
+        scope: RowScope,
+        keys: &dyn SubjectDataKeys,
+        fingerprint: AnalyzerFingerprint,
+    ) -> Result<Option<Self>, GenerationTermError> {
+        let next = match txn.open_table(NEXT_LSN_TABLE) {
+            Ok(table) => table.get(())?.map(|row| row.value()),
+            Err(TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let through = Lsn(next.unwrap_or(1).saturating_sub(1));
+        if !generation_terms_cover(txn, fingerprint, through)? {
+            return Ok(None);
+        }
+        let key = match lexical_key(txn, Some(keys), scope.namespace_id, scope.space()) {
+            Ok(key) => Some(key),
+            Err(LexicalPostingsError::KeyAbsent) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(Self {
+            key,
+            forward: txn.open_multimap_table(LIVE.forward)?,
+            inverted: txn.open_multimap_table(LIVE.inverted)?,
+            frequencies: txn.open_table(LIVE.frequencies)?,
+            through,
+            _records: txn,
+        }))
+    }
+
     pub const fn through(&self) -> Lsn {
         self.through
     }
 
-    /// Memories holding an analyzed body term in ascending ID order.
+    /// Memories holding an analyzed term in ascending ID order.
     pub fn memories(
         &self,
         term: &str,
@@ -213,7 +256,7 @@ impl<'txn> GenerationTermReader<'txn> {
             .map(|row| Ok(MemoryId::from_be_bytes(row?.value()))))
     }
 
-    /// Whether the memory's forward membership contains this analyzed body term.
+    /// Whether the memory's forward membership contains this analyzed term.
     pub fn memory_holds(&self, memory: MemoryId, term: &str) -> Result<bool, GenerationTermError> {
         let Some(key) = &self.key else {
             return Ok(false);
@@ -229,7 +272,7 @@ impl<'txn> GenerationTermReader<'txn> {
         Ok(false)
     }
 
-    /// Number of logical memory documents holding this analyzed body term.
+    /// Number of logical memory documents holding this analyzed term.
     pub fn document_frequency(&self, term: &str) -> Result<u64, GenerationTermError> {
         match &self.key {
             Some(key) => self.frequency(key.digest(term).as_bytes()),
@@ -311,6 +354,66 @@ pub fn apply_generation_term_deltas(
     }
     frontier.insert((), through.raw())?;
     Ok(GenerationTermApply::Applied)
+}
+
+/// Replaces the analyzed term digests of `memory`'s stored answered
+/// questions. A records commit that files them is enrolled in a term advance,
+/// which counts them as the memory's own memberships while it is active.
+pub fn file_answered_question_terms(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    terms: &BTreeSet<TermDigest>,
+) -> Result<(), TableError> {
+    let mut questions = txn.open_multimap_table(LIVE.questions)?;
+    questions.remove_all(memory.to_be_bytes())?;
+    for term in terms {
+        questions.insert(memory.to_be_bytes(), term.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Removes the analyzed terms of `memory`'s answered questions with the
+/// questions themselves.
+pub fn erase_answered_question_terms(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+) -> Result<(), TableError> {
+    txn.open_multimap_table(LIVE.questions)?
+        .remove_all(memory.to_be_bytes())?;
+    Ok(())
+}
+
+/// The analyzed terms of `memory`'s stored answered questions in a records
+/// snapshot.
+pub fn answered_question_terms(
+    txn: &ReadTransaction,
+    memory: MemoryId,
+) -> Result<BTreeSet<TermDigest>, TableError> {
+    match txn.open_multimap_table(LIVE.questions) {
+        Ok(table) => collect_terms(&table, memory),
+        Err(TableError::TableDoesNotExist(_)) => Ok(BTreeSet::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The analyzed terms of `memory`'s stored answered questions as a records
+/// commit leaves them.
+pub fn written_answered_question_terms(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+) -> Result<BTreeSet<TermDigest>, TableError> {
+    collect_terms(&txn.open_multimap_table(LIVE.questions)?, memory)
+}
+
+fn collect_terms(
+    table: &impl ReadableMultimapTable<MemoryKey, TermKey>,
+    memory: MemoryId,
+) -> Result<BTreeSet<TermDigest>, TableError> {
+    let mut terms = BTreeSet::new();
+    for row in table.get(memory.to_be_bytes())? {
+        terms.insert(TermDigest(row?.value()));
+    }
+    Ok(terms)
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -508,6 +611,39 @@ pub fn generation_term_key_changed(txn: &ReadTransaction) -> Result<bool, Genera
     Ok(basis(txn)?.is_some_and(|(key, _)| key.is_some() && key != current))
 }
 
+/// A records commit that changes no term source (it is not enrolled in a term
+/// advance and writes no memory, fact or class tag outside one) keeps the term
+/// rows covering the records: when they covered every record applied before
+/// it, they also cover the record at `lsn`. The records frontier owner calls
+/// it before it moves the next LSN past `lsn`.
+pub fn carry_generation_term_frontier(txn: &WriteTransaction, lsn: Lsn) -> Result<(), TableError> {
+    #[cfg(target_os = "linux")]
+    if !crate::tables::entity_class::GenerationTermSources::settle_unchanged(txn)? {
+        return Ok(());
+    }
+    let applied = match txn.open_table(NEXT_LSN_TABLE) {
+        Ok(table) => table.get(())?.map(|row| row.value().saturating_sub(1)),
+        Err(TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let Some(applied) = applied else {
+        return Ok(());
+    };
+    let staged = txn
+        .list_tables()?
+        .any(|table| table.name() == STAGED.points.name());
+    let mut frontier = match txn.open_table(FRONTIER) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let covered = frontier.get(())?.map(|row| row.value());
+    if !staged && covered == Some(applied) && lsn.raw() > applied {
+        frontier.insert((), lsn.raw())?;
+    }
+    Ok(())
+}
+
 /// Whether the term tables have a complete publication under the current lexical basis.
 pub fn generation_terms_cover(
     txn: &ReadTransaction,
@@ -523,6 +659,12 @@ pub fn generation_terms_cover(
 pub enum GenerationTermContribution {
     Body,
     Fact(StatementId),
+    /// A term of one of the memory's stored answered questions: filed for
+    /// every memory that stores it, and `counted` as a membership while the
+    /// memory is active.
+    AnsweredQuestion {
+        counted: bool,
+    },
 }
 
 /// A replacement built in bounded transactions on the exclusive records owner.
@@ -567,10 +709,18 @@ impl<'db> GenerationTermRebuild<'db> {
         {
             let mut rows = GenerationTermRows::open(&txn, &STAGED)?;
             let mut last_fact = txn.open_table(LAST_FACT)?;
+            let mut questions = txn.open_multimap_table(STAGED.questions)?;
             for (memory, term, contribution) in self.pending.drain(..) {
                 let point = (memory.to_be_bytes(), *term.as_bytes());
                 let delta = match contribution {
                     GenerationTermContribution::Body => GenerationTermDelta::new(Some(true), 0),
+                    GenerationTermContribution::AnsweredQuestion { counted } => {
+                        questions.insert(point.0, point.1)?;
+                        if !counted {
+                            continue;
+                        }
+                        GenerationTermDelta::new(Some(true), 0)
+                    }
                     GenerationTermContribution::Fact(fact) => {
                         // All contributions by one fact to one memory are consecutive.
                         let fact = fact.to_bytes();
@@ -610,6 +760,7 @@ impl<'db> GenerationTermRebuild<'db> {
         verify_staged(&candidate)?;
         drop(candidate);
         drop(GenerationTermRows::open(&txn, &LIVE)?);
+        drop(txn.open_multimap_table(LIVE.questions)?);
         LIVE.rename(&txn, &RETIRED)?;
         STAGED.rename(&txn, &LIVE)?;
         RETIRED.rename(&txn, &STAGED)?;
@@ -636,16 +787,19 @@ impl<'db> GenerationTermRebuild<'db> {
             let empty = {
                 let mut rows = GenerationTermRows::open(&txn, &STAGED)?;
                 let mut last_fact = txn.open_table(LAST_FACT)?;
+                let mut questions = txn.open_multimap_table(STAGED.questions)?;
                 drain_table(&mut rows.points, capacity)?;
                 drain_table(&mut rows.frequencies, capacity)?;
                 drain_table(&mut last_fact, capacity)?;
                 drain_multimap(&mut rows.forward, capacity)?;
                 drain_multimap(&mut rows.inverted, capacity)?;
+                drain_multimap(&mut questions, capacity)?;
                 rows.points.is_empty()?
                     && rows.forward.is_empty()?
                     && rows.inverted.is_empty()?
                     && rows.frequencies.is_empty()?
                     && last_fact.is_empty()?
+                    && questions.is_empty()?
             };
             if empty {
                 txn.delete_table(STAGED.points)?;
@@ -653,6 +807,7 @@ impl<'db> GenerationTermRebuild<'db> {
                 txn.delete_table(LAST_FACT)?;
                 txn.delete_multimap_table(STAGED.forward)?;
                 txn.delete_multimap_table(STAGED.inverted)?;
+                txn.delete_multimap_table(STAGED.questions)?;
                 txn.commit_durable()?;
                 return Ok(());
             }
@@ -672,7 +827,8 @@ impl TermTables {
         txn.rename_table(self.points, to.points)?;
         txn.rename_table(self.frequencies, to.frequencies)?;
         txn.rename_multimap_table(self.forward, to.forward)?;
-        txn.rename_multimap_table(self.inverted, to.inverted)
+        txn.rename_multimap_table(self.inverted, to.inverted)?;
+        txn.rename_multimap_table(self.questions, to.questions)
     }
 }
 

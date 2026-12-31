@@ -57,6 +57,7 @@ pub mod page_cache;
 pub mod query_access;
 pub mod receipt_store;
 mod reclaim_counts;
+mod records_frontier;
 pub mod recovery;
 pub mod registry;
 pub mod relation;

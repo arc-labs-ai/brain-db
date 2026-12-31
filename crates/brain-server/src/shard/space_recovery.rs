@@ -7383,7 +7383,11 @@ define predicate met {
             .unwrap();
             // An empty published index makes the replayed fact searchable only through the tail.
             drop(SpaceLexical::open(dirs.as_ref(), address).unwrap());
-            let hits = TantivyLexicalRetriever::new(lexical_indexes(dirs))
+            let retriever = TantivyLexicalRetriever::new(lexical_indexes(dirs));
+            let published = retriever
+                .published_statements(address, generation, &mut || {})
+                .unwrap();
+            let hits = retriever
                 .retrieve_facts(
                     address,
                     generation,
@@ -7391,7 +7395,7 @@ define predicate met {
                         terms: vec!["meeting".into()],
                         ..LexicalQuery::default()
                     },
-                    &tail,
+                    &tail.with_published(published).unwrap(),
                     &LexicalRetrieverConfig::default(),
                 )
                 .unwrap();
@@ -7444,7 +7448,11 @@ define predicate met {
             joiner.join().unwrap();
 
             // With an empty tail, only the published index can answer.
-            let hits = TantivyLexicalRetriever::new(lexical_indexes(lexical(&fixture).dirs()))
+            let retriever = TantivyLexicalRetriever::new(lexical_indexes(lexical(&fixture).dirs()));
+            let published = retriever
+                .published_statements(address, generation, &mut || {})
+                .unwrap();
+            let hits = retriever
                 .retrieve_facts(
                     address,
                     generation,
@@ -7452,7 +7460,7 @@ define predicate met {
                         terms: vec!["meeting".into()],
                         ..LexicalQuery::default()
                     },
-                    &StatementTail::default(),
+                    &StatementTail::default().with_published(published).unwrap(),
                     &LexicalRetrieverConfig::default(),
                 )
                 .unwrap();
@@ -8943,7 +8951,7 @@ define predicate met {
         .unwrap();
         let receipt = DerivationReceipt::new(
             StageState::NotRun,
-            StageState::Failed(ComposeFailure::Provider),
+            StageState::Failed(ComposeFailure::ProviderRefused),
             StageState::NotRun,
         )
         .unwrap();

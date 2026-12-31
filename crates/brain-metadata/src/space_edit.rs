@@ -672,11 +672,7 @@ pub fn commit_space_edit(
             SpaceEditOutcome::Applied(answer)
         }
     };
-    {
-        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-        let current = table.get(&())?.map_or(0, |value| value.value());
-        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
-    }
+    crate::records_frontier::advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(SpaceEditCommit {
         outcome,

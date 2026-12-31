@@ -6,7 +6,7 @@ use brain_metadata::schema::predicate::{predicate_get, predicate_surface};
 use brain_metadata::tables::entity_class::{classes_of_entity, CLASSES_BY_ENTITY_TABLE};
 use brain_metadata::tables::entity_type::ENTITY_TYPES_TABLE;
 use brain_metadata::tables::lexical_postings::{
-    generation_term_frontier, lexical_key, LEXICAL_FORWARD_TABLE,
+    generation_term_frontier, lexical_key, GenerationTermReader, LEXICAL_FORWARD_TABLE,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::statement::{
@@ -171,6 +171,17 @@ fn recount(
         .collect();
     assert_eq!(actual_frequencies, expected_frequencies);
     assert_eq!(generation_term_frontier(read).unwrap(), through);
+    assert!(
+        GenerationTermReader::at_records_frontier(
+            read,
+            scope,
+            keys,
+            brain_metadata::LexicalAnalyzer::fingerprint(&ProcessLexicalAnalyzer)
+        )
+        .unwrap()
+        .is_some(),
+        "generation term rows cover every record committed through {through:?}"
+    );
     actual
 }
 

@@ -236,7 +236,7 @@ async fn extract<F: Future<Output = ()>>(
         })
     });
     if detection.is_none() {
-        let _ = settled.set(Err(DetectFailure::Provider));
+        let _ = settled.set(Err(DetectFailure::Unavailable));
     }
     if require_detection {
         if let Some(job) = detection.take() {

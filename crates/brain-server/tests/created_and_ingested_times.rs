@@ -558,8 +558,11 @@ fn check_assertion_times(
             assert_eq!(time.value.as_deref(), Some(date.as_str()), "{fact}");
             assert_eq!(time.precision, TimePrecision::Day);
             assert_eq!(time.zone, utc());
+            // Only a time the reference positioned names it: "yesterday"
+            // does, a fully dated "January 5" names none.
             let explanation = time.explanation.as_ref().unwrap();
-            assert_eq!(explanation.reference, Some(reference), "{fact}");
+            let positioned = (phrase == "yesterday").then_some(reference);
+            assert_eq!(explanation.reference, positioned, "{fact}");
             if phrase == "yesterday" {
                 assert_eq!(
                     explanation.anchor.as_deref(),

@@ -915,10 +915,10 @@ macro_rules! reason_tags {
 }
 
 reason_tags!(detect_failure_tag, read_detect_failure, DetectFailure, "detect failure";
-    0 => Deferred, 1 => Deadline, 2 => Provider, 3 => InvalidOutput, 4 => LimitExceeded,
+    0 => Deferred, 1 => Deadline, 2 => Unavailable, 3 => InvalidOutput, 4 => LimitExceeded,
 );
 reason_tags!(compose_failure_tag, read_compose_failure, ComposeFailure, "compose failure";
-    0 => Deferred, 1 => Deadline, 2 => Provider, 3 => InvalidOutput, 4 => LimitExceeded,
+    0 => Deferred, 1 => Deadline, 2 => ProviderRefused, 3 => InvalidOutput, 4 => LimitExceeded,
     5 => Unavailable, 6 => Declined,
 );
 reason_tags!(admit_failure_tag, read_admit_failure, AdmitFailure, "admit failure";

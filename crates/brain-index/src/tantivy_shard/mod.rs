@@ -35,7 +35,7 @@ pub use retriever::{
     MemoryLexicalResult, RankedItem, RankedItemId, TantivyLexicalRetriever, MAX_CONTENT_TERMS,
     MAX_CONTENT_TERM_BYTES,
 };
-pub use tail::{StatementTail, StatementTailError};
+pub use tail::{PinnedStatementTail, PublishedStatements, StatementTail, StatementTailError};
 pub use tokenizer::{
     active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
     BRAIN_TOKENIZER_NAME,
@@ -96,7 +96,8 @@ impl std::fmt::Display for SpaceAddress {
 
 /// Resolves the physical generation from the owning records and admits its index scopes.
 pub trait LexicalDirs: std::fmt::Debug + Send + Sync {
-    /// Raw placement for disposal of a quiesced index.
+    /// Raw placement of the current generation's index: where an index is
+    /// disposed of once quiesced, and probed for presence before admission.
     fn dir(&self, space: SpaceAddress, scope: LexicalScope) -> Result<PathBuf, LexicalOpenError>;
 
     /// The current owning generation, if the logical address has active records.
@@ -227,6 +228,12 @@ pub struct IndexHandle {
     admission: KeyedLexicalDirectory,
     commit_generation: Arc<AtomicU64>,
     commit_state: Arc<AtomicU8>,
+    /// Held shared while a records snapshot opens against this index's
+    /// published documents, and exclusively before a publication is
+    /// acknowledged.
+    publication_gate: Arc<RwLock<()>>,
+    /// Publications waiting in [`Self::await_held_publications`].
+    awaiting_publications: Arc<AtomicUsize>,
 }
 
 /// Determines whether a reader may certify memory coverage or must retry.
@@ -251,6 +258,8 @@ impl IndexHandle {
             admission,
             commit_generation: Arc::new(AtomicU64::new(0)),
             commit_state: Arc::new(AtomicU8::new(MemoryCommitState::Published as u8)),
+            publication_gate: Arc::new(RwLock::new(())),
+            awaiting_publications: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -285,6 +294,37 @@ impl IndexHandle {
     /// the new generation is.
     pub fn bump_commit_generation(&self) {
         self.commit_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Hold every publication of this index unacknowledged until the guard
+    /// drops. A searcher taken under the guard holds every publication
+    /// acknowledged before it was taken.
+    pub fn hold_publications(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.publication_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until no guard from [`Self::hold_publications`] is held. A
+    /// publication committed before this call is acknowledged only after it
+    /// returns, so a records snapshot opened under a guard never holds the
+    /// acknowledgement of a commit its searcher lacks.
+    pub fn await_held_publications(&self) {
+        self.awaiting_publications.fetch_add(1, Ordering::SeqCst);
+        let released = self
+            .publication_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.awaiting_publications.fetch_sub(1, Ordering::SeqCst);
+        drop(released);
+    }
+
+    /// How many publications are waiting in [`Self::await_held_publications`]
+    /// for held guards to drop. A publication counted here is not yet
+    /// acknowledged.
+    #[must_use]
+    pub fn awaiting_publications(&self) -> usize {
+        self.awaiting_publications.load(Ordering::SeqCst)
     }
 }
 
@@ -814,6 +854,17 @@ impl SpaceLexical {
         space: SpaceAddress,
         identity: LexicalGenerationIdentity,
     ) -> Result<Option<SpaceLexicalStartup>, LexicalOpenError> {
+        // A generation whose indexes were never created has nothing to open
+        // and needs no custody: a generation with no admitted payload has no
+        // lexical key, and its absent indexes answer `None`, not a key fault.
+        for scope in [LexicalScope::MemoryText, LexicalScope::StatementText] {
+            let path = dirs.dir(space, scope)?;
+            if matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+            {
+                confirm_generation(dirs, space, identity)?;
+                return Ok(None);
+            }
+        }
         let (memory, statements) = admit_scopes(dirs, space, identity)?;
         let memory = open_present(&memory, &memory_text_schema(), IndexProbe::Live)?
             .map(|(index, status)| (IndexHandle::new(index, memory), status));

@@ -20,6 +20,7 @@ use brain_storage::vector_index::{ChunkError, ChunkPointer};
 use super::resident_space_vectors::{
     open_chunk, BacklogCandidate, BacklogOutcome, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen,
     CorruptCause, DiskIvfView, IndexCorrupt, KeyDomain, PendingTier, TailScoreError,
+    ROW_READ_BYTES,
 };
 use super::{ChunkKey, VectorBudget};
 
@@ -203,10 +204,45 @@ struct RowCandidate {
     remaining_lower: f32,
 }
 
+/// The exact rerank in progress: the next batch of rows to read, the snapshot's admission
+/// verdict once known, and the nearest rows scored so far.
+///
+/// Rows are read and scored in batches in lower-bound order, so the row pages one probe holds
+/// never exceed one batch, whatever the probed lists hold. A batch skips rows the snapshot
+/// refused, and the rerank ends once no unscored candidate's lower bound can enter the `k`
+/// nearest, reading no further rows.
+pub struct Reranking {
+    query: Box<[f32; VECTOR_DIM]>,
+    k: NonZeroUsize,
+    share: Duration,
+    located: Vec<RowRead>,
+    record_keys: Arc<[MemoryId]>,
+    candidates: Vec<RowCandidate>,
+    backlog: Vec<BacklogCandidate>,
+    outcome: ProbeOutcome,
+    batch_rows: NonZeroUsize,
+    next: usize,
+    /// The batch's candidates as (candidate index, page index), in lower-bound order.
+    batch: Vec<(usize, usize)>,
+    batch_reads: Vec<RowRead>,
+    admitted: Option<Vec<MemoryId>>,
+    nearest: BinaryHeap<Ranked<MemoryId>>,
+    similarities: HashMap<MemoryId, f32>,
+    row_time: Duration,
+    scored: bool,
+}
+
+/// What one batch of the rerank left: another batch to read, or the finished round.
+pub enum RerankStep {
+    Batch(Box<Reranking>),
+    Read(Box<RowsRead>),
+}
+
 /// Round two's bounded result, ready to return in distance order.
 pub struct RowsRead {
     nearest: BinaryHeap<Ranked<MemoryId>>,
     similarities: HashMap<MemoryId, f32>,
+    exact: bool,
     outcome: ProbeOutcome,
 }
 
@@ -726,8 +762,7 @@ impl ListsRead {
         })
     }
 
-    /// The rows to read in (segment, offset) order; each row's head and
-    /// record extents are read in the same batch.
+    /// Every located row in (segment, offset) order; [`Self::rerank`] reads them in batches.
     pub fn row_reads(&self) -> &[RowRead] {
         &self.row_reads
     }
@@ -737,109 +772,214 @@ impl ListsRead {
         Arc::clone(&self.record_keys)
     }
 
-    /// Rerank the admitted subset in ε₀ lower-bound order. On share expiry,
-    /// the output carries index estimates and exact backlog distances for the caller to admit.
-    pub fn read_rows(
-        self,
-        pages: &[&[u8]],
-        admitted: &[MemoryId],
-        records_elapsed: Option<Duration>,
-        rows: &dyn RerankRows,
-        timing: RoundTiming,
-    ) -> Result<RowsRead, ProbeError> {
-        let expired = timing.lane_elapsed >= self.share;
-        let Self {
-            query,
-            k,
-            row_reads,
-            record_keys,
-            candidates,
-            backlog,
-            mut outcome,
-            ..
-        } = self;
-        outcome.rows_reranked = pages.len();
-        outcome.row_bytes_read = bytes_read(pages);
-        outcome.record_round(1, timing);
-        outcome.samples.record_row =
-            records_elapsed.and_then(|elapsed| time_per_unit(elapsed, record_keys.len()));
+    /// Start the exact rerank. Each batch reads at most `batch_bytes` of rows, and at least
+    /// one row.
+    pub fn rerank(self, batch_bytes: NonZeroUsize) -> Reranking {
+        let batch_rows =
+            NonZeroUsize::new(batch_bytes.get() / ROW_READ_BYTES).unwrap_or(NonZeroUsize::MIN);
+        let mut reranking = Reranking {
+            query: self.query,
+            k: self.k,
+            share: self.share,
+            located: self.row_reads,
+            record_keys: self.record_keys,
+            candidates: self.candidates,
+            backlog: self.backlog,
+            outcome: self.outcome,
+            batch_rows,
+            next: 0,
+            batch: Vec::new(),
+            batch_reads: Vec::new(),
+            admitted: None,
+            nearest: BinaryHeap::new(),
+            similarities: HashMap::new(),
+            row_time: Duration::ZERO,
+            scored: false,
+        };
+        reranking.next_batch();
+        reranking
+    }
+}
 
-        let mut nearest = BinaryHeap::new();
-        if expired {
-            for candidate in candidates {
-                keep_best(&mut nearest, k, candidate.memory, candidate.estimate);
-            }
-            for candidate in backlog {
-                keep_best(
-                    &mut nearest,
-                    k,
-                    candidate.row().memory(),
-                    candidate.squared_distance(),
-                );
-            }
-            return Ok(RowsRead {
-                nearest,
-                similarities: HashMap::new(),
-                outcome,
-            });
-        }
-        if pages.len() != row_reads.len() {
-            return Err(ProbeError::RowReadCount {
-                expected: row_reads.len(),
-                actual: pages.len(),
-            });
-        }
+impl Reranking {
+    /// Index and backlog keys in ascending order, shared with the concurrent snapshot re-read.
+    pub fn record_keys(&self) -> Arc<[MemoryId]> {
+        Arc::clone(&self.record_keys)
+    }
+
+    /// The batch's rows in (segment, offset) order; each row's head and record extents are
+    /// read in the same batch. Empty when no row is left to read.
+    pub fn row_reads(&self) -> &[RowRead] {
+        &self.batch_reads
+    }
+
+    /// Take the snapshot's verdict: the record keys it admits, ascending, and how long the
+    /// re-read took. Scoring a batch within the share requires it.
+    pub fn admit(
+        &mut self,
+        admitted: Vec<MemoryId>,
+        records_elapsed: Option<Duration>,
+    ) -> Result<(), ProbeError> {
         if !admitted.is_sorted_by(|left, right| left < right)
             || !admitted
                 .iter()
-                .all(|key| record_keys.binary_search(key).is_ok())
+                .all(|key| self.record_keys.binary_search(key).is_ok())
         {
             return Err(ProbeError::RecordVerdict);
         }
+        self.outcome.samples.record_row =
+            records_elapsed.and_then(|elapsed| time_per_unit(elapsed, self.record_keys.len()));
+        self.admitted = Some(admitted);
+        Ok(())
+    }
 
-        let mut similarities = HashMap::new();
-        for candidate in backlog {
-            let memory = candidate.row().memory();
-            if admitted.binary_search(&memory).is_ok() {
-                similarities.insert(memory, candidate.similarity());
-                keep_best(&mut nearest, k, memory, candidate.squared_distance());
+    /// Score the batch read as `pages`, one per row of [`Self::row_reads`], in ε₀ lower-bound
+    /// order. On share expiry the round ends: with the rows scored so far, or, before any batch
+    /// was scored, with index estimates and exact backlog distances for the caller to admit.
+    pub fn read_rows(
+        mut self,
+        pages: &[&[u8]],
+        rows: &dyn RerankRows,
+        timing: RoundTiming,
+    ) -> Result<RerankStep, ProbeError> {
+        let expired = timing.lane_elapsed >= self.share;
+        self.outcome.rows_reranked += pages.len();
+        self.outcome.row_bytes_read += bytes_read(pages);
+        self.outcome.record_round(1, timing);
+        if expired {
+            return Ok(RerankStep::Read(Box::new(self.finish_expired())));
+        }
+        if pages.len() != self.batch_reads.len() {
+            return Err(ProbeError::RowReadCount {
+                expected: self.batch_reads.len(),
+                actual: pages.len(),
+            });
+        }
+        let admitted = self.admitted.take().ok_or(ProbeError::RecordVerdict)?;
+        if !self.scored {
+            self.scored = true;
+            for candidate in std::mem::take(&mut self.backlog) {
+                let memory = candidate.row().memory();
+                if admitted.binary_search(&memory).is_ok() {
+                    self.similarities.insert(memory, candidate.similarity());
+                    keep_best(
+                        &mut self.nearest,
+                        self.k,
+                        memory,
+                        candidate.squared_distance(),
+                    );
+                }
             }
         }
+        self.row_time = self.row_time.saturating_add(timing.io_wait);
+        let batch = std::mem::take(&mut self.batch);
         let mut vector = [0.0; VECTOR_DIM];
-        let mut elapsed = Duration::ZERO;
-        for candidate in candidates {
-            if nearest.len() == k.get()
-                && candidate.remaining_lower > nearest.peek().expect("heap holds k rows").distance
-            {
+        for &(index, page) in &batch {
+            let candidate = &self.candidates[index];
+            if self.ends_before(candidate) {
+                self.next = self.candidates.len();
                 break;
             }
             if admitted.binary_search(&candidate.memory).is_err() {
                 continue;
             }
-            let index = candidate.read_index;
             let started = Instant::now();
-            rows.open(&row_reads[index], pages[index], &mut vector)
+            rows.open(&self.batch_reads[page], pages[page], &mut vector)
                 .map_err(|source| ProbeError::Row {
                     memory: candidate.memory,
                     source,
                 })?;
-            let distance = squared_distance(&query, &vector);
-            similarities.insert(
+            let distance = squared_distance(&self.query, &vector);
+            self.similarities.insert(
                 candidate.memory,
-                crate::vsa::cosine(&query[..], &vector[..]),
+                crate::vsa::cosine(&self.query[..], &vector[..]),
             );
-            elapsed += started.elapsed();
-            outcome.rows_opened += 1;
-            keep_best(&mut nearest, k, candidate.memory, distance);
+            self.row_time = self.row_time.saturating_add(started.elapsed());
+            self.outcome.rows_opened += 1;
+            keep_best(&mut self.nearest, self.k, candidate.memory, distance);
         }
-        outcome.samples.row_random =
-            time_per_unit(timing.io_wait.saturating_add(elapsed), outcome.rows_opened);
-        outcome.round_two_finished = true;
-        Ok(RowsRead {
+        self.batch = batch;
+        self.admitted = Some(admitted);
+        self.next_batch();
+        if !self.batch.is_empty() {
+            return Ok(RerankStep::Batch(Box::new(self)));
+        }
+        self.outcome.samples.row_random = time_per_unit(self.row_time, self.outcome.rows_opened);
+        self.outcome.round_two_finished = true;
+        Ok(RerankStep::Read(Box::new(RowsRead {
+            nearest: self.nearest,
+            similarities: self.similarities,
+            exact: true,
+            outcome: self.outcome,
+        })))
+    }
+
+    /// Whether `candidate` and every candidate after it lie past the `k` nearest scored rows.
+    fn ends_before(&self, candidate: &RowCandidate) -> bool {
+        // Wider intervals can reorder lower bounds; each candidate's bound covers its suffix.
+        self.nearest.len() == self.k.get()
+            && candidate.remaining_lower > self.nearest.peek().expect("heap holds k rows").distance
+    }
+
+    /// Gather the next batch: up to `batch_rows` admitted candidates in lower-bound order,
+    /// none once the rerank ends, read in (segment, offset) order.
+    fn next_batch(&mut self) {
+        self.batch.clear();
+        self.batch_reads.clear();
+        while self.batch.len() < self.batch_rows.get() && self.next < self.candidates.len() {
+            let index = self.next;
+            let candidate = &self.candidates[index];
+            if self.ends_before(candidate) {
+                self.next = self.candidates.len();
+                break;
+            }
+            self.next += 1;
+            let refused = self
+                .admitted
+                .as_ref()
+                .is_some_and(|admitted| admitted.binary_search(&candidate.memory).is_err());
+            if !refused {
+                self.batch.push((index, 0));
+            }
+        }
+        let mut order: Vec<usize> = (0..self.batch.len()).collect();
+        order.sort_unstable_by_key(|&slot| self.candidates[self.batch[slot].0].read_index);
+        for (page, slot) in order.into_iter().enumerate() {
+            let (index, _) = self.batch[slot];
+            self.batch[slot].1 = page;
+            self.batch_reads
+                .push(self.located[self.candidates[index].read_index]);
+        }
+    }
+
+    /// The round ended by the share: the rows scored so far, or the estimates before any were.
+    fn finish_expired(self) -> RowsRead {
+        if self.scored {
+            return RowsRead {
+                nearest: self.nearest,
+                similarities: self.similarities,
+                exact: true,
+                outcome: self.outcome,
+            };
+        }
+        let mut nearest = BinaryHeap::new();
+        for candidate in self.candidates {
+            keep_best(&mut nearest, self.k, candidate.memory, candidate.estimate);
+        }
+        for candidate in self.backlog {
+            keep_best(
+                &mut nearest,
+                self.k,
+                candidate.row().memory(),
+                candidate.squared_distance(),
+            );
+        }
+        RowsRead {
             nearest,
-            similarities,
-            outcome,
-        })
+            similarities: HashMap::new(),
+            exact: false,
+            outcome: self.outcome,
+        }
     }
 }
 
@@ -856,7 +996,7 @@ impl RowsRead {
             .into_iter()
             .map(|rank| (rank.key, rank.distance))
             .collect();
-        let (candidates, similarities) = if self.outcome.round_two_finished {
+        let (candidates, similarities) = if self.exact {
             // Only the kept candidates carry a similarity.
             let kept = ranked
                 .iter()
@@ -941,7 +1081,9 @@ impl ProbeOutcome {
     fn record_round(&mut self, index: usize, timing: RoundTiming) {
         self.io_wait = self.io_wait.saturating_add(timing.io_wait);
         self.hop = self.hop.saturating_add(timing.hop.unwrap_or_default());
-        self.samples.io_round[index] = timing.hop;
+        if timing.hop.is_some() {
+            self.samples.io_round[index] = timing.hop;
+        }
     }
 }
 
@@ -1033,6 +1175,16 @@ impl ProbeOutcome {
 }
 
 impl ProbeSamples {
+    /// These samples with one rerank row read measured at `row`: the random read of a row's
+    /// frame head and record and its exact score.
+    #[must_use]
+    pub const fn with_row_random(self, row: Duration) -> Self {
+        Self {
+            row_random: Some(row),
+            ..self
+        }
+    }
+
     pub const fn io_round(&self) -> [Option<Duration>; 2] {
         self.io_round
     }

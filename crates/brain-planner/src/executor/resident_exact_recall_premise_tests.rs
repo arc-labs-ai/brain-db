@@ -2702,7 +2702,7 @@ fn read_in(memories: &[MemoryId], evidence: &[(MemoryId, ReadEvidence)]) -> Vec<
 
 #[test]
 fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_memory_off_it() {
-    use super::super::shape::{shape, BoundAnswer, RecallShape};
+    use super::super::shape::{shape, BoundAnswer, LaneReach, RecallShape};
     let single = BoundAnswer::Lookup { answered: false };
     // Clinical note: "When did Neria start metformin?" over a visit note
     // and "Someone started metformin". Infrastructure: "When did
@@ -2755,6 +2755,7 @@ fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_mem
             &[],
             single,
             DEFAULT_K,
+            &LaneReach::default(),
             &HashSet::new(),
         );
         assert_eq!(shaped.account().shape(), RecallShape::Single);
@@ -2786,7 +2787,7 @@ fn a_one_memory_single_answer_page_still_judges_the_premise_from_an_admitted_mem
 
 #[test]
 fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
-    use super::super::shape::{shape, BoundAnswer, RecallShape};
+    use super::super::shape::{shape, BoundAnswer, LaneReach, RecallShape};
     // Pet adoption: "Did Alice adopt the dog?" over "Alice adopted the dog"
     // and "Alice never adopted the dog". Clinical: "Did Neria start
     // metformin?" over "Neria started metformin" and "Neria never started
@@ -2830,6 +2831,7 @@ fn a_page_size_never_changes_a_contested_premise_over_the_admitted_set() {
             &[],
             BoundAnswer::Open,
             DEFAULT_K,
+            &LaneReach::default(),
             &HashSet::new(),
         );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);

@@ -9,6 +9,7 @@ mod space_memory_list;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_list_tcp_uses_configured_visit_budget() {
+    support_harness::install_multi_namespace_bounds();
     space_memory_list::check_configured_memory_list_budget().await;
 }
 
@@ -51,6 +52,7 @@ async fn encode_recall_fixture(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_recall_filters_before_rank_cutoff() {
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated storage");
     let (provider, script) = support_occurrence::provider().await;
     let (server, mut client) = support_occurrence::boot(data.path(), &provider).await;
@@ -238,6 +240,7 @@ async fn inspect_fixture(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_inspect_caps_sections_and_honors_as_of() {
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated storage");
     let provider = support_compose::composer().await;
     let server = support_compose::start(
@@ -372,6 +375,7 @@ async fn memories_inspect_caps_sections_and_honors_as_of() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_inspect_returns_pending_and_omits_vector() {
+    support_harness::install_multi_namespace_bounds();
     use brain_protocol::{MemoryInspectInclude, MemoryInspectSectionName};
 
     let data = tempfile::tempdir().expect("isolated storage");
@@ -436,6 +440,7 @@ async fn without_recall(server: &support_harness::Server) -> Client {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_detail_tcp_visibility_and_pipeline() {
+    support_harness::install_multi_namespace_bounds();
     use brain_protocol::{
         Known, MemoryGetRequest, MemoryPipelineCauseWire, MemoryPipelineStageStateWire as State,
         MemoryPipelineStageWire as Stage,
@@ -583,6 +588,7 @@ fn seed_detail_pipeline(path: &std::path::Path, memory: u128) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_session_tcp_scope_grant_and_missing() {
+    support_harness::install_multi_namespace_bounds();
     use brain_protocol::{SessionCreateRequest, SessionDeleteRequest, SessionGetRequest};
 
     let data = tempfile::tempdir().expect("isolated storage");
@@ -650,6 +656,7 @@ async fn memories_session_tcp_scope_grant_and_missing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_similar_tcp_scope_and_limit() {
+    support_harness::install_multi_namespace_bounds();
     use brain_protocol::MemorySimilarRequest;
 
     let data = tempfile::tempdir().expect("isolated storage");

@@ -28,6 +28,7 @@ use redb::{
     ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition, WriteTransaction,
 };
 
+use crate::records_frontier::advance_next_lsn;
 use crate::space_derivation::{memory_obligation, memory_write_root};
 use crate::space_history::{
     append_history, HistoryChange, HistoryEvent, HistoryLinkKey, HistoryRetention,
@@ -1351,14 +1352,6 @@ pub fn read_space_link_receipt(
         .get(batch)?
         .map(|v| decode_receipt(v.value(), identity, batch))
         .transpose()
-}
-
-/// Moves the generation's next LSN past `lsn`; it never moves back.
-fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceLinkError> {
-    let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
-    let current = table.get(&())?.map_or(0, |value| value.value());
-    table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
-    Ok(())
 }
 
 /// An active memory row of this scope, or `None` when it is absent, inactive

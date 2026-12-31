@@ -21,6 +21,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
@@ -32,8 +33,8 @@ use brain_ops::handlers::recall::{PlannedResidentRecall, ResidentRecall, Residen
 use brain_ops::OpError;
 use brain_planner::executor::{
     with_vector_snapshot_on, BacklogBound, Done, IvfOffer, ListStep, ListsRead, PendingTier,
-    PinnedIvf, Planned, PreparedVectorLane, ProbeError, QueryDeadline, RecallSnapshot,
-    ResidentSpaceRead, ResidentSpaceVectors, RoundTiming, RowsRead, SpaceIvfKeys,
+    PinnedIvf, Planned, PreparedVectorLane, ProbeError, QueryDeadline, RecallSnapshot, RerankStep,
+    Reranking, ResidentSpaceRead, ResidentSpaceVectors, RoundTiming, RowsRead, SpaceIvfKeys,
     SpaceVectorsError, VectorAccessCosts, VectorBudget,
 };
 use brain_planner::query::{VectorAccess, VectorPath};
@@ -145,6 +146,7 @@ struct RecallRun {
     vectors: Arc<ResidentSpaceVectors>,
     costs: Arc<VectorAccessCosts>,
     budget: Arc<VectorBudget>,
+    rerank_batch_bytes: NonZeroUsize,
     deadline: QueryDeadline,
 }
 
@@ -155,6 +157,9 @@ pub struct RecallLane {
     pub vectors: Arc<ResidentSpaceVectors>,
     pub costs: Arc<VectorAccessCosts>,
     pub budget: Arc<VectorBudget>,
+    /// The row bytes one batch of the probe's exact rerank reads at most: the space's record
+    /// page cache, sized from the machine's memory.
+    pub rerank_batch_bytes: NonZeroUsize,
     pub deadline: QueryDeadline,
     /// Ends the lane's share at its chunk round, so the probe answers from its estimates.
     #[cfg(test)]
@@ -201,6 +206,7 @@ pub async fn run_recall(
         vectors: lane.vectors,
         costs: lane.costs,
         budget: lane.budget,
+        rerank_batch_bytes: lane.rerank_batch_bytes,
         deadline: lane.deadline,
     });
     let span = tracing::Span::current();
@@ -251,13 +257,17 @@ pub async fn run_recall(
 fn plan_step(
     run: &RecallRun,
     keys: Arc<GenerationReadKeys>,
-    query: ResidentRecall,
+    mut query: ResidentRecall,
     txn_context: Option<RecallTxnContext>,
     stages: &mut ResidentRecallStages,
 ) -> Result<PlanStep, OpError> {
     run.deadline.check().map_err(OpError::RecallInterrupted)?;
     let pin = run.vectors.disk_ivf().pin();
-    let snapshot = run.reader.open_recall_snapshot(keys).map_err(unavailable)?;
+    let snapshot = query.open_with_published_statements(&run.reader, || {
+        run.reader
+            .open_recall_snapshot(Arc::clone(&keys))
+            .map_err(unavailable)
+    })?;
     let offer = match pin {
         Some(pin) => {
             let backlog = pin
@@ -296,12 +306,15 @@ fn plan_step(
             .expires_at()
             .saturating_duration_since(share_from)
     });
+    let Some(candidates) = access.probe_candidates() else {
+        return Err(unavailable("a disk probe plan carries its candidate depth"));
+    };
     let pin = offer.pin().clone();
     let probe = Planned::new(
         Arc::clone(pin.view()),
         *vector,
         lists,
-        planned.page_limit(),
+        candidates,
         share,
         &run.budget,
     )
@@ -561,8 +574,8 @@ impl From<StepError> for OpError {
     }
 }
 
-/// The row round: read the rerank rows while the snapshot re-reads the candidates'
-/// records, then rerank the admitted rows.
+/// The row round: read the rerank rows batch by batch, the first while the snapshot re-reads
+/// the candidates' records, and rerank each batch's admitted rows before reading the next.
 async fn rerank(
     run: &Arc<RecallRun>,
     (planned, snapshot, files, paths): (
@@ -575,22 +588,11 @@ async fn rerank(
     (clock, hop, share_ends_after_lists): (&LaneClock, Duration, bool),
     span: &tracing::Span,
 ) -> Result<Done, OpError> {
-    let expired = share_ends_after_lists || clock.expired(&run.deadline);
-    pages.clear();
-    let mut admitted = Vec::new();
-    let mut records_elapsed = None;
-    let mut io_wait = Duration::ZERO;
-    if !expired {
-        let reads: Vec<(u64, Extent)> = lists
-            .row_reads()
-            .iter()
-            .flat_map(|read| {
-                let segment = read.pointer().segment;
-                [(segment, read.head()), (segment, read.record())]
-            })
-            .collect();
-        let keys = lists.record_keys();
-        let admission = brain_blocking::spawn({
+    let mut reranking = lists.rerank(run.rerank_batch_bytes);
+    let expired = || share_ends_after_lists || clock.expired(&run.deadline);
+    let mut admission = (!expired()).then(|| {
+        let keys = reranking.record_keys();
+        brain_blocking::spawn({
             let run = Arc::clone(run);
             let snapshot = Arc::clone(snapshot);
             let model = planned.query_vector().map(|(model, _)| model);
@@ -609,10 +611,22 @@ async fn rerank(
                     (admitted, started.elapsed())
                 })
             }
-        });
-        let read = if reads.is_empty() {
-            Ok(Duration::ZERO)
-        } else {
+        })
+    });
+    let mut round_hop = Some(hop);
+    let mut worker_hop = Duration::ZERO;
+    loop {
+        pages.clear();
+        let mut io_wait = Duration::ZERO;
+        if !expired() && !reranking.row_reads().is_empty() {
+            let reads: Vec<(u64, Extent)> = reranking
+                .row_reads()
+                .iter()
+                .flat_map(|read| {
+                    let segment = read.pointer().segment;
+                    [(segment, read.head()), (segment, read.record())]
+                })
+                .collect();
             let started = Instant::now();
             let set = files
                 .frames
@@ -620,54 +634,76 @@ async fn rerank(
                 .await
                 .map_err(unavailable)?;
             let open_wait = started.elapsed();
-            read_round(&set, &reads, pages)
-                .await
-                .map(|wait| open_wait.saturating_add(wait))
-        };
-        let (keys_admitted, elapsed) = admission.await;
-        io_wait = read?;
-        admitted = keys_admitted?;
-        records_elapsed = Some(elapsed);
-    }
-    let lane_elapsed = if share_ends_after_lists {
-        clock.share
-    } else {
-        clock.elapsed(&run.deadline)
-    };
-    let timing = RoundTiming::new(lane_elapsed, io_wait, Some(hop));
-    let buffer = std::mem::replace(pages, RoundPages::new());
-    let span = span.clone();
-    let worker = Arc::clone(run);
-    let snapshot = Arc::clone(snapshot);
-    let stepped = Instant::now();
-    let (done, returned, ran) = brain_blocking::spawn(move || {
-        span.in_scope(|| {
-            let started = Instant::now();
-            let run = worker;
-            let phase = snapshot.records().phase();
-            let done =
-                with_vector_snapshot_on(&run.reader, &phase, snapshot.keys().as_ref(), |vectors| {
-                    let rows = vectors.rerank_rows();
-                    let row_pages = buffer.row_pages();
-                    Ok::<_, StepError>(
-                        lists
-                            .read_rows(&row_pages, &admitted, records_elapsed, &rows, timing)
-                            .map(RowsRead::finish),
-                    )
-                });
-            (done, buffer, started.elapsed())
-        })
-    })
-    .await;
-    *pages = returned;
-    match done {
-        Ok(Ok(mut done)) => {
-            done.record_worker_hop(stepped.elapsed().saturating_sub(ran));
-            Ok(done)
+            io_wait = open_wait.saturating_add(read_round(&set, &reads, pages).await?);
         }
-        Ok(Err(error)) => Err(probe_failed(&run.vectors, error)),
-        Err(error) => Err(error.into()),
+        let verdict = match admission.take() {
+            Some(admission) => {
+                let (admitted, elapsed) = admission.await;
+                Some((admitted?, elapsed))
+            }
+            None => None,
+        };
+        let lane_elapsed = if share_ends_after_lists {
+            clock.share
+        } else {
+            clock.elapsed(&run.deadline)
+        };
+        let timing = RoundTiming::new(lane_elapsed, io_wait, round_hop.take());
+        let buffer = std::mem::replace(pages, RoundPages::new());
+        let span = span.clone();
+        let worker = Arc::clone(run);
+        let snapshot = Arc::clone(snapshot);
+        let stepped = Instant::now();
+        let (step, returned, ran) = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let started = Instant::now();
+                let run = worker;
+                let phase = snapshot.records().phase();
+                let step = with_vector_snapshot_on(
+                    &run.reader,
+                    &phase,
+                    snapshot.keys().as_ref(),
+                    |vectors| {
+                        Ok::<_, StepError>(score_batch(
+                            reranking,
+                            verdict,
+                            &vectors.rerank_rows(),
+                            &buffer,
+                            timing,
+                        ))
+                    },
+                );
+                (step, buffer, started.elapsed())
+            })
+        })
+        .await;
+        *pages = returned;
+        worker_hop = worker_hop.saturating_add(stepped.elapsed().saturating_sub(ran));
+        match step {
+            Ok(Ok(RerankStep::Batch(next))) => reranking = *next,
+            Ok(Ok(RerankStep::Read(read))) => {
+                let mut done = RowsRead::finish(*read);
+                done.record_worker_hop(worker_hop);
+                return Ok(done);
+            }
+            Ok(Err(error)) => return Err(probe_failed(&run.vectors, error)),
+            Err(error) => return Err(error.into()),
+        }
     }
+}
+
+/// Take the snapshot's verdict when it arrived with this batch, then score the batch.
+fn score_batch(
+    mut reranking: Reranking,
+    verdict: Option<(Vec<brain_core::MemoryId>, Duration)>,
+    rows: &dyn brain_planner::executor::RerankRows,
+    pages: &RoundPages,
+    timing: RoundTiming,
+) -> Result<RerankStep, ProbeError> {
+    if let Some((admitted, elapsed)) = verdict {
+        reranking.admit(admitted, Some(elapsed))?;
+    }
+    reranking.read_rows(&pages.row_pages(), rows, timing)
 }
 
 /// A failed probe: a chunk that fails authentication under a live key drops the view, so

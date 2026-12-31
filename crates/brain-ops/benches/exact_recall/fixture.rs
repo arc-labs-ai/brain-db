@@ -7,28 +7,32 @@ use std::sync::{Arc, RwLock};
 
 use brain_core::truth::Polarity;
 use brain_core::{
-    EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
-    NamespaceId, RequestId, Salience, SessionId, SourceGroup, SpaceId, Statement, StatementId,
-    StatementKind, StatementObject, StatementValue, SubjectId, SubjectRef, TrustTier,
-    WriterChannel, VECTOR_DIM,
+    EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind, NamespaceId,
+    RequestId, Salience, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectId, SubjectRef, TrustTier, TxnId, WriterChannel,
+    VECTOR_DIM,
 };
 use brain_crypto::{
     generate_kek, GenerationBindingId, GenerationKeyNames, GenerationKeyReader, GenerationKeystore,
     KeyRing, KeystoreError, LogSigner, MemoryReplica, NameTagMacKey,
 };
 use brain_index::lexical_terms;
-use brain_metadata::memory_frames::append_memory_frame_at;
+use brain_metadata::memory_frames::MemoryFrameSink;
 use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
-use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
-use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
+use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
-    ensure_lexical_key, entity_put, insert_terms, DeclScope, GenerationKeyError,
-    GenerationKeyState, GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys, MentionWrite,
-    MetadataDb, PublishedSpaceRecords, RowScope, SpacePlacement, SpacePlacements,
-    SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
+    commit_space_memory_vectors, entity_put, DeclScope, GenerationKeyError, GenerationKeyState,
+    GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys, LexicalIndexing,
+    MemoryVectorEntry, MemoryVectorSettlement, MentionWrite, MetadataDb, PublishedSpaceRecords,
+    RowScope, SpaceMemoryVectors, SpacePlacement, SpacePlacements, SpaceProvisionOutcome,
+    SpacePublicationContinuation, StagedSpaceRegistration, SubjectDataKeys,
+    MAX_MEMORY_VECTORS_PER_RECORD,
 };
 use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
-use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceWrite};
+use brain_planner::executor::{
+    ProcessLexicalAnalyzer, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceWrite,
+};
+use brain_storage::wal::payload::{SpaceEncodePayload, SpaceTransactionPayload};
 use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity};
 use tempfile::TempDir;
@@ -38,19 +42,15 @@ const NAMESPACE: u32 = 7;
 pub const CUE: &str = "needle";
 pub const SUBJECT_NAME: &str = "Arden";
 /// Rows per seeding transaction.
-const BATCH_ROWS: u64 = 1_024;
+const BATCH_ROWS: u64 = 1_000;
 /// A row carries at most this many distinct lexical terms.
 const MAX_TERMS_PER_ROW: usize = 8;
-/// The cue term appears in at most this share of rows, in percent.
-const MAX_CUE_PERCENT: u64 = 5;
 /// Seeded text never exceeds this many bytes in total.
 const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 
 const CACHE_BYTES: usize = 1024 * 1024;
 const VOCABULARY: u64 = 17_576;
 const FILLER_WORDS: u64 = 5;
-const CUE_EVERY: u64 = 25;
-const MARKER: u8 = 20;
 const RECORDED_AT: u64 = 1_020;
 const WITNESS_SLOT: u64 = 1;
 const WITNESS_SUBJECT: SubjectId = SubjectId::from_bytes([1; 16]);
@@ -101,12 +101,35 @@ pub fn unit_vector() -> [f32; VECTOR_DIM] {
     vector
 }
 
+/// The record time of the row at `slot`.
+fn ingested_at(slot: u64) -> u64 {
+    RECORDED_AT + slot
+}
+
 fn memory_id(slot: u64) -> MemoryId {
     MemoryId::pack(NAMESPACE, slot, 1)
 }
 
-fn has_cue(slot: u64) -> bool {
-    slot == WITNESS_SLOT || slot.is_multiple_of(CUE_EVERY)
+/// The share of rows whose text holds the cue term.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CueShare {
+    /// Every 25th row, and the witness row: 4%.
+    Sparse,
+    /// Every second row, and the witness row: 50%.
+    Half,
+}
+
+impl CueShare {
+    fn every(self) -> u64 {
+        match self {
+            Self::Sparse => 25,
+            Self::Half => 2,
+        }
+    }
+}
+
+fn has_cue(slot: u64, share: CueShare) -> bool {
+    slot == WITNESS_SLOT || slot.is_multiple_of(share.every())
 }
 
 fn filler_word(slot: u64, position: u64) -> String {
@@ -122,10 +145,11 @@ fn filler_word(slot: u64, position: u64) -> String {
     word
 }
 
-/// Deterministic text for one row: the cue on every 25th row, filler words elsewhere.
-fn row_text(slot: u64) -> String {
+/// Deterministic text for one row: the cue on the rows `share` names, filler
+/// words on every row.
+fn row_text(slot: u64, share: CueShare) -> String {
     let mut words = Vec::new();
-    if has_cue(slot) {
+    if has_cue(slot, share) {
         words.push(CUE.to_owned());
     }
     words.extend((0..FILLER_WORDS).map(|position| filler_word(slot, position)));
@@ -139,6 +163,14 @@ enum Corpus {
     Structured,
 }
 
+/// The rows one generation is seeded with.
+#[derive(Clone, Copy)]
+struct Seeding {
+    rows: u64,
+    corpus: Corpus,
+    share: CueShare,
+}
+
 /// A generation holding `rows` memories, opened as a resident ready for RECALL.
 pub struct SeededSpace {
     resident: ResidentSpaceRecords,
@@ -148,6 +180,8 @@ pub struct SeededSpace {
     catalog: Arc<NamespaceCatalog>,
     active: SpacePlacement,
     next_commit: Cell<u64>,
+    seeded_through: Lsn,
+    share: CueShare,
     rows: u64,
     cue_rows: u64,
     text_bytes: u64,
@@ -155,23 +189,23 @@ pub struct SeededSpace {
 }
 
 impl SeededSpace {
-    /// Publishes a generation and seeds `rows` rows, with one vector frame per
-    /// row when `with_frames`. Panics naming the budget when the corpus
-    /// would exceed a lexical-lane limit.
-    pub fn build(rows: u64, with_frames: bool) -> Self {
+    /// Publishes a generation and seeds `rows` rows, the cue term in the
+    /// `share` of them, with one vector frame per row when `with_frames`.
+    /// Panics naming the budget when the corpus would exceed a seeding limit.
+    pub fn build(rows: u64, with_frames: bool, share: CueShare) -> Self {
         let corpus = if with_frames {
             Corpus::Hybrid
         } else {
             Corpus::Lexical
         };
-        Self::build_inner(rows, corpus)
+        Self::build_inner(rows, corpus, share)
     }
 
     pub fn build_structured(rows: u64) -> Self {
-        Self::build_inner(rows, Corpus::Structured)
+        Self::build_inner(rows, Corpus::Structured, CueShare::Sparse)
     }
 
-    fn build_inner(rows: u64, corpus: Corpus) -> Self {
+    fn build_inner(rows: u64, corpus: Corpus, share: CueShare) -> Self {
         let root = tempfile::tempdir().unwrap();
         let namespace = NamespaceId(NAMESPACE);
         let catalog =
@@ -247,7 +281,18 @@ impl SeededSpace {
             .unwrap(),
         );
         let (db, pin) = pin.open_clean_pinned(cache).unwrap();
-        let (cue_rows, text_bytes) = seed(&db, &pin, &read_keys, rows, corpus);
+        let (cue_rows, text_bytes, seeded_through) = seed(
+            &db,
+            &pin,
+            &catalog,
+            active,
+            &read_keys,
+            Seeding {
+                rows,
+                corpus,
+                share,
+            },
+        );
         if matches!(corpus, Corpus::Structured) {
             seed_fact(&db, RowScope::new(namespace, identity.space()), &read_keys);
         }
@@ -261,6 +306,8 @@ impl SeededSpace {
             catalog,
             active,
             next_commit: Cell::new(1),
+            seeded_through,
+            share,
             rows,
             cue_rows,
             text_bytes,
@@ -276,6 +323,14 @@ impl SeededSpace {
     /// One reader of the generation, as RECALL reads it.
     pub fn read(&self) -> ResidentSpaceRead {
         self.resident.try_read(self.identity()).unwrap()
+    }
+
+    pub fn catalog(&self) -> &Arc<NamespaceCatalog> {
+        &self.catalog
+    }
+
+    pub fn namespace(&self) -> NamespaceId {
+        NamespaceId(NAMESPACE)
     }
 
     pub fn read_keys(&self) -> &Arc<GenerationReadKeys> {
@@ -304,40 +359,24 @@ impl SeededSpace {
         let step = self.next_commit.get();
         self.next_commit.set(step + 1);
         let slot = self.rows + step;
-        let id = memory_id(slot);
-        let space = self.identity().space();
-        let request = RequestId::from(u128::from(step).to_be_bytes());
         let keys = self.read_keys.payload_key(None).unwrap();
-        let write = Write::single(
-            WriteId::from_request(request, space),
-            space,
-            Phase::UpsertMemory {
-                source_context: None,
-                id,
-                text: row_text(slot),
-                vector: Some(Box::new(unit_vector())),
-                kind: MemoryKind::Episodic,
-                salience: Salience::default(),
-                session_id: SessionId::NONE,
-                subject: None,
-                tier: TrustTier::Observed,
-                ingested_at: 11 + step,
-                arena_slot: id.slot(),
-                embedding_model_fp: [20; 16],
-                content_hash: None,
-                deduplicate: false,
-            },
-        )
-        .with_namespace(NamespaceId(NAMESPACE))
-        .with_request_hash([6; 32]);
-        let intent =
-            SpaceEncodeIntent::new(self.identity(), &self.catalog, request, write).unwrap();
-        let payload =
-            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, keys.as_ref())
-                .unwrap();
+        let payload = encode_payload(
+            self.identity(),
+            &self.catalog,
+            keys.as_ref(),
+            slot,
+            row_text(slot, self.share),
+            None,
+            true,
+        );
         operation
             .resident()
-            .commit_encode(self.active, Lsn(step), &payload, keys.as_ref())
+            .commit_encode(
+                self.active,
+                Lsn(self.seeded_through.raw() + step),
+                &payload,
+                keys.as_ref(),
+            )
             .unwrap();
     }
 
@@ -349,6 +388,10 @@ impl SeededSpace {
         self.rows
     }
 
+    pub fn share(&self) -> CueShare {
+        self.share
+    }
+
     pub fn cue_rows(&self) -> u64 {
         self.cue_rows
     }
@@ -358,94 +401,193 @@ impl SeededSpace {
     }
 }
 
-/// Seeds every row and returns `(rows containing the cue, total text bytes)`.
+/// The ENCODE record of one row, as the write owner logs it.
+fn encode_payload(
+    identity: SpaceIdentity,
+    catalog: &NamespaceCatalog,
+    keys: &dyn SubjectDataKeys,
+    slot: u64,
+    text: String,
+    subject: Option<MemorySubject>,
+    vector: bool,
+) -> SpaceEncodePayload {
+    let id = memory_id(slot);
+    let request = RequestId::from(u128::from(slot).to_be_bytes());
+    let write = Write::single(
+        WriteId::from_request(request, identity.space()),
+        identity.space(),
+        Phase::UpsertMemory {
+            source_context: None,
+            id,
+            text,
+            vector: vector.then(|| Box::new(unit_vector())),
+            kind: MemoryKind::Episodic,
+            salience: Salience::default(),
+            session_id: SessionId::NONE,
+            subject,
+            tier: TrustTier::Observed,
+            ingested_at: ingested_at(slot),
+            arena_slot: id.slot(),
+            embedding_model_fp: [20; 16],
+            content_hash: None,
+            deduplicate: false,
+        },
+    )
+    .with_namespace(NamespaceId(NAMESPACE))
+    .with_request_hash([6; 32]);
+    let intent = SpaceEncodeIntent::new(identity, catalog, request, write).unwrap();
+    brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, keys).unwrap()
+}
+
+/// Seeds every row through the production transaction commit, one
+/// transaction per batch, and returns `(rows containing the cue, total text
+/// bytes, the last seeding LSN)`.
 fn seed(
     db: &MetadataDb,
     pin: &PublishedSpaceRecords,
+    catalog: &NamespaceCatalog,
+    active: SpacePlacement,
     keys: &GenerationReadKeys,
-    rows: u64,
-    corpus: Corpus,
-) -> (u64, u64) {
+    Seeding {
+        rows,
+        corpus,
+        share,
+    }: Seeding,
+) -> (u64, u64, Lsn) {
     let identity = pin.identity();
-    let scope = RowScope::new(NamespaceId(NAMESPACE), identity.space());
-    let frame_paths =
-        matches!(corpus, Corpus::Hybrid).then(|| pin.generation().frame_paths().unwrap());
-    let vector = unit_vector();
+    let analyzer = ProcessLexicalAnalyzer;
+    let lexical = LexicalIndexing::new(&analyzer, keys);
     let cue_term = lexical_terms(CUE).remove(0);
     let (mut cue_rows, mut text_bytes) = (0, 0);
 
-    let mut next = 1;
-    while next <= rows {
-        let end = (next + BATCH_ROWS - 1).min(rows);
-        let txn = db.write_txn().unwrap();
-        {
-            for slot in next..=end {
-                let id = memory_id(slot);
-                let (text, subject) =
-                    if matches!(corpus, Corpus::Structured) && slot == WITNESS_SLOT {
-                        (
-                            format!("{SUBJECT_NAME} practices {INTEREST}."),
-                            Some(MemorySubject::new(WITNESS_SUBJECT).unwrap()),
-                        )
-                    } else {
-                        (row_text(slot), None)
-                    };
-                let terms: BTreeSet<String> = lexical_terms(&text).into_iter().collect();
-                assert!(
-                    terms.len() <= MAX_TERMS_PER_ROW,
-                    "budget REBUILD_INSERTS: row {slot} has {} distinct lexical terms, limit {MAX_TERMS_PER_ROW}",
-                    terms.len(),
-                );
-                cue_rows += u64::from(terms.contains(&cue_term));
-                text_bytes += text.len() as u64;
-                let row = MemoryMetadata::new_active(
-                    id,
-                    NamespaceId(NAMESPACE),
-                    identity.space(),
-                    SessionId::NONE,
-                    id.slot(),
-                    id.version(),
-                    subject,
-                    TrustTier::Observed,
-                    MemoryKind::Episodic,
-                    [MARKER; 16],
-                    0.5,
-                    u32::try_from(text.len()).unwrap(),
-                    RECORDED_AT,
-                );
-                txn.open_table(MEMORIES_TABLE)
-                    .unwrap()
-                    .insert(id.to_be_bytes(), &row)
-                    .unwrap();
-                let keying = MemoryKeying::of_row(scope, &row).unwrap();
-                put_text_keyed(&txn, Some(keys), &keying, id, text.as_bytes()).unwrap();
-                let term_key =
-                    ensure_lexical_key(&txn, Some(keys), NAMESPACE, identity.space()).unwrap();
-                let digests: Vec<_> = terms.iter().map(|term| term_key.digest(term)).collect();
-                insert_terms(&txn, id, &digests).unwrap();
-                if let Some(paths) = &frame_paths {
-                    append_memory_frame_at(&txn, paths, scope, keys, id, &vector).unwrap();
-                }
+    // A transaction seals its members under one payload key, so a row filed
+    // under a subject commits alone. A hybrid corpus's rows then take their
+    // vectors as the embedding worker settles them: one record per
+    // `MAX_MEMORY_VECTORS_PER_RECORD` rows, appended through one frame sink.
+    let frames = matches!(corpus, Corpus::Hybrid)
+        .then(|| MemoryFrameSink::new(pin.generation().frame_paths().unwrap(), identity.space()));
+    let mut lsn = Lsn::ZERO;
+    let mut commit = |operations: Vec<SpaceEncodePayload>, slots: &[u64]| {
+        lsn = lsn.next();
+        let transaction = SpaceTransactionPayload::new(identity, TxnId::new(), operations).unwrap();
+        pin.commit_space_transaction_indexed(
+            db,
+            NamespaceId(NAMESPACE),
+            active,
+            lsn,
+            &transaction,
+            keys,
+            Some(&lexical),
+        )
+        .unwrap();
+        if let Some(frames) = &frames {
+            for chunk in slots.chunks(MAX_MEMORY_VECTORS_PER_RECORD) {
+                lsn = lsn.next();
+                settle_vectors(db, keys, frames, (identity, lsn), chunk);
             }
         }
-        txn.commit().unwrap();
-        next = end + 1;
+    };
+    let mut operations = Vec::new();
+    let mut slots = Vec::new();
+    for slot in 1..=rows {
+        let (text, subject) = if matches!(corpus, Corpus::Structured) && slot == WITNESS_SLOT {
+            (
+                format!("{SUBJECT_NAME} practices {INTEREST}."),
+                Some(MemorySubject::new(WITNESS_SUBJECT).unwrap()),
+            )
+        } else {
+            (row_text(slot, share), None)
+        };
+        let terms: BTreeSet<String> = lexical_terms(&text).into_iter().collect();
+        assert!(
+            terms.len() <= MAX_TERMS_PER_ROW,
+            "budget REBUILD_INSERTS: row {slot} has {} distinct lexical terms, limit {MAX_TERMS_PER_ROW}",
+            terms.len(),
+        );
+        cue_rows += u64::from(terms.contains(&cue_term));
+        text_bytes += text.len() as u64;
+        let alone = subject.is_some();
+        let operation = encode_payload(identity, catalog, keys, slot, text, subject, false);
+        if alone {
+            commit(vec![operation], &[slot]);
+            continue;
+        }
+        operations.push(operation);
+        slots.push(slot);
+        if operations.len() as u64 == BATCH_ROWS {
+            commit(std::mem::take(&mut operations), &slots);
+            slots.clear();
+        }
     }
+    if !operations.is_empty() {
+        commit(operations, &slots);
+    }
+    drop(commit);
 
     assert!(cue_rows > 0, "fixture: no row carries the cue term");
-    assert!(
-        cue_rows * 100 <= rows * MAX_CUE_PERCENT,
-        "budget LEXICAL_CANDIDATES: cue term in {cue_rows} of {rows} rows, limit {MAX_CUE_PERCENT}%",
-    );
     assert!(
         text_bytes <= MAX_TEXT_BYTES,
         "budget REBUILD_BYTES: {text_bytes} text bytes, limit {MAX_TEXT_BYTES}",
     );
-    (cue_rows, text_bytes)
+    (cue_rows, text_bytes, lsn)
 }
 
+/// Stores the unit vector of every row at `slots` as one settled embedding
+/// record at `lsn`, as the embedding worker commits it.
+fn settle_vectors(
+    db: &MetadataDb,
+    keys: &GenerationReadKeys,
+    frames: &MemoryFrameSink,
+    (identity, lsn): (SpaceIdentity, Lsn),
+    slots: &[u64],
+) {
+    let memories: Vec<MemoryId> = slots.iter().map(|&slot| memory_id(slot)).collect();
+    let entries = memories
+        .iter()
+        .map(|&memory| {
+            MemoryVectorEntry::new(memory, None, [20; 16], Box::new(unit_vector())).unwrap()
+        })
+        .collect();
+    let derived_at = ingested_at(slots[slots.len() - 1]);
+    let record = SpaceMemoryVectors::new(
+        identity,
+        NamespaceId(NAMESPACE),
+        SpaceMemoryVectors::batch_id(identity, derived_at, &memories),
+        derived_at,
+        entries,
+    )
+    .unwrap();
+    let sealed = record.seal(keys).unwrap();
+    let applied = commit_space_memory_vectors(
+        db.statement_write_txn().unwrap(),
+        &sealed,
+        keys,
+        frames,
+        lsn,
+    )
+    .unwrap();
+    assert!(
+        applied
+            .settlements()
+            .iter()
+            .all(|(_, settlement)| *settlement == MemoryVectorSettlement::Stored),
+        "fixture: every seeded row stores its vector"
+    );
+}
+
+/// Files the witness's entity and its `interest` fact, published as one graph
+/// member after the seeded rows: reads see only published graph versions.
 fn seed_fact(db: &MetadataDb, scope: RowScope, keys: &GenerationReadKeys) {
+    let recorded_at = ingested_at(WITNESS_SLOT);
     let txn = db.statement_write_txn().unwrap();
+    txn.begin_fixture_graph(scope);
+    let person = brain_metadata::tables::entity_type::intern_open_class_type(
+        &txn,
+        scope,
+        &brain_metadata::tables::entity_type::OpenClassName::parse("person").unwrap(),
+        recorded_at,
+    )
+    .unwrap();
     let source = memory_id(WITNESS_SLOT);
     let entity = EntityId::new();
     let session = SessionId::NONE;
@@ -454,8 +596,8 @@ fn seed_fact(db: &MetadataDb, scope: RowScope, keys: &GenerationReadKeys) {
         keys,
         scope,
         entity,
-        EntityType::PERSON_ID,
-        &MentionWrite::named(WITNESS_SUBJECT, session, source, RECORDED_AT, SUBJECT_NAME),
+        person,
+        &MentionWrite::named(WITNESS_SUBJECT, session, source, recorded_at, SUBJECT_NAME),
     )
     .unwrap();
     let predicate = predicate_intern(
@@ -467,7 +609,7 @@ fn seed_fact(db: &MetadataDb, scope: RowScope, keys: &GenerationReadKeys) {
         1,
         "",
         false,
-        RECORDED_AT,
+        recorded_at,
     )
     .unwrap();
     let extractor = ExtractorId::from(1);
@@ -485,14 +627,14 @@ fn seed_fact(db: &MetadataDb, scope: RowScope, keys: &GenerationReadKeys) {
             source,
             SourceGroup::from_group_id(1),
             0.99,
-            RECORDED_AT,
+            recorded_at,
             extractor,
         )]),
         extractor,
-        RECORDED_AT,
+        recorded_at,
         1,
     );
-    txn.create_authored_fact(scope, session, &fact, keys, RECORDED_AT)
+    txn.create_authored_fact(scope, session, &fact, keys, recorded_at)
         .unwrap();
-    txn.commit().unwrap();
+    txn.commit_fixture_graph(scope, recorded_at, keys);
 }

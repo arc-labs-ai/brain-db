@@ -14,9 +14,18 @@
 //!
 //! A refused, unprojectable, unwritable or unrecordable publication consumes
 //! an attempt per change when the failure can be recorded. A publication the
-//! indexer did not take or the lane refused consumes none and waits for the
-//! indexer's next announcement. Exhausted changes fail their obligations or
-//! are abandoned when no write is waiting on them.
+//! indexer did not take consumes none and waits for the indexer's next
+//! announcement. A publication the space's lane refused consumes none and
+//! runs again once the lane's retry hint has passed, or earlier on the
+//! indexer's next announcement or the space's next admission; a refused retry
+//! waits for the new hint. Exhausted changes fail their obligations or are
+//! abandoned when no write is waiting on them.
+//!
+//! A generation's first lane refusal since it last published a page warns,
+//! and so does each further refusal that finds it parked past one more
+//! service deadline; other repeat refusals log at debug. The first page it
+//! publishes after parking logs how long it was parked and how often its lane
+//! refused it.
 //!
 //! Graceful close finishes runs triggered before close while the lanes still
 //! take jobs. A generation with nothing pending takes no lane job.
@@ -25,7 +34,9 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
+use brain_core::deadline::ServiceDeadline;
 use brain_metadata::PendingLexicalChange;
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
@@ -44,10 +55,10 @@ use super::{
 pub const PUBLICATION_PAGE: usize =
     brain_metadata::MAX_DERIVATIONS_PER_RECORD * brain_metadata::MAX_DERIVED_STATEMENTS;
 
-/// Resident generations awaiting their publication run, the generations with a
-/// publication the indexer has yet to take, and the generations whose
-/// publication run is running. Each holds at most one entry per resident
-/// generation. Counts the changes abandoned after their last attempt.
+/// Resident generations awaiting their publication run, the generations whose
+/// publication waits to run again, and the generations whose publication run
+/// is running. Each holds at most one entry per resident generation. Counts
+/// the changes abandoned after their last attempt.
 pub struct LexicalPublisher {
     state: Mutex<State>,
     abandoned: AtomicU64,
@@ -55,19 +66,237 @@ pub struct LexicalPublisher {
     settled: flume::Receiver<()>,
 }
 
-#[derive(Default)]
 struct State {
     pending: HashMap<SpaceIdentity, Admission>,
-    failed: HashMap<SpaceIdentity, SlotKey>,
+    parked: ParkedPublications,
     /// One run per generation. A trigger while it runs
     /// is kept here, the latest one only, and runs once it ends.
     running: HashMap<SpaceIdentity, Option<Admission>>,
     /// Held by every running publication run; dropped when the close begins.
     run_guard: Option<flume::Sender<()>>,
     wake: Option<flume::Sender<()>>,
+    /// Tells the retry task that a parked publication's retry time moved
+    /// earlier; dropped when the close begins, which ends the task.
+    rearm: Option<flume::Sender<()>>,
     stopped: bool,
     #[cfg(test)]
     finished: usize,
+}
+
+/// Generations whose publication stopped with changes still pending and waits
+/// to run again. Every entry runs again on the statement indexer's next
+/// announcement; an entry the space's lane refused also runs once its retry
+/// time has passed. One entry per generation, at most one per resident
+/// generation, holding the earliest retry time it was given.
+///
+/// Also tracks each generation its lane refused until it publishes a page,
+/// across the retries that take its entry: when it was first refused, how
+/// often, and how many stall bounds it has been reported past. A new trigger
+/// of the generation keeps that record; it ends when a page publishes or the
+/// generation leaves residency.
+pub struct ParkedPublications {
+    entries: HashMap<SpaceIdentity, Parked>,
+    stalls: HashMap<SpaceIdentity, LaneStall>,
+    /// Each whole multiple of this a refused generation stays unpublished is
+    /// reported once.
+    stall_bound: ServiceDeadline,
+}
+
+#[derive(Clone, Copy)]
+struct Parked {
+    key: SlotKey,
+    retry_at: Option<Instant>,
+}
+
+/// A generation its lane refused that has published no page since.
+struct LaneStall {
+    since: Instant,
+    refusals: u64,
+    bounds_reported: u64,
+}
+
+/// How one lane refusal of a generation's publication is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneRefusalReport {
+    /// The generation's first refusal since it last published a page.
+    Parked,
+    /// A further refusal, within a stall bound already reported.
+    Refused { parked: Duration, refusals: u64 },
+    /// A further refusal finding the generation parked past one more stall
+    /// bound than was reported.
+    PastBound { parked: Duration, refusals: u64 },
+}
+
+impl LaneRefusalReport {
+    /// A first refusal and a stall bound crossed are faults an operator must
+    /// see; a repeat refusal within a reported bound is a step.
+    pub fn level(self) -> tracing::Level {
+        match self {
+            Self::Parked | Self::PastBound { .. } => tracing::Level::WARN,
+            Self::Refused { .. } => tracing::Level::DEBUG,
+        }
+    }
+}
+
+/// A generation that had parked on lane refusals published a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resumed {
+    parked: Duration,
+    refusals: u64,
+}
+
+impl Resumed {
+    /// From the generation's first refusal to the page's publication.
+    pub fn parked(self) -> Duration {
+        self.parked
+    }
+
+    /// Lane refusals while it was parked.
+    pub fn refusals(self) -> u64 {
+        self.refusals
+    }
+}
+
+impl ParkedPublications {
+    pub fn new(capacity: usize, stall_bound: ServiceDeadline) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity),
+            stalls: HashMap::with_capacity(capacity),
+            stall_bound,
+        }
+    }
+
+    /// Park `space`'s publication until the indexer's next announcement. A
+    /// retry time it already holds is kept.
+    pub fn await_indexer(&mut self, space: SpaceIdentity, key: SlotKey) {
+        self.entries
+            .entry(space)
+            .and_modify(|parked| parked.key = key)
+            .or_insert(Parked {
+                key,
+                retry_at: None,
+            });
+    }
+
+    /// Park `space`'s publication until `at`, or the indexer's next
+    /// announcement if that comes first. Answers whether `at` is now the
+    /// entry's retry time, which is the earlier of `at` and the one it held.
+    pub fn retry_at(&mut self, space: SpaceIdentity, key: SlotKey, at: Instant) -> bool {
+        let parked = self.entries.entry(space).or_insert(Parked {
+            key,
+            retry_at: None,
+        });
+        parked.key = key;
+        match parked.retry_at {
+            Some(held) if held <= at => false,
+            _ => {
+                parked.retry_at = Some(at);
+                true
+            }
+        }
+    }
+
+    /// Unpark `space`'s publication: a new trigger runs it. Its lane-refusal
+    /// record stays until a page publishes.
+    pub fn remove(&mut self, space: SpaceIdentity) {
+        self.entries.remove(&space);
+    }
+
+    /// `space`'s generation left residency: its entry and its lane-refusal
+    /// record end.
+    pub fn forget(&mut self, space: SpaceIdentity) {
+        self.entries.remove(&space);
+        self.stalls.remove(&space);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.stalls.clear();
+    }
+
+    /// Record a lane refusal of `space`'s publication at `now` and answer how
+    /// it is reported.
+    pub fn refused(&mut self, space: SpaceIdentity, now: Instant) -> LaneRefusalReport {
+        let Some(stall) = self.stalls.get_mut(&space) else {
+            self.stalls.insert(
+                space,
+                LaneStall {
+                    since: now,
+                    refusals: 1,
+                    bounds_reported: 0,
+                },
+            );
+            return LaneRefusalReport::Parked;
+        };
+        stall.refusals = stall.refusals.saturating_add(1);
+        let parked = now.saturating_duration_since(stall.since);
+        let bounds = u64::try_from(parked.as_nanos() / self.stall_bound.duration().as_nanos())
+            .unwrap_or(u64::MAX);
+        if bounds > stall.bounds_reported {
+            stall.bounds_reported = bounds;
+            LaneRefusalReport::PastBound {
+                parked,
+                refusals: stall.refusals,
+            }
+        } else {
+            LaneRefusalReport::Refused {
+                parked,
+                refusals: stall.refusals,
+            }
+        }
+    }
+
+    /// `space`'s publication published a page at `now`: answers how long it
+    /// had been parked on lane refusals, `None` when it had not.
+    pub fn published(&mut self, space: SpaceIdentity, now: Instant) -> Option<Resumed> {
+        self.stalls.remove(&space).map(|stall| Resumed {
+            parked: now.saturating_duration_since(stall.since),
+            refusals: stall.refusals,
+        })
+    }
+
+    /// Parked generations.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Generations parked on lane refusals that have published no page since.
+    #[cfg(test)]
+    pub fn stalled(&self) -> usize {
+        self.stalls.len()
+    }
+
+    /// The earliest retry time of any entry; `None` when every entry waits
+    /// for the indexer alone.
+    pub fn next_retry(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter_map(|parked| parked.retry_at)
+            .min()
+    }
+
+    /// Take the entries whose retry time is at or before `now`.
+    pub fn take_due(&mut self, now: Instant) -> Vec<(SpaceIdentity, SlotKey)> {
+        let due: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, parked)| parked.retry_at.is_some_and(|at| at <= now))
+            .map(|(space, parked)| (*space, parked.key))
+            .collect();
+        for (space, _) in &due {
+            self.entries.remove(space);
+        }
+        due
+    }
+
+    /// Take every entry: the indexer announced.
+    pub fn take_all(&mut self) -> Vec<(SpaceIdentity, SlotKey)> {
+        self.entries
+            .drain()
+            .map(|(space, parked)| (space, parked.key))
+            .collect()
+    }
 }
 
 struct Admission {
@@ -119,15 +348,25 @@ impl State {
 }
 
 impl LexicalPublisher {
+    /// A publisher for at most `max_resident` generations. A generation its
+    /// lane keeps refusing is reported again for each service deadline it
+    /// stays unpublished: no request waits that long for it.
     pub fn new(max_resident: NonZeroUsize) -> Self {
         let (run_guard, settled) = flume::bounded(0);
         Self {
             state: Mutex::new(State {
                 pending: HashMap::with_capacity(max_resident.get()),
-                failed: HashMap::with_capacity(max_resident.get()),
+                parked: ParkedPublications::new(
+                    max_resident.get(),
+                    brain_core::deadline::service(),
+                ),
                 running: HashMap::with_capacity(max_resident.get()),
                 run_guard: Some(run_guard),
-                ..State::default()
+                wake: None,
+                rearm: None,
+                stopped: false,
+                #[cfg(test)]
+                finished: 0,
             }),
             abandoned: AtomicU64::new(0),
             settled,
@@ -146,12 +385,16 @@ impl LexicalPublisher {
             tracing::debug!("lexical publisher wake already pending");
         }
         state.wake = Some(notify);
+        let (rearm, rearmed) = flume::bounded(1);
+        if state.parked.next_retry().is_some() && rearm.try_send(()).is_err() {
+            tracing::debug!("lexical publisher retry already pending");
+        }
+        state.rearm = Some(rearm);
         drop(state);
         let ready = owner.lexical.statement_ready().map(|ready| ready.watch());
         let owner = Arc::downgrade(owner);
-        if let Some(ready) = ready {
-            glommio::spawn_local(retry_when_ready(owner.clone(), ready).in_current_span()).detach();
-        }
+        glommio::spawn_local(retry_parked(owner.clone(), ready, rearmed).in_current_span())
+            .detach();
         glommio::spawn_local(dispatch(owner, wake).in_current_span()).detach();
     }
 
@@ -166,7 +409,8 @@ impl LexicalPublisher {
             }
             state.stopped = true;
             state.wake = None;
-            state.failed.clear();
+            state.rearm = None;
+            state.parked.clear();
             let started = state.start_pending();
             state.run_guard = None;
             started
@@ -194,7 +438,7 @@ impl LexicalPublisher {
             return;
         }
         let space = identity.space();
-        state.failed.remove(&space);
+        state.parked.remove(space);
         state.pending.insert(
             space,
             Admission {
@@ -216,7 +460,7 @@ impl LexicalPublisher {
     pub fn withdrawn(&self, space: SpaceIdentity) {
         let mut state = self.state.lock();
         state.pending.remove(&space);
-        state.failed.remove(&space);
+        state.parked.forget(space);
         if let Some(next) = state.running.get_mut(&space) {
             *next = None;
         }
@@ -228,8 +472,57 @@ impl LexicalPublisher {
     pub fn awaits_indexer(&self, space: SpaceIdentity, key: SlotKey) {
         let mut state = self.state.lock();
         if !state.stopped {
-            state.failed.insert(space, key);
+            state.parked.await_indexer(space, key);
         }
+    }
+
+    /// The lane of `space`, the space `key` names, refused a step of its
+    /// publication and its changes stay pending: the publication runs again
+    /// once `retry_after` has passed, or earlier on the indexer's next
+    /// announcement or the space's next admission. Answers how the refusal
+    /// is reported; dropped, answering `None`, once the close has begun.
+    pub fn lane_refused(
+        &self,
+        space: SpaceIdentity,
+        key: SlotKey,
+        retry_after: Duration,
+    ) -> Option<LaneRefusalReport> {
+        let mut state = self.state.lock();
+        if state.stopped {
+            return None;
+        }
+        let now = Instant::now();
+        let report = state.parked.refused(space, now);
+        if !state.parked.retry_at(space, key, now + retry_after) {
+            return Some(report);
+        }
+        if let Some(rearm) = &state.rearm {
+            match rearm.try_send(()) {
+                Ok(()) | Err(flume::TrySendError::Full(())) => {}
+                Err(flume::TrySendError::Disconnected(())) => {
+                    tracing::debug!("lexical publisher retry task stopped");
+                }
+            }
+        }
+        Some(report)
+    }
+
+    /// A page of `space`'s publication published: answers how long it had
+    /// been parked on lane refusals, `None` when it had not.
+    pub fn page_published(&self, space: SpaceIdentity) -> Option<Resumed> {
+        self.state.lock().parked.published(space, Instant::now())
+    }
+
+    /// Generations whose publication waits to run again.
+    #[cfg(test)]
+    pub fn parked(&self) -> usize {
+        self.state.lock().parked.count()
+    }
+
+    /// Generations parked on lane refusals that have published no page since.
+    #[cfg(test)]
+    pub fn stalled(&self) -> usize {
+        self.state.lock().parked.stalled()
     }
 
     /// Recoveries that ran to their end, for tests that wait on one.
@@ -263,8 +556,16 @@ impl LexicalPublisher {
         next
     }
 
-    fn take_failed(&self) -> Vec<(SpaceIdentity, SlotKey)> {
-        self.state.lock().failed.drain().collect()
+    fn next_retry(&self) -> Option<Instant> {
+        self.state.lock().parked.next_retry()
+    }
+
+    fn take_parked(&self, wake: RetryWake) -> Vec<(SpaceIdentity, SlotKey)> {
+        let mut state = self.state.lock();
+        match wake {
+            RetryWake::Announced => state.parked.take_all(),
+            RetryWake::Due => state.parked.take_due(Instant::now()),
+        }
     }
 
     fn start_pending(&self) -> Vec<PublicationRun> {
@@ -290,19 +591,56 @@ async fn dispatch(owner: Weak<SpaceOperations>, wake: flume::Receiver<()>) {
     }
 }
 
-/// On each announcement of the statement indexer, publish again the open
-/// publications of every resident generation whose publication failed.
-async fn retry_when_ready(
+/// Which parked publications a retry takes up.
+#[derive(Clone, Copy)]
+enum RetryWake {
+    /// The statement indexer announced: every parked publication.
+    Announced,
+    /// A retry time passed: the parked publications whose time has come.
+    Due,
+}
+
+/// What ended one wait of the retry task.
+enum RetryWait {
+    Wake(RetryWake),
+    /// A parked publication's retry time moved earlier.
+    Rearmed,
+    /// The indexer's announcements ended; retry times still apply.
+    IndexerGone,
+    /// The close began.
+    Closed,
+}
+
+/// Publish again the parked publications of resident generations: all of
+/// them on each announcement of the statement indexer, and each one refused
+/// by its lane once its retry time has passed. The task sleeps until the
+/// earliest retry time, an announcement or a rearm; it holds no lock across a
+/// wait and ends when the close begins or the owner is gone.
+async fn retry_parked(
     owner: Weak<SpaceOperations>,
-    mut ready: tokio::sync::watch::Receiver<u64>,
+    mut ready: Option<tokio::sync::watch::Receiver<u64>>,
+    rearmed: flume::Receiver<()>,
 ) {
-    while ready.changed().await.is_ok() {
+    loop {
+        let next_retry = match owner.upgrade() {
+            Some(operations) => operations.lexical_publisher.next_retry(),
+            None => return,
+        };
+        let wake = match next_wait(&mut ready, &rearmed, next_retry).await {
+            RetryWait::Wake(wake) => wake,
+            RetryWait::Rearmed => continue,
+            RetryWait::IndexerGone => {
+                ready = None;
+                continue;
+            }
+            RetryWait::Closed => return,
+        };
         let Some(operations) = owner.upgrade() else {
             return;
         };
-        let failed = operations.lexical_publisher.take_failed();
-        let mut retries = Vec::with_capacity(failed.len());
-        for (space, key) in failed {
+        let parked = operations.lexical_publisher.take_parked(wake);
+        let mut retries = Vec::with_capacity(parked.len());
+        for (space, key) in parked {
             let identity = operations
                 .registry
                 .slot(key)
@@ -316,7 +654,7 @@ async fn retry_when_ready(
                 })),
                 None => tracing::debug!(
                     space_id = %space.space().0,
-                    "failed lexical publication left residency; its next admission retries it",
+                    "parked lexical publication left residency; its next admission retries it",
                 ),
             }
         }
@@ -325,6 +663,40 @@ async fn retry_when_ready(
             glommio::spawn_local(publish(owner.clone(), retry).in_current_span()).detach();
         }
     }
+}
+
+/// Wait for the close, an announcement, a rearm or `next_retry`, whichever
+/// comes first; the close wins a tie.
+async fn next_wait(
+    ready: &mut Option<tokio::sync::watch::Receiver<u64>>,
+    rearmed: &flume::Receiver<()>,
+    next_retry: Option<Instant>,
+) -> RetryWait {
+    let rearm = async {
+        match rearmed.recv_async().await {
+            Ok(()) => RetryWait::Rearmed,
+            Err(flume::RecvError::Disconnected) => RetryWait::Closed,
+        }
+    };
+    let announced = async {
+        match ready.as_mut() {
+            Some(ready) => match ready.changed().await {
+                Ok(()) => RetryWait::Wake(RetryWake::Announced),
+                Err(_) => RetryWait::IndexerGone,
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let due = async {
+        match next_retry {
+            Some(at) => {
+                glommio::timer::sleep(at.saturating_duration_since(Instant::now())).await;
+                RetryWait::Wake(RetryWake::Due)
+            }
+            None => std::future::pending().await,
+        }
+    };
+    futures_lite::future::or(rearm, futures_lite::future::or(announced, due)).await
 }
 
 /// Publish a resident generation's pending changes, one page at a time,
@@ -377,7 +749,7 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
         })
         .await;
         match settled {
-            Some(Ok(())) => {}
+            Some(Ok(())) => resumed(owner, admission),
             None => return,
             Some(Err(failure)) => return stopped(owner, admission, &failure),
         }
@@ -415,17 +787,143 @@ async fn on_lane<T>(
         Ok(()) => answer.await.ok(),
         Err(ContinuationRefusal::Stale) => None,
         Err(ContinuationRefusal::Backpressure(refusal)) => {
-            if let Some(operations) = owner.upgrade() {
-                operations
-                    .lexical_publisher
-                    .awaits_indexer(admission.identity.space(), admission.key);
+            let retry_after_ms = refusal.retry_after_ms().get();
+            let report = owner.upgrade().and_then(|operations| {
+                operations.lexical_publisher.lane_refused(
+                    admission.identity.space(),
+                    admission.key,
+                    Duration::from_millis(u64::from(retry_after_ms)),
+                )
+            });
+            if let Some(report) = report {
+                report_lane_refusal(
+                    owner,
+                    admission,
+                    report,
+                    retry_after_ms,
+                    refusal.cause().as_str(),
+                )
+                .await;
             }
+            None
+        }
+    }
+}
+
+/// Log one lane refusal of `admission`'s publication at the level `report`
+/// carries. A warning names the generation's pending changes.
+async fn report_lane_refusal(
+    owner: &Weak<SpaceOperations>,
+    admission: &Admission,
+    report: LaneRefusalReport,
+    retry_after_ms: u32,
+    cause: &'static str,
+) {
+    let space = admission.identity.space();
+    let space_id = space.space().0;
+    let generation = space.generation();
+    let pending_changes = if report.level() == tracing::Level::WARN {
+        pending_change_count(owner, admission).await
+    } else {
+        None
+    };
+    match report {
+        LaneRefusalReport::Parked => {
             tracing::warn!(
-                space_id = %admission.identity.space().space().0,
-                retry_after_ms = refusal.retry_after_ms().get(),
-                "lexical publication refused by a full lane; the indexer's next \
-                 announcement or the space's next admission publishes its pending changes",
+                space_id = %space_id,
+                %generation,
+                retry_after_ms,
+                pending_changes,
+                cause,
+                "lexical publication parked: the space's lane refused it; its \
+                 committed statements stay out of the statement index until it \
+                 publishes",
             );
+        }
+        LaneRefusalReport::PastBound { parked, refusals } => {
+            tracing::warn!(
+                space_id = %space_id,
+                %generation,
+                retry_after_ms,
+                parked_ms = duration_ms(parked),
+                refusals,
+                pending_changes,
+                cause,
+                "lexical publication still parked past the service deadline: the \
+                 space's lane keeps refusing it",
+            );
+        }
+        LaneRefusalReport::Refused { parked, refusals } => tracing::debug!(
+            space_id = %space_id,
+            %generation,
+            retry_after_ms,
+            parked_ms = duration_ms(parked),
+            refusals,
+            cause,
+            "lexical publication refused again by its lane; it runs again after \
+             the retry hint, or earlier on the indexer's next announcement or the \
+             space's next admission",
+        ),
+    }
+}
+
+/// A page of `admission`'s publication published; a generation that had
+/// parked on lane refusals reports how long.
+fn resumed(owner: &Weak<SpaceOperations>, admission: &Admission) {
+    let space = admission.identity.space();
+    let Some(resumed) = owner
+        .upgrade()
+        .and_then(|operations| operations.lexical_publisher.page_published(space))
+    else {
+        return;
+    };
+    tracing::info!(
+        space_id = %space.space().0,
+        generation = %space.generation(),
+        parked_ms = duration_ms(resumed.parked()),
+        refusals = resumed.refusals(),
+        "lexical publication resumed after its lane refused it",
+    );
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The generation's pending lexical changes, counted from table metadata on
+/// the blocking pool; `None` when it is no longer resident or its records
+/// cannot be read.
+async fn pending_change_count(owner: &Weak<SpaceOperations>, admission: &Admission) -> Option<u64> {
+    let space = admission.identity.space();
+    let published = owner
+        .upgrade()?
+        .registry
+        .resident(admission.key)
+        .filter(|published| published.identity() == space)?;
+    let read = match published.read() {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::debug!(space_id = %space.space().0, %error, "pending lexical changes not counted");
+            return None;
+        }
+    };
+    let span = tracing::Span::current();
+    let counted = brain_blocking::spawn(move || {
+        span.in_scope(|| {
+            read.records().with_scoped_snapshot(
+                |error| error.to_string(),
+                |txn, _| {
+                    brain_metadata::pending_lexical_change_count(txn)
+                        .map_err(|error| error.to_string())
+                },
+            )
+        })
+    })
+    .await;
+    match counted {
+        Ok(count) => Some(count),
+        Err(error) => {
+            tracing::debug!(space_id = %space.space().0, %error, "pending lexical changes not counted");
             None
         }
     }

@@ -80,6 +80,10 @@ use gate::ConnectionGate;
 mod in_flight;
 use in_flight::{InFlightSet, TerminalClaim};
 
+#[path = "tasks.rs"]
+mod tasks;
+pub use tasks::{ConnectionTasks, TaskDrain};
+
 const PRE_AUTH_MAX_PAYLOAD_BYTES: u32 = 64 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -427,6 +431,7 @@ pub struct ConnectionListener {
 /// observable via [`Self::local_addr`] before [`Self::serve`] is awaited.
 pub struct BoundConnectionListener {
     gate: ConnectionGate,
+    tasks: ConnectionTasks,
     listener: TcpListener,
     local_addr: SocketAddr,
     tls: Option<Arc<ServerConfig>>,
@@ -435,6 +440,11 @@ pub struct BoundConnectionListener {
     metrics: Arc<ConnectionMetrics>,
     limits: ConnectionLimits,
     shutdown: ShutdownSignal,
+    /// Tells this listener's connections to drain. Fired only once the
+    /// listener has stopped accepting, so a connection never drains while
+    /// the listener still admits new ones.
+    stop_connections: ShutdownTrigger,
+    connections_stopping: ShutdownSignal,
     loopback_confidential: bool,
 }
 
@@ -493,8 +503,10 @@ impl ConnectionListener {
             self.limits.max_connections,
             self.limits.max_connections_per_ip,
         );
+        let (stop_connections, connections_stopping) = ShutdownSignal::channel();
         Ok(BoundConnectionListener {
             gate,
+            tasks: ConnectionTasks::new(),
             listener,
             local_addr,
             tls: self.tls,
@@ -503,6 +515,8 @@ impl ConnectionListener {
             metrics: self.metrics,
             limits: self.limits,
             shutdown: self.shutdown,
+            stop_connections,
+            connections_stopping,
             loopback_confidential: self.loopback_confidential,
         })
     }
@@ -516,14 +530,14 @@ impl BoundConnectionListener {
         self.local_addr
     }
 
-    /// Shared admission counters for the bound listener.
-    #[must_use]
-    pub fn connection_gate(&self) -> ConnectionGate {
-        self.gate.clone()
-    }
-
-    /// Serve until the shutdown signal fires. Established connections
-    /// drain independently after the accept loop returns.
+    /// Serve until the shutdown signal fires, then stop.
+    ///
+    /// Stopping closes the socket so nothing more is accepted, then tells
+    /// every connection to drain: each finishes or refuses its admitted
+    /// requests within [`ConnectionLimits::shutdown_budget`], and connection
+    /// work still running at that deadline is cancelled. When this returns, no task
+    /// started for a connection is left, so nothing the connections held —
+    /// shard handles, space stores, sockets — is still held by them.
     pub async fn serve(mut self) -> io::Result<SocketAddr> {
         let local_addr = self.local_addr;
         debug!(addr = %local_addr, "connection listener accepting");
@@ -534,7 +548,12 @@ impl BoundConnectionListener {
             tokio::select! {
                 biased;
                 () = self.shutdown.recv() => {
-                    debug!(addr = %local_addr, "connection listener shutdown signalled");
+                    let Self { gate, tasks, listener, limits, stop_connections, .. } = self;
+                    drop(listener);
+                    let connections = gate.live_total();
+                    stop_connections.signal();
+                    let drain = tasks.drain(Instant::now() + limits.shutdown_budget()).await;
+                    ListenerStop { addr: local_addr, connections, drain }.log();
                     return Ok(local_addr);
                 }
                 accepted = self.listener.accept() => {
@@ -562,7 +581,7 @@ impl BoundConnectionListener {
                         }
                     };
                     let acceptor = acceptor.clone();
-                    let shutdown = self.shutdown.clone();
+                    let shutdown = self.connections_stopping.clone();
                     let limits = self.limits.clone();
                     let topology = self.topology.clone();
                     let event_hub = self.event_hub.clone();
@@ -574,7 +593,8 @@ impl BoundConnectionListener {
                     metrics.total.fetch_add(1, Ordering::Relaxed);
                     metrics.active.fetch_add(1, Ordering::Relaxed);
                     let auth_deadline = tokio::time::Instant::now() + limits.auth_timeout;
-                    tokio::spawn(async move {
+                    let tasks = self.tasks.clone();
+                    self.tasks.spawn(async move {
                         let _guard = ConnectionGuard {
                             metrics: metrics.clone(),
                         };
@@ -593,7 +613,8 @@ impl BoundConnectionListener {
                                     // TLS: the transport protects its contents,
                                     // so this connection may carry a secret.
                                     serve_connection(
-                                        tls_stream, topology, event_hub, shutdown, metrics.clone(),
+                                        tls_stream, topology, event_hub,
+                                        ConnectionLifetime { shutdown, tasks }, metrics.clone(),
                                         Channel { limits: &limits, auth_deadline, confidential: true },
                                     )
                                     .await
@@ -615,7 +636,8 @@ impl BoundConnectionListener {
                                 // there is no network path to read it from,
                                 // unless a same-host forwarder fronts the port.
                                 serve_connection(
-                                    stream, topology, event_hub, shutdown, metrics.clone(),
+                                    stream, topology, event_hub,
+                                    ConnectionLifetime { shutdown, tasks }, metrics.clone(),
                                     Channel { limits: &limits, auth_deadline, confidential: loopback_confidential && peer_ip.is_loopback() },
                                 )
                                 .await
@@ -667,24 +689,76 @@ struct Channel<'a> {
     confidential: bool,
 }
 
+/// How a connection ends: the listener's stop signal, and the listener's
+/// task set that every task started for the connection joins.
+struct ConnectionLifetime {
+    shutdown: ShutdownSignal,
+    tasks: ConnectionTasks,
+}
+
+/// What the data listener's stop did: the connections live when it stopped
+/// accepting, and how draining their tasks ended.
+struct ListenerStop {
+    addr: SocketAddr,
+    connections: usize,
+    drain: TaskDrain,
+}
+
+impl ListenerStop {
+    fn log(&self) {
+        let Self {
+            addr,
+            connections,
+            drain:
+                TaskDrain {
+                    live_at_stop,
+                    cancelled,
+                    elapsed_ms,
+                },
+        } = *self;
+        if cancelled == 0 {
+            info!(
+                role = "data",
+                %addr,
+                connections,
+                tasks = live_at_stop,
+                cancelled,
+                elapsed_ms,
+                "listener stopped"
+            );
+        } else {
+            warn!(
+                role = "data",
+                %addr,
+                connections,
+                tasks = live_at_stop,
+                cancelled,
+                elapsed_ms,
+                "listener stopped; connection tasks cancelled at the drain deadline"
+            );
+        }
+    }
+}
+
 async fn serve_connection<S>(
     stream: S,
     topology: Topology,
     event_hub: ShardEventHub,
-    shutdown: ShutdownSignal,
+    lifetime: ConnectionLifetime,
     metrics: Arc<ConnectionMetrics>,
     channel: Channel<'_>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let ConnectionLifetime { shutdown, tasks } = lifetime;
     let limits = channel.limits;
     let (mut read_half, write_half) = split(stream);
     let (frame_tx, frame_rx) = flume::bounded::<OutgoingFrame>(limits.outgoing_capacity);
     let (writer_end, writer_done) = oneshot::channel();
     let writer_metrics = metrics.clone();
     let write_timeout = limits.write_timeout;
-    let mut writer = tokio::spawn(
+    let mut writer = tasks.spawn(
         async move {
             let result = writer_loop(write_half, &frame_rx, writer_metrics, write_timeout).await;
             let end = match &result {
@@ -703,6 +777,7 @@ where
     let subscriptions = Arc::new(SubscriptionRegistry::new(
         event_hub,
         limits.max_concurrent_subscriptions as usize,
+        tasks.clone(),
     ));
 
     let ReceiverExit {
@@ -716,7 +791,10 @@ where
         &mut read_half,
         &topology,
         channel,
-        &mut shutdown,
+        Lifetime {
+            shutdown: &mut shutdown,
+            tasks: &tasks,
+        },
         ReceiverWriter {
             frame_tx: &frame_tx,
             done: writer_done,
@@ -824,17 +902,20 @@ where
     }
 }
 
-fn observe_writer(result: Result<io::Result<()>, tokio::task::JoinError>, connection_id: [u8; 16]) {
+fn observe_writer(
+    result: Result<Option<io::Result<()>>, tokio::task::JoinError>,
+    connection_id: [u8; 16],
+) {
     let connection_id = uuid::Uuid::from_bytes(connection_id);
     match result {
-        Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+        Ok(Some(Err(error))) if error.kind() == io::ErrorKind::TimedOut => {
             debug!(%connection_id, "connection frame write timed out");
         }
-        Ok(Err(error)) => debug!(%connection_id, %error, "connection frame write failed"),
+        Ok(Some(Err(error))) => debug!(%connection_id, %error, "connection frame write failed"),
         Err(error) if !error.is_cancelled() => {
             debug!(%connection_id, %error, "connection writer task failed");
         }
-        Ok(Ok(())) | Err(_) => {}
+        Ok(Some(Ok(())) | None) | Err(_) => {}
     }
 }
 
@@ -983,8 +1064,14 @@ struct ReceiverExit {
     connection_id: [u8; 16],
     opened_txn: bool,
     in_flight: InFlightSet,
-    subscribe_setups: JoinSet<()>,
+    subscribe_setups: JoinSet<Option<()>>,
     subscription_slots: HashMap<u32, watch::Receiver<bool>>,
+}
+
+/// [`ConnectionLifetime`] as the receiver loop borrows it.
+struct Lifetime<'a> {
+    shutdown: &'a mut ShutdownSignal,
+    tasks: &'a ConnectionTasks,
 }
 
 struct ReceiverWriter<'a> {
@@ -996,7 +1083,7 @@ async fn receiver_loop<R>(
     read: &mut R,
     topology: &Topology,
     channel: Channel<'_>,
-    shutdown: &mut ShutdownSignal,
+    Lifetime { shutdown, tasks }: Lifetime<'_>,
     ReceiverWriter { frame_tx, mut done }: ReceiverWriter<'_>,
     subscriptions: &Arc<SubscriptionRegistry>,
     metrics: Arc<ConnectionMetrics>,
@@ -1022,10 +1109,10 @@ where
     let request_limit = limits.max_concurrent_requests.max(1) as usize;
     let op_limiter = Arc::new(Semaphore::new(request_limit));
 
-    let mut in_flight = InFlightSet::new(request_limit, op_limiter.clone());
+    let mut in_flight = InFlightSet::new(request_limit, op_limiter.clone(), tasks.clone());
 
     // Dropping the setup task set aborts in-flight work on connection exit.
-    let mut subscribe_setups = JoinSet::<()>::new();
+    let mut subscribe_setups = JoinSet::<Option<()>>::new();
     let mut subscription_slots = HashMap::new();
 
     // The receiver loop owns the routing table. The sender stays alive for
@@ -1251,7 +1338,7 @@ where
                                     },
                                 );
                                 subscription_slots.insert(stream_id, cancel.clone());
-                                subscribe_setups.spawn(async move {
+                                subscribe_setups.spawn(tasks.track(async move {
                                             let reply = tokio::select! {
                                                 biased;
                                                 result = cancel.wait_for(|cancelled| *cancelled) => {
@@ -1281,7 +1368,7 @@ where
                                                 }
                                             }
                                             drop(permit);
-                                        }.in_current_span());
+                                        }.in_current_span()));
                             }
                             Err(error) => {
                                 counts.record_ingress_refusal(Opcode::SubscribeReq.as_u16());
@@ -2084,7 +2171,10 @@ mod tests {
                 tokio::io::join(read, write),
                 topology,
                 ShardEventHub::spawn(&[]),
-                shutdown,
+                ConnectionLifetime {
+                    shutdown,
+                    tasks: ConnectionTasks::new(),
+                },
                 metrics.clone(),
                 Channel {
                     limits: &limits,
@@ -2102,6 +2192,92 @@ mod tests {
                 .each_ref()
                 .map(|count| count.load(Ordering::Relaxed)),
             [0, 0, 0, 0, 1],
+        );
+    }
+
+    /// When the listener's serve returns, it accepts nothing more and every
+    /// connection it accepted has ended, round after round, with each
+    /// connection mid-handshake and its peer still holding the socket open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_listener_has_ended_every_connection_it_accepted() {
+        use brain_protocol::connection::handshake::{
+            AuthMethod, HelloCapabilities, HelloPayload, ServerCapabilities,
+        };
+        use brain_protocol::envelope::request::RequestBody;
+
+        let dir = tempfile::tempdir().expect("key store directory");
+        let auth_store =
+            Arc::new(crate::auth::AuthStore::open(dir.path().join("keys.redb")).unwrap());
+        for round in 0..20 {
+            let topology = Topology {
+                boot_nonce: crate::shard::BootNonce::from_clock(),
+                connection_sequence: Arc::new(AtomicU64::new(1)),
+                shards: Arc::default(),
+                routing: Arc::new(arc_swap::ArcSwap::from_pointee(
+                    crate::routing::RoutingTable::new(1, HashMap::new()).expect("routing table"),
+                )),
+                server_caps: Arc::new(ServerCapabilities::streaming_only(
+                    "brain-server/stop-test",
+                    vec![AuthMethod::Token],
+                )),
+                request_metrics: Arc::default(),
+                auth_store: Arc::clone(&auth_store),
+            };
+            let metrics = Arc::new(ConnectionMetrics::default());
+            let (trigger, shutdown) = ShutdownSignal::channel();
+            let bound = ConnectionListener::new(
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+                topology,
+                metrics.clone(),
+                ConnectionLimits::default(),
+                shutdown,
+            )
+            .bind()
+            .expect("bind listener");
+            let addr = bound.local_addr();
+            let serving = tokio::spawn(bound.serve());
+
+            let mut peers = Vec::new();
+            for _ in 0..3 {
+                let mut peer = TcpStream::connect(addr).await.expect("connect");
+                let hello = RequestBody::Hello(HelloPayload {
+                    client_id: "stop-tester".into(),
+                    protocol_version: brain_protocol::PROTOCOL_VERSION,
+                    capabilities: HelloCapabilities { streaming: true },
+                });
+                peer.write_all(
+                    &Frame::new(Opcode::Hello.as_u16(), 1 << 7, 0, hello.encode()).encode(),
+                )
+                .await
+                .expect("send HELLO");
+                let mut header = [0u8; HEADER_SIZE];
+                peer.read_exact(&mut header).await.expect("WELCOME arrives");
+                peers.push(peer);
+            }
+            assert_eq!(metrics.active.load(Ordering::Relaxed), 3);
+
+            trigger.signal();
+            tokio::time::timeout(Duration::from_secs(5), serving)
+                .await
+                .expect("stop returns within its budget")
+                .expect("listener task")
+                .expect("listener stops cleanly");
+            assert_eq!(
+                metrics.active.load(Ordering::Relaxed),
+                0,
+                "round {round}: a connection outlived the listener's stop"
+            );
+            assert!(
+                TcpStream::connect(addr).await.is_err(),
+                "round {round}: the stopped listener still accepts"
+            );
+            drop(peers);
+        }
+        assert_eq!(
+            Arc::strong_count(&auth_store),
+            1,
+            "no connection still holds the key store"
         );
     }
 

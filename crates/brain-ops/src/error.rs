@@ -1074,12 +1074,18 @@ mod tests {
         use std::num::NonZeroUsize;
 
         type AdmissionCase = (fn() -> StoreAdmission, &'static str);
-        let cases: [AdmissionCase; 2] = [
+        let cases: [AdmissionCase; 3] = [
             (
                 || StoreAdmission::Saturated {
                     capacity: NonZeroUsize::new(17).unwrap(),
                 },
                 "namespace store capacity of 17 is saturated",
+            ),
+            (
+                || StoreAdmission::Deadline {
+                    capacity: NonZeroUsize::new(17).unwrap(),
+                },
+                "no namespace store slot of 17 was released before the request deadline",
             ),
             (
                 || {

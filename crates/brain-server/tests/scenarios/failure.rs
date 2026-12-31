@@ -3,8 +3,11 @@
 //!
 //! The composer's output is input Brain validates, never a guarantee:
 //! - an empty document derives nothing and the write settles;
-//! - an unreadable document (not JSON, no `assertions`) halts extraction with
-//!   `InvalidData`, reported once on the stage stream and in SPACE_STATUS;
+//! - an unreadable document (not JSON, no `assertions`) may read on another
+//!   attempt, so it is retried up to the extractor's attempts and then halts
+//!   with `RetryExhausted`, reported once on the stage stream and in
+//!   SPACE_STATUS, its receipt keeping the unreadable output as the last
+//!   failure;
 //! - a fact missing a required field, or quoting words the memory does not
 //!   hold, is refused alone and derives nothing; a role quoting an absent
 //!   name creates no entity;
@@ -21,6 +24,7 @@
 //! from the lexical lanes and says it is degraded; once the embedder answers
 //! again, recall is whole.
 
+use brain_core::nodes::assertion_derivation::ComposeFailure;
 use brain_protocol::ops::subscribe::LifecycleState;
 use brain_protocol::{LifecycleFailureCause, LifecycleStage, RecallDegradedWire};
 use serde_json::{json, Value};
@@ -144,6 +148,23 @@ async fn assert_halted(lab: &mut Lab, written: &Written, cause: LifecycleFailure
     assert_eq!(failure.memory_id, Some(written.memory));
 }
 
+/// Panics unless composer output that is not a document of the response
+/// shape was asked for on every attempt, the write then halted as retries
+/// exhausted, and its receipt keeps the unreadable output as the last failure.
+async fn assert_unreadable_output_exhausted(lab: &mut Lab, written: &Written) {
+    assert_halted(lab, written, LifecycleFailureCause::RetryExhausted).await;
+    assert_eq!(
+        lab.composer.calls_for(REPAIRS),
+        ATTEMPTS as usize,
+        "unreadable output is retried up to the extractor's attempts"
+    );
+    assert_eq!(
+        lab.compose_failure(written.memory).await,
+        Some(ComposeFailure::InvalidOutput),
+        "the receipt keeps the last failure's cause"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_composition_settles_with_nothing_derived() {
     let mut lab = Lab::boot(Setup::default()).await;
@@ -160,7 +181,7 @@ async fn an_empty_composition_settles_with_nothing_derived() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unreadable_composer_output_halts_extraction_as_invalid_data() {
+async fn unreadable_composer_output_is_retried_then_halts_as_retry_exhausted_keeping_the_cause() {
     let mut lab = Lab::boot(Setup::default().compose_attempts(ATTEMPTS)).await;
     let written = lab
         .write_reply(
@@ -168,7 +189,7 @@ async fn unreadable_composer_output_halts_extraction_as_invalid_data() {
             Reply::Content("I could not find any facts in this note, sorry!".into()),
         )
         .await;
-    assert_halted(&mut lab, &written, LifecycleFailureCause::InvalidData).await;
+    assert_unreadable_output_exhausted(&mut lab, &written).await;
     assert_nothing_derived(&mut lab).await;
     assert_recallable(&mut lab, &written).await;
     lab.stop().await;
@@ -379,7 +400,8 @@ async fn recall_is_whole_again_once_the_embedder_answers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_document_without_assertions_derives_nothing_and_is_reported() {
+async fn a_document_without_assertions_is_retried_then_halts_as_retry_exhausted_keeping_the_cause()
+{
     let mut lab = Lab::boot(Setup::default().compose_attempts(ATTEMPTS)).await;
     let written = lab
         .write_reply(
@@ -387,7 +409,7 @@ async fn a_document_without_assertions_derives_nothing_and_is_reported() {
             Reply::Document(json!({"names": [{"name": "Ines Okafor", "kind": "person"}]})),
         )
         .await;
-    assert_halted(&mut lab, &written, LifecycleFailureCause::InvalidData).await;
+    assert_unreadable_output_exhausted(&mut lab, &written).await;
     assert_nothing_derived(&mut lab).await;
     lab.stop().await;
 }

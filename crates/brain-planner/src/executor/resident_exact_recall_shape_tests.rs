@@ -7,11 +7,53 @@ use brain_index::RankedItemId;
 use brain_metadata::sets::{DatedCitation, MemberRole};
 
 use super::super::membership::{
-    ClaimStanding, HeldClaim, HeldPopulation, Membership, MembershipCue,
+    ClaimStanding, HeldClaim, HeldPopulation, Membership, MembershipCue, TopicFloor,
 };
-use super::{shape, BoundAnswer, RecallShape, ShapeBasis, ShapedPage};
+use super::{BoundAnswer, LaneReach, RecallShape, ShapeBasis, ShapedPage, SCORE_PRECISION};
 use crate::retrieval::fusion::{FusedItem, RetrieverContribution, DEFAULT_K};
 use crate::retrieval::router::Retriever;
+
+/// Shapes `ranks` where no lane reached any memory through a structural
+/// binding to the cue: every lane admission is by similarity.
+fn shape(
+    ranks: Vec<FusedItem>,
+    membership: Option<&Membership>,
+    history: &[(MemoryId, MemoryId)],
+    bound: BoundAnswer,
+    rrf_k: u32,
+    in_window: &HashSet<MemoryId>,
+) -> ShapedPage {
+    super::shape(
+        ranks,
+        membership,
+        history,
+        bound,
+        rrf_k,
+        &LaneReach::default(),
+        in_window,
+    )
+}
+
+/// Shapes `ranks` where a lane reached the `exactly_bound` memories through
+/// a structural binding to the cue, such as a question asking about the
+/// cue's entity.
+fn shape_bound(
+    ranks: Vec<FusedItem>,
+    membership: Option<&Membership>,
+    bound: BoundAnswer,
+    exactly_bound: &HashSet<MemoryId>,
+    in_window: &HashSet<MemoryId>,
+) -> ShapedPage {
+    super::shape(
+        ranks,
+        membership,
+        &[],
+        bound,
+        DEFAULT_K,
+        &LaneReach::new(exactly_bound.clone()),
+        in_window,
+    )
+}
 
 /// Page sizes a caller may ask for, from below any answer to far above it.
 const TOP_KS: [usize; 4] = [1, 3, 10, 1000];
@@ -1002,4 +1044,411 @@ fn a_window_naming_the_second_of_two_standouts_never_drops_the_first() {
             assert_eq!(held[..2], [second, first]);
         }
     }
+}
+
+/// A memory no claim of the bound entity cites that a lane sets apart above
+/// an ordinary ranking: an answered question naming the entity, or a note
+/// about a look-alike entity.
+fn standout_beside_members(standout: MemoryId, membership: &Membership) -> Vec<FusedItem> {
+    let mut ranks = vec![lane_item(standout, 0.090)];
+    ranks.extend(ordinary_lane(&[]));
+    with_members(ranks, membership)
+}
+
+/// One admitted member claim of `holder`, the rest of its claims off topic.
+fn one_member(holder: EntityId, topical: u32, other: u32) -> Membership {
+    let mut claims = vec![claim(holder, 0, topical, 0.74)];
+    claims.extend(off_topic(holder, other, 1));
+    let membership = judged(holder, claims);
+    assert_eq!(membership.admitted().count(), 1);
+    membership
+}
+
+#[test]
+fn an_exactly_bound_lane_memory_backing_no_member_claim_competes_with_the_member() {
+    for (holder, topical, other) in [
+        (PATIENT, PRESCRIBED, ATTENDED),
+        (SERVICE, SUFFERED, DEPLOYED),
+        (STORE, RECALLED, STOCKED),
+    ] {
+        let membership = one_member(holder, topical, other);
+        let competing = background(40);
+        for bound in [BoundAnswer::Open, SINGLE] {
+            let shaped = shape_bound(
+                standout_beside_members(competing, &membership),
+                Some(&membership),
+                bound,
+                &HashSet::from([competing]),
+                &no_window(),
+            );
+            assert_eq!(shaped.account().shape(), RecallShape::Multi, "{bound:?}");
+            assert_eq!(shaped.account().basis(), ShapeBasis::Evidence);
+            assert_eq!(page(&shaped), [memory(holder, 0), competing]);
+            assert_eq!(shaped.admitted(), [memory(holder, 0), competing]);
+            assert_eq!(capped(&shaped, 1), [memory(holder, 0)], "top_k only caps");
+            for top_k in [10, 1000] {
+                assert_eq!(capped(&shaped, top_k), page(&shaped), "top_k {top_k}");
+            }
+            let listings = membership.listings(|claim| shaped.lists(claim));
+            assert_eq!(listings.len(), 1);
+            assert_eq!(listings[0].members().len(), 1, "only the member is listed");
+        }
+    }
+}
+
+#[test]
+fn a_lane_memory_admitted_by_similarity_alone_never_competes_with_the_member() {
+    for (holder, topical, other) in [
+        (PATIENT, PRESCRIBED, ATTENDED),
+        (SERVICE, SUFFERED, DEPLOYED),
+        (STORE, RECALLED, STOCKED),
+    ] {
+        let membership = one_member(holder, topical, other);
+        let similar = background(40);
+        for bound in [BoundAnswer::Open, SINGLE] {
+            let shaped = shape(
+                standout_beside_members(similar, &membership),
+                Some(&membership),
+                &[],
+                bound,
+                DEFAULT_K,
+                &no_window(),
+            );
+            assert_eq!(shaped.account().shape(), RecallShape::Single, "{bound:?}");
+            assert_eq!(shaped.account().lane_admitted(), 1);
+            assert_eq!(page(&shaped), [memory(holder, 0)]);
+            for top_k in TOP_KS {
+                assert!(!capped(&shaped, top_k).contains(&similar), "top_k {top_k}");
+            }
+            // It stays admitted for the recall's judgements, as before.
+            assert_eq!(shaped.admitted(), [memory(holder, 0), similar]);
+        }
+    }
+}
+
+#[test]
+fn an_exactly_bound_lane_memory_of_an_unadmitted_claim_competes_with_the_member() {
+    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (FIRM, FILED, HIRED)] {
+        let membership = one_member(holder, topical, other);
+        // The lane sets apart the memory of an off-topic claim membership
+        // left out: no admitted member accounts for it.
+        let off = memory(holder, 3);
+        let ranks = standout_beside_members(off, &membership);
+        let shaped = shape_bound(
+            ranks.clone(),
+            Some(&membership),
+            BoundAnswer::Open,
+            &HashSet::from([off]),
+            &no_window(),
+        );
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        assert_eq!(page(&shaped), [memory(holder, 0), off]);
+
+        let similar = shape(
+            ranks,
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
+        assert_eq!(similar.account().shape(), RecallShape::Single);
+        assert_eq!(page(&similar), [memory(holder, 0)]);
+    }
+}
+
+#[test]
+fn a_member_whose_memory_is_the_lane_standout_is_a_single_answer() {
+    for (holder, topical, other) in [(SERVICE, SUFFERED, DEPLOYED), (STORE, RECALLED, STOCKED)] {
+        let membership = one_member(holder, topical, other);
+        let answer = memory(holder, 0);
+        for exactly_bound in [HashSet::new(), HashSet::from([answer])] {
+            let shaped = shape_bound(
+                standout_beside_members(answer, &membership),
+                Some(&membership),
+                BoundAnswer::Open,
+                &exactly_bound,
+                &no_window(),
+            );
+            assert_eq!(shaped.account().shape(), RecallShape::Single);
+            assert_eq!(shaped.account().basis(), ShapeBasis::Evidence);
+            assert_eq!(shaped.account().lane_admitted(), 1);
+            assert_eq!(page(&shaped), [answer]);
+            assert_eq!(shaped.admitted(), [answer]);
+        }
+    }
+}
+
+#[test]
+fn a_restated_member_takes_one_group_beside_look_alike_memories() {
+    for (holder, topical, other) in [(STORE, RECALLED, STOCKED), (FIRM, FILED, HIRED)] {
+        // One claim said twice: both memories cite it.
+        let (said, restated) = (memory(holder, 0), memory(holder, 91));
+        let mut claims = vec![cited_also_by(claim(holder, 0, topical, 0.74), restated)];
+        claims.extend(off_topic(holder, other, 1));
+        let membership = judged(holder, claims);
+        // The lanes set apart both statements and two look-alike memories.
+        let look_alikes = [background(41), background(42)];
+        let mut ranks = vec![
+            lane_item(said, 0.092),
+            lane_item(restated, 0.091),
+            lane_item(look_alikes[0], 0.090),
+            lane_item(look_alikes[1], 0.089),
+        ];
+        ranks.extend(ordinary_lane(&[]));
+        let ranks = with_members(ranks, &membership);
+        // A lane reached both statements through the entity the cue names.
+        let shaped = shape_bound(
+            ranks,
+            Some(&membership),
+            BoundAnswer::Open,
+            &HashSet::from([said, restated]),
+            &no_window(),
+        );
+        assert_eq!(shaped.account().shape(), RecallShape::Single);
+        assert_eq!(shaped.account().member_groups(), 1);
+        assert_eq!(page(&shaped), [said, restated], "one group, no look-alike");
+    }
+}
+
+#[test]
+fn an_exactly_bound_memory_no_lane_admits_never_competes_or_joins_the_page() {
+    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (FIRM, FILED, HIRED)] {
+        let membership = one_member(holder, topical, other);
+        let unadmitted = background(3);
+        for exactly_bound in [HashSet::new(), HashSet::from([unadmitted])] {
+            let shaped = shape_bound(
+                with_members(ordinary_lane(&[]), &membership),
+                Some(&membership),
+                BoundAnswer::Open,
+                &exactly_bound,
+                &no_window(),
+            );
+            assert_eq!(shaped.account().lane_admitted(), 0);
+            assert_eq!(shaped.account().shape(), RecallShape::Single);
+            assert_eq!(page(&shaped), [memory(holder, 0)]);
+            assert_eq!(shaped.admitted(), [memory(holder, 0)]);
+            for top_k in TOP_KS {
+                assert_eq!(capped(&shaped, top_k), [memory(holder, 0)], "top_k {top_k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bound_lookup_with_a_bound_fact_stays_single_beside_an_exactly_bound_lane_memory() {
+    for (holder, topical, other) in [(SERVICE, SUFFERED, DEPLOYED), (FIRM, FILED, HIRED)] {
+        let mut claims = vec![claim(holder, 0, topical, 0.74)];
+        claims.extend(off_topic(holder, other, 1));
+        let membership = judged_under(
+            &MembershipCue::new(vec![PredicateId::from(topical)], None),
+            holder,
+            claims,
+        );
+        let competing = background(40);
+        let shaped = shape_bound(
+            standout_beside_members(competing, &membership),
+            Some(&membership),
+            SINGLE,
+            &HashSet::from([competing]),
+            &no_window(),
+        );
+        assert_eq!(shaped.account().shape(), RecallShape::Single);
+        assert_eq!(shaped.account().basis(), ShapeBasis::Intent);
+        assert_eq!(page(&shaped), [memory(holder, 0)]);
+        assert_eq!(shaped.admitted(), [memory(holder, 0), competing]);
+    }
+}
+
+#[test]
+fn an_exactly_bound_memory_of_another_member_competes_with_a_top_member_set_apart_by_topic() {
+    for (holder, topical, other) in [(PATIENT, PRESCRIBED, ATTENDED), (STORE, RECALLED, STOCKED)] {
+        let mut claims: Vec<HeldClaim> = [0.95, 0.62, 0.60, 0.58, 0.61, 0.59]
+            .iter()
+            .enumerate()
+            .map(|(slot, &topic)| claim(holder, slot as u8, topical, topic))
+            .collect();
+        claims.extend(off_topic(holder, other, 6));
+        let membership = judged(holder, claims);
+        let members = membership.admitted().count();
+        assert!(members > 2, "{members} admitted members");
+
+        let quiet = shape(
+            with_members(ordinary_lane(&[]), &membership),
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
+        assert_eq!(quiet.account().shape(), RecallShape::Single);
+        assert_eq!(page(&quiet), [memory(holder, 0)]);
+
+        let second = memory(holder, 2);
+        let ranks = standout_beside_members(second, &membership);
+        let similar = shape(
+            ranks.clone(),
+            Some(&membership),
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &no_window(),
+        );
+        assert_eq!(similar.account().shape(), RecallShape::Single);
+        assert_eq!(page(&similar), [memory(holder, 0)]);
+
+        let shaped = shape_bound(
+            ranks,
+            Some(&membership),
+            BoundAnswer::Open,
+            &HashSet::from([second]),
+            &no_window(),
+        );
+        assert_eq!(shaped.account().shape(), RecallShape::Multi);
+        let held = page(&shaped);
+        assert_eq!(held[0], memory(holder, 0));
+        assert_eq!(held.len(), members);
+        assert!(held.contains(&second));
+    }
+}
+
+#[test]
+fn a_window_never_changes_the_shape_or_admitted_set_of_a_member_and_a_competing_memory() {
+    for (holder, topical, other) in [(SERVICE, SUFFERED, DEPLOYED), (STORE, RECALLED, STOCKED)] {
+        let membership = one_member(holder, topical, other);
+        let competing = background(40);
+        let exactly_bound = HashSet::from([competing]);
+        let ranks = standout_beside_members(competing, &membership);
+        let unwindowed = shape_bound(
+            ranks.clone(),
+            Some(&membership),
+            BoundAnswer::Open,
+            &exactly_bound,
+            &no_window(),
+        );
+        assert_eq!(unwindowed.account().shape(), RecallShape::Multi);
+        for window in [
+            HashSet::from([competing]),
+            HashSet::from([memory(holder, 0)]),
+            HashSet::from([background(7)]),
+        ] {
+            let shaped = shape_bound(
+                ranks.clone(),
+                Some(&membership),
+                BoundAnswer::Open,
+                &exactly_bound,
+                &window,
+            );
+            assert_eq!(shaped.account(), unwindowed.account(), "{window:?}");
+            assert_eq!(shaped.admitted(), unwindowed.admitted(), "{window:?}");
+            let mut held = page(&shaped);
+            held.sort_unstable();
+            let mut expected = page(&unwindowed);
+            expected.sort_unstable();
+            assert_eq!(held, expected, "{window:?}");
+        }
+        let shaped = shape_bound(
+            ranks,
+            Some(&membership),
+            BoundAnswer::Open,
+            &exactly_bound,
+            &HashSet::from([competing]),
+        );
+        assert_eq!(page(&shaped), [competing, memory(holder, 0)]);
+    }
+}
+
+/// A deterministic sequence of factors `1 + d`, `|d|` at most one `f32`
+/// epsilon: the noise of narrowing a weight to `f32`, never a difference in
+/// what was computed.
+fn sub_precision_jitter(seed: u64) -> impl FnMut() -> f64 {
+    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+        1.0 + (2.0 * unit - 1.0) * f64::from(f32::EPSILON)
+    }
+}
+
+#[test]
+fn weights_differing_below_computation_precision_shape_the_same_page_every_time() {
+    for holder in [PATIENT, SERVICE] {
+        // One memory two lanes agree on; many more the lexical lane scored
+        // alike, whose weights differ only by rounding noise.
+        let source = memory(holder, 0);
+        let alike: Vec<MemoryId> = (1..70).map(|slot| memory(holder, slot)).collect();
+        let mut every: Vec<MemoryId> = std::iter::once(source).chain(alike.clone()).collect();
+        every.sort_unstable();
+        let reciprocal = |rank: u32| 1.0 / f64::from(DEFAULT_K + rank);
+        let mut pages = Vec::new();
+        for seed in 0..64 {
+            let mut jitter = sub_precision_jitter(seed);
+            let weight = 0.75;
+            let mut ranks = vec![FusedItem {
+                id: RankedItemId::Memory(source),
+                fused_score: (reciprocal(1) + reciprocal(70)) * weight * jitter(),
+                contributing: vec![
+                    RetrieverContribution {
+                        retriever: Retriever::Statement,
+                        rank: 1,
+                        raw_score: 0.9,
+                    },
+                    RetrieverContribution {
+                        retriever: Retriever::Lexical,
+                        rank: 70,
+                        raw_score: 0.2,
+                    },
+                ],
+                rerank_score: None,
+            }];
+            ranks.extend(alike.iter().zip(1..).map(|(&id, rank)| FusedItem {
+                id: RankedItemId::Memory(id),
+                fused_score: reciprocal(rank) * weight * jitter(),
+                contributing: vec![RetrieverContribution {
+                    retriever: Retriever::Lexical,
+                    rank,
+                    raw_score: 0.5,
+                }],
+                rerank_score: None,
+            }));
+
+            let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &no_window());
+            assert_eq!(shaped.account().shape(), RecallShape::Multi, "seed {seed}");
+            let mut held = page(&shaped);
+            held.sort_unstable();
+            assert_eq!(
+                held, every,
+                "seed {seed}: the tied memories stay one answer set"
+            );
+            pages.push(page(&shaped));
+        }
+        assert!(pages.windows(2).all(|pair| pair[0].len() == pair[1].len()));
+    }
+}
+
+#[test]
+fn a_separation_just_above_computation_precision_still_separates() {
+    let rest: Vec<f32> = (10..=20).map(|step| step as f32 / 1000.0).collect();
+    let floor = TopicFloor::of(rest.iter().copied()).unwrap();
+    assert!(floor.spread());
+    let value = f64::from(floor.value());
+    let precision = f64::from(SCORE_PRECISION);
+    assert!(floor.admits((value * (1.0 + 2.0 * precision)) as f32));
+    assert!(!floor.admits((value * (1.0 + 0.5 * precision)) as f32));
+
+    // The same population moved by sub-precision noise is no spread; moved
+    // by a genuine margin just above precision, it is.
+    let base = 0.0125_f64;
+    let mut jitter = sub_precision_jitter(7);
+    let noisy: Vec<f32> = (0..40).map(|_| (base * jitter()) as f32).collect();
+    let noisy_floor = TopicFloor::of(noisy.iter().copied()).unwrap();
+    assert!(!noisy_floor.spread());
+    assert!(!noisy_floor.admits(noisy.iter().copied().fold(f32::MIN, f32::max)));
+    let mut genuine: Vec<f32> = vec![base as f32; 39];
+    genuine.push((base * (1.0 + 2.0 * precision)) as f32);
+    let genuine_floor = TopicFloor::of(genuine.iter().copied()).unwrap();
+    assert!(genuine_floor.spread());
+    assert!(genuine_floor.admits(genuine[39]));
 }

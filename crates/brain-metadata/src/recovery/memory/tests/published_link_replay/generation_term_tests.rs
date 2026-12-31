@@ -3,7 +3,9 @@ use crate::entity::merge::{merge_entity, unmerge_entity, MergeActor};
 use crate::recovery::currency::{void_statement, VoidOutcome};
 use crate::schema::predicate::{predicate_get, predicate_intern, predicate_surface};
 use crate::statement::{statement_create_resolved, statement_retract, CellEnding};
-use crate::tables::entity_class::{classes_of_entity, ClassTagWriter, CLASSES_BY_ENTITY_TABLE};
+use crate::tables::entity_class::{
+    classes_of_entity, ClassTagWriter, GenerationTermSources, CLASSES_BY_ENTITY_TABLE,
+};
 use crate::tables::entity_type::{intern_open_class_type, OpenClassName, ENTITY_TYPES_TABLE};
 use crate::tables::lexical_postings::{
     ensure_lexical_key, generation_term_frontier, generation_terms_cover, lexical_key,
@@ -101,6 +103,9 @@ fn full_recount(read: &ReadTransaction, scope: RowScope) -> Counts {
     let evidence = read.open_table(STATEMENTS_BY_EVIDENCE_TABLE).ok();
     let classes = read.open_table(CLASSES_BY_ENTITY_TABLE).ok();
     let types = read.open_table(ENTITY_TYPES_TABLE).unwrap();
+    let identity = crate::PublishedSpaceRecords::read_snapshot_owner(read)
+        .unwrap()
+        .unwrap();
     for memory in read.open_table(MEMORIES_TABLE).unwrap().iter().unwrap() {
         let (id, row) = memory.unwrap();
         let (id, row) = (id.value(), row.value());
@@ -111,6 +116,25 @@ fn full_recount(read: &ReadTransaction, scope: RowScope) -> Counts {
             let (term, frequency) = entry.unwrap().value();
             if frequency > 0 {
                 counts.entry((id, term)).or_default().0 = true;
+            }
+        }
+        let questions = crate::space_derivation::source_hype_questions(
+            read,
+            identity,
+            scope,
+            MemoryId::from_be_bytes(id),
+            row.subject(),
+            &keys(),
+        )
+        .unwrap();
+        for question in questions {
+            let mut terms = Vec::new();
+            Analyzer.terms(question.text(), &mut terms);
+            for term in terms {
+                counts
+                    .entry((id, *key.digest(&term).as_bytes()))
+                    .or_default()
+                    .0 = true;
             }
         }
         for entry in statements.iter().unwrap() {
@@ -226,6 +250,36 @@ fn assert_recount(db: &MetadataDb, scope: RowScope, through: Lsn) {
         .collect();
     assert_eq!(actual_frequencies, expected_frequencies);
     assert_eq!(generation_term_frontier(&read).unwrap(), through);
+    // A snapshot reads the term rows only when they cover its records frontier.
+    let records = read
+        .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+        .ok()
+        .and_then(|table| table.get(()).unwrap().map(|row| Lsn(row.value() - 1)));
+    let reader =
+        GenerationTermReader::at_records_frontier(&read, scope, &keys(), Analyzer.fingerprint())
+            .unwrap();
+    let Some(reader) = reader else {
+        assert_ne!(
+            records,
+            Some(through),
+            "covered rows refused through {through:?}"
+        );
+        return;
+    };
+    assert_eq!(records, Some(through));
+    let key = lexical_key(&read, Some(&keys()), scope.namespace_id, scope.space()).unwrap();
+    for term in [
+        "shared", "native", "relation", "position", "absent", "which", "asked",
+    ] {
+        assert_eq!(
+            reader.document_frequency(term).unwrap(),
+            expected_frequencies
+                .get(key.digest(term).as_bytes())
+                .copied()
+                .unwrap_or(0),
+            "{term} through {through:?}"
+        );
+    }
 }
 
 fn register_entity(
@@ -715,6 +769,14 @@ fn a_fresh_empty_generation_certifies_generation_terms_at_zero() {
         [],
     )
     .is_err());
+    assert!(GenerationTermReader::at_records_frontier(
+        &absent,
+        scope,
+        &keys,
+        Analyzer.fingerprint()
+    )
+    .unwrap()
+    .is_none());
 
     rebuild_terms(&db, scope, &Analyzer, Lsn::ZERO);
     let certified = db.read_txn().unwrap();
@@ -731,4 +793,132 @@ fn a_fresh_empty_generation_certifies_generation_terms_at_zero() {
     assert_eq!(reader.through(), Lsn::ZERO);
     assert_eq!(reader.document_frequency("unfiled").unwrap(), 0);
     assert!(reader.memories("unfiled").unwrap().next().is_none());
+}
+
+#[test]
+fn a_records_commit_that_changes_no_term_source_keeps_term_rows_covering_the_records() {
+    let (_root, db, scope, _path) = provision();
+    let commit = |lsn: u64, changes_a_term_source: bool| {
+        let write = db.statement_write_txn().unwrap();
+        if changes_a_term_source {
+            GenerationTermSources::touch_memory(&write, scope, MemoryId::from_be_bytes([9; 16]))
+                .unwrap();
+        }
+        crate::records_frontier::advance_next_lsn(&write, Lsn(lsn)).unwrap();
+        write.commit().unwrap();
+    };
+    let covered = || {
+        let read = db.read_txn().unwrap();
+        GenerationTermReader::at_records_frontier(&read, scope, &keys(), Analyzer.fingerprint())
+            .unwrap()
+            .map(|reader| reader.through())
+    };
+    commit(FIRST_COMMIT.raw(), false);
+    assert_eq!(covered(), Some(FIRST_COMMIT));
+
+    let neutral = FIRST_COMMIT.raw() + 1;
+    commit(neutral, false);
+    assert_eq!(covered(), Some(Lsn(neutral)));
+    assert_recount(&db, scope, Lsn(neutral));
+
+    // A term source changed outside a term advance leaves the rows behind the
+    // records, and a later neutral commit cannot cover what they never counted.
+    commit(neutral + 1, true);
+    assert_eq!(covered(), None);
+    commit(neutral + 2, false);
+    assert_eq!(covered(), None);
+    assert_eq!(
+        generation_term_frontier(&db.read_txn().unwrap()).unwrap(),
+        Lsn(neutral)
+    );
+}
+
+#[test]
+fn answered_question_terms_count_once_per_active_memory_through_derive_withdraw_forget_restore_and_rebuild(
+) {
+    use crate::space_derivation::{publish_answered_questions, HypeQuestion};
+    use brain_core::nodes::assertion_derivation::AnsweredQuestion;
+
+    let (_root, db, scope, _path) = provision();
+    let identity = crate::PublishedSpaceRecords::read_snapshot_owner(&db.read_txn().unwrap())
+        .unwrap()
+        .unwrap();
+    let mut through = FIRST_COMMIT.raw();
+    let mut commit = |stage: &dyn Fn(&StatementWriteTransaction, Lsn)| {
+        through += 1;
+        let lsn = Lsn(through);
+        let write = begin(&db, scope, lsn);
+        stage(&write, lsn);
+        write
+            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .unwrap()
+            .insert((), lsn.next().raw())
+            .unwrap();
+        write.commit().unwrap();
+        assert_recount(&db, scope, lsn);
+        lsn
+    };
+    let derive = |write: &StatementWriteTransaction, memory: MemoryId, texts: &[&str]| {
+        let answer = brain_core::time::Span::new(0, 6).unwrap();
+        let questions: Vec<HypeQuestion> = texts
+            .iter()
+            .map(|text| HypeQuestion::new(&AnsweredQuestion::new(text, answer).unwrap(), None))
+            .collect();
+        publish_answered_questions(
+            write,
+            identity,
+            scope,
+            memory,
+            BODY,
+            None,
+            &keys(),
+            &questions,
+        )
+        .unwrap();
+    };
+    let holders = |term: &str| {
+        let read = db.read_txn().unwrap();
+        GenerationTermReader::at_records_frontier(&read, scope, &keys(), Analyzer.fingerprint())
+            .unwrap()
+            .expect("the term rows cover the records")
+            .document_frequency(term)
+            .unwrap()
+    };
+    let counts = |terms: [&str; 4]| terms.map(&holders);
+    const TERMS: [&str; 4] = ["which", "asked", "native", "shared"];
+
+    // A question's word counts once per memory, also when its body holds it.
+    commit(&|write, _| {
+        derive(write, memory(1), &["which native ?", "which shared ?"]);
+        derive(write, memory(2), &["which asked ?"]);
+    });
+    assert_eq!(counts(TERMS), [2, 1, 2, 2]);
+
+    // A derivation that answers no question withdraws its source's words.
+    commit(&|write, _| derive(write, memory(2), &[]));
+    assert_eq!(counts(TERMS), [1, 0, 2, 2]);
+
+    // A repeated derivation files the same words once.
+    for _ in 0..2 {
+        commit(&|write, _| derive(write, memory(2), &["which asked ?"]));
+        assert_eq!(counts(TERMS), [2, 1, 2, 2]);
+    }
+
+    // A forgotten memory's questions stop counting until it is restored.
+    commit(&|write, lsn| stage_forget(&db, write, scope, memory(2), lsn));
+    assert_eq!(counts(TERMS), [1, 0, 1, 1]);
+    let restored = commit(&|write, lsn| stage_restore(write, scope, memory(2), lsn));
+    assert_eq!(counts(TERMS), [2, 1, 2, 2]);
+
+    // A rebuild from the records counts exactly what the commits counted,
+    // also for a memory forgotten when it runs and restored after it.
+    rebuild_terms(&db, scope, &Analyzer, restored);
+    assert_recount(&db, scope, restored);
+    assert_eq!(counts(TERMS), [2, 1, 2, 2]);
+    let forgotten = commit(&|write, lsn| stage_forget(&db, write, scope, memory(1), lsn));
+    rebuild_terms(&db, scope, &Analyzer, forgotten);
+    assert_recount(&db, scope, forgotten);
+    assert_eq!(counts(TERMS), [1, 1, 1, 1]);
+    commit(&|write, lsn| stage_restore(write, scope, memory(1), lsn));
+    assert_eq!(counts(TERMS), [2, 1, 2, 2]);
 }

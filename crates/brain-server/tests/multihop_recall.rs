@@ -647,6 +647,9 @@ struct EventLink<'a> {
     text: &'a str,
 }
 
+/// Publishes one event per link, each holding `anchor` as its actor: the
+/// role a claim's subject takes in the events its write derives, which a
+/// walk from a cue's outgoing subject follows.
 fn publish_event_links(
     path: &Path,
     anchor: [u8; 16],
@@ -683,7 +686,7 @@ fn publish_event_links(
             ),
             vec![EventParticipant::new(
                 EntityId::from_bytes(anchor),
-                EventRole::Participant,
+                EventRole::Actor,
             )],
             vec![EventContribution::new(
                 source,
@@ -710,23 +713,24 @@ fn before_weight(answer: &RecallResponseFrame, source: u128) -> f64 {
         .before_weight
 }
 
+/// `source` was ranked by the memory lanes alone: no refused statement or
+/// occurrence vote reached it. Whether the page holds it is the recall's
+/// shape, which a bound fact answers with its own memories.
 fn assert_base_only(answer: &RecallResponseFrame, source: u128) {
-    assert!(returned(answer, source), "base candidate {source:032x}");
-    let fusion = trace(answer).fusion.as_ref().expect("fusion breakdown");
-    let item = fusion
-        .items
+    let ranks = multihop(answer).ranks.as_ref().expect("rank trace");
+    let lanes: Vec<_> = ranks
+        .rows
         .iter()
-        .find(|item| item.memory_id == source)
-        .expect("base fusion candidate");
-    assert!(!item.lane_scores.is_empty());
+        .filter(|row| row.memory_id == source)
+        .filter_map(|row| row.lane)
+        .collect();
+    assert!(!lanes.is_empty(), "base candidate {source:032x}");
     assert!(
-        item.lane_scores.iter().all(|(lane, _)| {
-            matches!(
-                lane,
-                RetrieverNameWire::Lexical | RetrieverNameWire::Semantic
-            )
-        }),
-        "{item:?}"
+        lanes.iter().all(|lane| matches!(
+            lane,
+            RecallTraceLane::MemoryLexical | RecallTraceLane::Semantic
+        )),
+        "{source:032x}: {lanes:?}"
     );
 }
 

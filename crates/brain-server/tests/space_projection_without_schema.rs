@@ -4,8 +4,9 @@
 //! open predicate sense. That sense still files a statement under the
 //! space's own open predicate, the statement reaches the statement text index
 //! and the statement-vector index, and a fact between two entities also
-//! becomes a `brain:related_to` relation labelled with the sense. A literal
-//! object gives a statement and no relation.
+//! becomes a relation labelled with the sense and typed by the predicate its
+//! statement is filed under (`brain:predicate_<id>`). A literal object gives a statement and
+//! no relation.
 //!
 //! The detector finds initials-form names (`A. Johnson`) under the system
 //! schema's person label, and the scripted composer files one `mention` fact
@@ -17,7 +18,7 @@
 //! statement reads the resolved referent. Every entity the fact links to its
 //! subject — in any participant role, such as a greeting's recipient, a move's
 //! origin and destination, an employment's organization qualifier or a
-//! ticket's location — gives a `related_to` relation labelled with that role,
+//! ticket's location — gives a sense-typed relation labelled with that role,
 //! directed from the subject.
 //!
 //! A role whose quoted words the composer names ("Our team standup" →
@@ -372,7 +373,8 @@ async fn wait_until_forgotten(client: &mut Client, kept: [u8; 16]) -> Vec<Statem
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_related_to_edges() {
+async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_sense_typed_edges()
+{
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated real-keystore data");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
@@ -421,17 +423,20 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
         StatementObjectWire::Value(StatementValueWire::Text("kept the violin".into()))
     );
 
-    // The fact between two entities is a related_to edge carrying the sense;
-    // the literal-object fact adds no relation.
+    // The fact between two entities is an edge typed by its open sense and
+    // carrying it; the literal-object fact adds no relation.
     let edges = relations_from(&mut client, PEOPLE, johnson).await;
     assert_eq!(edges.len(), 1, "{edges:?}");
-    assert_eq!(edges[0].identity.relation_type, "brain:related_to");
+    assert_eq!(
+        edges[0].identity.relation_type,
+        sense_relation_type(&edges[0])
+    );
     assert_eq!(edges[0].to_entity, smith);
     let label = edges[0]
         .identity
         .open_label
         .as_deref()
-        .expect("the related_to edge carries the predicate sense");
+        .expect("the sense edge carries the predicate sense");
     assert_eq!(
         (label.text.as_str(), label.definition.as_str()),
         (BASE_FORM, DEFINITION)
@@ -786,7 +791,7 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
     );
 
     // The greeting links Velk to Jivara through its recipient role, as one
-    // labelled `related_to` relation.
+    // labelled relation of the greeting's sense.
     assert_eq!(
         role_links(&relations_from(&mut client, PEOPLE, velk).await),
         vec![(jivara, GenericRelationSlot::Recipient, None)]
@@ -1046,11 +1051,16 @@ async fn a_subject_named_by_the_composer_projects_statements_in_every_domain_and
         "lisinopril",
         "Northwind Holdings",
         "Fabrikam’s CEO",
-        "Fabrikam",
         "टीम की स्टैंडअप",
     ] {
         names.insert(client.extracted_entity(PEOPLE, name).await.0, name);
     }
+    // Fabrikam, detected only inside the CEO's quote, holds no role of an
+    // admitted fact and is no entity.
+    assert_eq!(
+        client.resolve(PEOPLE, "Fabrikam", 0).await.outcome,
+        brain_protocol::ResolutionOutcomeWire::NotFound
+    );
     let (standup, _) = client.extracted_entity(PEOPLE, "team standup").await;
     let listed = statements(&mut client, PEOPLE).await;
     drop(client);
@@ -1224,7 +1234,7 @@ fn value_facts(text: &str) -> Vec<Value> {
         )],
         "Probe T2 read 37.5 C at 06:15." => vec![value_fact(
             "Probe T2 read 37.5 C at 06:15",
-            json!([{"role": "subject", "quote": "Probe T2", "description": null},
+            json!([{"role": "subject", "quote": "Probe T2", "description": null, "name": "Probe T2", "kind": "thing"},
                    {"role": "object", "quote": "37.5 C", "quantity": {"value": "37.5", "high": null,
                        "unit": "C", "bound": "exact", "property": null, "duration": null}}]),
             clock("T06:15", "06:15"),
@@ -1389,13 +1399,29 @@ async fn clock_times_and_amounts_are_stored_as_values_and_never_become_entities(
     server.stop().await;
 }
 
-/// Each typed edge's target with the participant slot and role name its
-/// `related_to` label carries, sorted.
+/// The relation type of an edge an open sense projects: the space's
+/// `brain:predicate_<id>` of the canonical predicate the fact is filed under.
+fn sense_relation_type(edge: &RelationView) -> String {
+    let predicate = edge
+        .identity
+        .open_label
+        .as_deref()
+        .and_then(|label| label.predicate)
+        .unwrap_or_else(|| panic!("a projected edge names its canonical predicate: {edge:?}"));
+    format!("brain:predicate_{}", predicate.raw())
+}
+
+/// Each sense-typed edge's target with the participant slot and role name
+/// its label carries, sorted.
 fn role_links(edges: &[RelationView]) -> Vec<([u8; 16], GenericRelationSlot, Option<String>)> {
     let mut links: Vec<_> = edges
         .iter()
         .map(|edge| {
-            assert_eq!(edge.identity.relation_type, "brain:related_to", "{edge:?}");
+            assert_eq!(
+                edge.identity.relation_type,
+                sense_relation_type(edge),
+                "{edge:?}"
+            );
             let role = edge
                 .identity
                 .open_label
@@ -1438,6 +1464,33 @@ const ROLE_SURFACES: &[(&str, &str)] = &[
     ("M. Diaz", PERSON_PROMPT),
     ("billing service", THING_PROMPT),
 ];
+
+/// The kind the composer names each fixture surface with: a detection label
+/// is never a kind.
+const ROLE_KINDS: &[(&str, &str)] = &[
+    ("R. Okafor", "person"),
+    ("Lagos", "place"),
+    ("Accra", "place"),
+    ("D. Park", "person"),
+    ("Vantage Corp", "organization"),
+    ("Dr. Ruiz", "person"),
+    ("amlodipine", "thing"),
+    ("J. Wu", "person"),
+    ("K. Lee", "person"),
+    ("INC-7", "thing"),
+    ("M. Diaz", "person"),
+    ("billing service", "thing"),
+];
+
+/// Every fixture name `text` mentions, with its kind, as the composer lists
+/// the proper names of a memory.
+fn role_names(text: &str) -> Vec<Value> {
+    ROLE_KINDS
+        .iter()
+        .filter(|(name, _)| text.contains(name))
+        .map(|(name, kind)| json!({"name": name, "kind": kind}))
+        .collect()
+}
 
 /// Detects every fixture surface: the medications and the service under the
 /// system schema's thing prompt, every other surface, each written as a
@@ -1488,18 +1541,27 @@ fn role_fact(
     })
 }
 
-/// The fact a model composes for each role memory.
+/// The fact a model composes for each role memory. Each referent the
+/// memory names is quoted under its name and kind; other words are quoted
+/// alone.
 fn role_facts(memory: &str) -> Vec<Value> {
     let quote =
         |role: &str, quote: &str| json!({"role": role, "quote": quote, "description": null});
+    let named = |role: &str, name: &str| {
+        let (_, kind) = ROLE_KINDS
+            .iter()
+            .find(|(surface, _)| *surface == name)
+            .unwrap_or_else(|| panic!("a fixture kind for {name}"));
+        json!({"role": role, "quote": name, "description": null, "name": name, "kind": kind})
+    };
     let fact = match memory {
         MOVE => role_fact(
             memory,
             ("move", "change where one lives"),
             json!([
-                quote("subject", "R. Okafor"),
-                quote("origin", "Lagos"),
-                quote("destination", "Accra")
+                named("subject", "R. Okafor"),
+                named("origin", "Lagos"),
+                named("destination", "Accra")
             ]),
             json!([]),
         ),
@@ -1507,9 +1569,9 @@ fn role_facts(memory: &str) -> Vec<Value> {
             memory,
             ("be", "hold a position in an organization"),
             json!([
-                quote("subject", "D. Park"),
+                named("subject", "D. Park"),
                 quote("object", "the procurement lead"),
-                quote("organization", "Vantage Corp")
+                named("organization", "Vantage Corp")
             ]),
             json!([]),
         ),
@@ -1517,9 +1579,9 @@ fn role_facts(memory: &str) -> Vec<Value> {
             memory,
             ("prescribe", "order a medication for a patient"),
             json!([
-                quote("subject", "Dr. Ruiz"),
-                quote("object", "amlodipine"),
-                quote("recipient", "J. Wu")
+                named("subject", "Dr. Ruiz"),
+                named("object", "amlodipine"),
+                named("recipient", "J. Wu")
             ]),
             json!([]),
         ),
@@ -1527,23 +1589,23 @@ fn role_facts(memory: &str) -> Vec<Value> {
             memory,
             ("assign", "make someone responsible for a work item"),
             json!([
-                quote("subject", "K. Lee"),
-                quote("object", "INC-7"),
-                quote("recipient", "M. Diaz")
+                named("subject", "K. Lee"),
+                named("object", "INC-7"),
+                named("recipient", "M. Diaz")
             ]),
             json!([{"kind": "location", "quote": "billing service"}]),
         ),
         FOLLOW_UP => role_fact(
             memory,
             ("feel", "experience a physical state"),
-            json!([quote("subject", "J. Wu"), quote("object", "better")]),
+            json!([named("subject", "J. Wu"), quote("object", "better")]),
             json!([]),
         ),
         VISIT => role_fact(
             memory,
             ("leave", "go away from a place"),
             json!([
-                quote("subject", "K. Lee"),
+                named("subject", "K. Lee"),
                 quote("object", "the Vantage Corp offices")
             ]),
             json!([]),
@@ -1564,12 +1626,10 @@ async fn role_composer() -> Provider {
             .collect();
         let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
         let task = parts.iter().find(|part| part["instruction"].is_string())?;
-        let facts = if task["target_mentions"].is_array() {
-            Vec::new()
-        } else {
-            role_facts(text)
-        };
-        Some(json!({"assertions": facts}))
+        if task["target_mentions"].is_array() {
+            return Some(json!({"assertions": []}));
+        }
+        Some(json!({"assertions": role_facts(text), "names": role_names(text)}))
     })
     .await
 }
@@ -1590,7 +1650,7 @@ async fn role_boot(data: &Path, provider: &Provider) -> Server {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_entity_role_projects_a_labelled_directed_related_to_edge() {
+async fn every_entity_role_projects_a_labelled_directed_sense_edge() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated real-keystore data");
     let provider = role_composer().await;
@@ -1644,8 +1704,8 @@ async fn every_entity_role_projects_a_labelled_directed_related_to_edge() {
         ),
     ];
 
-    // Each subject reaches every entity in its fact through a `related_to`
-    // edge labelled with the role, directed from the subject.
+    // Each subject reaches every entity in its fact through an edge of the
+    // fact's sense labelled with the role, directed from the subject.
     let mut before = Vec::new();
     for (subject, links) in &expected {
         let edges = relations_from(&mut client, PEOPLE, entity[subject]).await;
@@ -1811,7 +1871,7 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
     .await;
     let (prescription, position) = (memories[0], memories[1]);
     let mut entity = std::collections::BTreeMap::new();
-    for surface in ["Dr. Ruiz", "D. Park", "K. Lee"] {
+    for surface in ["Dr. Ruiz", "amlodipine", "D. Park", "K. Lee"] {
         entity.insert(surface, client.extracted_entity(PEOPLE, surface).await.0);
     }
     let listed = statements(&mut client, PEOPLE).await;
@@ -1822,13 +1882,24 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
             .unwrap_or_else(|| panic!("a statement about {subject}: {listed:?}"))
             .statement_id
     };
-    let mut prescribed: Vec<[u8; 16]> = relations_from(&mut client, PEOPLE, entity["Dr. Ruiz"])
-        .await
-        .iter()
-        .map(|edge| edge.identity.relation_id)
-        .collect();
+    // The prescription projects one relation per pair of its entity roles:
+    // the prescriber to the medication and to the patient, and the
+    // medication to the patient.
+    let mut prescribed: Vec<[u8; 16]> = Vec::new();
+    for from in ["Dr. Ruiz", "amlodipine"] {
+        prescribed.extend(
+            relations_from(&mut client, PEOPLE, entity[from])
+                .await
+                .iter()
+                .map(|edge| edge.identity.relation_id),
+        );
+    }
     prescribed.sort_unstable();
-    assert_eq!(prescribed.len(), 2, "object and recipient links");
+    assert_eq!(
+        prescribed.len(),
+        3,
+        "prescriber, medication and patient links"
+    );
     assert_eq!(
         relations_from(&mut client, PEOPLE, entity["D. Park"])
             .await

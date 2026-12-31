@@ -1140,7 +1140,11 @@ fn reload_statement_reader(
         .index
         .reader()
         .map_err(|error| error.to_string())?;
-    reader.reload().map_err(|error| error.to_string())
+    reader.reload().map_err(|error| error.to_string())?;
+    // A records snapshot opening now pinned a searcher without this commit;
+    // the publication is acknowledged, and so settled, only after it opened.
+    lexical.statements.await_held_publications();
+    Ok(())
 }
 
 /// Write the same projection used by live publication to a replacement index.

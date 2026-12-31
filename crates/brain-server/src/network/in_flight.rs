@@ -6,7 +6,8 @@
 //!
 //! Shutdown drains finished replies and answers outstanding cancellable requests
 //! with `Cancelled` at the deadline. Outstanding non-cancellable work continues
-//! with its reply suppressed. Dropping the set aborts only cancellable requests.
+//! with its reply suppressed, until the listener's task set cancels it at the
+//! listener's drain deadline. Dropping the set aborts only cancellable requests.
 
 use std::collections::{hash_map::Entry, HashMap};
 use std::future::Future;
@@ -21,7 +22,7 @@ use tokio::time::{timeout_at, Instant};
 use tracing::{debug, Instrument as _};
 
 use super::super::dispatch::{error_frame, IngressRefusal};
-use super::OutgoingFrame;
+use super::{ConnectionTasks, OutgoingFrame};
 use crate::metrics::request::RequestMetrics;
 
 type AdmissionError = (ErrorCode, &'static str);
@@ -34,14 +35,16 @@ pub struct InFlightSet {
     requests: HashMap<u32, InFlightRequest>,
     limit: usize,
     permits: Arc<Semaphore>,
+    tasks: ConnectionTasks,
 }
 
 impl InFlightSet {
-    pub fn new(limit: usize, permits: Arc<Semaphore>) -> Self {
+    pub fn new(limit: usize, permits: Arc<Semaphore>, tasks: ConnectionTasks) -> Self {
         Self {
             requests: HashMap::new(),
             limit,
             permits,
+            tasks,
         }
     }
 
@@ -66,6 +69,7 @@ impl InFlightSet {
                     entry,
                     permit,
                     refusal,
+                    tasks: &self.tasks,
                 })
             }
             Entry::Vacant(_) => Err(STREAM_LIMIT),
@@ -118,9 +122,9 @@ impl InFlightSet {
     }
 }
 
-fn answered(result: Result<bool, JoinError>) -> bool {
+fn answered(result: Result<Option<bool>, JoinError>) -> bool {
     match result {
-        Ok(sent) => sent,
+        Ok(sent) => sent.unwrap_or(false),
         Err(error) => {
             if !error.is_cancelled() {
                 debug!(%error, "in-flight request task failed");
@@ -134,6 +138,7 @@ pub struct Admission<'a> {
     entry: std::collections::hash_map::VacantEntry<'a, u32, InFlightRequest>,
     permit: OwnedSemaphorePermit,
     refusal: Option<IngressRefusal>,
+    tasks: &'a ConnectionTasks,
 }
 
 impl Admission<'_> {
@@ -146,10 +151,11 @@ impl Admission<'_> {
             entry,
             permit,
             refusal,
+            tasks,
         } = self;
         let terminal = TerminalClaim::default();
         let reply_terminal = terminal.clone();
-        let task = tokio::spawn(
+        let task = tasks.spawn(
             async move {
                 let _permit = permit;
                 run(reply_terminal).await
@@ -180,7 +186,7 @@ impl TerminalClaim {
 }
 
 pub struct InFlightRequest {
-    task: JoinHandle<bool>,
+    task: JoinHandle<Option<bool>>,
     terminal: TerminalClaim,
     cancellation: Option<RequestCancellation>,
     pending_cancel: Option<PendingCancel>,
@@ -295,7 +301,7 @@ mod tests {
     use super::*;
 
     fn set() -> InFlightSet {
-        InFlightSet::new(2, Arc::new(Semaphore::new(2)))
+        InFlightSet::new(2, Arc::new(Semaphore::new(2)), ConnectionTasks::new())
     }
 
     async fn refusal() -> IngressRefusal {

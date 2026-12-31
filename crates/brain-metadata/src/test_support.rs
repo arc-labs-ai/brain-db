@@ -228,19 +228,24 @@ pub fn write_memory(
     Ok(id)
 }
 
-/// Admit the memory `id` under the write `(lsn, member)` with its stage
+/// Admit the memory `id` of `scope` as member `member` of a write at the WAL
+/// position the store assigns next, which `txn` takes, with its stage
 /// obligations outstanding, so the write stays pending until it settles.
+/// Answers that position.
 #[cfg(target_os = "linux")]
-pub fn admit_pending_write(wtxn: &WriteTransaction, id: MemoryId, lsn: u64, member: u32) {
-    crate::space_derivation::admit_memory_write(
-        wtxn,
-        id,
-        brain_storage::wal::Lsn(lsn),
-        member,
-        0,
-        false,
-    )
-    .expect("pending write");
+pub fn admit_pending_write_at_next_position(
+    txn: &crate::StatementWriteTransaction,
+    scope: RowScope,
+    id: MemoryId,
+    member: u32,
+) -> brain_storage::wal::Lsn {
+    let lsn = txn
+        .next_fixture_position(scope)
+        .expect("fixture WAL position");
+    crate::space_derivation::admit_memory_write(txn, id, lsn, member, 0, false)
+        .expect("pending write");
+    assert_eq!(txn.take_fixture_position(scope), lsn);
+    lsn
 }
 
 /// Record the resident memory `id` as hard-forgotten the way a hard FORGET's

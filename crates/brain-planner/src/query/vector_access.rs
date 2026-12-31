@@ -265,7 +265,8 @@ impl CacheTemperature {
     }
 }
 
-/// One calibrated view's live-list totals and the work outside those lists.
+/// One calibrated view's live-list totals and the work outside those lists. `codes` counts
+/// every member of the live lists, the `l0_codes` placed in L0 chunks among them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvfReady {
     lists: NonZeroU64,
@@ -345,13 +346,31 @@ impl IvfReady {
         }
     }
 
-    fn deepened(self, inverse: u64, limit: NonZeroUsize) -> Self {
-        // Post-filtering re-reads the widened candidate set before dropping excluded rows.
-        let rerank = self.rerank_expected.unwrap_or(limit.get() as u64);
+    fn deepened(self, inverse: u64) -> Self {
+        // Post-filtering re-reads the widened candidate set before dropping excluded rows: a
+        // measured rerank widens by the inverse selectivity, an unmeasured one follows the
+        // deepened probe's codes.
         Self {
-            rerank_expected: Some(scale_ceil(rerank, inverse, NonZeroU64::MIN)),
+            rerank_expected: self
+                .rerank_expected
+                .map(|rerank| scale_ceil(rerank, inverse, NonZeroU64::MIN)),
             ..self
         }
+    }
+
+    /// The rows a probe of `depth` lists reads and reranks when it keeps `candidates`: the
+    /// measured count, else every member of the probed share of the lists, wherever its code
+    /// is placed, up to `candidates`. The probe keeps every code until it holds `candidates`
+    /// of them, so below that depth it reranks all it scored.
+    fn rerank_rows(self, depth: u64, candidates: u64) -> u64 {
+        self.rerank_expected.unwrap_or_else(|| {
+            scale_ceil(self.codes, depth.min(self.lists.get()), self.lists).min(candidates)
+        })
+    }
+
+    /// The list members whose codes lie in L1 chunks.
+    const fn l1_codes(self) -> u64 {
+        self.codes.saturating_sub(self.l0_codes)
     }
 }
 
@@ -931,7 +950,12 @@ impl VectorAccess {
             .filter(|&(_, probe)| probe < exact);
         if let IvfAccess::Ready(ready) = stats.ivf {
             let ivf = IvfProbe {
-                estimate: IvfEstimate::new(ready, costs.ivf, exact_row, limit),
+                estimate: IvfEstimate::new(
+                    ready,
+                    costs.ivf,
+                    exact_row,
+                    ready.rerank_rows(ready.depth.get(), probe_candidates(rows)),
+                ),
                 depth: ready.depth.get(),
                 regime: VectorRegime::Unfiltered,
             };
@@ -1017,12 +1041,13 @@ impl VectorAccess {
             let depth = scale_ceil(ready.depth.get(), rows, count)
                 .min(ready.lists.get())
                 .min(usize::MAX as u64);
+            let deepened = ready.deepened(inverse);
             let mut ivf = IvfProbe {
                 estimate: IvfEstimate::new(
-                    ready.deepened(inverse, limit),
+                    deepened,
                     costs.ivf,
                     exact_row,
-                    limit,
+                    deepened.rerank_rows(depth, probe_candidates(rows)),
                 ),
                 depth,
                 regime: VectorRegime::Deepened {
@@ -1032,12 +1057,13 @@ impl VectorAccess {
             if ready.list_map_current {
                 // Every list probed by the map holds at least one admitted row.
                 let match_depth = depth.min(count.get());
+                let matched = ready.over_matches(rows, count);
                 let aware = IvfProbe {
                     estimate: IvfEstimate::new(
-                        ready.over_matches(rows, count),
+                        matched,
                         costs.ivf,
                         exact_row,
-                        limit,
+                        matched.rerank_rows(match_depth, probe_candidates(rows)),
                     )
                     .with_match_lookups(costs.ivf, count),
                     depth: match_depth,
@@ -1162,6 +1188,33 @@ impl VectorAccess {
     pub const fn capped_by_share(&self) -> bool {
         self.capped_by_share
     }
+
+    /// The nearest rows a disk IVF probe keeps by exact distance for the vector lane; `None`
+    /// off the IVF path. The probe reranks rows until no unreranked candidate's lower bound
+    /// can enter this many.
+    #[must_use]
+    pub fn probe_candidates(&self) -> Option<NonZeroUsize> {
+        match (self.path, self.rows) {
+            (VectorPath::Ivf { .. }, Some(rows)) => {
+                let candidates = usize::try_from(probe_candidates(rows)).unwrap_or(usize::MAX);
+                Some(NonZeroUsize::new(candidates).unwrap_or(NonZeroUsize::MIN))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The candidates a disk IVF probe keeps for the vector lane over `rows` rows: the lane's
+/// full [`VECTOR_CANDIDATES`] depth, whatever the page, and never more rows than exist. The
+/// recall shapes its answer from the robust floor of the whole lane's exact scores, so the
+/// probe hands it the candidates an exact scan of the probed lists would, ranked by exact
+/// distance; the page only caps the shaped answer.
+const fn probe_candidates(rows: u64) -> u64 {
+    if rows < VECTOR_CANDIDATES {
+        rows
+    } else {
+        VECTOR_CANDIDATES
+    }
 }
 
 /// An IVF offer at the depth its regime needs before applying the deadline share.
@@ -1285,7 +1338,8 @@ struct IvfEstimate {
 }
 
 impl IvfEstimate {
-    fn new(ready: IvfReady, costs: IvfCosts, exact_row: Duration, limit: NonZeroUsize) -> Self {
+    /// `rerank` is the rows the probe reads and reranks exactly.
+    fn new(ready: IvfReady, costs: IvfCosts, exact_row: Duration, rerank: u64) -> Self {
         // Unmeasured byte costs contribute zero until the shard observes them.
         let cached = costs.chunk_byte_cached.map_or(0, |cost| u128::from(cost.0));
         let cold = costs.chunk_byte_cold.map_or(0, |cost| u128::from(cost.0));
@@ -1308,9 +1362,8 @@ impl IvfEstimate {
                 residue: remainder % weight,
             }
         };
-        // Unmeasured reranks cover at least the returned page. Records overlap the rerank
-        // row reads, so the slower part of that round determines the row cost.
-        let rerank = ready.rerank_expected.unwrap_or(limit.get() as u64);
+        // Records overlap the rerank row reads, so the slower part of that round determines
+        // the row cost.
         let row_random = costs.row_random.unwrap_or(exact_row);
         let row_round = row_random.max(costs.record_row.unwrap_or_default());
         // Two batched I/O rounds: chunks first, then rerank rows concurrently with records.
@@ -1325,7 +1378,7 @@ impl IvfEstimate {
             .saturating_add(time_picos(row_round, rerank));
         Self {
             fixed,
-            all_lists: chunks(ready.l1_bytes, ready.l1_seals, ready.codes),
+            all_lists: chunks(ready.l1_bytes, ready.l1_seals, ready.l1_codes()),
             probe: IvfProbePlan {
                 total_lists: ready.lists,
                 target: ready.target,
@@ -1689,14 +1742,20 @@ mod tests {
                 if let IvfAccess::Ready(ready) = ivf {
                     let p = ready.depth.get();
                     let depth = (p * rows).div_ceil(m).min(denominator);
-                    let rerank = ready.rerank_expected.unwrap_or(beam as u64) * random.max(record);
+                    let row_round = random.max(record);
+                    // Unmeasured, the probe reranks every code its lists hold, up to the lane's depth.
+                    // List members include the L0 codes; L1 chunks hold the rest.
+                    let probed = |codes: u64, depth: u64| (codes * depth.min(denominator)).div_ceil(denominator).min(rows.min(VECTOR_CANDIDATES));
                     if ready.list_map_current {
-                        let fixed = m * lookup + (ready.l0_codes * m).div_ceil(rows) * code + rerank;
-                        let work = (ready.codes * m).div_ceil(rows) * code * depth.min(m);
+                        let (codes, l0) = ((ready.codes * m).div_ceil(rows), (ready.l0_codes * m).div_ceil(rows));
+                        let rerank = ready.rerank_expected.unwrap_or_else(|| probed(codes, depth.min(m))) * row_round;
+                        let fixed = m * lookup + l0 * code + rerank;
+                        let work = codes.saturating_sub(l0) * code * depth.min(m);
                         offers.push((fixed * denominator + work, VectorRegime::MatchAware { matches: m }));
                     }
-                    let fixed = ready.l0_codes * code + rerank * widening;
-                    offers.push((fixed * denominator + ready.codes * code * depth, VectorRegime::Deepened { extra_round: !exact_count }));
+                    let rerank = ready.rerank_expected.map_or_else(|| probed(ready.codes, depth), |rerank| rerank * widening) * row_round;
+                    let fixed = ready.l0_codes * code + rerank;
+                    offers.push((fixed * denominator + ready.codes.saturating_sub(ready.l0_codes) * code * depth, VectorRegime::Deepened { extra_round: !exact_count }));
                 }
             }
             let (cost, winner) = offers.iter().min_by_key(|(cost, _)| *cost).copied().unwrap();
@@ -1859,13 +1918,14 @@ mod tests {
 
     #[test]
     fn the_share_caps_ivf_at_the_last_affordable_list() {
-        // Four lists share thirteen sealed bytes, two seals, and two codes. L0 adds one
-        // byte, one seal, and two codes. One of three reads hits cache, so a byte costs
-        // 5/3 ns. The fixed cost is 110/3 ns and each additional list adds 95/12 ns.
+        // Four lists of four members share thirteen sealed L1 bytes, two seals, and two
+        // codes. L0 adds one byte, one seal, and the other two codes. One of three reads hits
+        // cache, so a byte costs 5/3 ns. The fixed cost is 110/3 ns and each additional list
+        // adds 95/12 ns.
         let lists = NonZeroU64::new(4).unwrap();
         let ready = IvfReady::new(
             lists,
-            2,
+            4,
             13,
             2,
             1,
@@ -1873,13 +1933,13 @@ mod tests {
             2,
             lists,
             2,
-            None,
+            Some(2),
             CacheTemperature::new(1, 3),
         )
         .unwrap();
         let ns = Duration::from_nanos;
-        // Two I/O rounds at 2 ns, exact backlog rows at 5 ns, and two rerank rows (the
-        // page size) at 7 ns each since record reads outlast the random row reads.
+        // Two I/O rounds at 2 ns, exact backlog rows at 5 ns, and two measured rerank rows
+        // at 7 ns each since record reads outlast the random row reads.
         let costs =
             VectorCosts::new(Some(ns(5)), None, Some(Duration::ZERO)).with_ivf(IvfCosts::new(
                 Some(ns(2)),
@@ -1914,6 +1974,87 @@ mod tests {
         assert_eq!(bounded.path(), VectorPath::ExactBounded);
         assert_eq!(bounded.share(), Some(ns(44)));
         assert!(!bounded.capped_by_share());
+    }
+
+    #[test]
+    fn an_unmeasured_ivf_probe_charges_reranking_every_probed_code_up_to_the_lanes_depth() {
+        // Only rerank rows cost anything: a measured 1 ns random read each, against a
+        // 10 ns exact row, so IVF wins over the scan at any page size.
+        let lists = NonZeroU64::new(4).unwrap();
+        let ns = Duration::from_nanos;
+        let costs = VectorCosts::new(Some(ns(10)), None, Some(Duration::ZERO)).with_ivf(
+            IvfCosts::new(None, None, None, None, None, Some(ns(1)), None),
+        );
+        let plan = |rows: u64, codes: u64, depth: u64, page: usize| {
+            let ready = IvfReady::new(
+                lists,
+                codes,
+                0,
+                0,
+                0,
+                0,
+                0,
+                NonZeroU64::new(depth).unwrap(),
+                0,
+                None,
+                None,
+            )
+            .unwrap();
+            let page = NonZeroUsize::new(page).unwrap();
+            let stats = VectorAccessStats::new(AnnState::Absent, costs, Duration::MAX, page)
+                .with_ivf(IvfAccess::Ready(ready));
+            let plan = VectorAccess::plan(rows, &stats, page);
+            assert_eq!(
+                plan.path(),
+                VectorPath::Ivf {
+                    lists: NonZeroUsize::new(depth as usize).unwrap()
+                }
+            );
+            plan
+        };
+        let large = VECTOR_CANDIDATES * 4;
+        let lane = NonZeroUsize::new(VECTOR_CANDIDATES as usize);
+        for page in [1, 10, 1_000] {
+            // Probing every list of a space past the lane's depth reranks the lane's depth.
+            let all = plan(large, large, 4, page);
+            assert_eq!(all.estimate(), Some(ns(VECTOR_CANDIDATES)));
+            assert_eq!(all.probe_candidates(), lane);
+            // One list of four reranks the quarter of the codes it holds, whatever the page.
+            let one = plan(large, 4_000, 1, page);
+            assert_eq!(one.estimate(), Some(ns(1_000)));
+            assert_eq!(one.probe_candidates(), lane);
+            // A space smaller than the lane's depth keeps and reranks only the rows it holds.
+            let small = plan(10, 10, 4, page);
+            assert_eq!(small.estimate(), Some(ns(10)));
+            assert_eq!(small.probe_candidates(), NonZeroUsize::new(10));
+        }
+        assert_eq!(VectorAccess::unplanned().probe_candidates(), None);
+    }
+
+    #[test]
+    fn an_ivf_probe_scores_and_reranks_each_list_member_once_wherever_its_code_lies() {
+        // One list of five members: three codes in an L1 chunk and two in an L0 chunk. Only
+        // code scoring (1 ns) and rerank rows (10 ns) cost anything.
+        let lists = NonZeroU64::MIN;
+        let ready = IvfReady::new(lists, 5, 0, 0, 0, 0, 2, lists, 0, None, None).unwrap();
+        assert_eq!(ready.l1_codes(), 3);
+        assert_eq!(ready.rerank_rows(1, VECTOR_CANDIDATES), 5);
+        let ns = Duration::from_nanos;
+        let costs = VectorCosts::new(Some(ns(1_000)), None, Some(Duration::ZERO)).with_ivf(
+            IvfCosts::new(None, None, None, None, Some(ns(1)), Some(ns(10)), None),
+        );
+        let page = NonZeroUsize::new(10).unwrap();
+        let stats = VectorAccessStats::new(AnnState::Absent, costs, Duration::MAX, page)
+            .with_ivf(IvfAccess::Ready(ready));
+        let plan = VectorAccess::plan(1_000, &stats, page);
+        assert_eq!(
+            plan.path(),
+            VectorPath::Ivf {
+                lists: NonZeroUsize::MIN
+            }
+        );
+        // Three L1 and two L0 codes scored, five members reranked.
+        assert_eq!(plan.estimate(), Some(ns(5 + 5 * 10)));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! probe's rounds answers partially; and the budget alone picks the tier.
 
 use brain_planner::executor::{
-    ann_bytes_per_node, ChunkKey, DiskIvfState, ResidentSpaceVectors, ROW_READ_BYTES,
+    ann_bytes_per_node, ChunkKey, DiskIvfState, ProbeSamples, ResidentSpaceVectors, ROW_READ_BYTES,
 };
 use brain_planner::query::AnnState;
 use brain_protocol::ops::memory::{
@@ -31,6 +31,10 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// The exact-row cost the shard has measured: 200 rows cost one second to scan, far more
 /// than a probe's re-scores, so an index is worth building.
 const MEASURED_ROW: Duration = Duration::from_millis(5);
+/// The probe's rerank row cost the shard has measured: a row read by its pointer and scored
+/// costs a fifth of a scanned row, so a probe that reranks every row of the space still
+/// costs less than the scan.
+const MEASURED_PROBE_ROW: Duration = Duration::from_millis(1);
 /// Samples behind the measured row cost. Each further sample moves the estimate by
 /// 1 ÷ √n of its error, so a recall's own sample moves it by about one percent.
 const MEASURED_SAMPLES: u32 = 10_000;
@@ -79,8 +83,10 @@ fn owner_with(
     .unwrap()
     .with_vector_budget(bytes);
     owner.ends_disk_probe_share_after_lists = ends_probe_share_after_lists;
+    let probe_row = ProbeSamples::default().with_row_random(MEASURED_PROBE_ROW);
     for _ in 0..MEASURED_SAMPLES {
         owner.vector_costs.record_exact(MEASURED_ROW, 1);
+        owner.vector_costs.record_ivf(&probe_row);
     }
     (Arc::new(owner), drain)
 }

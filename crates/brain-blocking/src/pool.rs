@@ -39,10 +39,77 @@ pub struct PoolStats {
     pub ceiling: usize,
 }
 
-/// A blocking pool, owned by the thread that offloads to it. Dropping it lets
-/// its lanes finish the jobs already queued and exit.
+/// A blocking pool, owned by the thread that offloads to it.
+///
+/// Dropping it closes it without waiting: its lanes finish the jobs already
+/// queued on their own and then exit, and every future of those jobs still
+/// resolves. [`Pool::close`] is the one way to wait for the lanes, bounded by
+/// the deadline its caller gives.
 pub struct Pool {
     shared: Arc<Shared>,
+}
+
+/// How closing a pool ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Drained {
+    /// Every lane exited.
+    Complete,
+    /// The drain deadline passed with lanes still alive. Their threads are
+    /// left detached.
+    Abandoned {
+        /// Lanes still alive.
+        lanes: usize,
+        /// The lanes still in a job, by lane number, longest-running first,
+        /// with how long each job had run.
+        running: Vec<(u64, Duration)>,
+        /// How long the close waited.
+        waited: Duration,
+    },
+}
+
+impl Drained {
+    /// Whether every lane exited.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    /// The lane numbers still in a job when the close gave up.
+    #[must_use]
+    pub fn running_lanes(&self) -> Vec<u64> {
+        match self {
+            Self::Complete => Vec::new(),
+            Self::Abandoned { running, .. } => running.iter().map(|(lane, _)| *lane).collect(),
+        }
+    }
+
+    /// Log the outcome for the pool `name`: a WARN when lanes were abandoned,
+    /// nothing when every lane exited.
+    fn log(&self, name: &str) {
+        let Self::Abandoned {
+            lanes,
+            running,
+            waited,
+        } = self
+        else {
+            return;
+        };
+        let running_lanes = running
+            .iter()
+            .map(|(lane, _)| lane.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let oldest_job_ms = running.first().map_or(0, |(_, ran)| millis(*ran));
+        tracing::warn!(
+            pool = name,
+            lanes,
+            running = running.len(),
+            running_lanes = %running_lanes,
+            oldest_job_ms,
+            waited_ms = millis(*waited),
+            "blocking pool drain deadline passed; lanes left detached"
+        );
+    }
 }
 
 impl Pool {
@@ -68,6 +135,7 @@ impl Pool {
                     closed: false,
                 }),
                 work: Condvar::new(),
+                retired: Condvar::new(),
             }),
         }
     }
@@ -110,10 +178,23 @@ impl Pool {
     }
 }
 
+impl Pool {
+    /// Close the pool: its lanes finish the jobs already queued and exit.
+    /// Returns once every lane has exited, so no job of the pool runs or holds
+    /// what it captured after it, or once `deadline` has passed, naming the
+    /// lanes still in a job in a WARN; those lanes are left detached and
+    /// finish their jobs and the jobs still queued on their own.
+    #[must_use = "an abandoned close leaves lanes running"]
+    pub fn close(self, deadline: Duration) -> Drained {
+        let drained = self.shared.close(Some(deadline));
+        drained.log(&self.shared.name);
+        drained
+    }
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
-        self.shared.work.notify_all();
+        self.shared.close(None);
     }
 }
 
@@ -123,6 +204,48 @@ pub struct Shared {
     name: String,
     state: Mutex<State>,
     work: Condvar,
+    /// Signalled each time a lane exits.
+    retired: Condvar,
+}
+
+impl Shared {
+    /// Mark the pool closed and wake its idle lanes. With `wait`, wait at most
+    /// that long for every lane to exit; without, return at once. A pool
+    /// already closed is not waited for again.
+    fn close(&self, wait: Option<Duration>) -> Drained {
+        let started = Instant::now();
+        let mut state = self.lock();
+        let first = !std::mem::replace(&mut state.closed, true);
+        if first {
+            self.work.notify_all();
+        }
+        let Some(wait) = wait.filter(|_| first) else {
+            return Drained::Complete;
+        };
+        while state.lanes > 0 {
+            let now = Instant::now();
+            let left = wait.saturating_sub(now.saturating_duration_since(started));
+            if left.is_zero() {
+                let mut running: Vec<(u64, Duration)> = state
+                    .running
+                    .iter()
+                    .map(|(lane, since)| (*lane, now.saturating_duration_since(*since)))
+                    .collect();
+                running.sort_unstable_by_key(|(_, ran)| std::cmp::Reverse(*ran));
+                return Drained::Abandoned {
+                    lanes: state.lanes,
+                    running,
+                    waited: now.saturating_duration_since(started),
+                };
+            }
+            state = self
+                .retired
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Drained::Complete
+    }
 }
 
 struct State {
@@ -336,6 +459,7 @@ impl Shared {
                     state.idle -= 1;
                     state.lanes
                 };
+                self.retired.notify_all();
                 tracing::warn!(%error, lanes, "blocking lane could not start");
             }
         }
@@ -384,6 +508,7 @@ impl Shared {
                 state.idle -= 1;
                 let lanes = state.lanes;
                 drop(state);
+                self.retired.notify_all();
                 tracing::debug!(lanes, "blocking lane retired");
                 return;
             };
@@ -433,4 +558,8 @@ impl State {
 
 fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }

@@ -883,6 +883,7 @@ impl SpaceOperations {
             vectors: Arc::clone(&memory_vectors),
             costs: Arc::clone(&self.vector_costs),
             budget: Arc::clone(&self.vector_budget),
+            rerank_batch_bytes: self.registry.bounds().slot_store().page_cache_bytes(),
             deadline,
             #[cfg(test)]
             share_ends_after_lists: self.ends_disk_probe_share_after_lists(),

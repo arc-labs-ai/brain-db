@@ -699,6 +699,19 @@ impl SpaceOperations {
         caller: RequestCaller,
         intent: SpaceEncodeIntent,
     ) -> Result<SpaceEncodeReceipt, OpError> {
+        self.persist_encode_until(caller, intent, None).await
+    }
+
+    /// As [`Self::persist_encode`], for a caller whose deadline is
+    /// `deadline`: the write waits for the shard's write budget and in its
+    /// lane at most until then. `None` is the service deadline.
+    #[cfg(test)]
+    pub async fn persist_encode_until(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        intent: SpaceEncodeIntent,
+        deadline: Option<Instant>,
+    ) -> Result<SpaceEncodeReceipt, OpError> {
         caller.require(brain_metadata::api_keys::bits::ENCODE, "ENCODE")?;
         require_scope(&caller)?;
         caller.require_space(intent.request_key().identity().space(), "ENCODE")?;
@@ -713,7 +726,7 @@ impl SpaceOperations {
                 pipelined: false,
             },
             JobClass::Foreground,
-            None,
+            deadline,
         )
         .await
         .and_then(EncodeAnswer::into_receipt)

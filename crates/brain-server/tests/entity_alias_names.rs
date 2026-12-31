@@ -151,16 +151,22 @@ fn fact(quote: &str, (base_form, definition): (&str, &str), roles: Value) -> Val
     })
 }
 
+/// A role quoting `quote`: a detected proper name is named as itself, any
+/// other words stay quoted alone.
 fn quoted(role: &str, quote: &str) -> Value {
+    if DETECTED.iter().any(|(name, _)| *name == quote) {
+        return named(role, quote, quote);
+    }
     json!({"role": role, "quote": quote, "description": null})
 }
 
 /// A role whose quoted words the composer resolves to the referent `name`,
-/// classified by its referent label.
+/// with the referent label key of its kind.
 fn named(role: &str, quote: &str, name: &str) -> Value {
     let kind = match name {
-        "Priya" | "Dr. Imani" | "Leah" | "Anna" => "person",
-        "Denver" | "Berlin" => "place",
+        "Priya" | "Dr. Imani" | "Leah" | "Anna" | "Neria Chen" | "David Park" | "Tom" => "person",
+        "Denver" | "Berlin" | "Warehouse B" => "place",
+        "Northwind Holdings" | "Acme Corp" => "organization",
         _ => "thing",
     };
     json!({"role": role, "quote": quote, "description": null, "name": name, "kind": kind})

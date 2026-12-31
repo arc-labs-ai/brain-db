@@ -27,6 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use brain_core::bounds::MAX_STATEMENT_VECTORS_PER_RECORD;
 #[cfg(target_os = "linux")]
 use brain_core::bounds::{MachineBounds, StatementVectorBounds};
+use brain_core::retry_backoff::RetryBackoff;
 use brain_core::{DEFAULT_HISTORY_MAX_AGE_NANOS, DEFAULT_HISTORY_MAX_ENTRIES_PER_MEMORY};
 #[cfg(target_os = "linux")]
 use brain_metadata::{cascade::ForgetGrace, HistoryRetention};
@@ -2023,6 +2024,52 @@ pub struct ExtractorWorkerConfig {
     /// to surviving divided by the capped retry interval.
     #[serde(default = "default_extractor_max_transient_attempts")]
     pub max_transient_attempts: u8,
+    /// `[workers.extractor.retry_backoff]`: the delay the worker's in-memory
+    /// retry ladders wait after a failed attempt. `base_ms` is the first
+    /// delay, each further failure doubles it, and `cap_ms` (at least
+    /// `base_ms`) bounds it. A pair `RetryBackoff` refuses is refused when the
+    /// config is read, naming this table.
+    #[serde(default, with = "retry_backoff_millis")]
+    pub retry_backoff: RetryBackoff,
+}
+
+/// The `[workers.extractor.retry_backoff]` table: `base_ms` and `cap_ms`,
+/// read into a [`RetryBackoff`] through its constructor.
+mod retry_backoff_millis {
+    use brain_core::retry_backoff::RetryBackoff;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::Duration;
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Millis {
+        base_ms: u64,
+        cap_ms: u64,
+    }
+
+    pub fn serialize<S: Serializer>(
+        backoff: &RetryBackoff,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Millis {
+            base_ms: backoff.base_nanos() / 1_000_000,
+            cap_ms: backoff.cap_nanos() / 1_000_000,
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<RetryBackoff, D::Error> {
+        let millis = Millis::deserialize(deserializer)?;
+        RetryBackoff::new(
+            Duration::from_millis(millis.base_ms),
+            Duration::from_millis(millis.cap_ms),
+        )
+        .map_err(|error| {
+            serde::de::Error::custom(format!("workers.extractor.retry_backoff: {error}"))
+        })
+    }
 }
 
 impl Default for ExtractorWorkerConfig {
@@ -2037,6 +2084,7 @@ impl Default for ExtractorWorkerConfig {
             provider_reachable_window_ms: default_extractor_provider_reachable_window_ms(),
             max_item_attributable_failures: default_extractor_max_item_attributable_failures(),
             max_transient_attempts: default_extractor_max_transient_attempts(),
+            retry_backoff: RetryBackoff::default(),
         }
     }
 }
@@ -3457,6 +3505,38 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             let encoded = toml::to_string(&cfg).unwrap();
             let decoded: FrameReclaimTestConfig = toml::from_str(&encoded).unwrap();
             assert_eq!(decoded.workers.frame_reclaim, expected);
+        }
+    }
+
+    #[test]
+    fn extractor_retry_backoff_defaults_and_refuses_an_invalid_pair() {
+        let defaults: WorkersConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults.extractor.retry_backoff, RetryBackoff::default());
+
+        let configured: WorkersConfig =
+            toml::from_str("[extractor.retry_backoff]\nbase_ms = 2000\ncap_ms = 9000\n").unwrap();
+        assert_eq!(
+            configured.extractor.retry_backoff,
+            RetryBackoff::new(
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(9),
+            )
+            .unwrap()
+        );
+        let encoded = toml::to_string(&configured).unwrap();
+        let decoded: WorkersConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.extractor.retry_backoff,
+            configured.extractor.retry_backoff
+        );
+
+        for (base, cap) in [(0, 60_000), (5_000, 4_999)] {
+            let error = toml::from_str::<WorkersConfig>(&format!(
+                "[extractor.retry_backoff]\nbase_ms = {base}\ncap_ms = {cap}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("workers.extractor.retry_backoff"), "{error}");
         }
     }
 

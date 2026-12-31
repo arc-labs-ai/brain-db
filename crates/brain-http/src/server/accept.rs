@@ -37,8 +37,21 @@ use crate::tcp::BindConfig;
 /// shutdown signal fires. Stragglers beyond this are abandoned.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How a server's stop ended: the connections open when it stopped
+/// accepting, those aborted at the drain deadline, and how long the drain
+/// took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerStop {
+    /// Connections open when the listener stopped accepting.
+    pub connections: usize,
+    /// Connections still open at the drain deadline, aborted there.
+    pub cancelled: usize,
+    /// Time from the end of accepting to the last connection ending.
+    pub elapsed_ms: u64,
+}
+
 /// Run the accept loop until `shutdown` fires, then drain in-flight
-/// connections.
+/// connections. Resolves to how the drain ended, for the caller to report.
 ///
 /// # Errors
 ///
@@ -51,7 +64,7 @@ pub async fn run(
     limits: Arc<ServerLimits>,
     bind_config: Arc<BindConfig>,
     shutdown: ShutdownSignal,
-) -> crate::Result<()> {
+) -> crate::Result<ServerStop> {
     let mut tasks: JoinSet<()> = JoinSet::new();
     let drain_signal = Arc::new(Notify::new());
     let local_addr: SocketAddr = listener.local_addr()?;
@@ -148,16 +161,25 @@ pub async fn run(
         }
     }
 
+    drop(listener);
+    let started = tokio::time::Instant::now();
+    while tasks.try_join_next().is_some() {}
+    let connections = tasks.len();
     drain_signal.notify_waiters();
     let drain = async { while tasks.join_next().await.is_some() {} };
-    match tokio::time::timeout(DEFAULT_DRAIN_TIMEOUT, drain).await {
-        Ok(()) => debug!(addr = %local_addr, "brain-http drained cleanly"),
+    let cancelled = match tokio::time::timeout(DEFAULT_DRAIN_TIMEOUT, drain).await {
+        Ok(()) => 0,
         Err(_) => {
-            warn!(addr = %local_addr, "brain-http drain timed out; aborting stragglers");
+            let cancelled = tasks.len();
             tasks.shutdown().await;
+            cancelled
         }
-    }
-    Ok(())
+    };
+    Ok(ServerStop {
+        connections,
+        cancelled,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
 }
 
 /// A connection is busy from handler entry until the transport flushes the end of the response.

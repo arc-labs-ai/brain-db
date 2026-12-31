@@ -223,7 +223,7 @@ mod occurred {
     #[test]
     fn a_memory_whose_statement_occurred_in_the_window_leads_the_page() {
         use crate::executor::resident_space_records::exact_recall::shape::{
-            shape, BoundAnswer, RecallShape,
+            shape, BoundAnswer, LaneReach, RecallShape,
         };
         use crate::retrieval::fusion::{RetrieverContribution, DEFAULT_K};
         use crate::retrieval::router::Retriever;
@@ -257,6 +257,7 @@ mod occurred {
             &[],
             BoundAnswer::Open,
             DEFAULT_K,
+            &LaneReach::default(),
             &HashSet::new(),
         );
         let march = window(utc(2024, 3, 1), utc(2024, 4, 1));
@@ -269,7 +270,15 @@ mod occurred {
             order(shaped.ranks())
         };
         let ranks = lane(&[(1, 0.040), (2, 0.039)]);
-        let shaped = shape(ranks, None, &[], BoundAnswer::Open, DEFAULT_K, &in_window);
+        let shaped = shape(
+            ranks,
+            None,
+            &[],
+            BoundAnswer::Open,
+            DEFAULT_K,
+            &LaneReach::default(),
+            &in_window,
+        );
         assert_eq!(shaped.account().shape(), RecallShape::Multi);
         assert_eq!(shaped.account(), unwindowed.account());
         assert_eq!(page(&shaped), order(&fused(&[(2, 0.0), (1, 0.0)])));

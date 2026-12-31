@@ -78,6 +78,9 @@ struct Entry {
     attempt: NonZeroU64,
     wake: flume::Sender<()>,
     withdraw: tokio::sync::oneshot::Sender<()>,
+    /// The owner found the stats exact and waits for the next change.
+    #[cfg(test)]
+    parked: bool,
 }
 
 pub struct StatsRebuildSlots(Mutex<Slots>);
@@ -138,6 +141,24 @@ impl StatsRebuildSlots {
             .attempts
             .get(&identity)
             .map(|entry| entry.attempt)
+    }
+
+    /// The owner of `identity` found its stats exact, waits for the next
+    /// change, and no change is pending for it.
+    #[cfg(test)]
+    pub fn idle(&self, identity: SpaceIdentity) -> bool {
+        self.0
+            .lock()
+            .attempts
+            .get(&identity)
+            .is_some_and(|entry| entry.parked && entry.wake.is_empty())
+    }
+
+    #[cfg(test)]
+    fn set_parked(&self, identity: SpaceIdentity, parked: bool) {
+        if let Some(entry) = self.0.lock().attempts.get_mut(&identity) {
+            entry.parked = parked;
+        }
     }
 
     #[cfg(test)]
@@ -213,6 +234,8 @@ impl Slots {
                 attempt,
                 wake: notify,
                 withdraw,
+                #[cfg(test)]
+                parked: false,
             },
         );
         (wake, withdrawn)
@@ -303,6 +326,13 @@ struct Generation {
 }
 
 impl Generation {
+    #[cfg(test)]
+    fn parked(&self, parked: bool) {
+        if let Some(owner) = self.owner.upgrade() {
+            owner.stats.set_parked(self.identity.space(), parked);
+        }
+    }
+
     async fn step<T: Send + 'static>(
         &self,
         step: impl FnOnce(&Arc<super::PublishedRead>) -> Result<T, AttemptError> + Send + 'static,
@@ -598,9 +628,13 @@ async fn coordinate(
             Ok(Readiness::Exact) => {
                 active_reason = None;
                 backoff = FIRST_RETRY;
+                #[cfg(test)]
+                generation.parked(true);
                 if wake.recv_async().await.is_err() {
                     return;
                 }
+                #[cfg(test)]
+                generation.parked(false);
                 continue;
             }
             Ok(Readiness::NeedsRebuild(observed)) => {
@@ -1234,8 +1268,11 @@ mod tests {
             let fixture = Fixture::new(test_executor(), true);
             fixture.wait_exact().await;
             super::super::tests::planning_builds_settled(&fixture.owner, fixture.key).await;
+            // The owner's last readiness check after its rebuild has answered.
+            while !fixture.owner.stats.idle(fixture.identity) {
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
             let registry = &fixture.owner.registry;
-            let served = registry.sample().write_service().count;
             let (started, holding) = flume::bounded(1);
             let (release, gate) = flume::bounded(1);
             let held = StatsStep(Box::new(move |_slot| {
@@ -1258,6 +1295,9 @@ mod tests {
                 .await
                 .unwrap();
             holding.recv_async().await.unwrap();
+            // The held write took the background seat from every earlier
+            // job, and a job's service is counted before its seat is freed.
+            let served = registry.sample().write_service().count;
 
             fixture.owner.stats.changed(fixture.identity);
             glommio::timer::sleep(Duration::from_millis(100)).await;
@@ -1269,9 +1309,13 @@ mod tests {
             assert_eq!(registry.sample().write_service().count, served);
 
             release.send_async(()).await.unwrap();
-            while registry.sample().write_service().count < served + 2 {
+            // The held write and the woken readiness check, and nothing else.
+            while !fixture.owner.stats.idle(fixture.identity)
+                || registry.sample().write_service().count < served + 2
+            {
                 glommio::timer::sleep(Duration::from_millis(5)).await;
             }
+            assert_eq!(registry.sample().write_service().count, served + 2);
             assert_eq!(background_refusals(&fixture.owner, "queue_full"), 0);
             fixture.wait_exact().await;
             fixture.close_and_recount(3).await;

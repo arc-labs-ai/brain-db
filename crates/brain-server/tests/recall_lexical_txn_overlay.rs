@@ -1,16 +1,12 @@
 #![cfg(target_os = "linux")]
 
-//! A recall inside a transaction sees the transaction's own buffered writes.
-//! Once the space's text index covers every committed write, the memory-text
-//! lane may take the index's hits as its whole answer, but only for a recall
-//! with no transaction overlay: a buffered ENCODE is in no text index, so a
-//! recall inside the transaction still counts its matches through the
-//! postings overlay.
+//! A recall inside a transaction sees the transaction's own buffered writes:
+//! the memory-text lane ranks the committed snapshot's matches together with
+//! the transaction's buffered ENCODE, while a recall outside the transaction
+//! ranks the committed matches alone.
 
 mod support_derived;
 mod support_harness;
-
-use std::time::Duration;
 
 use brain_protocol::ops::memory::{
     MemoryListStateWire, RecallResponseFrame, RecallTraceLane, RecallTraceRetriever,
@@ -30,9 +26,6 @@ const MATCHING: usize = 48;
 /// Memories without the cue's term.
 const OTHERS: usize = 3 * MATCHING;
 const CUE: &str = "lantern";
-/// How long the space's text index may take to cover the writes in a debug
-/// build.
-const COVERED_WITHIN: Duration = Duration::from_secs(120);
 
 fn recall(cue: &str, txn_id: Option<[u8; 16]>) -> RequestBody {
     RequestBody::Recall(RecallRequest {
@@ -75,16 +68,11 @@ fn lexical_lane(frame: &RecallResponseFrame) -> &RecallTraceRetriever {
         .expect("a memory-text lane")
 }
 
-/// A `name=value` counter of the lane's status detail.
-fn counter(lane: &RecallTraceRetriever, name: &str) -> Option<String> {
+/// A `name=value` count of the lane's status detail.
+fn count(lane: &RecallTraceRetriever, name: &str) -> u64 {
     lane.status_detail
         .split([' ', '|'])
         .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
-        .map(str::to_owned)
-}
-
-fn count(lane: &RecallTraceRetriever, name: &str) -> u64 {
-    counter(lane, name)
         .unwrap_or_else(|| panic!("no {name} in {:?}", lane.status_detail))
         .parse()
         .expect("a count")
@@ -99,7 +87,7 @@ async fn lane_of(client: &mut Client, txn_id: Option<[u8; 16]>) -> RecallTraceRe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recall_in_a_transaction_over_a_covered_snapshot_matches_its_buffered_encode() {
+async fn a_recall_in_a_transaction_matches_its_buffered_encode_and_a_recall_outside_does_not() {
     let data = tempfile::tempdir().expect("isolated storage");
     let server = support_harness::start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[SPACE.namespace]).await;
@@ -116,20 +104,18 @@ async fn a_recall_in_a_transaction_over_a_covered_snapshot_matches_its_buffered_
     }
     client.wait_settled(SPACE, SUBJECT).await;
 
-    tokio::time::timeout(COVERED_WITHIN, async {
-        loop {
-            let lane = lane_of(&mut client, None).await;
-            if counter(&lane, "source").as_deref() == Some("partitioned")
-                && lane.candidate_count as usize == MATCHING
-                && count(&lane, "posting_entries") == 0
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the text index covers every committed write");
+    let committed = lane_of(&mut client, None).await;
+    assert_eq!(
+        committed.candidate_count as usize, MATCHING,
+        "the lane ranks every committed match: {:?}",
+        committed.status_detail
+    );
+    assert_eq!(
+        count(&committed, "posting_entries"),
+        MATCHING as u64,
+        "the committed matches come from the snapshot's postings: {:?}",
+        committed.status_detail
+    );
 
     let txn_id = *uuid::Uuid::now_v7().as_bytes();
     let (_, begun) = client

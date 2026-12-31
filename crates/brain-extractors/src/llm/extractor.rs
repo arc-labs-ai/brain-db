@@ -203,7 +203,7 @@ impl ComposePort for LlmComposer<'_> {
                 .await;
             let client = match credential {
                 CredentialOutcome::Ready(credential) => credential.client,
-                CredentialOutcome::Missing => return Err(ComposeFailure::Provider),
+                CredentialOutcome::Missing => return Err(ComposeFailure::ProviderRefused),
                 CredentialOutcome::Unavailable => return Err(ComposeFailure::Deferred),
             };
             let message = compose_message(&input)?;
@@ -308,14 +308,14 @@ fn compose_provider_failure(error: LlmError) -> ComposeFailure {
         LlmError::RateLimit { .. } | LlmError::Overloaded { .. } => ComposeFailure::Deferred,
         LlmError::QuotaExhausted
         | LlmError::PausedTurn { .. }
-        | LlmError::SchemaTooLarge { .. } => ComposeFailure::Provider,
+        | LlmError::SchemaTooLarge { .. } => ComposeFailure::ProviderRefused,
         LlmError::Refused { .. } | LlmError::EmptyContent { .. } => ComposeFailure::Declined,
         LlmError::OutputDecodeFailed { .. } | LlmError::ValidationFailed { .. } => {
             ComposeFailure::InvalidOutput
         }
         error => match error.failure_class() {
             FailureClass::Transient => ComposeFailure::Unavailable,
-            FailureClass::Permanent => ComposeFailure::Provider,
+            FailureClass::Permanent => ComposeFailure::ProviderRefused,
         },
     }
 }

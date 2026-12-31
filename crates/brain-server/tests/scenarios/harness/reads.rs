@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use brain_core::nodes::assertion_derivation::OpenedRole;
+use brain_core::nodes::assertion_derivation::{ComposeFailure, OpenedRole};
 use brain_core::nodes::Polarity;
 use brain_metadata::open_reference::{OpenReferenceKey, OpenReferences};
 use brain_metadata::tables::entity::{ENTITIES_TABLE, ENTITY_DESCRIPTION_KEYS_TABLE};
@@ -605,6 +605,16 @@ impl Lab {
                 opened.rows().iter().map(|row| row.0.clone()).collect()
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// The composition failure the receipt of `memory` keeps, when its
+    /// compose stage failed.
+    pub async fn compose_failure(&mut self, memory: u128) -> Option<ComposeFailure> {
+        let view = self.inspected(SPACE, memory).await?;
+        match view.receipt?.compose {
+            ComposeReceiptView::Failed(failure) => Some(failure),
+            _ => None,
         }
     }
 

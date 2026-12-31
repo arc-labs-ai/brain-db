@@ -913,13 +913,20 @@ relation ID, canonical relation type qname, optional `open_label`, whether it
 is `symmetric`, and its `evidence`.
 
 A direct open edge has `relation_type: "brain:related_to"` and
-`open_label: {text, definition}`. An assertion-projected `related_to` edge
-adds `role: {slot, name?}` — the target's participant slot (`object`,
+`open_label: {text, definition}`. An assertion-projected edge that no
+declared relation projection types is typed by the canonical predicate it
+states (the predicate its assertion's statement is filed under):
+`relation_type: "brain:predicate_<id>"`, the space's relation type for that
+predicate, where `<id>` is the predicate's ID (see
+[`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md)). Its
+`open_label` carries the predicate sense as `{text, definition}`, plus
+`role: {slot, name?}` — the target's participant slot (`object`,
 `recipient`, `participant`, `origin`, `destination`, `location` or
 `qualifier`) and its name (a qualifier's label, always present for
-`qualifier`, or the bound schema role) — and `predicate`, the id of the
-canonical predicate the edge states (the predicate its assertion's statement
-is filed under).
+`qualifier`, or the bound schema role) — and `predicate`, the id of that
+canonical predicate. One relation stands for each canonical predicate, role
+and entity pair: wordings filed under one predicate share it, and the same
+link stated in several memories is one relation evidenced by each.
 
 A `symmetric` relation reads the same from either endpoint: it is listed from
 both and traversed either way. A directed relation is listed from

@@ -46,7 +46,9 @@ pub const SUBJECT: &str = "scenario-owner";
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(90);
 
 /// Scenarios of one test binary booting a shard at once.
-static LABS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(3)));
+const CONCURRENT_LABS: u32 = 3;
+static LABS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(CONCURRENT_LABS as usize)));
 
 /// One memory as a source states it.
 #[derive(Clone, Debug)]
@@ -115,6 +117,7 @@ pub struct Setup {
     compose_attempts: u32,
     measured: bool,
     generated_links: bool,
+    alone: bool,
 }
 
 impl Default for Setup {
@@ -125,6 +128,7 @@ impl Default for Setup {
             compose_attempts: 3,
             measured: false,
             generated_links: true,
+            alone: false,
         }
     }
 }
@@ -140,6 +144,13 @@ impl Setup {
     /// vectors a real model gave them.
     pub fn measured(mut self) -> Self {
         self.measured = true;
+        self
+    }
+
+    /// No other scenario of this test binary runs while this one does, so a
+    /// process-wide counter moves only by this scenario's writes.
+    pub fn alone(mut self) -> Self {
+        self.alone = true;
         self
     }
 
@@ -303,8 +314,9 @@ pub struct Lab {
 
 impl Lab {
     pub async fn boot(setup: Setup) -> Self {
+        let seats = if setup.alone { CONCURRENT_LABS } else { 1 };
         let turn = Arc::clone(&LABS)
-            .acquire_owned()
+            .acquire_many_owned(seats)
             .await
             .expect("the lab gate stays open");
         support_harness::install_multi_namespace_bounds();
@@ -861,9 +873,16 @@ impl Lab {
     }
 }
 
-/// Copies every file under `from` to the same path under `to`.
+/// Copies every file under `from` to the same path under `to`. The shard is
+/// live, so a file it removes or renames after the listing is no longer part
+/// of its state and is not copied.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
-    for entry in std::fs::read_dir(from).expect("read the shard's data") {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("read the shard's data: {error}"),
+    };
+    for entry in entries {
         let entry = entry.expect("a data entry");
         let target = to.join(entry.file_name());
         let kind = entry.file_type().expect("a data entry's type");
@@ -871,7 +890,11 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
             std::fs::create_dir_all(&target).expect("copy a data directory");
             copy_tree(&entry.path(), &target);
         } else if kind.is_file() {
-            std::fs::copy(entry.path(), &target).expect("copy a data file");
+            match std::fs::copy(entry.path(), &target) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("copy a data file: {error}"),
+            }
         }
     }
 }

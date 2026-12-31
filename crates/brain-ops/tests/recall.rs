@@ -51,7 +51,8 @@ use brain_core::{
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
     LexicalError, LexicalGenerationIdentity, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId, SpaceAddress, StatementTail,
+    LexicalRetrieverConfig, LexicalScope, PinnedStatementTail, RankedItem, RankedItemId,
+    SpaceAddress,
 };
 use brain_metadata::recovery::memory::seal_encode_source_context;
 use brain_metadata::schema::predicate::{
@@ -1447,9 +1448,10 @@ impl LexicalRetriever for StatementCandidates {
         space: SpaceAddress,
         _: LexicalGenerationIdentity,
         query: &LexicalQuery,
-        tail: &StatementTail,
+        tail: &PinnedStatementTail,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError> {
+        let tail = tail.tail();
         let mut ranked = self.retrieve(
             space.namespace(),
             &[space.space()],
@@ -2605,7 +2607,22 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                 PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context).unwrap();
 
             let overlay = MemoryId::pack(namespace.raw(), 1000, 1);
-            let tail = brain_index::StatementTail::default();
+            let lexical_generation = LexicalGenerationIdentity::new(
+                *generation.namespace().as_bytes(),
+                *generation.space().0.as_bytes(),
+                *generation.generation().as_bytes(),
+            )
+            .unwrap();
+            let published_statements = index
+                .published_statements(
+                    SpaceAddress::new(namespace, space),
+                    lexical_generation,
+                    &mut || {},
+                )
+                .unwrap();
+            let tail = brain_index::StatementTail::default()
+                .with_published(published_statements)
+                .unwrap();
             // A claim is read as evidence through the space's sealed claim
             // images, which only the space's keys open.
             let keys = published.read_keys(space).clone();
@@ -2617,7 +2634,6 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                     .with_passage_search(
                         Some(keys.as_ref() as &dyn brain_metadata::EntityKeys),
                         &admits_mention,
-                        None,
                         &[],
                         None,
                         false,

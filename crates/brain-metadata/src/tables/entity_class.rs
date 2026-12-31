@@ -91,6 +91,12 @@ type GenerationTermSourceKey = (u32, [u8; 16], [u8; 16], Option<u32>);
 const GENERATION_TERM_SOURCES: TableDefinition<GenerationTermSourceKey, ()> =
     TableDefinition::new("__pending_generation_term_sources");
 
+// A term source changed in a records transaction that is not enrolled in a
+// term advance; the commit cannot keep the term rows covering.
+#[cfg(target_os = "linux")]
+const UNTRACKED_GENERATION_TERM_SOURCES: TableDefinition<(), ()> =
+    TableDefinition::new("__untracked_generation_term_sources");
+
 #[cfg(target_os = "linux")]
 pub struct GenerationTermSources<'txn>(Table<'txn, GenerationTermSourceKey, ()>);
 
@@ -122,18 +128,48 @@ impl<'txn> GenerationTermSources<'txn> {
         scope: RowScope,
         memory: MemoryId,
     ) -> Result<(), TableError> {
-        if let Some(mut sources) = Self::open(txn)? {
-            sources.0.insert(
-                (
-                    scope.namespace_id,
-                    scope.space_id_bytes,
-                    memory.to_be_bytes(),
-                    None,
-                ),
-                (),
-            )?;
+        match Self::open(txn)? {
+            Some(mut sources) => {
+                sources.0.insert(
+                    (
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        memory.to_be_bytes(),
+                        None,
+                    ),
+                    (),
+                )?;
+            }
+            None => Self::record_untracked(txn)?,
         }
         Ok(())
+    }
+
+    /// Record that `txn` changed a term source without a term advance.
+    pub fn record_untracked(txn: &WriteTransaction) -> Result<(), StorageError> {
+        let mut untracked = txn
+            .open_table(UNTRACKED_GENERATION_TERM_SOURCES)
+            .map_err(|error| match error {
+                TableError::Storage(error) => error,
+                other => StorageError::Io(std::io::Error::other(other)),
+            })?;
+        untracked.insert((), ())?;
+        Ok(())
+    }
+
+    /// Whether `txn` changed no term source: it is not enrolled in a term
+    /// advance and recorded no untracked change. Clears the untracked record.
+    pub fn settle_unchanged(txn: &WriteTransaction) -> Result<bool, TableError> {
+        let mut enrolled = false;
+        let mut untracked = false;
+        for table in txn.list_tables()? {
+            enrolled |= table.name() == GENERATION_TERM_SOURCES.name();
+            untracked |= table.name() == UNTRACKED_GENERATION_TERM_SOURCES.name();
+        }
+        if untracked {
+            txn.delete_table(UNTRACKED_GENERATION_TERM_SOURCES)?;
+        }
+        Ok(!enrolled && !untracked)
     }
 
     fn toggle_class(
@@ -219,8 +255,9 @@ impl<'txn> ClassTagWriter<'txn> {
             crate::set_members::refile_class(self.txn, scope, entity, class, true)?;
             crate::space_class_vectors::class_embed_enqueue_type(self.txn, scope, class)?;
             #[cfg(target_os = "linux")]
-            if let Some(sources) = &mut self.term_sources {
-                sources.toggle_class((ns, space, entity_bytes, class_raw))?;
+            match &mut self.term_sources {
+                Some(sources) => sources.toggle_class((ns, space, entity_bytes, class_raw))?,
+                None => GenerationTermSources::record_untracked(self.txn)?,
             }
         }
         Ok(fresh)
@@ -250,8 +287,9 @@ impl<'txn> ClassTagWriter<'txn> {
         if present {
             crate::set_members::refile_class(self.txn, scope, entity, class, false)?;
             #[cfg(target_os = "linux")]
-            if let Some(sources) = &mut self.term_sources {
-                sources.toggle_class((ns, space, entity_bytes, class_raw))?;
+            match &mut self.term_sources {
+                Some(sources) => sources.toggle_class((ns, space, entity_bytes, class_raw))?,
+                None => GenerationTermSources::record_untracked(self.txn)?,
             }
         }
         Ok(present)

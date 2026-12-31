@@ -543,7 +543,7 @@ fn detect_runs_uploaded_prompt_groups_and_a_date_span_is_never_a_referent() {
 }
 
 #[test]
-fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
+fn a_composed_open_kind_types_a_generic_detection_and_yields_to_a_user_typed_detection() {
     let owner = OwnerFixture::with_uploaded_schema();
     owner.seed_source();
     let generic = owner
@@ -570,7 +570,12 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
         }
         let findings = owner.detect_input().complete(matches).unwrap();
         let mut candidate = wire_fact(TURN);
-        candidate["roles"] = json!([{"role": "subject", "quote": "Lúna", "description": null}]);
+        // A detection label is never a kind: the composer names Lúna with
+        // the system `thing` kind, which only a user-typed detection outranks.
+        candidate["roles"] = json!([{
+            "role": "subject", "quote": "Lúna", "description": null,
+            "name": "Lúna", "kind": "thing"
+        }]);
         let composed = compose_fixture(&owner, &findings, vec![candidate]);
         let set = owner
             .prepare(
@@ -589,8 +594,8 @@ fn detection_only_spans_keep_open_type_evidence_and_yield_to_user_types() {
             Lsn(2 + generation),
         )
         .unwrap();
-        // Lúna, and the identifier R7 the memory names without a fact citing it.
-        assert_eq!(applied.entities().len(), 2);
+        // Lúna alone: R7, which no admitted fact cites, is no entity.
+        assert_eq!(applied.entities().len(), 1);
         let after = owner.db.read_txn().unwrap();
         let (rows, _) = owner.snapshot(&after);
         let (_, rows) = rows.unwrap();

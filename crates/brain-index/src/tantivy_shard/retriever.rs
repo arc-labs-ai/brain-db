@@ -21,15 +21,13 @@ use tantivy::query::{
 use tantivy::schema::document::CompactDocValue;
 use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
 use tantivy::tokenizer::{TokenStream, Tokenizer};
-use tantivy::{
-    DocAddress, DocSet, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term, TERMINATED,
-};
+use tantivy::{DocAddress, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
 use thiserror::Error;
 
-use super::tail::{statement_query_searcher, StatementSearch};
+use super::tail::StatementSearch;
 use super::{
     BrainTokenizer, IndexHandle, LexicalFrontier, LexicalIndexes, LexicalOpenError, LexicalScope,
-    SpaceAddress, SpaceLexical, StatementTail,
+    PinnedStatementTail, PublishedStatements, SpaceAddress, SpaceLexical,
 };
 use crate::LexicalGenerationIdentity;
 
@@ -92,18 +90,23 @@ pub trait LexicalRetriever: Send + Sync {
         true
     }
 
-    /// Search facts in one statement generation. A tail projected from that generation's
-    /// pending subjects before this call answers for the corpus after publication. Each
-    /// subject is supplied by exactly one side, including removals from the published side.
+    /// Search facts in one statement generation. The published side is the documents
+    /// pinned beside the tail when its snapshot opened ([`PinnedStatementTail::published`]);
+    /// the tail, projected from the same snapshot's pending subjects, answers for those
+    /// subjects. Each subject is supplied by exactly one side, including removals from the
+    /// published side.
+    /// A fact scores the summed inverse document frequency of the query terms it holds,
+    /// counted over exactly those documents, so its score and rank are the same however
+    /// far publication has caught up.
     fn retrieve_facts(
         &self,
         space: SpaceAddress,
         _identity: LexicalGenerationIdentity,
         query: &LexicalQuery,
-        tail: &StatementTail,
+        tail: &PinnedStatementTail,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError> {
-        if !tail.is_empty() {
+        if !tail.tail().is_empty() {
             return Err(LexicalError::Internal(
                 "this retriever does not support a statement tail".into(),
             ));
@@ -115,6 +118,25 @@ pub trait LexicalRetriever: Send + Sync {
             LexicalScope::StatementText,
             config,
         )
+    }
+
+    /// Call `open`, which opens a records snapshot, and return the statement
+    /// documents published in `identity` when it opened: every publication
+    /// acknowledged before `open` returned and nothing committed after `open`
+    /// began. A statement tail read from that snapshot and pinned beside them
+    /// ([`super::StatementTail::with_published`]) ranks exactly the snapshot's
+    /// statement documents, however far publication moves while the recall
+    /// runs. `open` may be called again when the space's index was replaced
+    /// while it ran; the last snapshot it opened is the one the documents
+    /// belong to.
+    fn published_statements(
+        &self,
+        _space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        open: &mut dyn FnMut(),
+    ) -> Result<PublishedStatements, LexicalError> {
+        open();
+        Ok(PublishedStatements::new(identity, None))
     }
 
     fn withdraw_generation(&self, _space: SpaceAddress, _identity: LexicalGenerationIdentity) {}
@@ -129,41 +151,25 @@ pub trait LexicalRetriever: Send + Sync {
         Ok(None)
     }
 
-    /// Search derived documents in one statement generation with a kind filter.
-    /// A tail projected from that generation's pending subjects before this call answers
-    /// for the corpus after publication. Every source's documents are supplied by
-    /// exactly one side, including sources whose documents were all removed.
+    /// Search derived documents in one statement generation with a kind filter, over the
+    /// same published side and tail as [`Self::retrieve_facts`]. Every source's documents
+    /// are supplied by exactly one side, including sources whose documents were all
+    /// removed. Documents score as [`Self::retrieve_facts`] scores facts.
     fn retrieve_derived_statements(
         &self,
         _space: SpaceAddress,
         _identity: LexicalGenerationIdentity,
         _query: &LexicalQuery,
         _kinds: &[LexicalDocumentKind],
-        tail: &StatementTail,
+        tail: &PinnedStatementTail,
         _config: &LexicalRetrieverConfig,
     ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
-        if !tail.is_empty() {
+        if !tail.tail().is_empty() {
             return Err(LexicalError::Internal(
                 "this retriever does not support a statement tail".into(),
             ));
         }
         Ok(Vec::new())
-    }
-
-    /// For each analyzed index term, the number of live memory documents of
-    /// one admitted generation that hold it. A memory's document holds its
-    /// text, the descriptions of what is attached to it and its derived
-    /// texts (the questions it answers, its facts' classes and relation
-    /// words), one document per memory, so the count is the number of
-    /// memories whose document holds the term. A generation with no memory
-    /// index holds no term.
-    fn memory_term_holders(
-        &self,
-        _space: SpaceAddress,
-        _identity: LexicalGenerationIdentity,
-        terms: &[String],
-    ) -> Result<Vec<u64>, LexicalError> {
-        Ok(vec![0; terms.len()])
     }
 }
 
@@ -555,15 +561,14 @@ impl TantivyLexicalRetriever {
 }
 
 impl TantivyLexicalRetriever {
-    fn statement_searcher_for(
+    fn statement_readers(
         &self,
         space: SpaceAddress,
         identity: LexicalGenerationIdentity,
-    ) -> Result<Option<Searcher>, LexicalError> {
-        self.readers_for(space, Some(identity))?
-            .filter(|readers| readers.lexical.statements.identity() == identity)
-            .map(|readers| readers.statements_searcher())
-            .transpose()
+    ) -> Result<Option<Arc<SpaceReaders>>, LexicalError> {
+        Ok(self
+            .readers_for(space, Some(identity))?
+            .filter(|readers| readers.lexical.statements.identity() == identity))
     }
 
     /// Probe one space's index, returning `(score, id)` pairs best-first.
@@ -718,40 +723,43 @@ impl LexicalRetriever for TantivyLexicalRetriever {
 
     fn retrieve_facts(
         &self,
-        space: SpaceAddress,
+        _space: SpaceAddress,
         identity: LexicalGenerationIdentity,
         query: &LexicalQuery,
-        tail: &StatementTail,
+        tail: &PinnedStatementTail,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError> {
         validate_tail_identity(tail, identity)?;
         let scope = LexicalScope::StatementText;
         validate_filters_for_scope(&query.filters, scope)?;
-        let hits = if tail.is_empty() {
-            self.search_space(space, Some(identity), query, scope, config)?
-                .hits
-        } else {
-            if config.top_k == 0 {
-                return Ok(Vec::new());
-            }
-            let live = self.statement_searcher_for(space, identity)?;
-            let Some(searcher) =
-                statement_query_searcher(live.as_ref(), tail).map_err(tail_search_error)?
-            else {
-                return Ok(Vec::new());
-            };
-            let query = build_query(query, searcher, scope)?;
-            if let Some(live) = live.as_ref() {
-                let search = StatementSearch::new(live, tail).map_err(tail_search_error)?;
-                let schema = searcher.schema();
-                let hits = search
-                    .search(query, field(schema, "statement_id")?, config.top_k)
-                    .map_err(tail_search_error)?;
-                project(hits, schema, scope, config)?
-            } else {
-                search_projected(searcher, query.as_ref(), scope, config)?
-            }
+        if config.top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let search = StatementSearch::new(tail).map_err(tail_search_error)?;
+        let Some(searcher) = search.searcher() else {
+            return Ok(Vec::new());
         };
+        let schema = searcher.schema();
+        let (terms, mut filters) = statement_terms(
+            searcher,
+            vec![
+                field(schema, "subject_name")?,
+                field(schema, "object_text")?,
+            ],
+            &query.terms,
+            &query.phrase_clauses,
+        )?;
+        let mut asked = Vec::new();
+        statement_filters(&query.filters, schema, &mut asked)?;
+        filters.extend(asked.into_iter().map(|(_, clause)| filter_clause(clause)));
+        filters.push(filter_clause(Box::new(TermQuery::new(
+            Term::from_field_u64(field(schema, "document_kind")?, FACT_DOCUMENT_KIND),
+            IndexRecordOption::Basic,
+        ))));
+        let hits = search
+            .search(terms, filters, field(schema, "statement_id")?, config.top_k)
+            .map_err(tail_search_error)?;
+        let hits = project(hits, schema, scope, config)?;
         Ok(hits
             .into_iter()
             .zip(1u32..)
@@ -762,6 +770,37 @@ impl LexicalRetriever for TantivyLexicalRetriever {
                 snippet: None,
             })
             .collect())
+    }
+
+    fn published_statements(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        open: &mut dyn FnMut(),
+    ) -> Result<PublishedStatements, LexicalError> {
+        for _ in 0..WITHDRAWN_OPEN_ATTEMPTS {
+            let Some(readers) = self.statement_readers(space, identity)? else {
+                open();
+                // No publication can be acknowledged before its index exists.
+                if self.statement_readers(space, identity)?.is_none() {
+                    return Ok(PublishedStatements::new(identity, None));
+                }
+                continue;
+            };
+            let held = readers.lexical.statements.hold_publications();
+            let searcher = readers.statements_searcher()?;
+            open();
+            drop(held);
+            // A publication through a replacement of this index is gated by
+            // the replacement, so the snapshot is opened again under it.
+            if self.indexes.owns(&readers.lexical) {
+                return Ok(PublishedStatements::new(identity, Some(searcher)));
+            }
+        }
+        Err(LexicalError::Withdrawn {
+            space,
+            attempts: WITHDRAWN_OPEN_ATTEMPTS,
+        })
     }
 
     fn withdraw_generation(&self, space: SpaceAddress, identity: LexicalGenerationIdentity) {
@@ -855,68 +894,38 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         identity: LexicalGenerationIdentity,
         query: &LexicalQuery,
         kinds: &[LexicalDocumentKind],
-        tail: &StatementTail,
+        tail: &PinnedStatementTail,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
         validate_tail_identity(tail, identity)?;
         if config.top_k == 0 || kinds.is_empty() {
             return Ok(Vec::new());
         }
-        let text = compose_text_input(&query.terms, &query.phrase_clauses);
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        let live = self.statement_searcher_for(space, identity)?;
-        let Some(searcher) =
-            statement_query_searcher(live.as_ref(), tail).map_err(tail_search_error)?
-        else {
+        let search = StatementSearch::new(tail).map_err(tail_search_error)?;
+        let Some(searcher) = search.searcher() else {
             return Ok(Vec::new());
         };
         let Some(fields) = DerivedSearchFields::resolve(searcher.schema()) else {
             return Ok(Vec::new());
         };
-        let query = fields.query(searcher, &text, kinds, &query.filters.session_ids)?;
-        if let Some(live) = live.as_ref().filter(|_| !tail.is_empty()) {
-            let search = StatementSearch::new(live, tail).map_err(tail_search_error)?;
-            let hits = search
-                .search(Box::new(query), fields.id, config.top_k)
-                .map_err(tail_search_error)?;
-            let mut projected = fields.project_hits(hits, space, kinds, config)?;
-            for (hit, rank) in projected.iter_mut().zip(1u32..) {
-                hit.rank = rank;
-            }
-            Ok(projected)
-        } else {
-            let collector = TopDocs::with_limit(config.top_k).order_by_score();
-            let hits = searcher.search(&query, &collector).map_err(|error| {
-                LexicalError::Internal(format!("derived statement search: {error}"))
-            })?;
-            fields.project_hits(on_searcher(hits, searcher), space, kinds, config)
-        }
-    }
-
-    fn memory_term_holders(
-        &self,
-        space: SpaceAddress,
-        identity: LexicalGenerationIdentity,
-        terms: &[String],
-    ) -> Result<Vec<u64>, LexicalError> {
-        let mut held = vec![0; terms.len()];
+        let (terms, mut filters) = statement_terms(
+            searcher,
+            vec![fields.text],
+            &query.terms,
+            &query.phrase_clauses,
+        )?;
         if terms.is_empty() {
-            return Ok(held);
+            return Ok(Vec::new());
         }
-        let Some(readers) = self.readers_for(space, Some(identity))? else {
-            return Ok(held);
-        };
-        if readers.lexical.memory_text.identity() != identity {
-            return Ok(held);
+        filters.extend(fields.filters(kinds, &query.filters.session_ids));
+        let hits = search
+            .search(terms, filters, fields.id, config.top_k)
+            .map_err(tail_search_error)?;
+        let mut projected = fields.project_hits(hits, space, kinds, config)?;
+        for (hit, rank) in projected.iter_mut().zip(1u32..) {
+            hit.rank = rank;
         }
-        let (searcher, _) = readers.memory_reader.searcher()?;
-        let text = field(searcher.schema(), "text")?;
-        for (term, held) in terms.iter().zip(&mut held) {
-            *held = live_holders(&searcher, &Term::from_field_text(text, term))?.held;
-        }
-        Ok(held)
+        Ok(projected)
     }
 }
 
@@ -929,10 +938,10 @@ fn tail_search_error(error: tantivy::TantivyError) -> LexicalError {
 }
 
 fn validate_tail_identity(
-    tail: &StatementTail,
+    tail: &PinnedStatementTail,
     identity: LexicalGenerationIdentity,
 ) -> Result<(), LexicalError> {
-    if tail.identity().is_some_and(|owner| owner != identity) {
+    if tail.identity() != identity {
         return Err(LexicalError::Internal(
             "statement tail belongs to a different generation".into(),
         ));
@@ -1086,62 +1095,7 @@ fn build_query(
             }
             memory_filters(f, &schema, &mut clauses)?;
         }
-        LexicalScope::StatementText => {
-            if !f.session_ids.is_empty() {
-                let field = schema
-                    .get_field("session")
-                    .map_err(|e| LexicalError::Internal(format!("session field: {e}")))?;
-                // `session IN [..]` = OR-group of TermQuery, wrapped as
-                // a single MUST so the BM25 scoring stays inside the
-                // requested session universe.
-                let inner: Vec<(Occur, Box<dyn tantivy::query::Query>)> = f
-                    .session_ids
-                    .iter()
-                    .map(|session| -> (Occur, Box<dyn tantivy::query::Query>) {
-                        let term = Term::from_field_u64(field, *session);
-                        (
-                            Occur::Should,
-                            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-                        )
-                    })
-                    .collect();
-                clauses.push((Occur::Must, Box::new(BooleanQuery::new(inner))));
-            }
-            if let Some(kind) = f.statement_kind {
-                let field = schema
-                    .get_field("kind")
-                    .map_err(|e| LexicalError::Internal(format!("kind field: {e}")))?;
-                let term = Term::from_field_u64(field, u64::from(kind.as_u8()));
-                clauses.push((
-                    Occur::Must,
-                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-                ));
-            }
-            if let Some(pid) = f.predicate_id {
-                let field = schema
-                    .get_field("predicate_id")
-                    .map_err(|e| LexicalError::Internal(format!("predicate_id field: {e}")))?;
-                let term = Term::from_field_u64(field, u64::from(pid));
-                clauses.push((
-                    Occur::Must,
-                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-                ));
-            }
-            if let Some(range) = f.confidence_bucket.as_ref() {
-                let field = schema
-                    .get_field("confidence_bucket")
-                    .map_err(|e| LexicalError::Internal(format!("bucket field: {e}")))?;
-                let lower = u64::from(*range.start());
-                let upper = u64::from(*range.end());
-                clauses.push((Occur::Must, range_query_u64(field, &(lower..=upper))));
-            }
-            if let Some(range) = f.extracted_at_ms.as_ref() {
-                let field = schema
-                    .get_field("extracted_at")
-                    .map_err(|e| LexicalError::Internal(format!("extracted_at field: {e}")))?;
-                clauses.push((Occur::Must, range_query_u64(field, range)));
-            }
-        }
+        LexicalScope::StatementText => statement_filters(f, &schema, &mut clauses)?,
     }
 
     // ----- Empty query handling --------------------------------------------
@@ -1164,6 +1118,106 @@ fn build_query(
     }
 
     Ok(Box::new(BooleanQuery::new(clauses)))
+}
+
+/// The clauses admitting only the facts `f` asks for.
+fn statement_filters(
+    f: &LexicalFilters,
+    schema: &Schema,
+    clauses: &mut Vec<(Occur, Box<dyn Query>)>,
+) -> Result<(), LexicalError> {
+    if !f.session_ids.is_empty() {
+        let field = schema
+            .get_field("session")
+            .map_err(|e| LexicalError::Internal(format!("session field: {e}")))?;
+        // `session IN [..]` = OR-group of TermQuery, wrapped as
+        // a single MUST so the BM25 scoring stays inside the
+        // requested session universe.
+        let inner: Vec<(Occur, Box<dyn tantivy::query::Query>)> = f
+            .session_ids
+            .iter()
+            .map(|session| -> (Occur, Box<dyn tantivy::query::Query>) {
+                let term = Term::from_field_u64(field, *session);
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                )
+            })
+            .collect();
+        clauses.push((Occur::Must, Box::new(BooleanQuery::new(inner))));
+    }
+    if let Some(kind) = f.statement_kind {
+        let field = schema
+            .get_field("kind")
+            .map_err(|e| LexicalError::Internal(format!("kind field: {e}")))?;
+        let term = Term::from_field_u64(field, u64::from(kind.as_u8()));
+        clauses.push((
+            Occur::Must,
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+        ));
+    }
+    if let Some(pid) = f.predicate_id {
+        let field = schema
+            .get_field("predicate_id")
+            .map_err(|e| LexicalError::Internal(format!("predicate_id field: {e}")))?;
+        let term = Term::from_field_u64(field, u64::from(pid));
+        clauses.push((
+            Occur::Must,
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+        ));
+    }
+    if let Some(range) = f.confidence_bucket.as_ref() {
+        let field = schema
+            .get_field("confidence_bucket")
+            .map_err(|e| LexicalError::Internal(format!("bucket field: {e}")))?;
+        let lower = u64::from(*range.start());
+        let upper = u64::from(*range.end());
+        clauses.push((Occur::Must, range_query_u64(field, &(lower..=upper))));
+    }
+    if let Some(range) = f.extracted_at_ms.as_ref() {
+        let field = schema
+            .get_field("extracted_at")
+            .map_err(|e| LexicalError::Internal(format!("extracted_at field: {e}")))?;
+        clauses.push((Occur::Must, range_query_u64(field, range)));
+    }
+    Ok(())
+}
+
+/// A clause of a boolean query.
+type Clause = (Occur, Box<dyn Query>);
+
+/// One query per cue term and the clauses every match must satisfy.
+type TermQueries = (Vec<Box<dyn Query>>, Vec<Clause>);
+
+/// One query per surface term of `terms`, each matching the documents whose
+/// `fields` hold it, and a required clause per phrase of `phrases`.
+fn statement_terms(
+    searcher: &Searcher,
+    fields: Vec<Field>,
+    terms: &[String],
+    phrases: &[Vec<String>],
+) -> Result<TermQueries, LexicalError> {
+    let parser = QueryParser::for_index(searcher.index(), fields);
+    let parse = |text: String| {
+        parser
+            .parse_query(&text)
+            .map_err(|error| LexicalError::QueryParseFailed(error.to_string()))
+    };
+    let mut queries = Vec::with_capacity(terms.len());
+    for term in terms {
+        let text = compose_text_input(std::slice::from_ref(term), &[]);
+        if !text.is_empty() {
+            queries.push(parse(text)?);
+        }
+    }
+    let mut required = Vec::with_capacity(phrases.len());
+    for phrase in phrases {
+        let text = compose_text_input(&[], std::slice::from_ref(phrase));
+        if !text.is_empty() {
+            required.push(filter_clause(parse(text)?));
+        }
+    }
+    Ok((queries, required))
 }
 
 fn field(schema: &Schema, name: &str) -> Result<Field, LexicalError> {
@@ -1194,51 +1248,6 @@ fn filter_clause(query: Box<dyn Query>) -> (Occur, Box<dyn Query>) {
     (Occur::Must, Box::new(ConstScoreQuery::new(query, 0.0)))
 }
 
-/// How many live documents of a searcher hold one term, and how many
-/// postings entries counting them read.
-struct LiveHolders {
-    held: u64,
-    postings_read: u64,
-}
-
-/// Counts the live documents of `searcher` that hold `term`. A segment with
-/// no deleted document answers from its term dictionary's document
-/// frequency and reads no postings; a segment holding deleted documents
-/// reads the term's postings in that segment alone and counts the live
-/// ones. The postings read are therefore those of segments with deleted
-/// documents, which leave a segment when its tier merges, and never those
-/// of the live documents of the other segments.
-fn live_holders(searcher: &Searcher, term: &Term) -> Result<LiveHolders, LexicalError> {
-    let internal =
-        |error: &dyn std::fmt::Display| LexicalError::Internal(format!("term holders: {error}"));
-    let mut holders = LiveHolders {
-        held: 0,
-        postings_read: 0,
-    };
-    for segment in searcher.segment_readers() {
-        let index = segment
-            .inverted_index(term.field())
-            .map_err(|e| internal(&e))?;
-        let Some(alive) = segment.alive_bitset() else {
-            holders.held += u64::from(index.doc_freq(term).map_err(|e| internal(&e))?);
-            continue;
-        };
-        let Some(mut postings) = index
-            .read_postings(term, IndexRecordOption::Basic)
-            .map_err(|e| internal(&e))?
-        else {
-            continue;
-        };
-        let mut doc = postings.doc();
-        while doc != TERMINATED {
-            holders.postings_read += 1;
-            holders.held += u64::from(alive.is_alive(doc));
-            doc = postings.advance();
-        }
-    }
-    Ok(holders)
-}
-
 struct DerivedSearchFields {
     kind: Field,
     id: Field,
@@ -1258,18 +1267,13 @@ impl DerivedSearchFields {
         })
     }
 
-    fn query(
+    /// The clauses admitting only documents of `kinds` said in `sessions`.
+    fn filters(
         &self,
-        searcher: &Searcher,
-        text: &str,
         kinds: &[LexicalDocumentKind],
         sessions: &[u64],
-    ) -> Result<BooleanQuery, LexicalError> {
-        let text = QueryParser::for_index(searcher.index(), vec![self.text])
-            .parse_query(text)
-            .map_err(|error| LexicalError::QueryParseFailed(error.to_string()))?;
-        let mut clauses = vec![(Occur::Must, text)];
-        clauses.extend(self.kind_clause(kinds));
+    ) -> Vec<(Occur, Box<dyn Query>)> {
+        let mut clauses: Vec<_> = self.kind_clause(kinds).into_iter().collect();
         if !sessions.is_empty() {
             clauses.push(filter_clause(any_term(
                 sessions
@@ -1277,7 +1281,7 @@ impl DerivedSearchFields {
                     .map(|&session| Term::from_field_u64(self.session, session)),
             )));
         }
-        Ok(BooleanQuery::new(clauses))
+        clauses
     }
 
     /// The clause admitting only documents of `kinds`. Every document the

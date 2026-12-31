@@ -459,24 +459,66 @@ fn row_pages(lists: &ListsRead) -> Vec<[u8; 16]> {
         .collect()
 }
 
+/// Rerank `lists` in batches of at most `batch_bytes` of rows. Each batch's pages are its
+/// rows' ids, as the fixture reads them, after `alter` has had its way with them.
+fn rerank_in_batches(
+    lists: ListsRead,
+    batch_bytes: NonZeroUsize,
+    (admitted, records_elapsed): (&[MemoryId], Option<Duration>),
+    rows: &Rows,
+    timing: RoundTiming,
+    alter: impl Fn(&mut Vec<[u8; 16]>),
+) -> Result<RowsRead, ProbeError> {
+    let mut reranking = lists.rerank(batch_bytes);
+    reranking.admit(admitted.to_vec(), records_elapsed)?;
+    loop {
+        let mut pages: Vec<[u8; 16]> = reranking
+            .row_reads()
+            .iter()
+            .map(|read| read.memory().to_be_bytes())
+            .collect();
+        alter(&mut pages);
+        let pages: Vec<_> = pages.iter().map(<[_; 16]>::as_slice).collect();
+        match reranking.read_rows(&pages, rows, timing)? {
+            RerankStep::Batch(next) => reranking = *next,
+            RerankStep::Read(read) => return Ok(*read),
+        }
+    }
+}
+
+/// Rerank every located row in one batch.
+fn read_rows(
+    lists: ListsRead,
+    admitted: &[MemoryId],
+    records_elapsed: Option<Duration>,
+    rows: &Rows,
+    timing: RoundTiming,
+) -> Result<RowsRead, ProbeError> {
+    rerank_in_batches(
+        lists,
+        NonZeroUsize::MAX,
+        (admitted, records_elapsed),
+        rows,
+        timing,
+        |_| {},
+    )
+}
+
 fn rescore(
     lists: ListsRead,
     admitted: &[MemoryId],
     rows: &Rows,
 ) -> (Vec<(MemoryId, f32)>, ProbeOutcome) {
-    let pages = row_pages(&lists);
-    let pages: Vec<_> = pages.iter().map(<[_; 16]>::as_slice).collect();
-    let (candidates, outcome) = lists
-        .read_rows(
-            &pages,
-            admitted,
-            Some(Duration::from_micros(60)),
-            rows,
-            timing(),
-        )
-        .unwrap()
-        .finish()
-        .into_parts();
+    let (candidates, outcome) = read_rows(
+        lists,
+        admitted,
+        Some(Duration::from_micros(60)),
+        rows,
+        timing(),
+    )
+    .unwrap()
+    .finish()
+    .into_parts();
     let ProbeCandidates::Exact(candidates) = candidates else {
         panic!("round two should finish within the share");
     };
@@ -567,8 +609,7 @@ fn a_backlog_row_is_found_exactly_by_the_probe() {
     assert!(outcome.complete());
 
     let expired = RoundTiming::new(SHARE, Duration::ZERO, None);
-    let (top, outcome) = lists()
-        .read_rows(&[], &[], None, &fixture.rows, expired)
+    let (top, outcome) = read_rows(lists(), &[], None, &fixture.rows, expired)
         .unwrap()
         .finish()
         .into_parts();
@@ -678,6 +719,7 @@ fn a_disk_probe_past_its_share_answers_semantic_partial() {
     fn send<T: Send>() {}
     send::<Planned>();
     send::<ListsRead>();
+    send::<Reranking>();
     send::<RowsRead>();
     send::<Done>();
     send::<PendingTier<'_>>();
@@ -726,8 +768,7 @@ fn a_disk_probe_past_its_share_answers_semantic_partial() {
     estimates.truncate(lists.k.get());
     let pages = row_pages(&lists);
     let pages: Vec<_> = pages.iter().map(<[_; 16]>::as_slice).collect();
-    let (candidates, outcome) = lists
-        .read_rows(&pages, &[], None, &fixture.rows, expired)
+    let (candidates, outcome) = read_rows(lists, &[], None, &fixture.rows, expired)
         .unwrap()
         .finish()
         .into_parts();
@@ -939,18 +980,27 @@ fn mismatched_batches_and_row_ids_are_refused() {
         })
     ));
     assert!(matches!(
-        fixture
-            .lists(fixture.plan(), &keys)
-            .read_rows(&[], &[], None, &fixture.rows, timing()),
+        rerank_in_batches(
+            fixture.lists(fixture.plan(), &keys),
+            NonZeroUsize::MAX,
+            (&[], None),
+            &fixture.rows,
+            timing(),
+            Vec::clear,
+        ),
         Err(ProbeError::RowReadCount { actual: 0, .. })
     ));
     let lists = fixture.lists(fixture.plan(), &keys);
-    let mut pages = row_pages(&lists);
-    pages.reverse();
-    let pages: Vec<_> = pages.iter().map(<[_; 16]>::as_slice).collect();
     let admitted = lists.record_keys();
     assert!(matches!(
-        lists.read_rows(&pages, &admitted, None, &fixture.rows, timing()),
+        rerank_in_batches(
+            lists,
+            NonZeroUsize::MAX,
+            (&admitted, None),
+            &fixture.rows,
+            timing(),
+            |pages| pages.reverse(),
+        ),
         Err(ProbeError::Row {
             source: RowRefused::IdMismatch { .. },
             ..
@@ -1006,17 +1056,16 @@ fn a_probe_without_work_produces_no_cost_sample() {
         panic!("an empty view should produce empty row requests");
     };
     assert!(lists.row_reads().is_empty());
-    let (_, outcome) = lists
-        .read_rows(
-            &[],
-            &[],
-            Some(Duration::from_millis(1)),
-            &fixture.rows,
-            short,
-        )
-        .unwrap()
-        .finish()
-        .into_parts();
+    let (_, outcome) = read_rows(
+        lists,
+        &[],
+        Some(Duration::from_millis(1)),
+        &fixture.rows,
+        short,
+    )
+    .unwrap()
+    .finish()
+    .into_parts();
     let samples = outcome.samples();
     assert_eq!(samples.io_round(), [None, None]);
     assert_eq!(samples.chunk_byte_cached(), None);
@@ -1179,4 +1228,73 @@ fn probe_samples_become_ivf_unit_costs_in_access_stats() {
             samples.record_row(),
         ),
     );
+}
+
+#[test]
+fn a_rerank_read_one_row_at_a_time_answers_as_one_batch_and_holds_one_page() {
+    let fixture = Fixture::new();
+    let k = fixture.rows.vectors.len();
+    let whole = fixture.lists(
+        fixture.plan_at_depth(fixture.centroids.len(), k),
+        &Keys::default(),
+    );
+    let admitted = whole.record_keys();
+    let (expected, _) = rescore(whole, &admitted, &fixture.rows);
+
+    let lists = fixture.lists(
+        fixture.plan_at_depth(fixture.centroids.len(), k),
+        &Keys::default(),
+    );
+    let located = lists.row_reads().len();
+    assert!(located > 1);
+    let largest = Cell::new(0);
+    let read = rerank_in_batches(
+        lists,
+        NonZeroUsize::new(ROW_READ_BYTES).unwrap(),
+        (&admitted, Some(Duration::from_micros(60))),
+        &fixture.rows,
+        timing(),
+        |pages| largest.set(largest.get().max(pages.len())),
+    )
+    .unwrap();
+    let (candidates, outcome) = read.finish().into_parts();
+    let ProbeCandidates::Exact(top) = candidates else {
+        panic!("every batch should finish within the share");
+    };
+    assert_eq!(top, expected);
+    assert_eq!(largest.get(), 1);
+    assert_eq!(outcome.rows_reranked(), located);
+    assert!(outcome.complete());
+}
+
+#[test]
+fn a_share_ending_between_batches_answers_with_the_rows_already_scored() {
+    let fixture = Fixture::new();
+    let k = fixture.rows.vectors.len();
+    let lists = fixture.lists(
+        fixture.plan_at_depth(fixture.centroids.len(), k),
+        &Keys::default(),
+    );
+    let admitted = lists.record_keys();
+    let mut reranking = lists.rerank(NonZeroUsize::new(ROW_READ_BYTES).unwrap());
+    reranking.admit(admitted.to_vec(), None).unwrap();
+    let first = reranking.row_reads()[0].memory();
+    let page = first.to_be_bytes();
+    let RerankStep::Batch(next) = reranking
+        .read_rows(&[page.as_slice()], &fixture.rows, timing())
+        .unwrap()
+    else {
+        panic!("one row of several leaves another batch");
+    };
+    let expired = RoundTiming::new(SHARE, Duration::ZERO, None);
+    let RerankStep::Read(read) = next.read_rows(&[], &fixture.rows, expired).unwrap() else {
+        panic!("an expired share ends the round");
+    };
+    let (candidates, outcome) = read.finish().into_parts();
+    assert!(matches!(
+        candidates,
+        ProbeCandidates::Exact(rows) if rows == fixture.exact_top([first], 1)
+    ));
+    assert!(!outcome.complete());
+    assert_eq!(outcome.rows_opened(), 1);
 }

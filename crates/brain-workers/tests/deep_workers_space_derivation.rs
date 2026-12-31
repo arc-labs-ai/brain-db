@@ -945,7 +945,7 @@ mod settlement {
     #[test]
     fn an_abandoned_member_settles_once_naming_its_failed_stage() {
         let owner = Owner::new([(target(ACME), vec![active(ACME, 1)])]);
-        let composer = Composer::failing(ComposeFailure::Provider);
+        let composer = Composer::failing(ComposeFailure::ProviderRefused);
         let shard = Shard::new();
         let worker = worker(&owner, &composer);
 

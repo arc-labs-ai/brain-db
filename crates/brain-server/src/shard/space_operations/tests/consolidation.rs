@@ -153,6 +153,8 @@ fn consolidation_writes_its_memory_once_and_settles_its_sources() {
         let (owner, drain) = fixture.owner();
         let writer = writer(&fixture);
         queued_pair(&fixture, &owner, &drain).await;
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        assert!(terms_cover_records(&owner, key).await);
 
         let applied = commit(
             &fixture,
@@ -165,6 +167,10 @@ fn consolidation_writes_its_memory_once_and_settles_its_sources() {
         let ConsolidationApplied::Consolidated(memory) = applied else {
             panic!("fresh sources consolidate: {applied:?}");
         };
+        assert!(
+            terms_cover_records(&owner, key).await,
+            "a consolidation commit counts its memory and covers the records"
+        );
         assert_eq!(
             kind_of(&fixture, &owner, memory).await,
             Some(MemoryKind::Consolidated)

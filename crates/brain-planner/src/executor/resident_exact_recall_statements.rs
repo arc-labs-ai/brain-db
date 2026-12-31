@@ -34,7 +34,7 @@ use brain_core::{
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
 use brain_index::{
     LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
-    SpaceAddress, StatementTail,
+    PinnedStatementTail, SpaceAddress,
 };
 use brain_metadata::entity::ops::entity_identity_get;
 use brain_metadata::schema::predicate::predicate_get;
@@ -355,7 +355,7 @@ impl MentionReads {
 #[derive(Clone, Copy)]
 struct LexicalStatementScorer<'a> {
     retriever: &'a dyn LexicalRetriever,
-    tail: &'a StatementTail,
+    tail: &'a PinnedStatementTail,
     sessions: &'a [u64],
 }
 
@@ -441,7 +441,9 @@ where
     }
 }
 
-/// A shortlist hit names the durable document and the source that owns it.
+/// A derived document the statement search admitted: the durable document, the
+/// source that owns it, its kind, and its rank and score among the documents of
+/// the recall's snapshot.
 #[derive(Clone, Copy, Debug)]
 pub struct DerivedStatementHit {
     source: MemoryId,
@@ -496,7 +498,25 @@ impl<'a> StatementLaneProbe<'a> {
     }
 }
 
+/// What kind of evidence binds a statement lane's candidates to the cue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionEvidence {
+    /// A structural binding: the candidate is reached from an entity, alias,
+    /// key or claim the cue resolves to, so it answers the cue's subject as
+    /// exactly as a member claim does.
+    Exact,
+    /// An approximate match (vector closeness, term overlap): it ranks how
+    /// alike the candidate is to the cue, never that it answers it.
+    Similarity,
+}
+
 pub trait StatementScorer: Send + Sync {
+    /// What binds this scorer's candidates to the cue. Approximate unless the
+    /// scorer reaches its candidates only through a structural binding.
+    fn evidence(&self) -> AdmissionEvidence {
+        AdmissionEvidence::Similarity
+    }
+
     fn score(
         &self,
         query: &mut StatementScoreQuery<'_, '_>,
@@ -666,7 +686,7 @@ impl<'a> StatementLane<'a> {
 
     pub fn lexical(
         retriever: &'a dyn LexicalRetriever,
-        tail: &'a StatementTail,
+        tail: &'a PinnedStatementTail,
         sessions: &'a [u64],
         record_time: Option<u64>,
     ) -> Self {
@@ -695,7 +715,7 @@ impl<'a> StatementLanes<'a> {
     pub fn set_lexical(
         &mut self,
         retriever: &'a dyn LexicalRetriever,
-        tail: &'a StatementTail,
+        tail: &'a PinnedStatementTail,
         sessions: &'a [u64],
         record_time: Option<u64>,
     ) {
@@ -823,6 +843,10 @@ impl AdmittedStatementLane<'_, '_> {
 
     pub fn tag(&self) -> &'static str {
         self.lane.tag()
+    }
+
+    pub fn evidence(&self) -> AdmissionEvidence {
+        self.lane.scorer.scorer().evidence()
     }
 }
 

@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use brain_blocking::{Blocking, Pool};
+use brain_blocking::{Blocking, Drained, Pool};
 use brain_core::bounds::BlockingLanes;
 
 struct Unpark(Thread);
@@ -212,4 +212,154 @@ fn a_job_that_panics_re_raises_where_it_is_awaited() {
     }));
     assert!(failed.is_err());
     assert_eq!(finish_all(vec![pool.spawn(|| 7u8)]), vec![7]);
+}
+
+/// Closing a pool returns, within its deadline, only once every lane has
+/// exited: each queued and running job has finished and released what it
+/// captured, though no future was awaited.
+#[test]
+fn closing_a_pool_returns_after_every_job_has_released_what_it_captured() {
+    let held = Arc::new(());
+    let pool = Pool::new(BlockingLanes::for_machine(Some(2), 1), "blk-drop");
+    let jobs: Vec<Blocking<()>> = (0..4)
+        .map(|_| {
+            let held = Arc::clone(&held);
+            pool.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                drop(held);
+            })
+        })
+        .collect();
+    drop(jobs);
+    assert_eq!(pool.close(Duration::from_secs(30)), Drained::Complete);
+    assert_eq!(
+        Arc::strong_count(&held),
+        1,
+        "a job still held its capture after the pool was closed"
+    );
+}
+
+/// A job blocked past the close's deadline does not hold the close past it: the close returns once the deadline passes and names the
+/// lane still in a job, whose thread is left detached.
+#[test]
+fn closing_a_pool_whose_job_is_stuck_returns_at_the_drain_deadline_naming_the_lane() {
+    let deadline = Duration::from_millis(100);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool = Pool::new(BlockingLanes::for_machine(Some(1), 1), "blk-stuck");
+    let started = Arc::new(AtomicUsize::new(0));
+    let job = {
+        let gate = Arc::clone(&gate);
+        let started = Arc::clone(&started);
+        pool.spawn(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            let (open, opened) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = opened.wait(open).unwrap();
+            }
+        })
+    };
+    wait_until("the stuck job started", || {
+        started.load(Ordering::SeqCst) == 1
+    });
+    let closing = Instant::now();
+    let drained = pool.close(deadline);
+    let waited = closing.elapsed();
+    assert!(
+        waited >= deadline && waited < deadline * 10,
+        "the close waited {waited:?} against a {deadline:?} deadline"
+    );
+    match &drained {
+        Drained::Abandoned { lanes, running, .. } => {
+            assert_eq!(*lanes, 1, "the stuck lane is still alive");
+            assert_eq!(running.len(), 1, "one lane is still in its job");
+            assert!(
+                running[0].1 >= deadline,
+                "the stuck job ran past the deadline"
+            );
+        }
+        Drained::Complete => panic!("a stuck job's lane cannot have exited"),
+    }
+    assert_eq!(drained.running_lanes().len(), 1);
+
+    let (open, opened) = &*gate;
+    *open.lock().unwrap() = true;
+    opened.notify_all();
+    assert_eq!(finish_all(vec![job]), vec![()]);
+}
+
+/// Dropping a pool whose job is stuck returns without waiting for the job,
+/// whose future still resolves once the job finishes.
+#[test]
+fn dropping_a_pool_whose_job_is_stuck_returns_without_waiting_for_it() {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool = Pool::new(BlockingLanes::for_machine(Some(1), 1), "blk-stuck-drop");
+    let started = Arc::new(AtomicUsize::new(0));
+    let job = {
+        let gate = Arc::clone(&gate);
+        let started = Arc::clone(&started);
+        pool.spawn(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            let (open, opened) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = opened.wait(open).unwrap();
+            }
+        })
+    };
+    wait_until("the stuck job started", || {
+        started.load(Ordering::SeqCst) == 1
+    });
+    let dropping = Instant::now();
+    drop(pool);
+    let waited = dropping.elapsed();
+    assert!(
+        waited < Duration::from_secs(1),
+        "the drop waited {waited:?} for a stuck job"
+    );
+    let (open, opened) = &*gate;
+    *open.lock().unwrap() = true;
+    opened.notify_all();
+    assert_eq!(finish_all(vec![job]), vec![()]);
+}
+
+/// Closing the thread's installed pool takes it out of the thread and says
+/// how its lanes ended: a stuck lane is named at the close's deadline.
+#[test]
+fn closing_the_thread_pool_reports_a_stuck_lane_at_its_drain_deadline() {
+    thread::spawn(|| {
+        let deadline = Duration::from_millis(100);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let pool = Pool::new(BlockingLanes::for_machine(Some(1), 1), "blk-thread");
+        assert!(brain_blocking::install(pool).is_ok());
+        let job = {
+            let gate = Arc::clone(&gate);
+            let started = Arc::clone(&started);
+            brain_blocking::spawn(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let (open, opened) = &*gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = opened.wait(open).unwrap();
+                }
+            })
+        };
+        wait_until("the stuck job started", || {
+            started.load(Ordering::SeqCst) == 1
+        });
+        let closing = Instant::now();
+        let drained = brain_blocking::close(deadline).expect("the thread has its pool");
+        assert!(closing.elapsed() < deadline * 10);
+        assert_eq!(drained.running_lanes().len(), 1);
+        assert!(brain_blocking::stats().is_none(), "the close took the pool");
+        assert!(brain_blocking::close(deadline).is_none());
+
+        let (open, opened) = &*gate;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+        assert_eq!(finish_all(vec![job]), vec![()]);
+    })
+    .join()
+    .unwrap();
 }

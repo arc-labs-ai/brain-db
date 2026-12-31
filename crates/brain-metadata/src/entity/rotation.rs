@@ -78,9 +78,9 @@ use super::ops::EntityOpError;
 use super::reindex::rekey_space_tags;
 pub use super::reindex::RekeyedTags;
 use crate::db::MetadataDb;
+use crate::records_frontier::advance_next_lsn;
 use crate::space_stats::StatementWriteTransaction;
 use crate::tables::entity_mention::{SubjectDataKeys, TagGeneration};
-use crate::tables::next_lsn::NEXT_LSN_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::space::space_key;
 
@@ -701,14 +701,6 @@ fn put_applied_rotation(
         space_key(scope.namespace_id, scope.space_id_bytes),
         (*applied.rotation.as_bytes(), applied.generation.get()),
     )?;
-    Ok(())
-}
-
-/// Moves the store's next LSN past the record; it never moves back.
-fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceKeyRotationError> {
-    let mut table = txn.open_table(NEXT_LSN_TABLE)?;
-    let current = table.get(&())?.map_or(0, |value| value.value());
-    table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
     Ok(())
 }
 

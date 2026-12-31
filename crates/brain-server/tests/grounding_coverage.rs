@@ -4,9 +4,10 @@
 //! A known entity is linked when a later memory names it inside a longer
 //! noun phrase or in text the detector stays silent on, and a name the
 //! compose model marks becomes an entity even with no detector finding. The
-//! referent label of the creating evidence becomes the entity's open kind,
-//! so people, organisations, places and things are counted and listed
-//! without any declared type.
+//! kind the compose model names the creating evidence with becomes the
+//! entity's open kind, so people, organisations, places and things are
+//! counted and listed without any declared type; a detector label alone is
+//! never a kind.
 
 #![cfg(target_os = "linux")]
 
@@ -107,11 +108,14 @@ fn script_domains(script: &Script) {
         let (name, kind, first) = (domain.name, domain.kind, domain.first);
         let marked = domain.detected.is_none();
         script.set(first, &detections, move |_| {
-            let mut rows = vec![fact(first, "state", name)];
+            let mut subject = fact(first, "state", name);
             if marked {
-                rows.push(json!({"name": name, "kind": kind}));
+                return vec![subject, json!({"name": name, "kind": kind})];
             }
-            rows
+            // The role naming a detected referent gives its kind.
+            subject["roles"][0]["name"] = json!(name);
+            subject["roles"][0]["kind"] = json!(kind);
+            vec![subject]
         });
         let (later, phrase) = (domain.later, domain.phrase);
         script.set(later, &[], move |_| vec![fact(later, "state", phrase)]);

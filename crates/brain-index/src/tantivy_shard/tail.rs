@@ -1,4 +1,6 @@
-//! The unpublished overlay for one statement-index snapshot.
+//! The statement documents one records snapshot holds: the documents
+//! published when it opened, and the unpublished overlay its pending changes
+//! project.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
@@ -7,10 +9,7 @@ use std::sync::{Arc, OnceLock};
 use brain_core::{MemoryId, StatementId};
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::directory::RamDirectory;
-use tantivy::query::{
-    Bm25StatisticsProvider, BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermQuery,
-    Weight,
-};
+use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, QueryClone, TermQuery, Weight};
 use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{
@@ -22,8 +21,37 @@ use thiserror::Error;
 use super::{build_analyzer, statements_schema, BRAIN_TOKENIZER_NAME};
 use crate::LexicalGenerationIdentity;
 
+/// The statement documents published in one generation when a records
+/// snapshot opened: every publication acknowledged before it opened, and no
+/// commit that began after it. `None` documents when the generation had no
+/// statement index.
+#[derive(Clone)]
+pub struct PublishedStatements {
+    identity: LexicalGenerationIdentity,
+    searcher: Option<Searcher>,
+}
+
+impl PublishedStatements {
+    #[must_use]
+    pub fn new(identity: LexicalGenerationIdentity, searcher: Option<Searcher>) -> Self {
+        Self { identity, searcher }
+    }
+
+    #[must_use]
+    pub const fn identity(&self) -> LexicalGenerationIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub fn searcher(&self) -> Option<&Searcher> {
+        self.searcher.as_ref()
+    }
+}
+
 /// The current documents and published subjects they replace in one generation.
-/// A shadow with no replacement represents a removal.
+/// A shadow with no replacement represents a removal. A tail is searched only
+/// once pinned beside the documents published when its snapshot opened
+/// ([`StatementTail::with_published`]).
 #[derive(Default)]
 pub struct StatementTail {
     identity: Option<LexicalGenerationIdentity>,
@@ -32,6 +60,32 @@ pub struct StatementTail {
     shadowed_facts: HashSet<StatementId>,
     text_bytes: usize,
     searcher: OnceLock<TailSearchIndex>,
+}
+
+/// A statement tail pinned beside the documents published when the records
+/// snapshot it was read from opened: the only input a statement search
+/// accepts. Both belong to one generation.
+pub struct PinnedStatementTail {
+    tail: StatementTail,
+    published: PublishedStatements,
+}
+
+impl PinnedStatementTail {
+    /// The generation the tail and its published documents belong to.
+    #[must_use]
+    pub const fn identity(&self) -> LexicalGenerationIdentity {
+        self.published.identity
+    }
+
+    #[must_use]
+    pub fn tail(&self) -> &StatementTail {
+        &self.tail
+    }
+
+    #[must_use]
+    pub fn published(&self) -> &PublishedStatements {
+        &self.published
+    }
 }
 
 struct TailSearchIndex {
@@ -47,6 +101,8 @@ pub enum StatementTailError {
     MissingShadow(usize),
     #[error("statement tail document {0} repeats an indexed id")]
     DuplicateDocument(usize),
+    #[error("published statements belong to a different generation than the tail")]
+    OtherGeneration,
 }
 
 impl StatementTail {
@@ -113,6 +169,25 @@ impl StatementTail {
             shadowed_facts,
             text_bytes,
             searcher: OnceLock::new(),
+        })
+    }
+
+    /// Pin this tail beside `published`, the documents published when the
+    /// snapshot it was read from opened. A tail of another generation is
+    /// refused.
+    pub fn with_published(
+        self,
+        published: PublishedStatements,
+    ) -> Result<PinnedStatementTail, StatementTailError> {
+        if self
+            .identity
+            .is_some_and(|identity| identity != published.identity)
+        {
+            return Err(StatementTailError::OtherGeneration);
+        }
+        Ok(PinnedStatementTail {
+            tail: self,
+            published,
         })
     }
 
@@ -209,16 +284,6 @@ impl StatementTail {
     }
 }
 
-pub fn statement_query_searcher<'a>(
-    live: Option<&'a Searcher>,
-    tail: &'a StatementTail,
-) -> tantivy::Result<Option<&'a Searcher>> {
-    match live {
-        Some(live) => Ok(Some(live)),
-        None => tail.searcher(None),
-    }
-}
-
 struct TailDocument {
     documents: Arc<[TantivyDocument]>,
     index: usize,
@@ -246,35 +311,82 @@ fn bytes<const N: usize>(doc: &TantivyDocument, field: Field) -> Option<&[u8; N]
     single_value(doc, field)?.as_bytes()?.try_into().ok()
 }
 
+/// A statement search over the documents one recall's snapshot holds: the
+/// published documents the tail does not shadow and the tail's documents.
 pub struct StatementSearch<'a> {
-    live: &'a Searcher,
+    live: Option<&'a Searcher>,
     tail: Option<&'a Searcher>,
     shadows: ConstScoreQuery,
 }
 
 impl<'a> StatementSearch<'a> {
-    pub fn new(live: &'a Searcher, tail: &'a StatementTail) -> tantivy::Result<Self> {
+    pub fn new(pinned: &'a PinnedStatementTail) -> tantivy::Result<Self> {
+        let live = pinned.published.searcher();
+        let tail = &pinned.tail;
+        let tail_searcher = tail.searcher(live)?;
+        let schema = match (live, tail_searcher) {
+            (Some(searcher), _) | (None, Some(searcher)) => searcher.schema().clone(),
+            (None, None) => statements_schema(),
+        };
         Ok(Self {
             live,
-            tail: tail.searcher(Some(live))?,
-            shadows: tail.shadow_query(live.schema()),
+            tail: tail_searcher,
+            shadows: tail.shadow_query(&schema),
         })
     }
 
+    /// The searcher a query over this search is built against.
+    #[must_use]
+    pub fn searcher(&self) -> Option<&'a Searcher> {
+        self.live.or(self.tail)
+    }
+
+    /// The best `limit` documents that hold at least one of `terms` and
+    /// match every filter, best first. A document scores the sum, over the
+    /// terms it holds, of each term's inverse document frequency among the
+    /// search's documents; how often a document repeats a term and how long
+    /// it is do not count. Equal scores order by document id. Every score is
+    /// a function of the search's documents alone, never of how publication
+    /// has laid them out in segments.
     pub fn search(
         &self,
-        query: Box<dyn Query>,
+        terms: Vec<Box<dyn Query>>,
+        filters: Vec<(Occur, Box<dyn Query>)>,
         id: Field,
         limit: usize,
     ) -> tantivy::Result<Vec<(f32, DocAddress, &Searcher)>> {
-        let statistics = StatementStatistics::new(self.live, self.tail, &self.shadows)?;
-        let published_query = BooleanQuery::new(vec![
-            (Occur::Must, query.box_clone()),
-            (Occur::MustNot, Box::new(self.shadows.clone())),
-        ]);
-        let mut hits = self.collect(self.live, &published_query, &statistics, id, limit)?;
+        let documents = self.documents()?;
+        let mut held = Vec::with_capacity(terms.len());
+        for term in terms {
+            let frequency = self.count(term.as_ref())?;
+            if frequency == 0 {
+                continue;
+            }
+            let weight = inverse_document_frequency(documents, frequency);
+            held.push((
+                Occur::Should,
+                Box::new(ConstScoreQuery::new(term, weight)) as Box<dyn Query>,
+            ));
+        }
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut clauses = vec![(
+            Occur::Must,
+            Box::new(BooleanQuery::new(held)) as Box<dyn Query>,
+        )];
+        clauses.extend(filters);
+        let query = BooleanQuery::new(clauses);
+        let mut hits = Vec::new();
+        if let Some(live) = self.live {
+            let published = BooleanQuery::new(vec![
+                (Occur::Must, query.box_clone()),
+                (Occur::MustNot, Box::new(self.shadows.clone())),
+            ]);
+            hits = collect(live, &published, id, limit)?;
+        }
         if let Some(tail) = self.tail {
-            hits.extend(self.collect(tail, query.as_ref(), &statistics, id, limit)?);
+            hits.extend(collect(tail, &query, id, limit)?);
         }
         hits.sort_unstable_by_key(|hit| Reverse(hit.0));
         hits.truncate(limit);
@@ -284,84 +396,61 @@ impl<'a> StatementSearch<'a> {
             .collect())
     }
 
-    fn collect<'b>(
-        &self,
-        searcher: &'b Searcher,
-        query: &dyn Query,
-        statistics: &StatementStatistics<'_>,
-        id: Field,
-        limit: usize,
-    ) -> tantivy::Result<Vec<(HitKey, DocAddress, &'b Searcher)>> {
-        let hits = searcher.search_with_statistics_provider(
-            query,
-            &StatementTopDocs {
-                searcher,
-                id,
-                limit,
-            },
-            statistics,
-        )?;
-        Ok(hits
-            .into_iter()
-            .map(|(key, address)| (key, address, searcher))
-            .collect())
+    /// How many documents the search answers for: the published documents
+    /// that are neither deleted nor shadowed, and the tail's.
+    fn documents(&self) -> tantivy::Result<u64> {
+        let mut count = 0;
+        if let Some(live) = self.live {
+            count += live.num_docs() - self.shadows.count(live)? as u64;
+        }
+        if let Some(tail) = self.tail {
+            count += tail.num_docs();
+        }
+        Ok(count)
+    }
+
+    /// How many of the search's documents match `query`.
+    fn count(&self, query: &dyn Query) -> tantivy::Result<u64> {
+        let mut count = 0;
+        if let Some(live) = self.live {
+            let published = BooleanQuery::new(vec![
+                (Occur::Must, query.box_clone()),
+                (Occur::MustNot, Box::new(self.shadows.clone())),
+            ]);
+            count += published.count(live)? as u64;
+        }
+        if let Some(tail) = self.tail {
+            count += query.count(tail)? as u64;
+        }
+        Ok(count)
     }
 }
 
-/// BM25 sees the segments that publication leaves before any merge.
-/// Deleted documents in surviving segments still contribute to all statistics.
-struct StatementStatistics<'a> {
-    segments: Vec<&'a SegmentReader>,
-    total_docs: u64,
+/// The BM25 inverse document frequency of a term `frequency` of `documents`
+/// documents hold.
+fn inverse_document_frequency(documents: u64, frequency: u64) -> f32 {
+    let (documents, frequency) = (documents as f64, frequency as f64);
+    (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln() as f32
 }
 
-impl<'a> StatementStatistics<'a> {
-    fn new(
-        live: &'a Searcher,
-        tail: Option<&'a Searcher>,
-        shadows: &dyn Query,
-    ) -> tantivy::Result<Self> {
-        let shadows = shadows.weight(EnableScoring::disabled_from_searcher(live))?;
-        let mut segments = Vec::with_capacity(live.segment_readers().len());
-        for segment in live.segment_readers() {
-            if shadows.count(segment)? < segment.num_docs() {
-                segments.push(segment);
-            }
-        }
-        if let Some(tail) = tail {
-            segments.extend(tail.segment_readers());
-        }
-        let total_docs = segments
-            .iter()
-            .map(|segment| u64::from(segment.max_doc()))
-            .sum();
-        Ok(Self {
-            segments,
-            total_docs,
-        })
-    }
-}
-
-impl Bm25StatisticsProvider for StatementStatistics<'_> {
-    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
-        let mut total = 0;
-        for segment in &self.segments {
-            total += segment.inverted_index(field)?.total_num_tokens();
-        }
-        Ok(total)
-    }
-
-    fn total_num_docs(&self) -> tantivy::Result<u64> {
-        Ok(self.total_docs)
-    }
-
-    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
-        let mut total = 0;
-        for segment in &self.segments {
-            total += u64::from(segment.inverted_index(term.field())?.doc_freq(term)?);
-        }
-        Ok(total)
-    }
+fn collect<'b>(
+    searcher: &'b Searcher,
+    query: &dyn Query,
+    id: Field,
+    limit: usize,
+) -> tantivy::Result<Vec<(HitKey, DocAddress, &'b Searcher)>> {
+    let hits = searcher.search(
+        query,
+        &StatementTopDocs {
+            searcher,
+            id,
+            limit,
+        },
+    )?;
+    Ok(hits
+        .into_iter()
+        .map(|(key, address)| (key, address, searcher))
+        .collect())
 }
 
 #[derive(Clone, Copy)]
@@ -547,5 +636,106 @@ mod tests {
             tail.searcher(Some(&reader.searcher())),
             Err(TantivyError::SchemaError(_)),
         ));
+    }
+
+    fn identity() -> LexicalGenerationIdentity {
+        LexicalGenerationIdentity::new([1; 16], [2; 16], [3; 16]).unwrap()
+    }
+
+    fn fact(id: u8, text: &str) -> TantivyDocument {
+        let schema = statements_schema();
+        let mut document = TantivyDocument::default();
+        document.add_u64(schema.get_field("document_kind").unwrap(), 0);
+        document.add_bytes(schema.get_field("statement_id").unwrap(), &[id; 16]);
+        document.add_text(schema.get_field("object_text").unwrap(), text);
+        document
+    }
+
+    /// Commits each batch as its own segment, deleting the facts in `deleted`
+    /// after the last one, with merges off.
+    fn published(batches: &[Vec<TantivyDocument>], deleted: &[u8]) -> Searcher {
+        let schema = statements_schema();
+        let index = Index::create_in_ram(schema.clone());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        for batch in batches {
+            for document in batch {
+                writer.add_document(document.clone()).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let id = schema.get_field("statement_id").unwrap();
+        for &deleted in deleted {
+            writer.delete_term(Term::from_field_bytes(id, &[deleted; 16]));
+        }
+        writer.commit().unwrap();
+        let reader: IndexReader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        reader.searcher()
+    }
+
+    fn ranked(live: &Searcher, tail: StatementTail) -> Vec<(u32, [u8; 16])> {
+        let published = PublishedStatements::new(identity(), Some(live.clone()));
+        let pinned = tail.with_published(published).unwrap();
+        let search = StatementSearch::new(&pinned).unwrap();
+        let schema = live.schema();
+        let id = schema.get_field("statement_id").unwrap();
+        let parser = tantivy::query::QueryParser::for_index(
+            live.index(),
+            vec![schema.get_field("object_text").unwrap()],
+        );
+        let terms = ["harbor", "ferry", "schedule"]
+            .map(|term| parser.parse_query(term).unwrap())
+            .into();
+        search
+            .search(terms, Vec::new(), id, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(score, address, searcher)| {
+                let document: TantivyDocument = searcher.doc(address).unwrap();
+                let bytes = document.get_first(id).unwrap().as_bytes().unwrap();
+                (score.to_bits(), bytes.try_into().unwrap())
+            })
+            .collect()
+    }
+
+    /// The same statement documents score and rank the same whether
+    /// publication has caught up with them in one segment, or still holds an
+    /// outdated version that the tail replaces, a removed document awaiting a
+    /// merge and a second segment.
+    #[test]
+    fn statement_scores_are_a_function_of_the_documents_not_of_publication() {
+        let current = [
+            fact(1, "harbor ferry schedule for the north pier"),
+            fact(2, "harbor ferry"),
+            fact(3, "ferry tickets"),
+            fact(4, "orchard harvest"),
+        ];
+        let caught_up = published(&[current.to_vec()], &[]);
+        let expected = ranked(&caught_up, StatementTail::default());
+        assert_eq!(expected.len(), 3);
+
+        let lagging = published(
+            &[
+                vec![
+                    fact(1, "harbor"),
+                    current[1].clone(),
+                    fact(5, "ferry ferry harbor schedule schedule"),
+                ],
+                vec![current[2].clone(), current[3].clone()],
+            ],
+            &[5],
+        );
+        let tail = StatementTail::new(
+            identity(),
+            vec![current[0].clone()],
+            HashSet::new(),
+            [StatementId::from([1; 16])].into(),
+        )
+        .unwrap();
+        assert_eq!(ranked(&lagging, tail), expected);
     }
 }

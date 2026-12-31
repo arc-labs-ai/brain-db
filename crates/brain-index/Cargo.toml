@@ -58,5 +58,9 @@ name = "rabitq_scan"
 harness = false
 
 [[bench]]
+name = "ivf_rerank_depth"
+harness = false
+
+[[bench]]
 name = "compact_hnsw_build"
 harness = false
