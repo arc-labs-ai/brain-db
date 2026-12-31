@@ -1231,7 +1231,9 @@ mod retry_budget {
 
     /// Row 13: the owner applies a batch durably and the answer is lost. The
     /// members are not committed again on a later cycle, so each stays
-    /// settled exactly once.
+    /// settled exactly once. A result commits as soon as it is prepared, so
+    /// the lost batch holds the members prepared before its commit; any
+    /// member prepared after it commits on a later cycle.
     #[test]
     fn a_batch_committed_with_a_lost_answer_is_never_committed_again() {
         let owner = Owner::new([(target(ACME), vec![active(ACME, 1), active(ACME, 2)])]);
@@ -1243,10 +1245,13 @@ mod retry_budget {
 
         run(async {
             assert_eq!(shard.cycle(&worker).await, 0);
-            assert!(owner.queued(target(ACME)).is_empty());
+            let batches = owner.batches();
+            assert_eq!(batches.len(), 1, "{:?}", owner.calls());
+            let unsent = 2 - batches[0].len();
             // Past the owner-fault backoff of the space.
             pause(1_200).await;
-            assert_eq!(shard.cycle(&worker).await, 0);
+            assert_eq!(shard.cycle(&worker).await, unsent, "{:?}", owner.calls());
+            assert!(owner.queued(target(ACME)).is_empty(), "{:?}", owner.calls());
         });
 
         let committed: Vec<_> = owner.batches().concat().into_iter().map(|m| m.0).collect();
