@@ -15,6 +15,18 @@
 * `MEMORY_INSPECT` replaces the `found` response field with a not-found error for unavailable memories. Inspect returns anatomy sections with totals, truncation and pending indicators, accepts record-time and section-limit options, and makes vectors opt-in.
 * `SPACE_STATE` adds statement and restorable forgotten counts and per-kind census facets with explicit exactness.
 
+## [0.4.4](https://github.com/arc-labs-ai/brain-db/compare/v0.4.3...v0.4.4) (2026-12-31)
+
+
+### Bug Fixes
+
+* **ci:** OpenTelemetry lockfile, cargo audit, Miri gating, runner disk ([ec1b6b3](https://github.com/arc-labs-ai/brain-db/commit/ec1b6b3fdf63058ed89186aad03cded7c31fc02f))
+
+
+### Chores
+
+* release 0.4.4 ([fdc43f1](https://github.com/arc-labs-ai/brain-db/commit/fdc43f1cf84aa598ce4474bc248a87fcb985e2f1))
+
 ## [0.4.3](https://github.com/arc-labs-ai/brain-db/compare/v0.4.2...v0.4.3) (2026-11-20)
 
 
