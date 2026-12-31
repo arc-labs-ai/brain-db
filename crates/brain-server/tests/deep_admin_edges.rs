@@ -43,7 +43,9 @@ use brain_server::config;
 use brain_server::metrics;
 use brain_server::network::auth;
 use brain_server::network::connection::{ConnectionMetrics, ShutdownSignal, ShutdownTrigger};
-use brain_server::shard::{self, spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
+use brain_server::shard::{
+    self, spawn_shard, DispatchError, ShardHandle, ShardJoiner, ShardSpawnConfig,
+};
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits as perm_bits;
@@ -1102,30 +1104,35 @@ mod readiness {
         )
     }
 
-    async fn dispatch(
+    async fn try_dispatch(
         shard: &ShardHandle,
         caller: RequestCaller,
         req: WireRequestBody,
-    ) -> WireResponseBody {
+    ) -> Result<WireResponseBody, DispatchError> {
         let outcome = tokio::time::timeout(
             SHARD_STATE_BUDGET,
             shard.dispatch_op(req, caller, tracing::Span::none()),
         )
         .await
-        .expect("the shard answers")
-        .expect("dispatch");
+        .expect("the shard answers")?;
         match outcome {
-            DispatchOutcome::Single(body) => body,
+            DispatchOutcome::Single(body) => Ok(body),
             DispatchOutcome::Stream(_) => panic!("unexpected streaming response"),
         }
     }
 
-    /// Create a space on `shard` and write one memory into it, so the shard's
-    /// embedding work reaches its embedder.
-    async fn queue_embedding(shard: &ShardHandle, caller: RequestCaller, text: &str) {
+    async fn dispatch(
+        shard: &ShardHandle,
+        caller: RequestCaller,
+        req: WireRequestBody,
+    ) -> WireResponseBody {
+        try_dispatch(shard, caller, req).await.expect("dispatch")
+    }
+
+    async fn create_space(shard: &ShardHandle, caller: RequestCaller) {
         let created = dispatch(
             shard,
-            caller.clone(),
+            caller,
             WireRequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
                 act_as: None,
@@ -1137,24 +1144,41 @@ mod readiness {
             matches!(created, WireResponseBody::SpaceCreate(ref c) if c.created),
             "space created: {created:?}"
         );
-        let encoded = dispatch(
-            shard,
-            caller,
-            WireRequestBody::Encode(EncodeRequest {
-                text: text.into(),
-                session_id: 1,
-                txn_id: None,
-                source_context: None,
-                act_as: None,
-                wait: brain_protocol::WaitMode::Ack,
-                allow_duplicates: false,
-            }),
-        )
-        .await;
+    }
+
+    fn encode(text: &str) -> WireRequestBody {
+        WireRequestBody::Encode(EncodeRequest {
+            text: text.into(),
+            session_id: 1,
+            txn_id: None,
+            source_context: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        })
+    }
+
+    /// Create a space on `shard` and write one memory into it, so the shard's
+    /// embedding work reaches its embedder.
+    async fn queue_embedding(shard: &ShardHandle, caller: RequestCaller, text: &str) {
+        create_space(shard, caller.clone()).await;
+        let encoded = dispatch(shard, caller, encode(text)).await;
         assert!(
             matches!(encoded, WireResponseBody::Encode(_)),
             "memory acknowledged: {encoded:?}"
         );
+    }
+
+    /// Like [`queue_embedding`], on a shard whose embedder is armed to panic:
+    /// the write is either acknowledged or refused with `ShardDisconnected`
+    /// because the panicking embed already took the executor down. Any other
+    /// reply fails.
+    async fn queue_embedding_until_fault(shard: &ShardHandle, caller: RequestCaller, text: &str) {
+        create_space(shard, caller.clone()).await;
+        match try_dispatch(shard, caller, encode(text)).await {
+            Ok(WireResponseBody::Encode(_)) | Err(DispatchError::ShardDisconnected) => {}
+            other => panic!("memory acknowledged or shard gone: {other:?}"),
+        }
     }
 
     async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -1212,7 +1236,7 @@ mod readiness {
         assert_eq!(reply.status, 200, "both shards serve before the fault");
 
         fleet.gates[1].arm(PANIC);
-        queue_embedding(
+        queue_embedding_until_fault(
             &fleet.handles[1],
             caller("dead-ns-1"),
             "the lamplighter counts the wicks",
