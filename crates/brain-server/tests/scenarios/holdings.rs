@@ -650,12 +650,8 @@ async fn a_large_set_keeps_its_exact_total_within_one_payload_and_is_never_omitt
         set.members().len() == count,
         "a listing is marked exactly when it is short"
     );
-    let mut rest = recalled.frame.clone();
-    rest.sets = Default::default();
     assert!(
-        encoded_len(&rest)
-            + encoded_len(&recalled.frame.sets)
-            + brain_ops::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES
+        encoded_len(&recalled.frame) + brain_ops::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES
             <= brain_protocol::MAX_PAYLOAD_BYTES,
         "the frame with its sets fits one payload"
     );
