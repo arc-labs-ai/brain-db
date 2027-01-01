@@ -80,9 +80,9 @@ use brain_planner::executor::{
 use brain_protocol::envelope::request::{ForgetMode, MemoryKindWire, RecallRequest};
 use brain_protocol::envelope::response::RecallResponseFrame;
 use brain_protocol::ops::memory::{
-    ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire, ClaimValueWire, MemberEvidenceWire,
-    MemberRoleWire, RankedItemKindWire, RecallTraceDropReason, RecallTraceDroppedId,
-    RecallTraceGap, RelationClassWire, SetReadingKindWire, SetTruncationWire,
+    CheckedAnswerWire, CheckedStopWire, ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire,
+    ClaimValueWire, MemberEvidenceWire, MemberRoleWire, RankedItemKindWire, RecallTraceDropReason,
+    RecallTraceDroppedId, RecallTraceGap, RelationClassWire, SetReadingKindWire, SetTruncationWire,
 };
 use brain_protocol::ops::memory::{
     MultihopRecallTrace, RecallDegradedWire, RecallTraceAdmission, RecallTraceLane,
@@ -325,12 +325,16 @@ impl Fixture {
         let query = ResidentRecall::prepare(request, &caller, ctx)
             .await?
             .with_occurrence_names(self.published.read_keys(self.space).clone());
-        query.execute(
+        let frame = query.execute(
             self.published.read(self.space),
             QueryDeadline::new(Instant::now() + Duration::from_secs(5), Arc::default()),
             None,
             self.published.payload_key_loader(self.space),
-        )
+        );
+        if let Ok(frame) = &frame {
+            assert_evidence_rule(frame);
+        }
+        frame
     }
 }
 
@@ -591,7 +595,6 @@ fn recall_membership_set_bounded_by_max_results() {
             fix.seed(&text).await;
         }
         let frame = fix.recall(recall_req("doc-2", 3)).await.unwrap();
-        assert_gaps_agree(&frame);
         // Five near-identical docs all share the "doc" token, so several
         // belong to the cue — but the returned set never exceeds the
         // requested ceiling. max_results caps, it does not pad.
@@ -1304,12 +1307,16 @@ impl Corpus {
         txn: Option<RecallTxnContext>,
         within: Duration,
     ) -> Result<RecallResponseFrame, OpError> {
-        query.execute(
+        let frame = query.execute(
             self.0.published.read(space),
             QueryDeadline::new(Instant::now() + within, Arc::default()),
             txn,
             self.0.published.payload_key_loader(space),
-        )
+        );
+        if let Ok(frame) = &frame {
+            assert_evidence_rule(frame);
+        }
+        frame
     }
 
     async fn recall(
@@ -1318,20 +1325,6 @@ impl Corpus {
         txn: Option<RecallTxnContext>,
     ) -> Result<RecallResponseFrame, OpError> {
         self.recall_in(self.0.space, req, txn).await
-    }
-
-    /// [`Self::recall`], asserting its gaps agree with its evidence verdict
-    /// ([`assert_gaps_agree`]).
-    async fn recall_checked(
-        &self,
-        req: RecallRequest,
-        txn: Option<RecallTxnContext>,
-    ) -> Result<RecallResponseFrame, OpError> {
-        let frame = self.recall(req, txn).await;
-        if let Ok(frame) = &frame {
-            assert_gaps_agree(frame);
-        }
-        frame
     }
 
     async fn recall_in(
@@ -1345,14 +1338,27 @@ impl Corpus {
     }
 }
 
-/// A traced frame names a gap exactly when its evidence is incomplete.
-fn assert_gaps_agree(frame: &RecallResponseFrame) {
-    if let Some(trace) = &frame.trace {
-        assert_eq!(
-            trace.resolution.gaps.is_empty(),
-            frame.evidence_complete,
-            "gaps {:?}",
-            trace.resolution.gaps
+/// The evidence rule on a traced frame: evidence is complete exactly when
+/// the required read finished, the checked answer was not stopped and no gap
+/// names missing evidence. The required read's part has no field of its own,
+/// so a frame is checked against the two parts it shows: a gap or a stopped
+/// checked answer means incomplete evidence, and complete evidence has
+/// neither. Every recall these tests run is checked.
+fn assert_evidence_rule(frame: &RecallResponseFrame) {
+    let Some(trace) = &frame.trace else {
+        return;
+    };
+    let gaps = &trace.resolution.gaps;
+    let stopped = matches!(
+        frame.checked_answer.as_deref(),
+        Some(CheckedAnswerWire::Incomplete {
+            reason: CheckedStopWire::SourceUnavailable | CheckedStopWire::PageBudget
+        })
+    );
+    if !gaps.is_empty() || stopped {
+        assert!(
+            !frame.evidence_complete,
+            "complete evidence beside gaps {gaps:?} or a stopped answer"
         );
     }
 }
@@ -3200,10 +3206,7 @@ fn a_cue_naming_a_holder_and_a_relation_returns_the_holders_members_as_a_set() {
         let corpus = Corpus::new();
         let sources = interests(&corpus, 2).await;
 
-        let frame = corpus
-            .recall_checked(request(QUESTION, ""), None)
-            .await
-            .unwrap();
+        let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
         assert_eq!(frame.sets.len(), 1);
         let set = &frame.sets[0];
         assert_eq!(set.holder().name.as_deref(), Some(NAME));
@@ -3243,10 +3246,7 @@ fn a_cue_naming_a_holder_and_a_relation_returns_the_holders_members_as_a_set() {
         expected.sort_unstable();
         assert_eq!(told, expected);
 
-        let unheld = corpus
-            .recall_checked(request(RELATION, ""), None)
-            .await
-            .unwrap();
+        let unheld = corpus.recall(request(RELATION, ""), None).await.unwrap();
         assert!(
             unheld.sets.is_empty(),
             "a cue binding no holder plans no set"
@@ -3265,10 +3265,7 @@ fn a_set_larger_than_the_page_lists_every_member_past_it_with_an_exact_total() {
         let count = 120;
         interests(&corpus, count).await;
 
-        let frame = corpus
-            .recall_checked(request(QUESTION, ""), None)
-            .await
-            .unwrap();
+        let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
         assert_eq!(frame.sets.len(), 1);
         let set = &frame.sets[0];
         assert_eq!(set.total() as usize, count, "the total counts every member");
@@ -3297,10 +3294,7 @@ fn a_set_listed_short_of_its_total_leaves_the_evidence_incomplete() {
     run_in_glommio(|| async move {
         let whole = Corpus::new();
         interests(&whole, WHOLE).await;
-        let frame = whole
-            .recall_checked(request(QUESTION, ""), None)
-            .await
-            .unwrap();
+        let frame = whole.recall(request(QUESTION, ""), None).await.unwrap();
         assert_eq!(frame.sets.len(), 1);
         assert_eq!(frame.sets[0].members().len(), WHOLE);
         assert_eq!(frame.sets[0].truncation(), None);
@@ -3323,7 +3317,6 @@ fn a_set_listed_short_of_its_total_leaves_the_evidence_incomplete() {
         let frame = short
             .execute_within(short.0.space, query, None, Duration::from_secs(120))
             .unwrap();
-        assert_gaps_agree(&frame);
         assert_eq!(frame.sets.len(), 1);
         let set = &frame.sets[0];
         assert_eq!(set.total() as usize, SHORT);
@@ -3362,7 +3355,7 @@ proptest::proptest! {
             let corpus = Corpus::new();
             interests(&corpus, count).await;
             let frame = corpus
-                .recall_checked(
+                .recall(
                     RecallRequest {
                         max_results,
                         ..request(QUESTION, "")

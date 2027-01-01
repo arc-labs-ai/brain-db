@@ -2058,9 +2058,6 @@ impl PlannedResidentRecall {
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
         frame.relevance = relevance.into();
         frame.premise = premise;
-        if required_evidence_complete == Some(false) {
-            frame.evidence_complete = false;
-        }
         if let Some(checked_answer) = checked_answer.as_ref() {
             wire_evidence::attach_checked_answer(&mut frame, checked_answer, evidence.labels());
         }
@@ -2074,7 +2071,13 @@ impl PlannedResidentRecall {
         if let Some(outcome) = &claim_outcome {
             wire_evidence::attach_claim_evidence(&mut frame, outcome.reading());
         }
-        wire_evidence::attach_sets(&mut frame, &evidence);
+        let set_gapped = wire_evidence::attach_sets(&mut frame, &evidence);
+        frame.evidence_complete =
+            wire_evidence::EvidenceCompleteness::resolved(!answer.gaps.is_empty())
+                .with_required_read(required_evidence_complete != Some(false))
+                .with_checked_answer(&frame)
+                .with_gaps(set_gapped)
+                .is_complete();
         if let Some(stages) = stages {
             stages.rank_end = Some(Instant::now());
         }
@@ -2810,7 +2813,8 @@ fn recall_frame(
         cell: declared_cell,
         claims,
         claims_next_cursor,
-        evidence_complete: answer.evidence_complete,
+        evidence_complete: wire_evidence::EvidenceCompleteness::resolved(!answer.gaps.is_empty())
+            .is_complete(),
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories,

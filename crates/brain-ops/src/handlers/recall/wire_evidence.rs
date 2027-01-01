@@ -14,7 +14,10 @@
 //! that cite it with their quotes. A path whose relation was not labelled, or
 //! that does not fit the wire's bounds, is not sent.
 
+mod completeness;
 mod sets;
+
+pub use completeness::EvidenceCompleteness;
 
 use crate::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES;
 use brain_core::{EntityId, MemoryId, StatementKind, StatementObject, StatementValue};
@@ -217,7 +220,6 @@ fn fit_checked_answer(
         None
     };
     if let Some(reason) = failure {
-        frame.evidence_complete = false;
         frame.checked_answer = Some(Box::new(CheckedAnswerWire::Incomplete { reason }));
     }
 }
@@ -366,9 +368,11 @@ fn checked_recall_path(edges: impl IntoIterator<Item = Option<PathEdgeWire>>) ->
 /// Sets share the bytes left by all other public evidence and degradation fields.
 /// A set that is not whole — listed short of the members and occurrences it
 /// counts (as read, or cut to fit the payload), or holding an open member of
-/// unknown identity — makes the frame's evidence incomplete, and a traced
-/// frame names its holder as a `SetIncomplete` gap, once per holder.
-pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
+/// unknown identity — is a gap: a traced frame names its holder as a
+/// `SetIncomplete` gap, once per holder. Returns whether there is one
+/// ([`EvidenceCompleteness::with_gaps`]).
+#[must_use]
+pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) -> bool {
     let fit = sets::attach_frame_sets(evidence, frame);
     let open = evidence
         .sets()
@@ -383,9 +387,8 @@ pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
         }
     }
     if incomplete.is_empty() {
-        return;
+        return false;
     }
-    frame.evidence_complete = false;
     if let Some(trace) = &mut frame.trace {
         trace
             .resolution
@@ -398,6 +401,7 @@ pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
                 reason: Some(RecallTraceDropReason::SetIncomplete),
             }));
     }
+    true
 }
 
 /// Fills each returned claim's evidence from the memories the cell cites.
@@ -832,7 +836,9 @@ mod tests {
                 reason: CheckedStopWire::PageBudget,
             })
         );
-        assert!(!frame.evidence_complete);
+        assert!(!EvidenceCompleteness::resolved(false)
+            .with_checked_answer(&frame)
+            .is_complete());
     }
 
     #[test]

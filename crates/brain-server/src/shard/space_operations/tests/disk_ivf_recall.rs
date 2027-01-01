@@ -28,6 +28,9 @@ const PAGE: u64 = 10;
 const CUE: &str = "zephyr quokka marimba";
 /// Far above any served answer, so only a lane's share ends a read.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// How late the shard executor may wake a sleeping timer. A stall reported
+/// later than this past its deadline means the deadline moved.
+const TIMER_LATENESS: Duration = Duration::from_secs(1);
 /// The exact-row cost the shard has measured: 200 rows cost one second to scan, far more
 /// than a probe's re-scores, so an index is worth building.
 const MEASURED_ROW: Duration = Duration::from_millis(5);
@@ -862,15 +865,19 @@ fn a_step_queued_behind_a_seat_holder_without_progress_stalls_within_the_answer_
         let held = owner.disk_ivf_build_seat.acquire().await.unwrap();
         encode_vector(&fixture, &owner, &drain, (MEMORIES + 1, None), cue_unit()).await;
         queued_for_seat().await;
-        let waiting = Instant::now();
+        // The holder announces nothing after the step queued, so the stall
+        // is due at the deadline the wait computes when it starts.
+        let due = stalled_at(Instant::now());
         assert!(
             try_observe(&refresh.prepared).await.is_err(),
             "a step behind a wedged seat holder is reported stalled"
         );
-        let waited = waiting.elapsed();
+        let reported = Instant::now();
+        assert!(reported >= due, "the stall was reported before it was due");
         assert!(
-            waited <= ANSWER_WITHIN + Duration::from_secs(1),
-            "the stall was reported after {waited:?}"
+            reported - due <= TIMER_LATENESS,
+            "the stall was reported {:?} after it was due",
+            reported - due
         );
 
         drop(held);
