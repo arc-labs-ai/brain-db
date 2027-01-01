@@ -691,14 +691,10 @@ impl<'a> MemoryFrameReader<'a> {
                 "memory_embedding",
             )
             .map_err(|error| match error {
-                PipelineError::Segment(SegmentError::Io(ref io))
-                    if io.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    MemoryPayloadError::AbsentVectorSegment {
-                        memory_id: row.memory_id(),
-                        segment: pointer.segment,
-                    }
-                }
+                PipelineError::Segment(
+                    SegmentError::OffsetBeforeFrames { .. } | SegmentError::NotFrameBoundary { .. },
+                ) => MemoryPayloadError::Unreadable,
+                PipelineError::Segment(error) => segment_error(error),
                 _ => MemoryPayloadError::Unreadable,
             })
         }?;
@@ -1170,13 +1166,13 @@ mod tests {
     }
 
     #[test]
-    fn scan_reader_revalidates_torn_and_same_length_corrupt_headers() {
+    fn scan_reader_refuses_same_length_corrupt_headers_and_reads_before_a_torn_tail() {
         use std::io::{Seek, SeekFrom, Write};
         let dir = tempfile::tempdir().unwrap();
         let db = MetadataDb::open(dir.path().join("metadata.redb"))
             .unwrap()
             .with_entity_keys(Arc::new(fixture_entity_keys()));
-        let (first, _) = scan_seed(
+        let (first, first_vector) = scan_seed(
             &db,
             1,
             NamespaceId::SYSTEM,
@@ -1228,10 +1224,8 @@ mod tests {
         file.seek(SeekFrom::End(0)).unwrap();
         file.write_all(&[0]).unwrap();
         scan_change_time(&file);
-        assert!(matches!(
-            reader.read_for_rebuild(&first),
-            Err(RebuildFrameError::VerifiedBinding(_))
-        ));
+        assert_eq!(reader.read_for_rebuild(&first).unwrap(), Some(first_vector));
+        assert_eq!(reader.read_for_rebuild(&second).unwrap(), Some(vector));
     }
 
     #[test]

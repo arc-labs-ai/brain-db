@@ -1648,12 +1648,74 @@ mod shutdown {
     use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
     use brain_protocol::error::ErrorCode;
     use brain_protocol::{Opcode, RequestBody, SubscribeRequest, SubscriptionFilter};
-    use brain_server::network::connection::{CloseReason, ConnectionLimits};
+    use brain_server::network::connection::{CloseReason, ConnectionLimits, ConnectionMetrics};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpSocket, TcpStream};
 
     use super::scaffold::*;
     use crate::support_derived::Space;
+
+    /// A frame-counter wait ends as stuck once neither counter advanced for this long.
+    const FRAME_QUIET: Duration = Duration::from_secs(5);
+    /// A frame-counter wait that keeps advancing ends as stuck after this long in all.
+    const FRAME_CAP: Duration = Duration::from_secs(120);
+
+    /// The listener's frame counters at one poll.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Frames {
+        recv: u64,
+        sent: u64,
+    }
+
+    impl Frames {
+        fn of(metrics: &ConnectionMetrics) -> Self {
+            Self {
+                recv: metrics.frame_recv_total.load(Ordering::Relaxed),
+                sent: metrics.frame_send_total.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    /// Polls the frame counters every `poll` until `done(previous, current)`
+    /// holds. A wait whose counters keep advancing is slow, not stuck: it fails
+    /// only once neither counter advanced for `FRAME_QUIET`, or after
+    /// `FRAME_CAP` in all, naming the counters it last saw.
+    async fn until_frames(
+        metrics: &ConnectionMetrics,
+        poll: Duration,
+        mut done: impl FnMut(Frames, Frames) -> bool,
+    ) -> Result<(), String> {
+        let start = tokio::time::Instant::now();
+        let mut progressed = start;
+        let mut prev = Frames::of(metrics);
+        loop {
+            tokio::time::sleep(poll).await;
+            let now = Frames::of(metrics);
+            if done(prev, now) {
+                return Ok(());
+            }
+            if now != prev {
+                progressed = tokio::time::Instant::now();
+            }
+            let stuck = if progressed.elapsed() >= FRAME_QUIET {
+                Some(format!("no frame progress for {FRAME_QUIET:?}"))
+            } else if start.elapsed() >= FRAME_CAP {
+                Some(format!("still waiting after {FRAME_CAP:?}"))
+            } else {
+                None
+            };
+            if let Some(stuck) = stuck {
+                return Err(format!(
+                    "{stuck}: recv {}, sent {}, active {}, timeout closes {}",
+                    now.recv,
+                    now.sent,
+                    metrics.active.load(Ordering::Relaxed),
+                    metrics.closed_by_reason[CloseReason::Timeout.idx()].load(Ordering::Relaxed),
+                ));
+            }
+            prev = now;
+        }
+    }
 
     /// A client that pipelines PINGs and never reads fills the socket and
     /// the outgoing queue; once shutdown is signalled its connection task
@@ -1681,22 +1743,15 @@ mod shutdown {
         let pump = tokio::spawn(async move { while write.write_all(&burst).await.is_ok() {} });
 
         // Wait until the server's sends stop: its writer is parked on a full window.
-        let stalled = tokio::time::timeout(Duration::from_secs(15), async {
-            let mut last = u64::MAX;
-            loop {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let sent = listener.metrics.frame_send_total.load(Ordering::Relaxed);
-                if sent == last && sent > 0 {
-                    return;
-                }
-                last = sent;
-            }
-        })
+        let stalled = until_frames(
+            &listener.metrics,
+            Duration::from_millis(300),
+            |prev, now| now.sent > 0 && now.sent == prev.sent,
+        )
         .await;
-        assert!(
-            stalled.is_ok(),
-            "the server never stalled on the unread socket"
-        );
+        if let Err(stuck) = stalled {
+            panic!("the server never stalled on the unread socket: {stuck}");
+        }
         assert_eq!(listener.active(), 1);
 
         listener.trigger.signal();
@@ -1719,14 +1774,78 @@ mod shutdown {
         );
     }
 
+    /// How the reply path of a peer that never reads filled up.
+    struct FilledReplyPath {
+        /// PINGs the peer sent in all; each was read before the next batch went out.
+        pings: u64,
+        /// When the batch whose replies overflowed the path was sent; the
+        /// writer cannot have stalled before it.
+        stall_not_before: tokio::time::Instant,
+    }
+
+    /// Sends PINGs in batches of `batch` over `peer`, which never reads, until
+    /// the server's writer stalls on the full reply path. After every batch
+    /// the reader has read all of it before anything else happens: the next
+    /// batch goes out only once the writer has also sent every reply, and the
+    /// wait ends as stalled once replies are owed but none was sent for
+    /// `quiet`. At most one batch is outstanding when the writer stalls, so
+    /// the reader is idle awaiting the next request whatever the scheduling.
+    async fn fill_reply_path(
+        peer: &mut TcpStream,
+        metrics: &ConnectionMetrics,
+        batch: usize,
+        quiet: Duration,
+    ) -> Result<FilledReplyPath, String> {
+        const MAX_PINGS: u64 = 4 * 1024 * 1024;
+        const POLL: Duration = Duration::from_millis(1);
+        let burst = ping_frame().encode().repeat(batch);
+        let mut pings = 0u64;
+        while pings < MAX_PINGS {
+            let stall_not_before = tokio::time::Instant::now();
+            peer.write_all(&burst)
+                .await
+                .map_err(|error| format!("send PING batch after {pings} PINGs: {error}"))?;
+            pings += batch as u64;
+            until_frames(metrics, POLL, |_, now| now.recv >= pings)
+                .await
+                .map_err(|stuck| format!("reader reads every PING sent ({pings}): {stuck}"))?;
+            let mut last = Frames::of(metrics);
+            let mut progressed = tokio::time::Instant::now();
+            loop {
+                if last.sent == last.recv {
+                    break;
+                }
+                if progressed.elapsed() >= quiet {
+                    return Ok(FilledReplyPath {
+                        pings,
+                        stall_not_before,
+                    });
+                }
+                tokio::time::sleep(POLL).await;
+                let now = Frames::of(metrics);
+                if now.sent != last.sent {
+                    progressed = tokio::time::Instant::now();
+                }
+                last = now;
+            }
+        }
+        Err(format!(
+            "the writer never stalled after {MAX_PINGS} unread replies"
+        ))
+    }
+
+    /// A connection whose reader has read every request and waits for the
+    /// next one is ended by its writer's timeout once the peer stops reading
+    /// replies, while another peer is still served.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stalled_writer_wakes_a_reader_waiting_for_the_next_request() {
-        const PINGS: usize = 128 * 1024;
+        const BATCH: usize = 64;
+        const WRITER_QUIET: Duration = Duration::from_millis(200);
         let (topology, _keys) = empty_topology();
         let write_timeout = Duration::from_secs(3);
         let limits = ConnectionLimits {
             write_timeout,
-            outgoing_capacity: PINGS + 1,
+            outgoing_capacity: 4 * BATCH,
             ..ConnectionLimits::default()
         };
         let listener = listen("127.0.0.1:0", None, limits, topology, false);
@@ -1734,38 +1853,32 @@ mod shutdown {
         socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
         let mut peer = socket.connect(listener.addr).await.expect("connect");
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            peer.write_all(&ping_frame().encode().repeat(PINGS))
-                .await
-                .expect("send bounded PING burst");
-            while listener.metrics.frame_recv_total.load(Ordering::Relaxed) < PINGS as u64 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let mut last = listener.metrics.frame_send_total.load(Ordering::Relaxed);
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let sent = listener.metrics.frame_send_total.load(Ordering::Relaxed);
-                assert!(sent < PINGS as u64, "burst must fill the socket window");
-                if sent > 0 && sent == last {
-                    break;
-                }
-                last = sent;
-            }
-        })
-        .await
-        .expect("reader consumes the burst and writer stalls");
+        let filled = match fill_reply_path(&mut peer, &listener.metrics, BATCH, WRITER_QUIET).await
+        {
+            Ok(filled) => filled,
+            Err(stuck) => panic!("writer stalls on the unread socket: {stuck}"),
+        };
+        let frames = Frames::of(&listener.metrics);
+        assert_eq!(frames.recv, filled.pings, "the reader read every PING sent");
+        assert!(frames.sent < frames.recv, "replies are owed to the peer");
+        assert_eq!(listener.active(), 1, "the stalled connection is still open");
 
         let healthy = admitted_within(listener.addr, Duration::from_secs(1))
             .await
             .expect("another peer gets a PONG while the first writer is stalled");
         assert_eq!(listener.active(), 2);
-        tokio::time::timeout(write_timeout + Duration::from_secs(1), async {
-            while listener.active() == 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("stalled writer ends the reader while the unread socket stays open");
+        let close_by = filled.stall_not_before + write_timeout + Duration::from_secs(1);
+        while listener.active() == 2 {
+            assert!(
+                tokio::time::Instant::now() < close_by,
+                "stalled writer ends the idle reader within its write timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            filled.stall_not_before.elapsed() >= write_timeout,
+            "the connection closed before its writer had stalled for the write timeout"
+        );
         assert_eq!(listener.active(), 1);
         assert_eq!(
             listener.metrics.closed_by_reason[CloseReason::Timeout.idx()].load(Ordering::Relaxed),
