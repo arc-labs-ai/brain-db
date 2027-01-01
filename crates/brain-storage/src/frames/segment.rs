@@ -3,6 +3,12 @@
 //! The caller serializes writers to each segment and keeps its pathname stable
 //! while it is open. Readers use independent file handles and never move the
 //! writer's cursor. Sealing and sealing-key ownership belong to the caller.
+//!
+//! A read-only open sees the whole frames on disk: a trailing frame still
+//! being appended ends what it accounts for and never refuses the frames
+//! before it. A committed pointer always names a whole frame, because a frame
+//! is synced before the record naming it commits. Opening a segment to append
+//! refuses an incomplete tail.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -88,8 +94,9 @@ enum AppendState {
 /// Appends require exclusive writer ownership, including across other handles
 /// and processes. Every successful append syncs its bytes before returning its
 /// offset. A failed write or sync refuses further appends until the caller
-/// performs recovery and reopens the file. Opening refuses an incomplete tail;
-/// it never truncates or discards authoritative bytes.
+/// performs recovery and reopens the file. Opening to append refuses an
+/// incomplete tail; a read-only open accounts for the whole frames before it.
+/// Neither truncates nor discards authoritative bytes.
 #[derive(Debug)]
 pub struct VectorSegment {
     file: File,
@@ -114,6 +121,10 @@ pub struct SegmentReadContext {
     prefix_header_visits: usize,
     #[cfg(test)]
     indexed_lookups: usize,
+    /// Runs after a read's sealed bytes are read and before the file is
+    /// checked again, to change the file at that point.
+    #[cfg(test)]
+    before_recheck: Option<Box<dyn FnMut()>>,
 }
 
 struct CachedSegmentIndex {
@@ -121,6 +132,8 @@ struct CachedSegmentIndex {
     header: SegmentHeader,
     change: FileChange,
     offsets: Option<Vec<u64>>,
+    /// Where the whole frames end.
+    whole_end: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,13 +173,20 @@ impl SegmentReadContext {
             prefix_header_visits: 0,
             #[cfg(test)]
             indexed_lookups: 0,
+            #[cfg(test)]
+            before_recheck: None,
         }
     }
 
     /// Read one frame at a validated boundary under the supplied space and sequence.
     /// Complete framing is revalidated whenever the current file's identity,
-    /// length, header or modification/change timestamps differ. An unstable
-    /// file refuses this read and leaves no reusable index.
+    /// length, header or modification/change timestamps differ.
+    ///
+    /// The whole frames on disk are readable while a later frame is still
+    /// being appended: a pointer at or past that frame is a framing refusal,
+    /// and growth during the read leaves the frame read intact. A file that
+    /// shrinks, or changes without growing, during the read refuses it and
+    /// leaves no reusable index.
     pub fn read_frame(
         &mut self,
         paths: &SpacePaths,
@@ -184,14 +204,14 @@ impl SegmentReadContext {
         let reusable = cached.filter(|cached| {
             cached.path == path && cached.header == header && Some(cached.change) == change
         });
-        let offsets = if let Some(cached) = reusable {
-            cached.offsets
+        let (offsets, whole_end) = if let Some(cached) = reusable {
+            (cached.offsets, cached.whole_end)
         } else {
             let max_offsets = self.index_budget_bytes / std::mem::size_of::<u64>();
             let possible_frames = length.saturating_sub(SEGMENT_HEADER_BYTES) / FRAME_HEADER_BYTES;
             let capacity = max_offsets.min(possible_frames);
             let mut offsets = (capacity != 0).then(|| Vec::with_capacity(capacity));
-            walk_frame_headers(&mut file, length, |offset, _| {
+            let (_, whole_end) = walk_frame_headers(&mut file, length, |offset, _| {
                 #[cfg(test)]
                 {
                     self.full_header_visits += 1;
@@ -204,8 +224,11 @@ impl SegmentReadContext {
                     }
                 }
             })?;
-            offsets
+            (offsets, whole_end)
         };
+        if whole_end < length && frame_offset >= whole_end as u64 {
+            read_header(&mut file, whole_end, length)?;
+        }
         if frame_offset < SEGMENT_HEADER_BYTES as u64 {
             return Err(SegmentError::OffsetBeforeFrames {
                 offset: frame_offset,
@@ -249,11 +272,17 @@ impl SegmentReadContext {
         let frame = read_header(&mut file, addressable_length(frame_offset)?, length)?;
         let mut sealed = vec![0; frame.sealed_length];
         file.read_exact(&mut sealed)?;
+        #[cfg(test)]
+        if let Some(hook) = &mut self.before_recheck {
+            hook();
+        }
         let after = file.metadata()?;
-        if before.len() != after.len() || change != FileChange::from_metadata(&after) {
+        let shrank = after.len() < before.len();
+        let rewritten = after.len() == before.len() && change != FileChange::from_metadata(&after);
+        if shrank || rewritten {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "vector segment changed during frame read",
+                "vector segment shrank or was rewritten during frame read",
             )
             .into());
         }
@@ -263,6 +292,7 @@ impl SegmentReadContext {
                 header,
                 change,
                 offsets,
+                whole_end,
             });
         }
         Ok(SegmentFrame {
@@ -444,8 +474,10 @@ impl VectorSegment {
 
     /// Open an existing segment without creating, writing, or syncing any bytes.
     ///
-    /// Missing files are I/O errors. Empty files, incomplete headers or tails,
+    /// Missing files are I/O errors. Empty files, incomplete segment headers,
     /// and headers naming another space, sequence, or vector layout are refused.
+    /// The handle accounts for the whole frames on disk; a trailing frame still
+    /// being appended is left out of [`Self::frame_count`] and [`Self::bytes`].
     /// The returned handle refuses appends.
     pub fn open_read_only(
         paths: &SpacePaths,
@@ -456,12 +488,13 @@ impl VectorSegment {
         let mut file = File::open(&path)?;
         let bytes_written = file.metadata()?.len();
         let header = read_segment_header(&mut file, space, sequence, bytes_written)?;
-        let frames = walk_frame_headers(&mut file, addressable_length(bytes_written)?, |_, _| {})?;
+        let (frames, whole_end) =
+            walk_frame_headers(&mut file, addressable_length(bytes_written)?, |_, _| {})?;
         Ok(Self {
             file,
             path,
             header,
-            bytes_written,
+            bytes_written: whole_end as u64,
             frames,
             append_state: AppendState::ReadOnly,
         })
@@ -668,22 +701,29 @@ fn read_segment_header(
     Ok(header)
 }
 
+/// Visit every whole frame within `length` and answer the frame count and the
+/// byte offset where the whole frames end. A trailing frame whose header or
+/// sealed bytes run past `length` is still being appended and ends the walk.
 fn walk_frame_headers(
     file: &mut File,
     length: usize,
     mut visit: impl FnMut(u64, u64),
-) -> Result<u64, SegmentError> {
+) -> Result<(u64, usize), SegmentError> {
     let mut offset = SEGMENT_HEADER_BYTES;
     let mut frames = 0_u64;
     while offset < length {
-        let frame = read_header(file, offset, length)?;
+        let frame = match read_header(file, offset, length) {
+            Ok(frame) => frame,
+            Err(SegmentError::Frame(FrameError::FramingTruncated { .. })) => break,
+            Err(error) => return Err(error),
+        };
         visit(offset as u64, frames);
         frames = frames
             .checked_add(1)
             .ok_or(SegmentError::FrameCountOverflow { frames })?;
         offset = frame.next;
     }
-    Ok(frames)
+    Ok((frames, offset))
 }
 
 /// A header whose entire sealed payload fits inside the scanned file length.
@@ -1025,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_reader_append_truncation_and_torn_tail_revalidate_complete_file() {
+    fn indexed_reader_reads_whole_frames_before_a_torn_tail_and_revalidates_after_truncation() {
         let (_dir, paths, offsets) = indexed_fixture(&[b"first"]);
         let mut context = SegmentReadContext::new(64);
         context.read_frame(&paths, SPACE, 7, offsets[0]).unwrap();
@@ -1045,22 +1085,102 @@ mod tests {
             .append(true)
             .open(paths.vector_segment(7))
             .unwrap();
+        let torn = file.metadata().unwrap().len();
         file.write_all(&[0]).unwrap();
         indexed_change_time(&file);
+        assert_eq!(
+            context
+                .read_frame(&paths, SPACE, 7, offsets[0])
+                .unwrap()
+                .sealed,
+            b"first"
+        );
+        assert_eq!(
+            context.read_frame(&paths, SPACE, 7, second).unwrap().sealed,
+            b"second"
+        );
         assert!(matches!(
-            context.read_frame(&paths, SPACE, 7, offsets[0]),
+            context.read_frame(&paths, SPACE, 7, torn),
             Err(SegmentError::Frame(FrameError::FramingTruncated { .. }))
         ));
         file.set_len(second + 1).unwrap();
         indexed_change_time(&file);
+        assert_eq!(
+            context
+                .read_frame(&paths, SPACE, 7, offsets[0])
+                .unwrap()
+                .sealed,
+            b"first"
+        );
         assert!(matches!(
-            context.read_frame(&paths, SPACE, 7, offsets[0]),
+            context.read_frame(&paths, SPACE, 7, second),
             Err(SegmentError::Frame(FrameError::FramingTruncated { .. }))
         ));
         file.set_len(1).unwrap();
         assert!(matches!(
             context.read_frame(&paths, SPACE, 7, offsets[0]),
             Err(SegmentError::TornHeader { .. })
+        ));
+        assert!(context.cached.is_none());
+    }
+
+    /// A context whose next reads append `bytes` to segment 7 after reading
+    /// the sealed bytes and before checking the file again.
+    fn appending_between_reads(paths: &SpacePaths, bytes: Vec<u8>) -> SegmentReadContext {
+        let path = paths.vector_segment(7);
+        let mut context = SegmentReadContext::new(64);
+        context.before_recheck = Some(Box::new(move || {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(&bytes).unwrap();
+            indexed_change_time(&file);
+        }));
+        context
+    }
+
+    #[test]
+    fn indexed_reader_reads_a_frame_while_the_file_grows_during_the_read() {
+        let mut whole = vec![9; FRAME_NONCE_BYTES];
+        whole.extend_from_slice(&5u32.to_le_bytes());
+        whole.extend_from_slice(b"third");
+        for appended in [
+            whole[..1].to_vec(),
+            whole[..FRAME_NONCE_BYTES + 2].to_vec(),
+            whole,
+        ] {
+            let (_dir, paths, offsets) = indexed_fixture(&[b"first", b"second"]);
+            let mut context = appending_between_reads(&paths, appended.clone());
+            for (index, body) in [(0, &b"first"[..]), (1, &b"second"[..])] {
+                let frame = context
+                    .read_frame(&paths, SPACE, 7, offsets[index])
+                    .unwrap();
+                assert_eq!(
+                    frame.frame_index,
+                    index as u64,
+                    "appended {}",
+                    appended.len()
+                );
+                assert_eq!(frame.sealed, body, "appended {}", appended.len());
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_reader_refuses_a_file_that_shrinks_during_the_read() {
+        let (_dir, paths, offsets) = indexed_fixture(&[b"first", b"second"]);
+        let path = paths.vector_segment(7);
+        let mut context = SegmentReadContext::new(64);
+        let cut = offsets[1];
+        context.before_recheck = Some(Box::new(move || {
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(cut)
+                .unwrap();
+        }));
+        assert!(matches!(
+            context.read_frame(&paths, SPACE, 7, offsets[0]),
+            Err(SegmentError::Io(error)) if error.kind() == io::ErrorKind::Interrupted
         ));
         assert!(context.cached.is_none());
     }
@@ -1270,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_open_refuses_empty_files_foreign_headers_and_incomplete_tails() {
+    fn read_only_open_refuses_empty_files_and_foreign_headers() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         fs::create_dir_all(paths.vectors()).unwrap();
@@ -1298,14 +1418,63 @@ mod tests {
             VectorSegment::open_read_only(&paths, SpaceId::from([9; 16]), 7),
             Err(SegmentError::Format(_)),
         ));
-        let mut bytes = fs::read(paths.vector_segment(7)).unwrap();
-        bytes.pop();
-        fs::write(paths.vector_segment(7), &bytes).unwrap();
-        assert!(matches!(
-            VectorSegment::open_read_only(&paths, SPACE, 7),
-            Err(SegmentError::Frame(FrameError::FramingTruncated { .. })),
-        ));
-        assert_eq!(fs::read(paths.vector_segment(7)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn read_only_open_reads_the_whole_frames_before_a_frame_still_being_appended() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut writer = VectorSegment::open(&paths, SPACE, 7).unwrap();
+        let first = writer
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"first")
+            .unwrap();
+        let second = writer
+            .append_sealed(&[2; FRAME_NONCE_BYTES], b"second")
+            .unwrap();
+        drop(writer);
+        let whole = fs::read(paths.vector_segment(7)).unwrap();
+        let mut trailing = vec![3; FRAME_NONCE_BYTES];
+        trailing.extend_from_slice(&5u32.to_le_bytes());
+        trailing.extend_from_slice(b"third");
+        for kept in 1..trailing.len() {
+            let mut bytes = whole.clone();
+            bytes.extend_from_slice(&trailing[..kept]);
+            fs::write(paths.vector_segment(7), &bytes).unwrap();
+
+            let reader = VectorSegment::open_read_only(&paths, SPACE, 7).unwrap();
+            assert_eq!(reader.frame_count(), 2, "kept {kept}");
+            assert_eq!(reader.bytes(), whole.len() as u64, "kept {kept}");
+            assert_eq!(reader.frame_index_at(first).unwrap(), 0);
+            assert_eq!(reader.frame_index_at(second).unwrap(), 1);
+            assert_eq!(
+                reader.read_at(first).unwrap(),
+                ([1; FRAME_NONCE_BYTES], b"first".to_vec())
+            );
+            assert_eq!(
+                reader.read_at(second).unwrap(),
+                ([2; FRAME_NONCE_BYTES], b"second".to_vec())
+            );
+            assert!(
+                matches!(
+                    reader.read_at(whole.len() as u64),
+                    Err(SegmentError::Frame(FrameError::FramingTruncated { .. }))
+                ),
+                "kept {kept}"
+            );
+            assert_eq!(fs::read(paths.vector_segment(7)).unwrap(), bytes);
+
+            let mut completed = whole.clone();
+            completed.extend_from_slice(&trailing);
+            fs::write(paths.vector_segment(7), &completed).unwrap();
+            assert_eq!(
+                reader.read_at(whole.len() as u64).unwrap(),
+                ([3; FRAME_NONCE_BYTES], b"third".to_vec())
+            );
+            let reopened = VectorSegment::open_read_only(&paths, SPACE, 7).unwrap();
+            assert_eq!(reopened.frame_count(), 3);
+            assert_eq!(reopened.bytes(), completed.len() as u64);
+            assert_eq!(reopened.frame_index_at(whole.len() as u64).unwrap(), 2);
+        }
     }
 
     #[test]
