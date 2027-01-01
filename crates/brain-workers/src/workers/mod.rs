@@ -53,9 +53,10 @@ pub use residency::{
 };
 /// The scheduler's port for pinned attempts and durable settlement.
 pub use space_derivation::{
-    ActiveDerivationInput, CommitGate, DerivationMemberOutcome, PortFuture, QuestionEmbeddings,
-    SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort,
-    SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget, SpaceStep, StepStop,
+    ActiveDerivationInput, CommitFuture, CommitGate, CommitRefusal, DerivationMemberOutcome,
+    PortFuture, QuestionEmbeddings, SpaceDerivationCommitted, SpaceDerivationInput,
+    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages,
+    SpaceDerivationTarget, SpaceStep, StepStop,
 };
 
 /// A row's owning tenant scope: `(namespace_id, space_id_bytes)`.

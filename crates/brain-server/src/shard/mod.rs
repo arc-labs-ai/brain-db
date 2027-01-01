@@ -7619,6 +7619,39 @@ async fn dispatch_reply<T>(
     }
 }
 
+/// The shard's long-lived parts in the order they start. Teardown stops
+/// them in the reverse order, so each part stops before the parts it
+/// depends on and nothing calls into a part that has stopped.
+#[derive(Clone, Copy)]
+enum ShardPart {
+    /// The classifier lanes the workers call.
+    ClassifierLanes,
+    /// The space registry every write commits through.
+    SpaceRegistry,
+    /// The background workers, which commit through the space registry and
+    /// drain through it.
+    Workers,
+    /// The periodic flush of operation receipts, started with the main loop.
+    ReceiptFlush,
+    /// The lexical repair task, started with the main loop.
+    RepairTask,
+}
+
+impl ShardPart {
+    const BOOT_ORDER: [Self; 5] = [
+        Self::ClassifierLanes,
+        Self::SpaceRegistry,
+        Self::Workers,
+        Self::ReceiptFlush,
+        Self::RepairTask,
+    ];
+
+    /// The order teardown stops the parts in.
+    fn teardown_order() -> impl Iterator<Item = Self> {
+        Self::BOOT_ORDER.into_iter().rev()
+    }
+}
+
 async fn shard_main_loop(
     mut shard: Shard,
     rx: Receiver<ShardRequest>,
@@ -8728,24 +8761,38 @@ async fn shard_main_loop(
     for _ in 0..max_in_flight {
         let _ = permit_rx.recv_async().await;
     }
-    receipt_flush.cancel().await;
-    shard.receipts.flush().await;
-    shard.space_operations.clone().close().await;
-
-    // Drain workers and classifier responses before closing shard storage.
-    let scheduler_drained = match shard.scheduler.take() {
-        Some(scheduler) => match scheduler.shutdown().await {
-            Ok(drained) => drained,
-            Err(e) => {
-                warn!(error = %e, "scheduler shutdown failed");
-                false
+    let mut repair = Some((repair_stop, repair_task));
+    let mut receipt_flush = Some(receipt_flush);
+    let mut scheduler_drained = true;
+    for part in ShardPart::teardown_order() {
+        match part {
+            ShardPart::RepairTask => {
+                if let Some((stop, task)) = repair.take() {
+                    let _ = stop.try_send(());
+                    task.await;
+                }
             }
-        },
-        None => true,
-    };
-    shard.classifier_offload.drain().await;
-    let _ = repair_stop.try_send(());
-    repair_task.await;
+            ShardPart::ReceiptFlush => {
+                if let Some(flush) = receipt_flush.take() {
+                    flush.cancel().await;
+                    shard.receipts.flush().await;
+                }
+            }
+            ShardPart::Workers => {
+                if let Some(scheduler) = shard.scheduler.take() {
+                    scheduler_drained = match scheduler.shutdown().await {
+                        Ok(drained) => drained,
+                        Err(e) => {
+                            warn!(error = %e, "scheduler shutdown failed");
+                            false
+                        }
+                    };
+                }
+            }
+            ShardPart::SpaceRegistry => shard.space_operations.clone().close().await,
+            ShardPart::ClassifierLanes => shard.classifier_offload.drain().await,
+        }
+    }
 
     // Flush the lexical indexes and stop statement embedding before tearing down the WAL.
     //

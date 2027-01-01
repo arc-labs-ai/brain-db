@@ -943,7 +943,8 @@ async fn publish_on_lane(
     };
     owner
         .enqueue(key, LaneJob::DiskIvf(step), class, None)
-        .await?
+        .await
+        .map_err(OpError::from)?
         .answer(answer)
         .await
         .map_err(|_| BuildFailure::Withdrawn)?

@@ -509,6 +509,7 @@ mod write_budget {
                 |_slot, _job: SizedWrite| async {},
             )
             .await
+            .map_err(OpError::from)
     }
 
     #[test]

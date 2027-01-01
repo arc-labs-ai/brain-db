@@ -13,8 +13,9 @@ use futures_lite::FutureExt;
 
 use crate::context::WorkerContext;
 use crate::workers::space_derivation::{
-    CommitGate, DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationMember,
-    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SpaceStep, StepStop,
+    CommitFuture, CommitGate, DerivationMemberOutcome, PortFuture, SpaceDerivationInput,
+    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
+    SpaceStep, StepStop,
 };
 
 /// The bound and the shutdown signal every step of one run is held to.
@@ -31,12 +32,12 @@ impl<'a> StepBound<'a> {
 
     /// `work`'s answer, or `StepStopped` once the bound passes or shutdown
     /// is requested first.
-    pub async fn run<T>(
+    pub async fn run<T, E: From<SpaceDerivationPortError>>(
         self,
         step: SpaceStep,
-        work: impl Future<Output = Result<T, SpaceDerivationPortError>>,
-    ) -> Result<T, SpaceDerivationPortError> {
-        let stopped = |stop| Err(SpaceDerivationPortError::StepStopped { step, stop });
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let stopped = |stop| Err(SpaceDerivationPortError::StepStopped { step, stop }.into());
         let bound_ms = u64::try_from(self.bound.as_millis()).unwrap_or(u64::MAX);
         work.or(async {
             glommio::timer::sleep(self.bound).await;
@@ -136,7 +137,7 @@ impl SpaceDerivationPort for BoundedPort<'_> {
         target: SpaceDerivationTarget,
         members: Vec<SpaceDerivationMember>,
         gate: CommitGate,
-    ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+    ) -> CommitFuture<'_> {
         Box::pin(self.steps.run(
             SpaceStep::Commit,
             self.inner.commit_batch(target, members, gate),
