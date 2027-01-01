@@ -244,7 +244,7 @@ impl Pending {
 /// Records the lexical publication the derivation progress member `operation`
 /// left open for `memory`'s write `root`. Called in the derivation's commit;
 /// replaying that commit keeps the attempts already recorded.
-pub fn track(
+pub fn track_lexical_publication(
     txn: &WriteTransaction,
     root: WriteKey,
     memory: MemoryId,
@@ -1162,7 +1162,7 @@ mod tests {
             )
             .unwrap();
             for (memory, lsn) in publications {
-                track(
+                track_lexical_publication(
                     &txn,
                     root(),
                     *memory,

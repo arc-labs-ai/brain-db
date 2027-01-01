@@ -142,8 +142,8 @@ pub use known_properties::{
 pub use lexical_publication::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
     pending_lexical_change_count, pending_lexical_changes, source_derived_texts,
-    track_lexical_change, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
-    SourceDerivedTexts, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+    track_lexical_change, track_lexical_publication, LexicalChangeFailure, LexicalSubject,
+    PendingLexicalChange, SourceDerivedTexts, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{
@@ -3043,8 +3043,13 @@ impl DerivationProgress {
             self.record(txn, 6, ProgressChange::Skip(obligation))?;
         }
         if publishes {
-            lexical_publication::track(txn, self.root, self.memory_id, self.operation)
-                .map_err(derivation_settlement_error)?;
+            lexical_publication::track_lexical_publication(
+                txn,
+                self.root,
+                self.memory_id,
+                self.operation,
+            )
+            .map_err(derivation_settlement_error)?;
         }
         for entry in running_vectors {
             crate::space_statement_vectors::start_associated_write(txn, self.root, entry, self.at)
