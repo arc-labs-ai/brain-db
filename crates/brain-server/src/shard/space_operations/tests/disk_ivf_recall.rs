@@ -606,20 +606,35 @@ fn the_vector_budget_alone_moves_a_space_between_the_memory_and_disk_tiers() {
     });
 }
 
+/// Waits for a queued disk IVF step's observation. A refresh step's
+/// coalescing window is announced work, so the step stalls only when nothing
+/// arrives within [`ANSWER_WITHIN`] of both the wait's start and the end of
+/// the latest announced window.
 async fn observe<T>(event: &flume::Receiver<T>) -> T {
-    futures_lite::future::or(
-        async {
-            event
-                .recv_async()
-                .await
-                .expect("the observation is connected")
-        },
-        async {
-            glommio::timer::sleep(ANSWER_WITHIN).await;
-            panic!("the queued disk IVF step did not reach its observation")
-        },
-    )
-    .await
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let started = Instant::now();
+    let stalled_at = || {
+        tail_refresh_fixture::coalescing_until().map_or(started, |until| until.max(started))
+            + ANSWER_WITHIN
+    };
+    let received = async {
+        event
+            .recv_async()
+            .await
+            .expect("the observation is connected")
+    };
+    let stalled = async {
+        loop {
+            let at = stalled_at();
+            let now = Instant::now();
+            if now >= at {
+                panic!("the queued disk IVF step did not reach its observation");
+            }
+            glommio::timer::sleep(at - now).await;
+        }
+    };
+    futures_lite::future::or(received, stalled).await
 }
 
 async fn finish_refresh(refresh: &super::super::disk_ivf_build::tail_refresh_fixture::Observation) {
@@ -697,6 +712,41 @@ fn a_committed_vector_remains_recallable_across_the_tail_handoff() {
                 .iter()
                 .any(|(id, _)| *id == fixture.memory(slot).raw()));
         }
+        drop(vectors);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_tail_refresh_prepares_only_after_its_announced_coalescing_window() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = recall_context(&fixture);
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+        let before = tail_refresh_fixture::coalescing_until()
+            .expect("the first refresh announced its coalescing window");
+
+        encode_vector(&fixture, &owner, &drain, (MEMORIES + 1, None), cue_unit()).await;
+        observe(&refresh.prepared).await;
+        let announced = tail_refresh_fixture::coalescing_until()
+            .expect("the refresh announced its coalescing window");
+        assert!(
+            announced > before,
+            "the queued step announced its own window"
+        );
+        assert!(
+            announced <= Instant::now(),
+            "the step prepared before its announced window ended"
+        );
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+
         drop(vectors);
         owner.close().await;
     });
