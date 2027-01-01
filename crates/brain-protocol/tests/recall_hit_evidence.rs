@@ -8,7 +8,7 @@ use brain_protocol::{
     HitClaims, MatchedQuestion, MatchedQuestionSourceWire, MemberEvidenceWire, MemberRoleWire,
     MemoryKindWire, MemoryResult, OccurrenceQuote, PropertyCardinalityWire, RecallResponseFrame,
     RelationClassWire, RetrieverNameWire, SetMemberWire, SetOccurrenceWire, SetOccurrencesWire,
-    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView, Sets, SetsFit,
+    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView, Sets,
     ShapeDispositionWire, MAX_HIT_CLAIMS, MAX_OCCURRENCE_QUOTE_BYTES,
 };
 use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
@@ -971,13 +971,26 @@ fn a_frame_fitted_at_the_exact_listing_budget_charges_the_sets_key() {
     let open = encoded_len(&frame(vec![hit(7)], Sets::default()));
     let limit = open + encoded_len(&Sets::new(sets.clone()));
     let mut fitted = frame(vec![hit(7)], Sets::default());
-    assert_eq!(fitted.fit_sets(sets.clone(), limit), SetsFit::Cut);
+    assert_eq!(
+        fitted.fit_sets(sets.clone(), limit).short_holders(),
+        &[[0x01; 16]]
+    );
     assert!(encoded_len(&fitted) <= limit);
     assert_eq!(fitted.sets.len(), 1);
     assert!(encoded_len(&fitted.sets) < encoded_len(&Sets::new(sets)));
     assert_eq!(fitted.sets[0].truncation(), Some(SetTruncationWire::Budget));
     let bytes = ResponseBody::Recall(fitted.clone()).encode();
     assert_eq!(decode_frame(&bytes).sets, fitted.sets);
+}
+
+/// Whether `set` lists every member it counts, each with every occurrence.
+fn listed_in_full(set: &SetView) -> bool {
+    set.truncation().is_none()
+        && set.members().len() as u32 == set.total()
+        && set
+            .members()
+            .iter()
+            .all(|member| member.occurrences().len() as u32 == member.occurrence_total())
 }
 
 fn generated_sets() -> impl proptest::strategy::Strategy<Value = Vec<SetView>> {
@@ -1038,7 +1051,8 @@ proptest::proptest! {
 
     /// A frame fitted to a payload limit stays within it, its `sets` key
     /// included, a limit that holds the whole frame keeps every set, and
-    /// the fit reports a cut exactly when the listing is short of the sets.
+    /// the fit names, in order, exactly the sets given that the listing
+    /// dropped or lists short of the members and occurrences they count.
     #[test]
     fn a_frame_fitted_to_its_payload_limit_stays_within_it(
         sets in generated_sets(),
@@ -1046,15 +1060,24 @@ proptest::proptest! {
     ) {
         let whole = frame(vec![hit(7)], Sets::new(sets.clone()));
         let mut fitted = frame(vec![hit(7)], Sets::default());
-        proptest::prop_assert_eq!(
-            fitted.fit_sets(sets.clone(), encoded_len(&whole)),
-            SetsFit::Whole
-        );
+        let given_in_full = sets.iter().all(listed_in_full);
+        let fit = fitted.fit_sets(sets.clone(), encoded_len(&whole));
+        proptest::prop_assert_eq!(fit.is_whole(), given_in_full);
         proptest::prop_assert_eq!(&fitted, &whole);
         let limit = encoded_len(&frame(vec![hit(7)], Sets::default())) + room;
         let fit = fitted.fit_sets(sets.clone(), limit);
         proptest::prop_assert!(encoded_len(&fitted) <= limit);
-        proptest::prop_assert_eq!(fit == SetsFit::Whole, fitted.sets == Sets::new(sets));
+        let short: Vec<[u8; 16]> = sets
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| fitted.sets.get(*index).is_none_or(|kept| !listed_in_full(kept)))
+            .map(|(_, set)| set.holder().id)
+            .collect();
+        proptest::prop_assert_eq!(fit.short_holders(), short.as_slice());
+        proptest::prop_assert_eq!(
+            fit.is_whole(),
+            given_in_full && fitted.sets == Sets::new(sets)
+        );
     }
 
     /// A budget the sets fit within changes nothing.

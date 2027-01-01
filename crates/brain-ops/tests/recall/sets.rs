@@ -167,7 +167,7 @@ fn how_many_tournaments_a_holder_won_lists_every_win_past_the_page_dated_with_an
         let corpus = Corpus::new();
         let told = tournaments(&corpus);
 
-        let frame = corpus.recall(how_many_won(3), None).await.unwrap();
+        let frame = corpus.recall_checked(how_many_won(3), None).await.unwrap();
         assert!(frame.memories.len() <= 3, "the ranked page keeps its size");
         let set = set_of(&frame, told.holder, SetReadingKindWire::Class, "tournament")
             .expect("the plural answer type binds the tournament class for the holder");
@@ -299,7 +299,7 @@ fn a_set_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingeste
         corpus.0.publish(txn, corpus.0.space);
         drop(db);
 
-        let frame = corpus.recall(how_many_won(2), None).await.unwrap();
+        let frame = corpus.recall_checked(how_many_won(2), None).await.unwrap();
         let set = set_of(&frame, holder, SetReadingKindWire::Class, "tournament")
             .expect("the plural answer type binds the tournament class for the holder");
         assert_eq!(set.total(), 3);
@@ -339,7 +339,7 @@ fn forgetting_the_memory_that_told_one_win_drops_that_win_from_the_set() {
 
         corpus.hard_forget(told.sources[4]);
 
-        let frame = corpus.recall(how_many_won(3), None).await.unwrap();
+        let frame = corpus.recall_checked(how_many_won(3), None).await.unwrap();
         let set = set_of(&frame, told.holder, SetReadingKindWire::Class, "tournament")
             .expect("the remaining wins are still a set");
         assert_eq!(set.total() as usize, WINS - 1);
@@ -389,7 +389,7 @@ fn a_holders_superseded_value_is_listed_as_superseded_beside_its_current_success
         drop(db);
 
         let frame = corpus
-            .recall(request("Avery North assignment", ""), None)
+            .recall_checked(request("Avery North assignment", ""), None)
             .await
             .unwrap();
         let set = set_of(&frame, holder, SetReadingKindWire::Relation, "assignment")
@@ -458,7 +458,7 @@ fn merging_an_entity_into_a_holders_win_lists_the_win_under_the_merged_entitys_c
         };
 
         let (unmerged, told) = championships(false);
-        let before = unmerged.recall(ask(), None).await.unwrap();
+        let before = unmerged.recall_checked(ask(), None).await.unwrap();
         assert!(
             set_of(
                 &before,
@@ -479,7 +479,7 @@ fn merging_an_entity_into_a_holders_win_lists_the_win_under_the_merged_entitys_c
                 .any(|reading| reading.label == "championship")));
 
         let (merged, told) = championships(true);
-        let after = merged.recall(ask(), None).await.unwrap();
+        let after = merged.recall_checked(ask(), None).await.unwrap();
         let set = set_of(
             &after,
             told.holder,
@@ -516,7 +516,7 @@ fn a_holder_with_hundreds_of_values_gets_every_one_with_an_exact_total_and_an_un
 
         let max_results = 3;
         let frame = corpus
-            .recall(
+            .recall_checked(
                 RecallRequest {
                     max_results,
                     ..request(QUESTION, "")
@@ -575,7 +575,7 @@ fn a_holder_with_several_values_gets_a_set_and_a_holder_with_one_gets_none_in_an
         drop(db);
 
         let frame = corpus
-            .recall(
+            .recall_checked(
                 request("Welche Medikamente wurden Frau Weber verschrieben?", ""),
                 None,
             )
@@ -587,7 +587,7 @@ fn a_holder_with_several_values_gets_a_set_and_a_holder_with_one_gets_none_in_an
         assert_eq!(set.members().len(), 3);
 
         let frame = corpus
-            .recall(
+            .recall_checked(
                 request("Welche Medikamente wurden Herr Braun verschrieben?", ""),
                 None,
             )

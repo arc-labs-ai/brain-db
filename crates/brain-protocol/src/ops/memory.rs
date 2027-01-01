@@ -2704,7 +2704,10 @@ pub struct RecallResponseFrame {
     /// means the caller has the whole cell.
     pub claims_next_cursor: Vec<u8>,
     /// Whether every memory the answer's claims cite is present in
-    /// `memories`.
+    /// `memories` and every set in `sets` is whole. A set listed short of the
+    /// members and occurrences it counts, or holding a member whose identity
+    /// is not yet known, makes it false. On a traced recall it is true
+    /// exactly when `trace.resolution.gaps` is empty.
     ///
     /// False when a filter, `exclude`, the token budget, the diversity
     /// penalty or a declining lane removed a row the cell cites — *"this is
@@ -3402,9 +3405,15 @@ pub enum RecallTraceDropReason {
     /// A lane that declined, timed out or failed, so the row never entered
     /// the candidate set at all.
     LaneDeclined = 4,
+    /// A set the answer lists is not whole: its listing is short of the
+    /// members and occurrences it counts (the read's budget or deadline, or
+    /// the response payload, stopped it), or a member's identity is not yet
+    /// known. The gap's item is the set's holder entity.
+    SetIncomplete = 5,
 }
 
-/// One row the answer cites that the caller did not receive.
+/// One row the answer cites that the caller did not receive, or one set it
+/// lists that is not whole ([`RecallTraceDropReason::SetIncomplete`]).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceGap {
     /// The missing row, kind-tagged.

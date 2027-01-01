@@ -29,7 +29,7 @@ use crate::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES;
 /// a fault left out: sets the executor could not read are omitted whole.
 /// `frame` holds every other part of the response, so the sets get exactly
 /// what its payload has left ([`RecallResponseFrame::fit_sets`]); returns
-/// whether that listing is short of the sets read.
+/// the sets that listing does not hold in full.
 pub fn attach_frame_sets(evidence: &RecallEvidence, frame: &mut RecallResponseFrame) -> SetsFit {
     let mut omitted = Vec::new();
     if evidence.omitted().claims {

@@ -39,9 +39,10 @@ use brain_protocol::ops::memory::{
     CheckedValueWire, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire,
     ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim, HitClaims,
     PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire,
-    PathMemoryWire, PathStopWire, PathView, Paths, PropertyCardinalityWire, RecallTraceWalk,
+    PathMemoryWire, PathStopWire, PathView, Paths, PropertyCardinalityWire, RankedItemKindWire,
+    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceGap, RecallTraceWalk,
     RecallTraceWalkDepth, RecallTraceWalkPath, RecallTraceWalkRefusals, RecallTraceWalkStop,
-    RelationClassWire, SetsFit, MAX_CHECKED_SOURCES, MAX_PATHS,
+    RelationClassWire, MAX_CHECKED_SOURCES, MAX_PATHS,
 };
 
 /// Project optional evidence from rows supplied by the required read. The consumer
@@ -363,17 +364,39 @@ fn checked_recall_path(edges: impl IntoIterator<Item = Option<PathEdgeWire>>) ->
 }
 
 /// Sets share the bytes left by all other public evidence and degradation fields.
-/// The frame's evidence is not complete when the budget cut the sets'
-/// listing, or when a set has an open member and so unknown completeness.
+/// A set that is not whole — listed short of the members and occurrences it
+/// counts (as read, or cut to fit the payload), or holding an open member of
+/// unknown identity — makes the frame's evidence incomplete, and a traced
+/// frame names its holder as a `SetIncomplete` gap, once per holder.
 pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
     let fit = sets::attach_frame_sets(evidence, frame);
-    let open_member = evidence
+    let open = evidence
         .sets()
         .sets()
         .iter()
-        .any(brain_planner::executor::RecalledSet::has_open_member);
-    if fit == SetsFit::Cut || open_member {
-        frame.evidence_complete = false;
+        .filter(|set| set.has_open_member())
+        .map(|set| set.holder().to_bytes());
+    let mut incomplete: Vec<[u8; 16]> = Vec::new();
+    for holder in fit.short_holders().iter().copied().chain(open) {
+        if !incomplete.contains(&holder) {
+            incomplete.push(holder);
+        }
+    }
+    if incomplete.is_empty() {
+        return;
+    }
+    frame.evidence_complete = false;
+    if let Some(trace) = &mut frame.trace {
+        trace
+            .resolution
+            .gaps
+            .extend(incomplete.into_iter().map(|holder| RecallTraceGap {
+                item: RecallTraceDroppedId {
+                    kind: RankedItemKindWire::Entity,
+                    id: u128::from_be_bytes(holder),
+                },
+                reason: Some(RecallTraceDropReason::SetIncomplete),
+            }));
     }
 }
 
