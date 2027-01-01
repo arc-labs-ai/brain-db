@@ -2072,12 +2072,7 @@ impl PlannedResidentRecall {
             wire_evidence::attach_claim_evidence(&mut frame, outcome.reading());
         }
         let set_gapped = wire_evidence::attach_sets(&mut frame, &evidence);
-        frame.evidence_complete =
-            wire_evidence::EvidenceCompleteness::resolved(!answer.gaps.is_empty())
-                .with_required_read(required_evidence_complete != Some(false))
-                .with_checked_answer(&frame)
-                .with_gaps(set_gapped)
-                .is_complete();
+        settle_evidence_complete(&mut frame, &answer, required_evidence_complete, set_gapped);
         if let Some(stages) = stages {
             stages.rank_end = Some(Instant::now());
         }
@@ -2771,6 +2766,24 @@ fn passes_age_bound(bound: u64, created_at: Option<&CreatedAt>) -> bool {
 /// three distinctions a count cannot carry — `EMPTY` against an empty
 /// `PASSAGES`, `CONTESTED` against a `SET`, and why a cell is empty — each have
 /// their own field here.
+/// Decides the frame's `evidence_complete` once every part of it is
+/// attached: the resolution's gaps, whether the required read finished
+/// (`None` when the recall had none), the checked answer as the frame carries
+/// it, and whether a set is a gap.
+fn settle_evidence_complete(
+    frame: &mut RecallResponseFrame,
+    answer: &brain_planner::resolution::Answer,
+    required_read_finished: Option<bool>,
+    set_gapped: bool,
+) {
+    frame.evidence_complete =
+        wire_evidence::EvidenceCompleteness::resolved(!answer.gaps.is_empty())
+            .with_required_read(required_read_finished != Some(false))
+            .with_checked_answer(frame)
+            .with_gaps(set_gapped)
+            .is_complete();
+}
+
 fn recall_frame(
     memories: Vec<MemoryResult>,
     answer: &brain_planner::resolution::Answer,
@@ -6003,6 +6016,48 @@ pub mod tests {
             .expect("set resolves");
         page_claims(&mut answer, reading, after, page_identity(), 1);
         answer
+    }
+
+    /// A checked answer the frame could not carry with its proof sources is
+    /// stopped, and the recall's evidence is incomplete although the
+    /// resolution has no gap, the required read finished and no set is a gap;
+    /// the stop is what the frame's `checked_answer` shows.
+    #[test]
+    fn a_stopped_checked_answer_leaves_the_recall_evidence_incomplete() {
+        use brain_protocol::ops::memory::{CheckedAnswerWire, CheckedStopWire};
+
+        let answer = crate::resolution::resolve_passages(&[], Some(10), 0, &[]).unwrap();
+        assert!(answer.gaps.is_empty());
+        for reason in [
+            CheckedStopWire::SourceUnavailable,
+            CheckedStopWire::PageBudget,
+        ] {
+            let stop = CheckedAnswerWire::Incomplete { reason };
+            let mut frame = recall_frame(Vec::new(), &answer, None, None);
+            frame.checked_answer = Some(Box::new(stop.clone()));
+            settle_evidence_complete(&mut frame, &answer, Some(true), false);
+            assert!(!frame.evidence_complete, "{reason:?} stops the answer");
+            assert_eq!(frame.checked_answer.as_deref(), Some(&stop));
+        }
+
+        let mut frame = recall_frame(Vec::new(), &answer, None, None);
+        frame.checked_answer = Some(Box::new(CheckedAnswerWire::Absent));
+        settle_evidence_complete(&mut frame, &answer, Some(true), false);
+        assert!(frame.evidence_complete, "an answer that was not stopped");
+    }
+
+    /// The other parts decide alone too: an unfinished required read or a
+    /// set gap leaves the evidence incomplete with every other part clear.
+    #[test]
+    fn an_unfinished_required_read_or_a_set_gap_leaves_the_recall_evidence_incomplete() {
+        let answer = crate::resolution::resolve_passages(&[], Some(10), 0, &[]).unwrap();
+        let mut frame = recall_frame(Vec::new(), &answer, None, None);
+        settle_evidence_complete(&mut frame, &answer, Some(false), false);
+        assert!(!frame.evidence_complete);
+        settle_evidence_complete(&mut frame, &answer, None, true);
+        assert!(!frame.evidence_complete);
+        settle_evidence_complete(&mut frame, &answer, None, false);
+        assert!(frame.evidence_complete);
     }
 
     #[test]
