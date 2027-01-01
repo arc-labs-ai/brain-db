@@ -10,14 +10,20 @@
 //!   back. While a claim holds the member it is never prepared or submitted a
 //!   second time: [`MemberLifecycle::claim`] refuses it. The claim is
 //!   [`Phase::Preparing`] until the preparation produces what to commit, then
-//!   [`Phase::Submitted`] while its commit awaits an answer.
-//! - **its retry schedule** ([`Schedule`]): fresh; deferred after a failed
-//!   attempt until a retry time that grows with the attempts spent; or failed,
-//!   once the attempts are spent, with the failure receipt that commits in
-//!   place of a composition. How many attempts are spent is the owner's
-//!   durable attempt row's to say, as the queue row is; the schedule turns
-//!   that count into the retry time. A committed or stale member leaves the
-//!   record entirely, which resets its schedule.
+//!   [`Phase::Submitted`] while its commit awaits an answer. Only the claim's
+//!   own tokens ([`Preparation`], [`Submission`] and the [`ClaimRef`]s they
+//!   hand out) change the member's schedule, and each names its claim: once
+//!   the member leaves the queue, or another claim holds it, a token of an
+//!   earlier claim changes nothing.
+//! - **its exact-space retry schedule** ([`Schedule`]): fresh; deferred after
+//!   a failed attempt until a retry time that grows with the attempts spent;
+//!   or failed, once the attempts are spent, with the failure receipt that
+//!   commits in place of a composition. How many attempts are spent is the
+//!   owner's durable attempt row's to say, as the queue row is; the schedule
+//!   turns that count into the retry time.
+//! - **its namespace-sweep retry ladder** ([`SweepLadder`]): the consecutive
+//!   infrastructure failures of the namespace sweep's pipeline on the member,
+//!   which have no durable row, and when the sweep may attempt it again.
 //! - **its kept composition**: the finished stage results of a preparation
 //!   that was not committed. The member's next preparation resumes from them
 //!   instead of calling the provider again, provided every input the
@@ -28,16 +34,20 @@
 //!   than matches: it resumes with the offer its composition read, and the
 //!   lane's offer check rereads the current cells before it commits.
 //!
-//! A member that is queued, fresh and holds nothing kept has no record.
+//! A committed or stale member leaves the record entirely, which resets both
+//! ladders. A member that is queued, fresh and holds nothing has no record.
 //!
-//! Two bounds hold. A member that is claimed or has a schedule is tracked,
-//! and tracked members share [`TRACKED_CAPACITY`] slots: a space holding none
-//! may always use the [`NEWCOMER_RESERVE`], and no space holds more than an
-//! even share of the rest. Kept compositions hold at most the byte budget,
-//! each charged the bytes its member's preparation reserves; the oldest leave
-//! first, and a composition larger than the whole budget is not kept.
+//! Three bounds hold. A member that is claimed or has an exact-space schedule
+//! is tracked, and tracked members share [`TRACKED_CAPACITY`] slots: a space
+//! holding none may always use the [`NEWCOMER_RESERVE`], and no space holds
+//! more than an even share of the rest. Sweep ladders hold at most
+//! [`SWEEP_CAPACITY`]: a ladder untouched for [`SWEEP_LADDER_TTL_NANOS`]
+//! leaves first, then the one whose last failure is oldest. Kept compositions
+//! hold at most the byte budget, each charged the bytes its member's
+//! preparation reserves; the oldest leave first, and a composition larger
+//! than the whole budget is not kept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 
@@ -46,13 +56,16 @@ use brain_core::nodes::assertion_derivation::{
     SchemaGenerationId,
 };
 use brain_core::retry_backoff::RetryBackoff;
-use brain_core::MemoryId;
+use brain_core::{MemoryId, NamespaceId, SpaceId};
 use parking_lot::Mutex;
 
 use super::space_permits::preparation_bytes;
 use crate::workers::space_derivation::{
-    ActiveDerivationInput, SpaceDerivationInput, SpaceDerivationPortError, SpaceDerivationTarget,
+    ActiveDerivationInput, SpaceDerivationInput, SpaceDerivationTarget,
 };
+
+#[cfg(test)]
+mod tests;
 
 /// The most members tracked at once, across every space.
 pub const TRACKED_CAPACITY: usize = 4_096;
@@ -60,6 +73,12 @@ pub const TRACKED_CAPACITY: usize = 4_096;
 pub const NEWCOMER_RESERVE: usize = 64;
 /// Slots any space may take, within its even share.
 pub const ORDINARY_CAPACITY: usize = TRACKED_CAPACITY - NEWCOMER_RESERVE;
+/// The most sweep ladders held at once.
+pub const SWEEP_CAPACITY: usize = 4_096;
+/// How long a sweep ladder no failure touched survives. A member that stopped
+/// failing without settling (forgotten, or re-extracted by a backfill) is
+/// otherwise never revisited, so age is what reclaims its ladder.
+pub const SWEEP_LADDER_TTL_NANOS: u64 = 3_600_000_000_000;
 
 type Key = (SpaceDerivationTarget, MemoryId);
 
@@ -157,7 +176,8 @@ impl AttemptFence {
     }
 }
 
-/// When a member may next be attempted, and what its next commit carries.
+/// When a member may next be attempted by its exact-space lane, and what its
+/// next commit carries.
 enum Schedule {
     /// No attempt of the member has failed in this worker.
     Fresh,
@@ -191,6 +211,23 @@ impl Schedule {
     }
 }
 
+/// The namespace sweep's consecutive infrastructure failures on a member.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SweepLadder {
+    attempts: u32,
+    last_failure: u64,
+    retry_at: u64,
+}
+
+/// What the namespace sweep does after a failed attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SweepVerdict {
+    /// The member stays queued; the sweep skips it until `retry_at`.
+    Retry { attempts: u32, retry_at: u64 },
+    /// The attempts are spent, or the failure reproduces on every attempt.
+    Abandon { attempts: u32 },
+}
+
 /// How far a claimed member has come.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
@@ -216,6 +253,7 @@ enum Holder {
 struct Member {
     holder: Holder,
     schedule: Schedule,
+    sweep: Option<SweepLadder>,
     kept: Option<Kept>,
 }
 
@@ -224,6 +262,7 @@ impl Member {
         Self {
             holder: Holder::Queue,
             schedule: Schedule::Fresh,
+            sweep: None,
             kept: None,
         }
     }
@@ -234,7 +273,7 @@ impl Member {
     }
 
     fn idle(&self) -> bool {
-        !self.tracked() && self.kept.is_none()
+        !self.tracked() && self.sweep.is_none() && self.kept.is_none()
     }
 
     fn claim_id(&self) -> Option<u64> {
@@ -243,32 +282,20 @@ impl Member {
             Holder::Claim { id, .. } => Some(id),
         }
     }
+
+    /// The member's entry in the exact-space retry order, when tracked.
+    fn retry_entry(&self) -> Option<u64> {
+        self.tracked().then(|| self.schedule.retry_at())
+    }
 }
 
 /// Why a member could not be claimed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unclaimable {
     /// Another claim holds the member; its queue row stays queued.
-    #[error("another preparation or commit of the member is in flight")]
     InFlight,
     /// The member is untracked and its space has no tracked slot left.
-    #[error("the space has no tracked slot left for another member")]
     NoSlot,
-}
-
-/// Why a transition was refused: the member is not in the state it needs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum Refused {
-    #[error("the member is not claimed")]
-    NotClaimed,
-    #[error("the member's attempts are not spent")]
-    NotFailed,
-}
-
-impl From<Refused> for SpaceDerivationPortError {
-    fn from(refused: Refused) -> Self {
-        Self::Refused(format!("member lifecycle: {refused}"))
-    }
 }
 
 /// Whether a queued member may be attempted now.
@@ -307,11 +334,15 @@ pub struct MemberLifecycle {
     spaces: BTreeMap<SpaceDerivationTarget, SpaceMembers>,
     tracked: usize,
     tracking_spaces: usize,
+    /// Tracked members by exact-space retry time.
+    retry_order: BTreeSet<(u64, Key)>,
+    /// Sweep ladders by retry time.
+    sweep_retry_order: BTreeSet<(u64, Key)>,
+    /// Sweep ladders by last failure, oldest first.
+    sweep_failure_order: BTreeSet<(u64, Key)>,
     /// Members holding kept results, in the order they were kept, oldest
     /// first.
     kept_order: BTreeMap<u64, Key>,
-    /// The tracked space last given a direct load.
-    revisit_after: Option<SpaceDerivationTarget>,
 }
 
 impl MemberLifecycle {
@@ -324,8 +355,10 @@ impl MemberLifecycle {
             spaces: BTreeMap::new(),
             tracked: 0,
             tracking_spaces: 0,
+            retry_order: BTreeSet::new(),
+            sweep_retry_order: BTreeSet::new(),
+            sweep_failure_order: BTreeSet::new(),
             kept_order: BTreeMap::new(),
-            revisit_after: None,
         }
     }
 
@@ -358,11 +391,11 @@ impl MemberLifecycle {
                 inputs,
             };
         });
-        Ok(Preparation(Claim {
+        Ok(Preparation(Claim(ClaimRef {
             lifecycle: this,
             key,
             id,
-        }))
+        })))
     }
 
     /// Keeps a member's finished composition, replacing any it held, and
@@ -404,98 +437,6 @@ impl MemberLifecycle {
         });
     }
 
-    /// Records that a durable attempt row exists for the claimed member,
-    /// without delaying it: its settlement clears that row.
-    pub fn record_attempts(
-        &mut self,
-        target: SpaceDerivationTarget,
-        input: &ActiveDerivationInput,
-    ) -> Result<(), Refused> {
-        self.defer_until(target, input, 0)
-    }
-
-    /// Defers the claimed member after a failed attempt that left `attempts`
-    /// of its budget spent, until `now` plus the backoff for that many
-    /// attempts. Answers the retry time.
-    pub fn defer(
-        &mut self,
-        target: SpaceDerivationTarget,
-        input: &ActiveDerivationInput,
-        attempts: u32,
-        now: u64,
-        backoff: RetryBackoff,
-    ) -> Result<u64, Refused> {
-        let retry_at = now.saturating_add(backoff.delay_nanos(attempts));
-        self.defer_until(target, input, retry_at).map(|()| retry_at)
-    }
-
-    fn defer_until(
-        &mut self,
-        target: SpaceDerivationTarget,
-        input: &ActiveDerivationInput,
-        retry_at: u64,
-    ) -> Result<(), Refused> {
-        let fence = AttemptFence::of(input);
-        self.update((target, input.memory_id()), |member| {
-            if member.claim_id().is_none() {
-                return Err(Refused::NotClaimed);
-            }
-            member.schedule = Schedule::Deferred { fence, retry_at };
-            Ok(())
-        })
-    }
-
-    /// Marks the claimed member failed, its attempts spent: its commits
-    /// carry `receipt` from now on, the first at once.
-    pub fn fail(
-        &mut self,
-        target: SpaceDerivationTarget,
-        input: &ActiveDerivationInput,
-        receipt: DerivationReceipt,
-        now: u64,
-    ) -> Result<(), Refused> {
-        let fence = AttemptFence::of(input);
-        self.update((target, input.memory_id()), |member| {
-            if member.claim_id().is_none() {
-                return Err(Refused::NotClaimed);
-            }
-            member.schedule = Schedule::Failed {
-                fence,
-                receipt: Box::new(receipt),
-                resubmissions: 0,
-                retry_at: now,
-            };
-            Ok(())
-        })
-    }
-
-    /// After the owner refused the failed member's commit, waits one more
-    /// backoff step before its next. Answers the retry time.
-    pub fn resubmit_later(
-        &mut self,
-        target: SpaceDerivationTarget,
-        memory: MemoryId,
-        now: u64,
-        backoff: RetryBackoff,
-    ) -> Result<u64, Refused> {
-        self.update((target, memory), |member| {
-            if member.claim_id().is_none() {
-                return Err(Refused::NotClaimed);
-            }
-            let Schedule::Failed {
-                resubmissions,
-                retry_at,
-                ..
-            } = &mut member.schedule
-            else {
-                return Err(Refused::NotFailed);
-            };
-            *resubmissions = resubmissions.saturating_add(1);
-            *retry_at = now.saturating_add(backoff.delay_nanos(*resubmissions));
-            Ok(*retry_at)
-        })
-    }
-
     /// The receipt a failed member commits.
     pub fn failure(
         &self,
@@ -509,11 +450,12 @@ impl MemberLifecycle {
     }
 
     /// The member left its owner's queue: it committed, went stale, or its
-    /// row is gone. Nothing of it remains, so a later failure starts a fresh
-    /// schedule; a claim still held on it no longer holds anything.
+    /// row is gone. Nothing of it remains, so a later failure starts fresh
+    /// ladders; a claim still held on it no longer holds anything.
     pub fn dequeue(&mut self, target: SpaceDerivationTarget, memory: MemoryId) -> Dequeued {
         let (schedule, kept) = self.update((target, memory), |member| {
             member.holder = Holder::Queue;
+            member.sweep = None;
             let schedule = std::mem::replace(&mut member.schedule, Schedule::Fresh);
             (schedule, member.kept.take())
         });
@@ -546,12 +488,9 @@ impl MemberLifecycle {
         memory: MemoryId,
         now: u64,
     ) -> Eligibility {
-        match self
-            .member((target, memory))
-            .filter(|member| member.tracked())
-        {
+        match self.member((target, memory)).and_then(Member::retry_entry) {
             None => Eligibility::Untracked,
-            Some(member) if member.schedule.retry_at() <= now => Eligibility::Due,
+            Some(retry_at) if retry_at <= now => Eligibility::Due,
             Some(_) => Eligibility::Waiting,
         }
     }
@@ -573,6 +512,27 @@ impl MemberLifecycle {
 
     pub fn tracked_in(&self, target: SpaceDerivationTarget) -> usize {
         self.spaces.get(&target).map_or(0, |space| space.tracked)
+    }
+
+    /// The first space tracking a member after `after` in space order,
+    /// wrapping around, that `skip` does not pass over.
+    pub fn tracked_space_after(
+        &self,
+        after: Option<SpaceDerivationTarget>,
+        mut skip: impl FnMut(&SpaceDerivationTarget) -> bool,
+    ) -> Option<SpaceDerivationTarget> {
+        let mut wanted = |(target, space): &(&SpaceDerivationTarget, &SpaceMembers)| {
+            space.tracked != 0 && !skip(target)
+        };
+        match after {
+            Some(after) => self
+                .spaces
+                .range((Excluded(after), Unbounded))
+                .chain(self.spaces.range((Unbounded, Included(after))))
+                .find(&mut wanted),
+            None => self.spaces.iter().find(&mut wanted),
+        }
+        .map(|(&target, _)| target)
     }
 
     /// The next page of the space's tracked members, continuing after the
@@ -608,37 +568,113 @@ impl MemberLifecycle {
         page
     }
 
-    /// One tracked space the listing did not hint, after the one chosen
-    /// last, so every tracked space gets a direct load by turns.
-    pub fn next_omitted(
-        &mut self,
-        mut is_hinted: impl FnMut(&SpaceDerivationTarget) -> bool,
-    ) -> Option<SpaceDerivationTarget> {
-        let mut omitted = |(target, space): &(&SpaceDerivationTarget, &SpaceMembers)| {
-            space.tracked != 0 && !is_hinted(target)
+    /// The earliest retry time later than `after`, of a tracked member or a
+    /// sweep ladder.
+    pub fn next_retry_after(&self, after: u64) -> Option<u64> {
+        let start = after.checked_add(1)?;
+        let lowest: Key = (
+            SpaceDerivationTarget::new(NamespaceId::from(0), SpaceId::from([0; 16])),
+            MemoryId::from_be_bytes([0; 16]),
+        );
+        let first_after = |order: &BTreeSet<(u64, Key)>| {
+            order
+                .range((Included((start, lowest)), Unbounded))
+                .next()
+                .map(|(at, _)| *at)
         };
-        let target = match self.revisit_after {
-            Some(after) => self
-                .spaces
-                .range((Excluded(after), Unbounded))
-                .chain(self.spaces.range((Unbounded, Included(after))))
-                .find(&mut omitted),
-            None => self.spaces.iter().find(&mut omitted),
-        }
-        .map(|(&target, _)| target);
-        self.revisit_after = target;
-        target
+        [
+            first_after(&self.retry_order),
+            first_after(&self.sweep_retry_order),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    /// The earliest retry time of a tracked member later than `after`.
-    pub fn next_retry_after(&self, after: u64) -> Option<u64> {
-        self.spaces
-            .values()
-            .flat_map(|space| space.members.values())
-            .filter(|member| member.tracked())
-            .map(|member| member.schedule.retry_at())
-            .filter(|&at| at > after)
-            .min()
+    /// Whether the sweep must skip the member at `now`.
+    pub fn sweep_waits(&self, target: SpaceDerivationTarget, memory: MemoryId, now: u64) -> bool {
+        self.member((target, memory))
+            .and_then(|member| member.sweep)
+            .is_some_and(|ladder| ladder.retry_at > now)
+    }
+
+    /// Whether any sweep ladder is held.
+    pub fn sweeping(&self) -> bool {
+        !self.sweep_failure_order.is_empty()
+    }
+
+    /// Records one infrastructure failure of the namespace sweep on the
+    /// member and says whether it is worth another attempt.
+    ///
+    /// A failure that reproduces on every attempt spends the whole budget at
+    /// once. Any other failure climbs the ladder, each step waiting longer,
+    /// until `max_attempts` are spent; an abandoned member keeps no ladder.
+    pub fn sweep_failed(
+        &mut self,
+        (target, memory): Key,
+        now: u64,
+        deterministic: bool,
+        max_attempts: u32,
+        backoff: RetryBackoff,
+    ) -> SweepVerdict {
+        let key = (target, memory);
+        let previous = self.member(key).and_then(|member| member.sweep);
+        let attempts = if deterministic {
+            max_attempts.max(1)
+        } else {
+            previous.map_or(1, |ladder| ladder.attempts.saturating_add(1))
+        };
+        if deterministic || attempts >= max_attempts {
+            self.update(key, |member| member.sweep = None);
+            return SweepVerdict::Abandon {
+                attempts: if deterministic { 1 } else { attempts },
+            };
+        }
+        if previous.is_none() {
+            self.make_sweep_room(now);
+        }
+        let retry_at = now.saturating_add(backoff.delay_nanos(attempts));
+        self.update(key, |member| {
+            member.sweep = Some(SweepLadder {
+                attempts,
+                last_failure: now,
+                retry_at,
+            });
+        });
+        SweepVerdict::Retry { attempts, retry_at }
+    }
+
+    /// The sweep extracted the member: its ladder restarts at the next
+    /// failure.
+    pub fn sweep_settled(&mut self, target: SpaceDerivationTarget, memory: MemoryId) {
+        if self
+            .member((target, memory))
+            .is_some_and(|member| member.sweep.is_some())
+        {
+            self.update((target, memory), |member| member.sweep = None);
+        }
+    }
+
+    /// Room for one more sweep ladder: ladders past their time to live
+    /// leave, then the one whose last failure is oldest.
+    fn make_sweep_room(&mut self, now: u64) {
+        if self.sweep_failure_order.len() < SWEEP_CAPACITY {
+            return;
+        }
+        let expired: Vec<Key> = self
+            .sweep_failure_order
+            .iter()
+            .take_while(|(last, _)| last.saturating_add(SWEEP_LADDER_TTL_NANOS) <= now)
+            .map(|(_, key)| *key)
+            .collect();
+        for key in expired {
+            self.update(key, |member| member.sweep = None);
+        }
+        if self.sweep_failure_order.len() >= SWEEP_CAPACITY {
+            if let Some(&(_, oldest)) = self.sweep_failure_order.first() {
+                self.update(oldest, |member| member.sweep = None);
+            }
+        }
     }
 
     /// Drops everything of a space that no longer exists.
@@ -648,7 +684,9 @@ impl MemberLifecycle {
         };
         self.tracked -= space.tracked;
         self.tracking_spaces -= usize::from(space.tracked != 0);
-        for member in space.members.into_values() {
+        for (memory, member) in space.members {
+            let key = (target, memory);
+            self.unindex(key, &member);
             if let Some(kept) = member.kept {
                 self.release(&kept);
             }
@@ -659,14 +697,38 @@ impl MemberLifecycle {
         self.spaces.get(&target)?.members.get(&memory)
     }
 
+    fn unindex(&mut self, key: Key, member: &Member) {
+        if let Some(at) = member.retry_entry() {
+            self.retry_order.remove(&(at, key));
+        }
+        if let Some(ladder) = member.sweep {
+            self.sweep_retry_order.remove(&(ladder.retry_at, key));
+            self.sweep_failure_order.remove(&(ladder.last_failure, key));
+        }
+    }
+
+    fn index(&mut self, key: Key, retry: Option<u64>, sweep: Option<SweepLadder>) {
+        if let Some(at) = retry {
+            self.retry_order.insert((at, key));
+        }
+        if let Some(ladder) = sweep {
+            self.sweep_retry_order.insert((ladder.retry_at, key));
+            self.sweep_failure_order.insert((ladder.last_failure, key));
+        }
+    }
+
     /// Applies `change` to the member, creating its record as queued and
-    /// fresh, then drops a record left idle and recounts tracked slots.
-    fn update<R>(&mut self, (target, memory): Key, change: impl FnOnce(&mut Member) -> R) -> R {
+    /// fresh, then drops a record left idle and keeps the tracked counts
+    /// and the retry orders in step. Every change of a holder, schedule or
+    /// sweep ladder goes through here.
+    fn update<R>(&mut self, key: Key, change: impl FnOnce(&mut Member) -> R) -> R {
+        let (target, memory) = key;
         let space = self.spaces.entry(target).or_default();
         let member = space.members.entry(memory).or_insert_with(Member::queued);
-        let was_tracked = member.tracked();
+        let (was_tracked, was_retry, was_sweep) =
+            (member.tracked(), member.retry_entry(), member.sweep);
         let result = change(member);
-        let tracked = member.tracked();
+        let (tracked, retry, sweep) = (member.tracked(), member.retry_entry(), member.sweep);
         if member.idle() {
             space.members.remove(&memory);
         }
@@ -689,10 +751,20 @@ impl MemberLifecycle {
         if space.members.is_empty() {
             self.spaces.remove(&target);
         }
+        if (was_retry, was_sweep) != (retry, sweep) {
+            if let Some(at) = was_retry {
+                self.retry_order.remove(&(at, key));
+            }
+            if let Some(ladder) = was_sweep {
+                self.sweep_retry_order.remove(&(ladder.retry_at, key));
+                self.sweep_failure_order.remove(&(ladder.last_failure, key));
+            }
+            self.index(key, retry, sweep);
+        }
         result
     }
 
-    /// Releases the member's kept composition; its holder and schedule stay.
+    /// Releases the member's kept composition; its holder and ladders stay.
     fn discard_kept(&mut self, key: Key) -> Option<KeptComposition> {
         self.member(key)?.kept.as_ref()?;
         let kept = self.update(key, |member| member.kept.take())?;
@@ -713,11 +785,14 @@ impl MemberLifecycle {
         self.tracked
     }
 
+    /// Sweep ladders held.
+    pub fn sweep_ladders(&self) -> usize {
+        self.sweep_failure_order.len()
+    }
+
     /// The member's retry time, when it is tracked.
     pub fn retry_at(&self, target: SpaceDerivationTarget, memory: MemoryId) -> Option<u64> {
-        self.member((target, memory))
-            .filter(|member| member.tracked())
-            .map(|member| member.schedule.retry_at())
+        self.member((target, memory)).and_then(Member::retry_entry)
     }
 
     pub fn has_scan_cursor(&self, target: SpaceDerivationTarget) -> bool {
@@ -726,26 +801,101 @@ impl MemberLifecycle {
             .is_some_and(|space| space.scan_after.is_some())
     }
 
-    pub fn revisit_after(&mut self, target: SpaceDerivationTarget) {
-        self.revisit_after = Some(target);
-    }
-
     /// Everything the worker held in memory is gone, as after a restart.
     pub fn restart(&mut self) {
         *self = Self::new(self.kept_budget);
     }
 }
 
-/// One claim on a member; the member returns to its queue when it drops.
-struct Claim<'a> {
+/// A claim's handle: the transitions of the member it claims. Each names its
+/// claim, so once the member left the queue or another claim holds it, a
+/// handle of this claim changes nothing and answers `None`.
+#[derive(Clone, Copy)]
+pub struct ClaimRef<'a> {
     lifecycle: &'a Mutex<MemberLifecycle>,
     key: Key,
     id: u64,
 }
 
-#[cfg(test)]
-impl Claim<'_> {
-    fn phase(&self) -> Option<Phase> {
+impl ClaimRef<'_> {
+    /// Applies `change` while this claim still holds the member.
+    fn transition<R>(self, change: impl FnOnce(&mut Member) -> Option<R>) -> Option<R> {
+        let id = self.id;
+        let mut lifecycle = self.lifecycle.lock();
+        if lifecycle.member(self.key)?.claim_id() != Some(id) {
+            return None;
+        }
+        lifecycle.update(self.key, change)
+    }
+
+    /// Records that a durable attempt row exists for the claimed attempt,
+    /// without delaying the member: its settlement clears that row.
+    pub fn record_attempts(self, input: &ActiveDerivationInput) -> Option<()> {
+        self.defer_until(input, 0)
+    }
+
+    /// Defers the member after a failed attempt that left `attempts` of its
+    /// budget spent, until `now` plus the backoff for that many attempts.
+    /// Answers the retry time.
+    pub fn defer(
+        self,
+        input: &ActiveDerivationInput,
+        attempts: u32,
+        now: u64,
+        backoff: RetryBackoff,
+    ) -> Option<u64> {
+        let retry_at = now.saturating_add(backoff.delay_nanos(attempts));
+        self.defer_until(input, retry_at).map(|()| retry_at)
+    }
+
+    fn defer_until(self, input: &ActiveDerivationInput, retry_at: u64) -> Option<()> {
+        let fence = AttemptFence::of(input);
+        self.transition(|member| {
+            member.schedule = Schedule::Deferred { fence, retry_at };
+            Some(())
+        })
+    }
+
+    /// Marks the member failed, its attempts spent: its commits carry
+    /// `receipt` from now on, the first at once.
+    pub fn fail(
+        self,
+        input: &ActiveDerivationInput,
+        receipt: DerivationReceipt,
+        now: u64,
+    ) -> Option<()> {
+        let fence = AttemptFence::of(input);
+        self.transition(|member| {
+            member.schedule = Schedule::Failed {
+                fence,
+                receipt: Box::new(receipt),
+                resubmissions: 0,
+                retry_at: now,
+            };
+            Some(())
+        })
+    }
+
+    /// After the owner refused the failed member's commit, waits one more
+    /// backoff step before its next. Answers the retry time; `None` for a
+    /// member whose attempts are not spent.
+    pub fn resubmit_later(self, now: u64, backoff: RetryBackoff) -> Option<u64> {
+        self.transition(|member| {
+            let Schedule::Failed {
+                resubmissions,
+                retry_at,
+                ..
+            } = &mut member.schedule
+            else {
+                return None;
+            };
+            *resubmissions = resubmissions.saturating_add(1);
+            *retry_at = now.saturating_add(backoff.delay_nanos(*resubmissions));
+            Some(*retry_at)
+        })
+    }
+
+    fn phase(self) -> Option<Phase> {
         match self.lifecycle.lock().member(self.key)?.holder {
             Holder::Claim { id, phase, .. } if id == self.id => Some(phase),
             Holder::Claim { .. } | Holder::Queue => None,
@@ -753,14 +903,15 @@ impl Claim<'_> {
     }
 }
 
+/// One claim on a member; the member returns to its queue when it drops.
+struct Claim<'a>(ClaimRef<'a>);
+
 impl Drop for Claim<'_> {
-    /// The member returns to its queue with its schedule and anything kept.
+    /// The member returns to its queue with its ladders and anything kept.
     fn drop(&mut self) {
-        let id = self.id;
-        self.lifecycle.lock().update(self.key, |member| {
-            if member.claim_id() == Some(id) {
-                member.holder = Holder::Queue;
-            }
+        self.0.transition(|member| {
+            member.holder = Holder::Queue;
+            Some(())
         });
     }
 }
@@ -769,21 +920,22 @@ impl Drop for Claim<'_> {
 pub struct Preparation<'a>(Claim<'a>);
 
 impl<'a> Preparation<'a> {
+    pub fn claim(&self) -> ClaimRef<'a> {
+        self.0 .0
+    }
+
     /// The composition kept for the member, with the attempt that produced
     /// it, when `input` presents the inputs it was produced from. The kept
     /// composition is released either way.
     pub fn resume(&self, input: &ActiveDerivationInput) -> Option<Stages> {
-        let claim = &self.0;
+        let claim = self.claim();
+        if claim.phase() != Some(Phase::Preparing) {
+            return None;
+        }
+        let kept = claim.transition(|member| member.kept.take())?;
         let mut lifecycle = claim.lifecycle.lock();
-        let kept = lifecycle.update(claim.key, |member| match member.holder {
-            Holder::Claim {
-                id,
-                phase: Phase::Preparing,
-                ..
-            } if id == claim.id => member.kept.take(),
-            Holder::Claim { .. } | Holder::Queue => None,
-        })?;
         lifecycle.release(&kept);
+        drop(lifecycle);
         kept.composition
             .inputs
             .same(&PreparedInputs::of(input))
@@ -794,547 +946,21 @@ impl<'a> Preparation<'a> {
     /// until the owner answers.
     pub fn submit(self) -> Submission<'a> {
         let Self(claim) = self;
-        let id = claim.id;
-        claim.lifecycle.lock().update(claim.key, |member| {
-            if let Holder::Claim {
-                id: held, phase, ..
-            } = &mut member.holder
-            {
-                if *held == id {
-                    *phase = Phase::Submitted;
-                }
+        claim.0.transition(|member| {
+            if let Holder::Claim { phase, .. } = &mut member.holder {
+                *phase = Phase::Submitted;
             }
+            Some(())
         });
-        Submission { _claim: claim }
+        Submission(claim)
     }
 }
 
 /// A claimed member whose commit awaits the owner's answer.
-pub struct Submission<'a> {
-    _claim: Claim<'a>,
-}
+pub struct Submission<'a>(Claim<'a>);
 
-#[cfg(test)]
-impl Submission<'_> {
-    fn phase(&self) -> Option<Phase> {
-        self._claim.phase()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use brain_core::nodes::assertion_derivation::{
-        AssertionSchema, ComposeLimits, ComposedAssertions, DerivationAttemptContext,
-        DerivationGeneration, DerivationKey, DerivationReceipt, DetectFailure, DetectedSpans,
-        DetectionLabel, DetectionLabelGroup, DetectionLabelId, LabelGroupKind, SchemaGenerationId,
-        SchemaViewLimits, StageState,
-    };
-    use brain_core::retry_backoff::RetryBackoff;
-    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, SubjectId};
-    use parking_lot::Mutex;
-
-    use super::{
-        preparation_bytes, Dequeued, Eligibility, KeptComposition, MemberLifecycle, Phase, Refused,
-        Stages, Unclaimable, NEWCOMER_RESERVE, ORDINARY_CAPACITY, TRACKED_CAPACITY,
-    };
-    use crate::workers::space_derivation::{ActiveDerivationInput, SpaceDerivationTarget};
-
-    const TEXT: &str = "Alice Johnson met Bob Smith";
-
-    fn target() -> SpaceDerivationTarget {
-        space(0x5A)
-    }
-
-    fn space(byte: u8) -> SpaceDerivationTarget {
-        SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([byte; 16]))
-    }
-
-    fn numbered_space(index: usize) -> SpaceDerivationTarget {
-        SpaceDerivationTarget::new(
-            NamespaceId::from(7),
-            SpaceId::from((index as u128 + 1).to_be_bytes()),
-        )
-    }
-
-    fn input(slot: u64, source_revision: u64) -> ActiveDerivationInput {
-        let key = DerivationKey::new(
-            MemoryId::pack(7, slot, 1),
-            DerivationGeneration::new(1).unwrap(),
-        )
-        .unwrap();
-        let schema = AssertionSchema::new(
-            SchemaGenerationId::from_bytes([1; 32]),
-            vec![DetectionLabelGroup {
-                key: "fixture_group".into(),
-                kind: LabelGroupKind::Entity,
-                labels: vec![DetectionLabel {
-                    id: DetectionLabelId(0),
-                    key: "fixture_label".into(),
-                    prompt: "fixture label".into(),
-                    entity_type: None,
-                }]
-                .into_boxed_slice(),
-            }]
-            .into_boxed_slice(),
-            Box::default(),
-            SchemaViewLimits {
-                max_entries: 8,
-                max_text_bytes: 64,
-            },
-        )
-        .unwrap();
-        let attempt = DerivationAttemptContext::new(
-            key,
-            source_revision,
-            None,
-            brain_core::nodes::IngestedAt::from_commit_clock(0),
-            Arc::new(schema),
-        )
-        .unwrap();
-        ActiveDerivationInput::new(
-            attempt,
-            TEXT.into(),
-            "acme".into(),
-            SessionId::from(3),
-            MemoryKind::Episodic,
-            Some(SubjectId::from_bytes([0x5B; 16])),
-        )
-    }
-
-    fn finished(input: &ActiveDerivationInput) -> KeptComposition {
-        let attempt = input.attempt();
-        let findings = DetectedSpans::new(
-            Vec::new(),
-            attempt.schema().detection_labels(),
-            input.text(),
-            0,
-        )
-        .unwrap();
-        let composed = ComposedAssertions::new(
-            Vec::new(),
-            ComposeLimits {
-                max_candidates: 4,
-                max_roles: 8,
-            },
-        )
-        .unwrap();
-        KeptComposition::new(
-            Arc::new(attempt.clone()),
-            Arc::clone(input.text()),
-            findings,
-            composed,
-        )
-    }
-
-    fn receipt() -> DerivationReceipt {
-        DerivationReceipt::new(
-            StageState::Failed(DetectFailure::Unavailable),
-            StageState::NotRun,
-            StageState::NotRun,
-        )
-        .unwrap()
-    }
-
-    fn backoff() -> RetryBackoff {
-        RetryBackoff::new(
-            std::time::Duration::from_secs(1),
-            std::time::Duration::from_secs(60),
-        )
-        .unwrap()
-    }
-
-    fn entry_bytes() -> u64 {
-        preparation_bytes(TEXT.len())
-    }
-
-    fn lifecycle(budget: u64) -> Mutex<MemberLifecycle> {
-        Mutex::new(MemberLifecycle::new(budget))
-    }
-
-    fn keep(lifecycle: &Mutex<MemberLifecycle>, input: &ActiveDerivationInput) {
-        lifecycle.lock().keep(target(), finished(input));
-    }
-
-    /// A preparation of the input's member that resumes from what was kept.
-    fn resume(lifecycle: &Mutex<MemberLifecycle>, input: &ActiveDerivationInput) -> Option<Stages> {
-        MemberLifecycle::claim(lifecycle, target(), input)
-            .expect("no other claim holds the member")
-            .resume(input)
-    }
-
-    /// Records held, tracked members and kept bytes.
-    fn held(lifecycle: &Mutex<MemberLifecycle>) -> (usize, usize, u64) {
-        let lifecycle = lifecycle.lock();
-        let records = lifecycle
-            .spaces
-            .values()
-            .map(|space| space.members.len())
-            .sum();
-        let kept = lifecycle
-            .spaces
-            .values()
-            .flat_map(|space| space.members.values())
-            .filter(|member| member.kept.is_some())
-            .count();
-        assert_eq!(kept, lifecycle.kept_order.len());
-        (records, lifecycle.tracked, lifecycle.kept_bytes)
-    }
-
-    fn phase(lifecycle: &Mutex<MemberLifecycle>, input: &ActiveDerivationInput) -> Option<Phase> {
-        match lifecycle
-            .lock()
-            .member((target(), input.memory_id()))?
-            .holder
-        {
-            super::Holder::Claim { phase, .. } => Some(phase),
-            super::Holder::Queue => None,
-        }
-    }
-
-    #[test]
-    fn kept_compositions_stay_within_the_budget_and_the_oldest_leave_first() {
-        let lifecycle = lifecycle(2 * entry_bytes());
-        for slot in 1..=3 {
-            keep(&lifecycle, &input(slot, 1));
-            assert!(held(&lifecycle).2 <= 2 * entry_bytes());
-        }
-        assert_eq!(held(&lifecycle).0, 2);
-        assert!(resume(&lifecycle, &input(1, 1)).is_none());
-        assert!(resume(&lifecycle, &input(2, 1)).is_some());
-        assert!(resume(&lifecycle, &input(3, 1)).is_some());
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn a_composition_larger_than_the_whole_budget_is_not_kept() {
-        let lifecycle = lifecycle(entry_bytes() - 1);
-        keep(&lifecycle, &input(1, 1));
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn a_changed_input_discards_the_kept_composition() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        keep(&lifecycle, &input(1, 1));
-        assert!(resume(&lifecycle, &input(1, 2)).is_none());
-        assert!(resume(&lifecycle, &input(1, 1)).is_none());
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn a_changed_offer_resumes_the_kept_composition_with_the_offer_it_read() {
-        use brain_core::nodes::{KnownProperties, KnownProperty};
-
-        let cell = |value| {
-            KnownProperties::new([
-                KnownProperty::new("Acme Corp", "contract price", Some(value)).unwrap(),
-            ])
-        };
-        let offering = |value| {
-            let input = input(1, 1);
-            ActiveDerivationInput::new(
-                input.attempt().clone().with_known_properties(cell(value)),
-                Arc::clone(input.text()),
-                input.namespace_name().to_owned(),
-                input.session_id(),
-                input.kind(),
-                input.subject(),
-            )
-        };
-        let lifecycle = lifecycle(4 * entry_bytes());
-        keep(&lifecycle, &offering("$48,000"));
-        let (attempt, _, _) = resume(&lifecycle, &offering("$45,000"))
-            .expect("a changed offer alone keeps the composition");
-        assert_eq!(attempt.known_properties(), &cell("$48,000"));
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn keeping_a_member_again_replaces_its_earlier_composition() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        keep(&lifecycle, &input(1, 1));
-        keep(&lifecycle, &input(1, 2));
-        assert_eq!(held(&lifecycle), (1, 0, entry_bytes()));
-        assert!(resume(&lifecycle, &input(1, 2)).is_some());
-    }
-
-    #[test]
-    fn a_claimed_member_is_not_claimed_again_until_its_answer() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let running = MemberLifecycle::claim(&lifecycle, target(), &input(1, 1)).unwrap();
-        assert_eq!(phase(&lifecycle, &input(1, 1)), Some(Phase::Preparing));
-        assert_eq!(
-            MemberLifecycle::claim(&lifecycle, target(), &input(1, 1)).err(),
-            Some(Unclaimable::InFlight)
-        );
-        let submitted = running.submit();
-        assert_eq!(phase(&lifecycle, &input(1, 1)), Some(Phase::Submitted));
-        assert_eq!(
-            MemberLifecycle::claim(&lifecycle, target(), &input(1, 1)).err(),
-            Some(Unclaimable::InFlight)
-        );
-        assert!(MemberLifecycle::claim(&lifecycle, target(), &input(2, 1)).is_ok());
-        assert_eq!(held(&lifecycle), (1, 1, 0));
-        drop(submitted);
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-        assert!(MemberLifecycle::claim(&lifecycle, target(), &input(1, 1)).is_ok());
-    }
-
-    #[test]
-    fn a_composition_kept_during_submission_resumes_after_the_answer() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let submitted = MemberLifecycle::claim(&lifecycle, target(), &input(1, 1))
-            .unwrap()
-            .submit();
-        keep(&lifecycle, &input(1, 1));
-        assert_eq!(submitted.phase(), Some(Phase::Submitted));
-        drop(submitted);
-        assert!(resume(&lifecycle, &input(1, 1)).is_some());
-    }
-
-    #[test]
-    fn a_preparation_that_did_not_resume_leaves_the_composition_kept() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        keep(&lifecycle, &input(1, 1));
-        drop(MemberLifecycle::claim(&lifecycle, target(), &input(1, 1)));
-        assert_eq!(held(&lifecycle), (1, 0, entry_bytes()));
-        assert!(resume(&lifecycle, &input(1, 1)).is_some());
-    }
-
-    #[test]
-    fn a_composition_of_the_claimed_inputs_joins_the_claim_and_outlives_it() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let running = MemberLifecycle::claim(&lifecycle, target(), &input(1, 1)).unwrap();
-        keep(&lifecycle, &input(1, 1));
-        assert_eq!(held(&lifecycle), (1, 1, entry_bytes()));
-        drop(running);
-        assert_eq!(held(&lifecycle), (1, 0, entry_bytes()));
-        assert!(resume(&lifecycle, &input(1, 1)).is_some());
-    }
-
-    #[test]
-    fn a_composition_of_other_inputs_than_the_claim_prepares_is_dropped() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let running = MemberLifecycle::claim(&lifecycle, target(), &input(1, 2)).unwrap();
-        keep(&lifecycle, &input(1, 1));
-        drop(running);
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn a_deferred_member_waits_for_a_retry_time_that_grows_with_its_attempts() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let member = input(1, 1);
-        let id = member.memory_id();
-        let mut retry_ats = Vec::new();
-        for attempts in 1..=3 {
-            let claim = MemberLifecycle::claim(&lifecycle, target(), &member).unwrap();
-            let retry_at = lifecycle
-                .lock()
-                .defer(target(), &member, attempts, 0, backoff())
-                .unwrap();
-            drop(claim);
-            retry_ats.push(retry_at);
-            let lifecycle = lifecycle.lock();
-            assert_eq!(
-                lifecycle.eligibility(target(), id, retry_at - 1),
-                Eligibility::Waiting
-            );
-            assert_eq!(
-                lifecycle.eligibility(target(), id, retry_at),
-                Eligibility::Due
-            );
-            assert_eq!(lifecycle.next_retry_after(0), Some(retry_at));
-        }
-        assert!(retry_ats.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(held(&lifecycle), (1, 1, 0));
-    }
-
-    #[test]
-    fn a_committed_member_leaves_and_its_next_failure_starts_fresh() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let member = input(1, 1);
-        let claim = MemberLifecycle::claim(&lifecycle, target(), &member).unwrap();
-        lifecycle
-            .lock()
-            .defer(target(), &member, 2, 0, backoff())
-            .unwrap();
-        keep(&lifecycle, &member);
-        assert_eq!(
-            lifecycle.lock().dequeue(target(), member.memory_id()),
-            Dequeued::Attempted
-        );
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-        drop(claim);
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-        assert_eq!(
-            lifecycle.lock().dequeue(target(), member.memory_id()),
-            Dequeued::NoAttempts
-        );
-        assert_eq!(
-            lifecycle
-                .lock()
-                .eligibility(target(), member.memory_id(), 0),
-            Eligibility::Untracked
-        );
-    }
-
-    #[test]
-    fn a_failed_member_commits_its_receipt_and_each_refusal_waits_longer() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let member = input(1, 1);
-        let id = member.memory_id();
-        let claim = MemberLifecycle::claim(&lifecycle, target(), &member).unwrap();
-        assert_eq!(
-            lifecycle.lock().resubmit_later(target(), id, 0, backoff()),
-            Err(Refused::NotFailed)
-        );
-        lifecycle
-            .lock()
-            .fail(target(), &member, receipt(), 5)
-            .unwrap();
-        assert!(lifecycle.lock().failure(target(), id).is_some());
-        assert_eq!(
-            lifecycle.lock().eligibility(target(), id, 5),
-            Eligibility::Due
-        );
-        let first = lifecycle
-            .lock()
-            .resubmit_later(target(), id, 5, backoff())
-            .unwrap();
-        let second = lifecycle
-            .lock()
-            .resubmit_later(target(), id, 5, backoff())
-            .unwrap();
-        assert!(5 < first && first < second);
-        drop(claim);
-        assert!(lifecycle.lock().failure(target(), id).is_some());
-        assert_eq!(
-            lifecycle.lock().resubmit_later(target(), id, 5, backoff()),
-            Err(Refused::NotClaimed)
-        );
-    }
-
-    #[test]
-    fn transitions_of_an_unclaimed_member_are_refused() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let member = input(1, 1);
-        let mut locked = lifecycle.lock();
-        assert_eq!(
-            locked.defer(target(), &member, 1, 0, backoff()),
-            Err(Refused::NotClaimed)
-        );
-        assert_eq!(
-            locked.record_attempts(target(), &member),
-            Err(Refused::NotClaimed)
-        );
-        assert_eq!(
-            locked.fail(target(), &member, receipt(), 0),
-            Err(Refused::NotClaimed)
-        );
-        drop(locked);
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn a_newer_attempt_discards_the_schedule_but_not_the_claim() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let member = input(1, 1);
-        let claim = MemberLifecycle::claim(&lifecycle, target(), &member).unwrap();
-        lifecycle
-            .lock()
-            .defer(target(), &member, 1, 0, backoff())
-            .unwrap();
-        lifecycle.lock().refresh(target(), &member);
-        assert!(lifecycle
-            .lock()
-            .retry_at(target(), member.memory_id())
-            .is_some_and(|at| at > 0));
-        lifecycle.lock().refresh(target(), &input(1, 2));
-        assert_eq!(
-            lifecycle.lock().retry_at(target(), member.memory_id()),
-            Some(0)
-        );
-        drop(claim);
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn a_space_that_is_gone_leaves_nothing_behind() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let claim = MemberLifecycle::claim(&lifecycle, target(), &input(1, 1)).unwrap();
-        keep(&lifecycle, &input(1, 1));
-        keep(&lifecycle, &input(2, 1));
-        lifecycle.lock().forget_target(target());
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-        drop(claim);
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn tracked_slots_reserve_room_for_spaces_tracking_nothing() {
-        let lifecycle = lifecycle(0);
-        let mut claims = Vec::new();
-        for slot in 1..=ORDINARY_CAPACITY as u64 {
-            claims.push(MemberLifecycle::claim(&lifecycle, target(), &input(slot, 1)).unwrap());
-        }
-        assert_eq!(
-            MemberLifecycle::claim(&lifecycle, target(), &input(0, 1)).err(),
-            Some(Unclaimable::NoSlot)
-        );
-        for index in 0..NEWCOMER_RESERVE {
-            claims.push(
-                MemberLifecycle::claim(&lifecycle, numbered_space(index), &input(1, 1)).unwrap(),
-            );
-        }
-        assert_eq!(lifecycle.lock().tracked(), TRACKED_CAPACITY);
-        assert_eq!(
-            MemberLifecycle::claim(&lifecycle, space(0x01), &input(1, 1)).err(),
-            Some(Unclaimable::NoSlot)
-        );
-        drop(claims);
-        assert_eq!(held(&lifecycle), (0, 0, 0));
-    }
-
-    #[test]
-    fn tracked_pages_continue_where_the_last_one_stopped() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let _claims: Vec<_> = (1..=3)
-            .map(|slot| MemberLifecycle::claim(&lifecycle, target(), &input(slot, 1)).unwrap())
-            .collect();
-        keep(&lifecycle, &input(9, 1));
-        let mut locked = lifecycle.lock();
-        let page = locked.tracked_page(target());
-        assert_eq!(page.len(), 3, "kept-only members are not tracked");
-        assert!(locked.has_scan_cursor(target()));
-        assert_eq!(locked.tracked_page(target()), page);
-    }
-
-    #[test]
-    fn omitted_spaces_are_visited_by_turns() {
-        let lifecycle = lifecycle(4 * entry_bytes());
-        let spaces = [space(1), space(2), space(3)];
-        let _claims: Vec<_> = spaces
-            .iter()
-            .map(|space| MemberLifecycle::claim(&lifecycle, *space, &input(1, 1)).unwrap())
-            .collect();
-        lifecycle.lock().keep(space(4), finished(&input(1, 1)));
-        let mut locked = lifecycle.lock();
-        let visited: Vec<_> = (0..4)
-            .map(|_| locked.next_omitted(|space| *space == spaces[1]))
-            .collect();
-        assert_eq!(
-            visited,
-            [
-                Some(spaces[0]),
-                Some(spaces[2]),
-                Some(spaces[0]),
-                Some(spaces[2])
-            ]
-        );
-        locked.revisit_after(spaces[0]);
-        assert_eq!(locked.next_omitted(|_| true), None);
+impl<'a> Submission<'a> {
+    pub fn claim(&self) -> ClaimRef<'a> {
+        self.0 .0
     }
 }

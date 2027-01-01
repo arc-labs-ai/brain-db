@@ -159,6 +159,7 @@ mod member_lifecycle;
 mod offer_check;
 mod space_metrics;
 mod space_permits;
+mod space_visits;
 mod space_wants;
 mod step_bound;
 
@@ -168,11 +169,14 @@ use brain_core::derivation_order::OriginKey;
 use brain_core::retry_backoff::RetryBackoff;
 use brain_llm::providers::limiter::ProviderSlots;
 use commit_scheduler::CommitScheduler;
-use member_lifecycle::{Dequeued, Eligibility, KeptComposition, MemberLifecycle, Submission};
+use member_lifecycle::{
+    ClaimRef, Dequeued, Eligibility, KeptComposition, MemberLifecycle, Submission, SweepVerdict,
+};
 use offer_check::{
     mark_restated, offer_is_stale, reads_offer, replaces_first, uncited_restatements, MemoryWords,
 };
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
+use space_visits::{SpaceVisits, VisitOrder};
 use space_wants::SpaceWants;
 use step_bound::{BoundedPort, StepBound};
 
@@ -332,12 +336,9 @@ pub struct ExtractorWorker {
     /// credential the memory's namespace registered is
     /// present at startup.
     entity_disambiguator: Option<Arc<EntityDisambiguator>>,
-    /// Consecutive apply/gate infra failures per memory, with the instant
-    /// the next attempt becomes due. The map is bounded by construction.
-    apply_failures: Mutex<HashMap<MemoryId, ApplyFailureState>>,
-    /// Each exact-space member's extraction between its queue row and the
-    /// owner's answer for its commit: its one claim, its retry schedule and
-    /// its kept composition.
+    /// Each member's extraction between its queue row and the owner's answer
+    /// for its commit: its one claim, its exact-space schedule, its
+    /// namespace-sweep ladder and its kept composition.
     members: Mutex<MemberLifecycle>,
     /// Where the next listing of hinted spaces starts.
     space_visits: Mutex<SpaceVisits>,
@@ -645,7 +646,6 @@ impl ExtractorWorker {
             question_bridge: None,
             embed_deps: None,
             entity_disambiguator: None,
-            apply_failures: Mutex::new(HashMap::new()),
             members: Mutex::new(MemberLifecycle::new(bounds.derivation_preparation_bytes)),
             space_visits: Mutex::new(SpaceVisits::default()),
             classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
@@ -1070,18 +1070,11 @@ async fn do_extractor_cycle_inner(
         .min();
     let space_due = worker.members.lock().next_retry_after(started_unix);
     let owner_due = worker.space_backoff.lock().next_due(started_unix);
-    let apply_due = worker
-        .apply_failures
-        .lock()
-        .values()
-        .map(|failure| failure.next_due_unix_nanos)
-        .filter(|&due| due > started_unix)
-        .min();
     let entity_due = worker
         .space_entity_index
         .as_ref()
         .and_then(|phase| phase.next_due(started_unix));
-    let retry = [classifier_due, space_due, owner_due, apply_due, entity_due]
+    let retry = [classifier_due, space_due, owner_due, entity_due]
         .into_iter()
         .flatten()
         .min()
@@ -1556,12 +1549,12 @@ async fn list_spaces(
     let Some(targets_limit) = NonZeroUsize::new(SPACES_LISTED_PER_CYCLE) else {
         return Err(());
     };
-    let mut cursor = worker.space_visits.lock().hint_cursor;
+    let mut cursor = worker.space_visits.lock().cursor();
     let listed = port.pending_spaces(targets_limit, &mut cursor).await;
     let targets = match listed {
         Ok(targets) => targets,
         Err(error) => {
-            worker.space_visits.lock().hint_cursor = cursor;
+            worker.space_visits.lock().listing_failed(cursor);
             let delay = match error {
                 SpaceDerivationPortError::QueueFull { retry_after_ms } => retry_after_ms,
                 _ => FAULT_BACKOFF_BASE_MS,
@@ -1571,7 +1564,7 @@ async fn list_spaces(
             return Err(());
         }
     };
-    let mut targets: Vec<_> = targets
+    let targets: Vec<_> = targets
         .into_iter()
         .filter(|target| {
             let due = worker.space_backoff.lock().space_due(*target, now());
@@ -1581,31 +1574,13 @@ async fn list_spaces(
             due
         })
         .collect();
-    let mut visits = worker.space_visits.lock();
-    if let Some(index) = targets
-        .iter()
-        .position(|target| Some(*target) == visits.last_visited)
-    {
-        let next = (index + 1) % targets.len();
-        targets.rotate_left(next);
-    }
-    let prefer_discovery = visits.prefer_discovery;
-    let omitted = worker
-        .members
-        .lock()
-        .next_omitted(|target| targets.contains(target))
-        .filter(|target| worker.space_backoff.lock().space_due(*target, now()));
-    if let Some(target) = omitted {
-        if prefer_discovery && !targets.is_empty() {
-            targets.push(target);
-        } else {
-            targets.insert(0, target);
-        }
-    }
-    if prefer_discovery || targets.is_empty() {
-        visits.hint_cursor = cursor;
-    }
-    visits.prefer_discovery = !prefer_discovery;
+    let VisitOrder { targets, omitted } =
+        worker
+            .space_visits
+            .lock()
+            .order(targets, cursor, &worker.members.lock(), |target| {
+                worker.space_backoff.lock().space_due(*target, now())
+            });
     Ok((targets, omitted))
 }
 /// Hinted spaces a space phase lists beyond the ones it visits, so the visit
@@ -1954,7 +1929,7 @@ type SpaceReceiver<'a> = (
 /// resident bytes and its claim.
 struct PreparationHold<'a> {
     _memory: PreparationPermit<'a>,
-    _claim: Submission<'a>,
+    claim: Submission<'a>,
 }
 
 impl<'a, F> SpaceCycle<'a, F> {
@@ -2265,7 +2240,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         report: &mut SpacePhaseReport,
     ) -> Option<Rc<SpaceLane>> {
         report.spaces += 1;
-        self.worker.space_visits.lock().last_visited = Some(target);
+        self.worker.space_visits.lock().visited(target);
         let backing_off = report.backing_off;
         // One row past the most the share could hold tells whether rows
         // remain behind it.
@@ -2710,6 +2685,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             None => {
                 Box::pin(derive_space_member(
                     self,
+                    preparation.claim(),
                     target,
                     &input,
                     SpaceAttemptKind::Initial,
@@ -2741,7 +2717,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                     ordered,
                     hold: PreparationHold {
                         _memory: permits.prepared(),
-                        _claim: preparation.submit(),
+                        claim: preparation.submit(),
                     },
                 }
             }
@@ -2992,6 +2968,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                         {
                             scheduler.left_uncommitted(origin);
                         }
+                        let claim = hold.claim.claim();
                         holds.insert(input.memory_id(), hold);
                         lane.prepared.set(lane.prepared.get() + 1);
                         ready.insert(SpaceSettle {
@@ -2999,6 +2976,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                             member: *member,
                             timing: ordered,
                             refresh: OfferRefresh::Allowed,
+                            claim,
                         });
                         continue;
                     }
@@ -3186,6 +3164,7 @@ enum SpaceAttemptKind {
 
 async fn derive_space_member(
     cycle: &SpaceCycle<'_, impl Fn() -> u64>,
+    claim: ClaimRef<'_>,
     target: SpaceDerivationTarget,
     input: &ActiveDerivationInput,
     kind: SpaceAttemptKind,
@@ -3220,7 +3199,7 @@ async fn derive_space_member(
                 if row.matches(scope) {
                     match row.abandonment() {
                         Ok(Some(receipt)) => {
-                            return plan_abandonment(worker, target, input, receipt, now())
+                            return plan_abandonment(claim, input, receipt, now())
                                 .map_or_else(SpaceVerdict::Fault, |member| {
                                     SpaceVerdict::Settle(Box::new(member))
                                 });
@@ -3229,9 +3208,7 @@ async fn derive_space_member(
                         Err(error) => return SpaceVerdict::Fault(apply_audit_unavailable(error)),
                     }
                 }
-                if let Err(refused) = worker.members.lock().record_attempts(target, input) {
-                    return SpaceVerdict::Fault(refused.into());
-                }
+                claim.record_attempts(input);
             }
             Ok(None) => {}
             Err(error) => return SpaceVerdict::Fault(error),
@@ -3258,7 +3235,7 @@ async fn derive_space_member(
     let detector = worker.space_detector.as_deref();
     if input.detection_catch_up() && detector.is_none() {
         let failure = SpaceStageFailure::Detect(DetectFailure::Unavailable);
-        return charge_failed_attempt(cycle, target, input, scope, audit, failure).await;
+        return charge_failed_attempt(cycle, claim, input, scope, audit, failure).await;
     }
     let result = ctx
         .until_shutdown(derive_space_attempt(
@@ -3340,24 +3317,14 @@ async fn derive_space_member(
             match failure.route(kind, input.detection_catch_up(), detector.is_some()) {
                 FailureRoute::Defer => return SpaceVerdict::Deferred,
                 FailureRoute::Pace => {
-                    let deferred = worker.members.lock().defer(
-                        target,
-                        input,
-                        1,
-                        now(),
-                        worker.retry_policy.backoff,
-                    );
-                    return deferred.map_or_else(
-                        |refused| SpaceVerdict::Fault(refused.into()),
-                        |_| SpaceVerdict::BackingOff,
-                    );
+                    claim.defer(input, 1, now(), worker.retry_policy.backoff);
+                    return SpaceVerdict::BackingOff;
                 }
                 FailureRoute::RecordCatchUp(reason) => {
                     SpaceDerivationMember::detection_catch_up(input, reason)
                 }
                 FailureRoute::Charge => {
-                    return charge_failed_attempt(cycle, target, input, scope, audit, failure)
-                        .await;
+                    return charge_failed_attempt(cycle, claim, input, scope, audit, failure).await;
                 }
             }
         }
@@ -3374,7 +3341,7 @@ async fn derive_space_member(
 /// and its cause in its receipt.
 async fn charge_failed_attempt(
     cycle: &SpaceCycle<'_, impl Fn() -> u64>,
-    target: SpaceDerivationTarget,
+    claim: ClaimRef<'_>,
     input: &ActiveDerivationInput,
     scope: ApplyAttemptScope,
     audit: StepBound<'_>,
@@ -3399,33 +3366,24 @@ async fn charge_failed_attempt(
         Err(error) => return SpaceVerdict::Fault(error),
     };
     if !abandon {
-        let deferred =
-            worker
-                .members
-                .lock()
-                .defer(target, input, attempts, now, worker.retry_policy.backoff);
-        return deferred.map_or_else(
-            |refused| SpaceVerdict::Fault(refused.into()),
-            |_| SpaceVerdict::BackingOff,
-        );
+        claim.defer(input, attempts, now, worker.retry_policy.backoff);
+        return SpaceVerdict::BackingOff;
     }
-    plan_abandonment(worker, target, input, receipt, now)
-        .map_or_else(SpaceVerdict::Fault, |member| {
-            SpaceVerdict::Settle(Box::new(member))
-        })
+    plan_abandonment(claim, input, receipt, now).map_or_else(SpaceVerdict::Fault, |member| {
+        SpaceVerdict::Settle(Box::new(member))
+    })
 }
 
 /// The claimed member's attempts are spent: it commits `receipt` as failed
 /// from now on, starting with the member this answers.
 fn plan_abandonment(
-    worker: &ExtractorWorker,
-    target: SpaceDerivationTarget,
+    claim: ClaimRef<'_>,
     input: &ActiveDerivationInput,
     receipt: DerivationReceipt,
     now: u64,
 ) -> Result<SpaceDerivationMember, SpaceDerivationPortError> {
     let member = SpaceDerivationMember::failed(input, receipt.clone())?;
-    worker.members.lock().fail(target, input, receipt, now)?;
+    claim.fail(input, receipt, now);
     Ok(member)
 }
 
@@ -3626,6 +3584,8 @@ struct SpaceSettle<'a> {
     member: SpaceDerivationMember,
     timing: OrderedTiming<'a>,
     refresh: OfferRefresh,
+    /// The member's claim, held in the lane's preparation holds.
+    claim: ClaimRef<'a>,
 }
 
 impl SpaceSettle<'_> {
@@ -4017,6 +3977,7 @@ impl<'a> PendingRefresh<'a> {
         original: SpaceSettle<'a>,
         fresh: ActiveDerivationInput,
     ) -> Self {
+        let claim = original.claim;
         let deadline = CycleDeadline::new(
             Instant::now(),
             cycle
@@ -4026,7 +3987,7 @@ impl<'a> PendingRefresh<'a> {
         );
         let running = Box::pin(async move {
             let fresh = Rc::new(fresh);
-            let verdict = restate_before_deadline(cycle, target, &fresh, deadline).await;
+            let verdict = restate_before_deadline(cycle, claim, target, &fresh, deadline).await;
             (fresh, verdict)
         });
         Self { original, running }
@@ -4087,6 +4048,7 @@ async fn while_refreshing<'a, T>(
 /// Refresh admission and execution share one deadline, capped by the run.
 async fn restate_before_deadline(
     cycle: &SpaceCycle<'_, impl Fn() -> u64>,
+    claim: ClaimRef<'_>,
     target: SpaceDerivationTarget,
     fresh: &ActiveDerivationInput,
     deadline: CycleDeadline,
@@ -4103,7 +4065,7 @@ async fn restate_before_deadline(
                 .permits
                 .refresh(
                     &tenant,
-                    derive_space_member(cycle, target, fresh, SpaceAttemptKind::Restatement),
+                    derive_space_member(cycle, claim, target, fresh, SpaceAttemptKind::Restatement),
                 )
                 .await)
         })
@@ -4184,6 +4146,7 @@ async fn commit_space_round<'a>(
             member,
             mut timing,
             refresh,
+            claim,
         } in round
         {
             timing.start_commit();
@@ -4201,7 +4164,7 @@ async fn commit_space_round<'a>(
                     CommitReceipt::DetectionCatchUp(receipt.clone())
                 }
             };
-            pending.push((input, receipt, timing, refresh));
+            pending.push((input, receipt, timing, refresh, claim));
             members.push(member);
         }
         report.batches += 1;
@@ -4212,9 +4175,9 @@ async fn commit_space_round<'a>(
                 // The members the owner hands back untaken keep their finished
                 // stage results for their next attempt, whatever the refusal.
                 for member in untaken {
-                    if let Some((input, _, _, _)) = pending
+                    if let Some((input, _, _, _, _)) = pending
                         .iter()
-                        .find(|(input, _, _, _)| input.memory_id() == member.memory_id())
+                        .find(|(input, _, _, _, _)| input.memory_id() == member.memory_id())
                     {
                         keep_member(worker, target, input, member);
                     }
@@ -4225,7 +4188,7 @@ async fn commit_space_round<'a>(
                     _ => TimingOutcome::Failed,
                 };
                 let at = Instant::now();
-                for (_, _, timing, _) in &mut pending {
+                for (_, _, timing, _, _) in &mut pending {
                     timing.finish(at, outcome);
                 }
                 if matches!(
@@ -4237,15 +4200,10 @@ async fn commit_space_round<'a>(
                     let now = now();
                     let max = worker.retry_policy.max_apply_attempts_per_memory;
                     report.backing_off += pending.len();
-                    for (input, receipt, _, _) in pending {
+                    for (input, receipt, _, _, claim) in pending {
                         match receipt {
                             CommitReceipt::Failed(_) => {
-                                worker.members.lock().resubmit_later(
-                                    target,
-                                    input.memory_id(),
-                                    now,
-                                    worker.retry_policy.backoff,
-                                )?;
+                                claim.resubmit_later(now, worker.retry_policy.backoff);
                             }
                             CommitReceipt::Rollback(receipt)
                             | CommitReceipt::DetectionCatchUp(receipt) => {
@@ -4259,18 +4217,10 @@ async fn commit_space_round<'a>(
                                         .await?;
                                 let backoff = worker.retry_policy.backoff;
                                 if abandon {
-                                    plan_abandonment(worker, target, &input, receipt, now)?;
-                                    worker.members.lock().resubmit_later(
-                                        target,
-                                        input.memory_id(),
-                                        now,
-                                        backoff,
-                                    )?;
+                                    plan_abandonment(claim, &input, receipt, now)?;
+                                    claim.resubmit_later(now, backoff);
                                 } else {
-                                    worker
-                                        .members
-                                        .lock()
-                                        .defer(target, &input, attempts, now, backoff)?;
+                                    claim.defer(&input, attempts, now, backoff);
                                 }
                             }
                         }
@@ -4284,7 +4234,7 @@ async fn commit_space_round<'a>(
         report.deferred += unanswered;
         round = Vec::new();
         let at = Instant::now();
-        for (index, (input, _, timing, _)) in pending.iter_mut().enumerate() {
+        for (index, (input, _, timing, _, _)) in pending.iter_mut().enumerate() {
             port.collect_post_timings(
                 target,
                 input.memory_id(),
@@ -4300,7 +4250,7 @@ async fn commit_space_round<'a>(
             timing.finish(at, outcome);
         }
         let mut cleanup = SettledApplyAttempts::default();
-        for ((input, receipt, _, _), outcome) in pending.iter().zip(&outcomes) {
+        for ((input, receipt, _, _, _), outcome) in pending.iter().zip(&outcomes) {
             if matches!(outcome, DerivationMemberOutcome::Stale)
                 || (matches!(outcome, DerivationMemberOutcome::Committed(_))
                     && !matches!(receipt, CommitReceipt::DetectionCatchUp(_)))
@@ -4309,18 +4259,13 @@ async fn commit_space_round<'a>(
             }
         }
         cleanup.clear(ctx).await;
-        for ((input, receipt, timing, refresh), outcome) in pending.into_iter().zip(outcomes) {
+        for ((input, receipt, timing, refresh, claim), outcome) in pending.into_iter().zip(outcomes)
+        {
             let id = input.memory_id();
             match outcome {
                 DerivationMemberOutcome::Committed(committed) => {
                     if matches!(receipt, CommitReceipt::DetectionCatchUp(_)) {
-                        worker.members.lock().defer(
-                            target,
-                            &input,
-                            1,
-                            now(),
-                            worker.retry_policy.backoff,
-                        )?;
+                        claim.defer(&input, 1, now(), worker.retry_policy.backoff);
                         report.backing_off += 1;
                         continue;
                     }
@@ -4354,6 +4299,7 @@ async fn commit_space_round<'a>(
                             member: *member,
                             timing,
                             refresh,
+                            claim,
                         },
                         cause,
                         keys,
@@ -4373,45 +4319,36 @@ async fn commit_space_round<'a>(
                     let max = worker.retry_policy.max_apply_attempts_per_memory;
                     match receipt {
                         CommitReceipt::Failed(_) => {
-                            worker.members.lock().resubmit_later(
-                                target,
-                                id,
-                                now,
-                                worker.retry_policy.backoff,
-                            )?;
+                            claim.resubmit_later(now, worker.retry_policy.backoff);
                             report.backing_off += 1;
                         }
                         CommitReceipt::Rollback(receipt) => {
                             let (receipt, _, _) =
                                 persist_apply_failure(ctx, scope, receipt, now, max, true).await?;
-                            let failed = plan_abandonment(worker, target, &input, receipt, now)?;
+                            let failed = plan_abandonment(claim, &input, receipt, now)?;
                             round.push(SpaceSettle {
                                 input,
                                 member: failed,
                                 timing,
                                 refresh,
+                                claim,
                             });
                         }
                         CommitReceipt::DetectionCatchUp(receipt) => {
                             let (receipt, attempts, abandon) =
                                 persist_apply_failure(ctx, scope, receipt, now, max, false).await?;
                             if !abandon {
-                                worker.members.lock().defer(
-                                    target,
-                                    &input,
-                                    attempts,
-                                    now,
-                                    worker.retry_policy.backoff,
-                                )?;
+                                claim.defer(&input, attempts, now, worker.retry_policy.backoff);
                                 report.backing_off += 1;
                                 continue;
                             }
-                            let failed = plan_abandonment(worker, target, &input, receipt, now)?;
+                            let failed = plan_abandonment(claim, &input, receipt, now)?;
                             round.push(SpaceSettle {
                                 input,
                                 member: failed,
                                 timing,
                                 refresh,
+                                claim,
                             });
                         }
                     }
@@ -4890,7 +4827,8 @@ fn load_pending_batch_in_store(
     let pending = brain_metadata::extraction_queue_drain(&rtxn, scan_cap)
         .map_err(|e| format!("extraction_queue_drain: {e}"))?;
     let mut due = Vec::with_capacity(limit.min(pending.len()));
-    let apply_failures = worker.apply_failures.lock();
+    let members = worker.members.lock();
+    let sweeping = members.sweeping();
     let blocked: HashSet<_> = worker
         .classifier_progress
         .lock()
@@ -4904,9 +4842,7 @@ fn load_pending_batch_in_store(
             break;
         }
         if blocked.contains(&id)
-            || apply_failures
-                .get(&id)
-                .is_some_and(|failure| failure.next_due_unix_nanos > now)
+            || (sweeping && members.sweep_waits(row_target(&rtxn, id), id, now))
         {
             continue;
         }
@@ -5143,118 +5079,20 @@ impl Default for ExtractorRetryPolicy {
     }
 }
 
-/// Hard ceiling on tracked apply-failure ladders.
-const MAX_TRACKED_APPLY_FAILURES: usize = 4_096;
-/// How long an untouched ladder entry survives. An entry whose memory stopped
-/// failing (forgotten, or re-extracted by a backfill) is otherwise never
-/// revisited, so age is what reclaims it.
-const APPLY_FAILURE_STATE_TTL_NANOS: u64 = 3_600_000_000_000;
-
-/// Where the next listing of hinted spaces starts: after the space visited
-/// last, with discovery of new hinted spaces and revisits of tracked ones
-/// taking turns at the front of the page.
-#[derive(Default)]
-struct SpaceVisits {
-    last_visited: Option<SpaceDerivationTarget>,
-    hint_cursor: Option<(brain_core::NamespaceId, Option<SpaceId>)>,
-    prefer_discovery: bool,
-}
-
-struct ApplyFailureState {
-    attempts: u32,
-    last_attempt_unix_nanos: u64,
-    next_due_unix_nanos: u64,
-}
-
-enum ApplyRetryVerdict {
-    /// Stay queued; `load_pending_batch` skips the memory until `due_at`.
-    Retry {
-        attempts: u32,
-        due_at_unix_nanos: u64,
-    },
-    /// Attempts are exhausted, or the failure is deterministic. Terminal.
-    Abandon { attempts: u32 },
-}
-
-/// Record one infra failure for `memory_id` and say whether it is worth
-/// another attempt.
-///
-/// A deterministic failure spends the whole budget at once: a redb
-/// `Corrupted` or `ValueTooLarge` reproduces byte-for-byte on every retry, so
-/// the attempts would only delay the same verdict while re-running the
-/// pipeline each time. An unclassified or transient failure walks the ladder
-/// and widens its backoff until the budget is spent.
-///
-/// Pure over its `state` argument so the ladder, the bound and the eviction
-/// policy are testable without a worker or an executor.
-fn note_apply_failure(
-    state: &mut HashMap<MemoryId, ApplyFailureState>,
-    memory_id: MemoryId,
-    now_unix_nanos: u64,
-    deterministic: bool,
-    max_attempts: u32,
-    backoff: RetryBackoff,
-) -> ApplyRetryVerdict {
-    if deterministic {
-        state.remove(&memory_id);
-        return ApplyRetryVerdict::Abandon { attempts: 1 };
-    }
-
-    let attempts = state
-        .get(&memory_id)
-        .map_or(1, |failure| failure.attempts.saturating_add(1));
-    if attempts >= max_attempts {
-        state.remove(&memory_id);
-        return ApplyRetryVerdict::Abandon { attempts };
-    }
-
-    make_apply_failure_room(state, memory_id, now_unix_nanos);
-    let due_at_unix_nanos = now_unix_nanos.saturating_add(backoff.delay_nanos(attempts));
-    state.insert(
-        memory_id,
-        ApplyFailureState {
-            attempts,
-            last_attempt_unix_nanos: now_unix_nanos,
-            next_due_unix_nanos: due_at_unix_nanos,
-        },
-    );
-    ApplyRetryVerdict::Retry {
-        attempts,
-        due_at_unix_nanos,
-    }
-}
-
-/// Expire untouched namespace ladders, then evict the oldest if full.
-fn make_apply_failure_room(
-    state: &mut HashMap<MemoryId, ApplyFailureState>,
-    memory_id: MemoryId,
-    now: u64,
-) {
-    if state.contains_key(&memory_id) || state.len() < MAX_TRACKED_APPLY_FAILURES {
-        return;
-    }
-    state.retain(|_, failure| {
-        failure
-            .last_attempt_unix_nanos
-            .saturating_add(APPLY_FAILURE_STATE_TTL_NANOS)
-            > now
+/// The space a queued memory's row belongs to; a memory without a row
+/// belongs to the system namespace's default space.
+fn row_target(rtxn: &redb::ReadTransaction, memory_id: MemoryId) -> SpaceDerivationTarget {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    let scope = rtxn.open_table(MEMORIES_TABLE).ok().and_then(|table| {
+        let row = table.get(&memory_id.to_be_bytes()).ok().flatten()?;
+        let row = row.value();
+        Some((row.namespace_id, row.space_id_bytes))
     });
-    if state.len() >= MAX_TRACKED_APPLY_FAILURES {
-        if let Some((&oldest, _)) = state
-            .iter()
-            .min_by_key(|(_, failure)| failure.last_attempt_unix_nanos)
-        {
-            state.remove(&oldest);
-        }
-    }
-}
-
-/// Drop a memory's retry state once its apply commits. Attempts count
-/// consecutive failures, so a memory that fails twice and then succeeds must
-/// start from zero if it ever fails again rather than inheriting a nearly
-/// spent budget from an unrelated earlier incident.
-fn clear_apply_failure(state: &mut HashMap<MemoryId, ApplyFailureState>, memory_id: MemoryId) {
-    state.remove(&memory_id);
+    let (namespace, space) = scope.unwrap_or((brain_core::NamespaceId::SYSTEM.raw(), [0; 16]));
+    SpaceDerivationTarget::new(
+        brain_core::NamespaceId::from(namespace),
+        SpaceId::from(space),
+    )
 }
 
 /// Drain a micro-batch of `(memory_id, text)` pairs through the
@@ -5498,7 +5336,7 @@ async fn drain_batch_in_store(
 
     // gate skips, and uses the graph facts available when it builds its prompt.
     if live.is_empty() {
-        classify_apply_failures(worker, ctx, items, &mut decisions);
+        classify_apply_failures(worker, ctx, store, items, &mut decisions);
         return decisions;
     }
 
@@ -5607,7 +5445,7 @@ async fn drain_batch_in_store(
     }
     let live = named_live;
     if live.is_empty() {
-        classify_apply_failures(worker, ctx, items, &mut decisions);
+        classify_apply_failures(worker, ctx, store, items, &mut decisions);
         return decisions;
     }
     let live_mems: Vec<CoreMemory> = build_extraction_core_memories(&live, &row_facts);
@@ -5902,7 +5740,7 @@ async fn drain_batch_in_store(
     // Everything the reservation priced is out of scope past this point.
     drop(prep_reservation);
 
-    classify_apply_failures(worker, ctx, items, &mut decisions);
+    classify_apply_failures(worker, ctx, store, items, &mut decisions);
     decisions
 }
 
@@ -10382,12 +10220,19 @@ fn record_abandoned_audit(
 fn classify_apply_failures(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
+    store: &MetadataStore,
     items: &[ExtractorEnqueue],
     decisions: &mut [StageDecision],
 ) {
     let now = now_unix_nanos();
-    let mut state = worker.apply_failures.lock();
-    for ((memory_id, _), decision) in items.iter().zip(decisions) {
+    let targets: Vec<_> = match store.read_txn() {
+        Ok(rtxn) => items.iter().map(|(id, _)| row_target(&rtxn, *id)).collect(),
+        Err(error) => {
+            warn!(%error, "extractor sweep ladders unavailable");
+            return;
+        }
+    };
+    for (((memory_id, _), decision), target) in items.iter().zip(decisions).zip(targets) {
         let memory_id = *memory_id;
         let (label, deterministic, reason) = match &*decision {
             StageDecision::AppliedFailed {
@@ -10405,22 +10250,22 @@ fn classify_apply_failures(
             StageDecision::GateFailed { reason } => ("gate_abandoned", false, reason.as_str()),
             StageDecision::ClassifierDeferred => continue,
             StageDecision::Applied { .. } | StageDecision::AlreadyExtracted => {
-                clear_apply_failure(&mut state, memory_id);
+                worker.members.lock().sweep_settled(target, memory_id);
                 continue;
             }
             _ => continue,
         };
-        match note_apply_failure(
-            &mut state,
-            memory_id,
+        let verdict = worker.members.lock().sweep_failed(
+            (target, memory_id),
             now,
             deterministic,
             worker.retry_policy.max_apply_attempts_per_memory,
             worker.retry_policy.backoff,
-        ) {
-            ApplyRetryVerdict::Retry {
+        );
+        match verdict {
+            SweepVerdict::Retry {
                 attempts,
-                due_at_unix_nanos,
+                retry_at: due_at_unix_nanos,
             } => {
                 trace!(
                     target: "brain_workers::extractor",
@@ -10430,7 +10275,7 @@ fn classify_apply_failures(
                     "extractor infra failure queued for bounded retry",
                 );
             }
-            ApplyRetryVerdict::Abandon { attempts } => {
+            SweepVerdict::Abandon { attempts } => {
                 worker.metrics.inc_apply_dropped(label);
                 tracing::error!(
                     target: "brain_workers::extractor",
@@ -17005,6 +16850,7 @@ define kind audit_entry {
             derive_space_attempt, failed_attempt, failed_attempt_reason, now_unix_nanos,
             plan_abandonment, run_space_phase, CycleDeadline, ExtractorWorker, MemberLifecycle,
             SpacePermitLimits, SpacePhaseReport, SpaceStageFailure, SpaceStageTimeouts,
+            SpaceVisits,
         };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
@@ -21507,7 +21353,7 @@ define kind audit_entry {
                 .expect("the member takes a tracked slot");
             let receipt =
                 failed_attempt(SpaceStageFailure::Detect(DetectFailure::Unavailable)).unwrap();
-            plan_abandonment(&env.worker, target, input, receipt, due).unwrap();
+            plan_abandonment(claim.claim(), input, receipt, due).unwrap();
             drop(claim);
         }
 
@@ -21515,11 +21361,7 @@ define kind audit_entry {
         fn seed_retry(env: &Env, target: SpaceDerivationTarget, input: &ActiveDerivationInput) {
             let claim = MemberLifecycle::claim(&env.worker.members, target, input)
                 .expect("the member takes a tracked slot");
-            env.worker
-                .members
-                .lock()
-                .record_attempts(target, input)
-                .unwrap();
+            assert_eq!(claim.claim().record_attempts(input), Some(()));
             drop(claim);
         }
 
@@ -21577,12 +21419,18 @@ define kind audit_entry {
                 let mut previous_cursor = None;
                 for expected in discovery {
                     let revisit = run_phase(&env, &port, || now).await;
-                    assert_eq!(env.worker.space_visits.lock().hint_cursor, previous_cursor);
+                    assert_eq!(
+                        env.worker.space_visits.lock().hint_cursor(),
+                        previous_cursor
+                    );
                     now += 60 * SECOND_NS;
 
                     let discovered = run_phase(&env, &port, || now).await;
                     previous_cursor = Some((expected.namespace(), Some(expected.space())));
-                    assert_eq!(env.worker.space_visits.lock().hint_cursor, previous_cursor);
+                    assert_eq!(
+                        env.worker.space_visits.lock().hint_cursor(),
+                        previous_cursor
+                    );
                     // The healthy space settles in the step that lists it,
                     // whichever of the step's two phases drains it.
                     assert_eq!(
@@ -21660,12 +21508,12 @@ define kind audit_entry {
 
         #[test]
         fn space_retry_capacity_preserves_live_budgets() {
+            use super::super::member_lifecycle::SWEEP_LADDER_TTL_NANOS;
             use super::super::member_lifecycle::{
                 NEWCOMER_RESERVE, ORDINARY_CAPACITY, TRACKED_CAPACITY,
             };
-            use super::super::APPLY_FAILURE_STATE_TTL_NANOS;
 
-            let start = APPLY_FAILURE_STATE_TTL_NANOS;
+            let start = SWEEP_LADDER_TTL_NANOS;
             for free in 0..=2 {
                 let mut env = setup(None);
                 // While memories compose, their results are ready together, so
@@ -21745,9 +21593,7 @@ define kind audit_entry {
                             let now = if round == 0 {
                                 start
                             } else {
-                                start
-                                    + APPLY_FAILURE_STATE_TTL_NANOS
-                                    + u64::from(round) * 60 * SECOND_NS
+                                start + SWEEP_LADDER_TTL_NANOS + u64::from(round) * 60 * SECOND_NS
                             };
                             let composing = if round < budget { free as usize } else { 0 };
                             let report = run_releasing_together(
@@ -21885,21 +21731,22 @@ define kind audit_entry {
                     let claim = MemberLifecycle::claim(&retries, *target, first.active().unwrap());
                     claims.push(claim.expect("a space tracking nothing takes a slot"));
                 }
-                let mut retries = retries.lock();
+                let retries = retries.lock();
+                let mut visits = SpaceVisits::default();
 
-                retries.revisit_after(targets[0]);
+                visits.omitted_after(targets[0]);
                 let mut visited = 0;
-                let omitted = retries.next_omitted(|target| {
+                let omitted = visits.next_omitted(&retries, |target| {
                     visited += 1;
                     *target == targets[1]
                 });
                 assert_eq!(visited, 2);
                 assert_eq!(omitted, Some(targets.get(2).copied().unwrap_or(targets[0])));
 
-                retries.revisit_after(targets[0]);
+                visits.omitted_after(targets[0]);
                 visited = 0;
                 assert_eq!(
-                    retries.next_omitted(|_| {
+                    visits.next_omitted(&retries, |_| {
                         visited += 1;
                         true
                     }),
@@ -21919,7 +21766,7 @@ define kind audit_entry {
                 run_phase(&env, &port, || 0).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
                 assert_eq!(
-                    env.worker.space_visits.lock().hint_cursor,
+                    env.worker.space_visits.lock().hint_cursor(),
                     Some((target().namespace(), Some(target().space())))
                 );
                 run_phase(&env, &port, || 0).await;
@@ -21927,7 +21774,7 @@ define kind audit_entry {
 
                 run_phase(&env, &port, || SECOND_NS).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
-                assert_eq!(env.worker.space_visits.lock().hint_cursor, None);
+                assert_eq!(env.worker.space_visits.lock().hint_cursor(), None);
             });
 
             for gone in [true, false] {
@@ -22502,20 +22349,39 @@ mod registry_refresh_tests {
         super::ExtractorRetryPolicy::default().max_apply_attempts_per_memory
     }
 
-    fn note_with_default_backoff(
-        state: &mut std::collections::HashMap<MemoryId, super::ApplyFailureState>,
-        memory_id: MemoryId,
-        now_unix_nanos: u64,
-        deterministic: bool,
-        max_attempts: u32,
-    ) -> super::ApplyRetryVerdict {
-        super::note_apply_failure(
-            state,
-            memory_id,
-            now_unix_nanos,
-            deterministic,
-            max_attempts,
-            super::RetryBackoff::default(),
+    /// The namespace sweep's ladder as the worker's lifecycle keeps it.
+    struct Sweep(super::MemberLifecycle);
+
+    impl Sweep {
+        fn new() -> Self {
+            Self(super::MemberLifecycle::new(0))
+        }
+
+        fn failed(
+            &mut self,
+            memory_id: MemoryId,
+            now_unix_nanos: u64,
+            deterministic: bool,
+            max_attempts: u32,
+        ) -> super::SweepVerdict {
+            self.0.sweep_failed(
+                (sweep_target(), memory_id),
+                now_unix_nanos,
+                deterministic,
+                max_attempts,
+                super::RetryBackoff::default(),
+            )
+        }
+
+        fn holds(&self, memory_id: MemoryId) -> bool {
+            self.0.sweep_waits(sweep_target(), memory_id, 0)
+        }
+    }
+
+    fn sweep_target() -> super::SpaceDerivationTarget {
+        super::SpaceDerivationTarget::new(
+            brain_core::NamespaceId::from(7),
+            brain_core::SpaceId::from([0x5A; 16]),
         )
     }
 
@@ -22523,51 +22389,50 @@ mod registry_refresh_tests {
     fn apply_failure_retries_then_abandons() {
         let id = test_memory_id(1);
         let limit = max_attempts();
-        let mut state = std::collections::HashMap::new();
+        let mut sweep = Sweep::new();
         // Every attempt below the bound stays on the ladder, numbered in order.
         for attempt in 1..limit {
-            let verdict =
-                note_with_default_backoff(&mut state, id, u64::from(attempt) - 1, false, limit);
-            match verdict {
-                super::ApplyRetryVerdict::Retry { attempts, .. } => assert_eq!(attempts, attempt),
-                super::ApplyRetryVerdict::Abandon { .. } => {
+            match sweep.failed(id, u64::from(attempt) - 1, false, limit) {
+                super::SweepVerdict::Retry { attempts, .. } => assert_eq!(attempts, attempt),
+                super::SweepVerdict::Abandon { .. } => {
                     panic!("attempt {attempt} below the bound abandoned")
                 }
             }
         }
         // The attempt that reaches the bound abandons and drops the entry.
-        match note_with_default_backoff(&mut state, id, u64::from(limit) - 1, false, limit) {
-            super::ApplyRetryVerdict::Abandon { attempts } => assert_eq!(attempts, limit),
-            super::ApplyRetryVerdict::Retry { .. } => {
+        match sweep.failed(id, u64::from(limit) - 1, false, limit) {
+            super::SweepVerdict::Abandon { attempts } => assert_eq!(attempts, limit),
+            super::SweepVerdict::Retry { .. } => {
                 panic!("the attempt at the bound stayed on the ladder")
             }
         }
-        assert!(!state.contains_key(&id));
+        assert!(!sweep.holds(id));
+        assert_eq!(sweep.0.sweep_ladders(), 0);
     }
 
     #[test]
     fn deterministic_apply_failure_abandons_without_state() {
         let id = test_memory_id(2);
-        let mut state = std::collections::HashMap::new();
+        let mut sweep = Sweep::new();
         assert!(matches!(
-            note_with_default_backoff(&mut state, id, 0, true, max_attempts()),
-            super::ApplyRetryVerdict::Abandon { attempts: 1 }
+            sweep.failed(id, 0, true, max_attempts()),
+            super::SweepVerdict::Abandon { attempts: 1 }
         ));
-        assert!(!state.contains_key(&id));
+        assert_eq!(sweep.0.sweep_ladders(), 0);
     }
 
     #[test]
     fn clear_apply_failure_resets_attempt_ladder() {
         let id = test_memory_id(3);
-        let mut state = std::collections::HashMap::new();
+        let mut sweep = Sweep::new();
         assert!(matches!(
-            note_with_default_backoff(&mut state, id, 0, false, max_attempts()),
-            super::ApplyRetryVerdict::Retry { attempts: 1, .. }
+            sweep.failed(id, 0, false, max_attempts()),
+            super::SweepVerdict::Retry { attempts: 1, .. }
         ));
-        super::clear_apply_failure(&mut state, id);
+        sweep.0.sweep_settled(sweep_target(), id);
         assert!(matches!(
-            note_with_default_backoff(&mut state, id, 1, false, max_attempts()),
-            super::ApplyRetryVerdict::Retry { attempts: 1, .. }
+            sweep.failed(id, 1, false, max_attempts()),
+            super::SweepVerdict::Retry { attempts: 1, .. }
         ));
     }
 
@@ -22622,31 +22487,35 @@ mod registry_refresh_tests {
             MetadataReopenCause::PreviousIo,
             MetadataReopenCause::DatabaseClosed,
         ] {
-            let mut state = std::collections::HashMap::new();
+            let mut sweep = Sweep::new();
             let error = super::ApplyError::Storage {
                 fault: super::StorageFault::ReopenRequired(cause),
                 detail: "commit: metadata store must be reopened".into(),
             };
             let deterministic = super::apply_failure_is_deterministic(&error);
             assert!(matches!(
-                note_with_default_backoff(&mut state, id, 0, deterministic, 2),
-                super::ApplyRetryVerdict::Retry { attempts: 1, .. }
+                sweep.failed(id, 0, deterministic, 2),
+                super::SweepVerdict::Retry { attempts: 1, .. }
             ));
         }
     }
 
     #[test]
     fn apply_failure_tracking_map_is_bounded() {
-        let mut state = std::collections::HashMap::new();
-        for value in 0..(super::MAX_TRACKED_APPLY_FAILURES + 64) {
-            let _ = note_with_default_backoff(
-                &mut state,
+        use super::member_lifecycle::SWEEP_CAPACITY;
+
+        let mut sweep = Sweep::new();
+        for value in 0..(SWEEP_CAPACITY + 64) {
+            let _ = sweep.failed(
                 test_memory_id(value as u128),
                 value as u64,
                 false,
                 max_attempts(),
             );
         }
-        assert!(state.len() <= super::MAX_TRACKED_APPLY_FAILURES);
+        assert_eq!(sweep.0.sweep_ladders(), SWEEP_CAPACITY);
+        // The ladder whose last failure is newest survives; the oldest left.
+        assert!(sweep.holds(test_memory_id((SWEEP_CAPACITY + 63) as u128)));
+        assert!(!sweep.holds(test_memory_id(0)));
     }
 }
