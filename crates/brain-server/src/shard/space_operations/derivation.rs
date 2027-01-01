@@ -76,9 +76,12 @@ use super::errors::{
     port_error, port_unavailable, unavailable, use_refusal, MemberRefusal,
 };
 use super::hype_entities::resolve_question_entities;
-use super::registry::{JobClass, SlotKey, SlotRead};
-use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
-use super::{now_unix_nanos, require_scope, SchemaAdmission, SpaceOperations};
+use super::registry::{AdmissionRefusal, JobClass, SlotKey, SlotRead};
+use super::write_group::WriteGroup;
+use super::writes::{
+    apply_failed, unresolved, Effect, LaneCtx, LaneReply, SlotWrite, Stage, StageError, WriteFault,
+};
+use super::{now_unix_nanos, require_scope, LaneJob, SchemaAdmission, SpaceOperations};
 
 /// A STATEMENT_CREATE as a claim of the caller's generation.
 pub struct ClaimWrite {
@@ -118,33 +121,12 @@ pub struct DerivationBatch {
 }
 
 enum BatchMembers {
-    /// `count` extracted members, each with the questions it answers (HyPE).
+    /// Extracted members, each with the questions it answers (HyPE).
     Extracted {
-        members: ExtractedMembers,
-        count: usize,
+        members: Vec<SpaceDerivationMember>,
+        questions: Vec<Vec<HypeQuestion>>,
     },
     Stale(Vec<MemoryId>),
-}
-
-/// Extracted members and their questions, shared by a batch and its
-/// submitter. Staging takes them when the batch runs; a batch refused before
-/// it runs leaves them for the submitter to take back. Whichever takes them
-/// first holds them; the other finds none.
-#[derive(Clone)]
-struct ExtractedMembers(Arc<parking_lot::Mutex<Option<StagedInput>>>);
-
-type StagedInput = (Vec<SpaceDerivationMember>, Vec<Vec<HypeQuestion>>);
-
-impl ExtractedMembers {
-    fn new(members: Vec<SpaceDerivationMember>, questions: Vec<Vec<HypeQuestion>>) -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(Some((
-            members, questions,
-        )))))
-    }
-
-    fn take(&self) -> Option<StagedInput> {
-        self.0.lock().take()
-    }
 }
 
 impl DerivationBatch {
@@ -154,6 +136,18 @@ impl DerivationBatch {
             gate,
             submitted: Instant::now(),
         }
+    }
+}
+
+/// The derivation batch a refused lane job carried.
+fn refused_batch(job: LaneJob) -> Option<DerivationBatch> {
+    let LaneJob::Write(group) = job else {
+        return None;
+    };
+    let mut writes = group.into_writes();
+    match (writes.pop(), writes.is_empty()) {
+        (Some(SlotWrite::Derivations(batch, _)), true) => Some(batch),
+        _ => None,
     }
 }
 
@@ -619,18 +613,14 @@ impl SpaceOperations {
             .statement_vector_settings()
             .map(|settings| settings.width());
         let questions = hype_questions(&members, width);
-        let count = members.len();
-        let extracted = ExtractedMembers::new(members, questions);
-        let batch = BatchMembers::Extracted {
-            members: extracted.clone(),
-            count,
-        };
+        let batch = BatchMembers::Extracted { members, questions };
         self.commit_derivation_batch(target, DerivationBatch::submitted(batch, gate))
             .await
-            .map_err(|error| {
-                let untaken = extracted
-                    .take()
-                    .map_or_else(Vec::new, |(members, _)| members);
+            .map_err(|(error, untaken)| {
+                let untaken = match untaken.map(|batch| batch.members) {
+                    Some(BatchMembers::Extracted { members, .. }) => members,
+                    Some(BatchMembers::Stale(_)) | None => Vec::new(),
+                };
                 CommitRefusal::new(error, untaken)
             })
     }
@@ -645,38 +635,60 @@ impl SpaceOperations {
             DerivationBatch::submitted(BatchMembers::Stale(ids), CommitGate::default()),
         )
         .await
+        .map_err(|(error, _)| error)
     }
 
+    /// Commit `batch` on the target's lane. A batch the registry refuses
+    /// before any lane takes it comes back with the refusal.
     async fn commit_derivation_batch(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         batch: DerivationBatch,
-    ) -> BatchAnswer {
+    ) -> Result<
+        Vec<DerivationMemberOutcome>,
+        (SpaceDerivationPortError, Option<Box<DerivationBatch>>),
+    > {
         let count = batch.len();
         if !(1..=MAX_DERIVATIONS_PER_RECORD).contains(&count) {
-            return Err(SpaceDerivationPortError::Refused(format!(
+            let error = SpaceDerivationPortError::Refused(format!(
                 "a derivation batch holds 1..={MAX_DERIVATIONS_PER_RECORD} memories, not {count}"
-            )));
+            ));
+            return Err((error, Some(Box::new(batch))));
         }
-        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        match self.submit(key, batch, JobClass::Background, None).await {
-            Ok(answer) => answer,
-            Err(error) => Err(self.port_refusal(target, error).await),
+        let key = match SlotKey::new(target.namespace(), target.space()) {
+            Ok(key) => key,
+            Err(error) => return Err((port_error(error), Some(Box::new(batch)))),
+        };
+        let (reply, answer) = LaneReply::channel();
+        let job = LaneJob::Write(WriteGroup::of(SlotWrite::Derivations(batch, reply)));
+        match self.enqueue(key, job, JobClass::Background, None).await {
+            Ok(wait) => match wait.answer(answer).await {
+                Ok(Ok(answer)) => answer.map_err(|error| (error, None)),
+                Ok(Err(error)) => Err((self.port_refusal(target, error).await, None)),
+                Err(_) => Err((
+                    port_error(OpError::Internal("space write ended unanswered".into())),
+                    None,
+                )),
+            },
+            Err(refused) => {
+                let (refusal, job) = refused.into_parts();
+                let batch = refused_batch(job).map(Box::new);
+                let error = match refusal {
+                    AdmissionRefusal::Closing => SpaceDerivationPortError::OwnerClosing,
+                    AdmissionRefusal::Refused(error) => self.port_refusal(target, error).await,
+                };
+                Err((error, batch))
+            }
         }
     }
 
-    /// How a worker hears a refused read or write of its space. Any refusal
-    /// once the registry is closing is the owner's shutdown, never the
-    /// work's failure. A space that no longer exists loses its hints and
-    /// derivation backlog.
+    /// How a worker hears a refused read or write of its space. A space that
+    /// no longer exists loses its hints and derivation backlog.
     pub async fn port_refusal(
         self: &Arc<Self>,
         target: SpaceDerivationTarget,
         error: OpError,
     ) -> SpaceDerivationPortError {
-        if self.registry.is_closing() {
-            return SpaceDerivationPortError::OwnerClosing;
-        }
         if !matches!(error, OpError::NotFound { what: "space", .. }) {
             return port_error(error);
         }
@@ -1132,7 +1144,7 @@ fn graph_document_changes(
 impl DerivationBatch {
     fn len(&self) -> usize {
         match &self.members {
-            BatchMembers::Extracted { count, .. } => *count,
+            BatchMembers::Extracted { members, .. } => members.len(),
             BatchMembers::Stale(ids) => ids.len(),
         }
     }
@@ -1196,10 +1208,7 @@ impl DerivationBatch {
         let mut planned = Vec::with_capacity(self.len());
         let gate = self.gate;
         let (extracted, mut questions, stale) = match self.members {
-            BatchMembers::Extracted { members, .. } => {
-                let (settlements, questions) = members.take().unwrap_or_default();
-                (settlements, questions, Vec::new())
-            }
+            BatchMembers::Extracted { members, questions } => (members, questions, Vec::new()),
             BatchMembers::Stale(ids) => (Vec::new(), Vec::new(), ids),
         };
         let vocabulary = if extracted.is_empty() {

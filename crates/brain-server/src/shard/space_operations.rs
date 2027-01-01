@@ -143,8 +143,8 @@ pub use registry::RegistrySample;
 pub use registry::SlotKey;
 pub use registry::SyncedFault;
 use registry::{
-    EventCursorBinding, ForegroundOrder, JobClass, LaneWait, LaneWork, PublishedRead, Slot,
-    SlotFault, SlotReadError, SlotSource, SpaceRegistry, SpaceWorkHints,
+    EventCursorBinding, ForegroundOrder, JobClass, LaneWait, LaneWork, PublishedRead, Refused,
+    Slot, SlotFault, SlotReadError, SlotSource, SpaceRegistry, SpaceWorkHints,
 };
 use retire::RetireJob;
 pub use statement_vectors::{
@@ -1374,14 +1374,14 @@ impl SpaceOperations {
     }
 
     /// Admit `job` to the lane of the space `key` names, behind every job
-    /// the lane already holds. A refusal drops `job` unanswered.
+    /// the lane already holds. A refusal hands `job` back unanswered.
     async fn enqueue(
         self: &Arc<Self>,
         key: SlotKey,
         job: LaneJob,
         class: JobClass,
         deadline: Option<Instant>,
-    ) -> Result<LaneWait<LaneJob>, OpError> {
+    ) -> Result<LaneWait<LaneJob>, Refused<LaneJob>> {
         self.stats.bind(self);
         self.lexical_publisher.bind(self);
         let until = match (class, deadline) {

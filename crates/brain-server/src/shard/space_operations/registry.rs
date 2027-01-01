@@ -78,6 +78,67 @@ pub use slot::{
     SlotReadError, SlotRetirement, SpaceSlot,
 };
 use summary::ClosingSummary;
+
+/// Why the registry refused work for a space before any lane took it.
+#[derive(Debug)]
+pub enum AdmissionRefusal {
+    /// The registry is closing with its shard: it admits nothing more.
+    Closing,
+    /// Any other refusal, with its cause.
+    Refused(OpError),
+}
+
+impl From<OpError> for AdmissionRefusal {
+    fn from(error: OpError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<Backpressure> for AdmissionRefusal {
+    fn from(refusal: Backpressure) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+impl From<AdmissionRefusal> for OpError {
+    fn from(refusal: AdmissionRefusal) -> Self {
+        match refusal {
+            AdmissionRefusal::Closing => unavailable("the shard's space registry is closed"),
+            AdmissionRefusal::Refused(error) => error,
+        }
+    }
+}
+
+/// Work the registry refused before any lane took it, handed back whole.
+pub struct Refused<J>(Box<(AdmissionRefusal, J)>);
+
+impl<J> Refused<J> {
+    fn new(refusal: impl Into<AdmissionRefusal>, work: J) -> Self {
+        Self(Box::new((refusal.into(), work)))
+    }
+
+    pub fn refusal(&self) -> &AdmissionRefusal {
+        &self.0 .0
+    }
+
+    pub fn into_parts(self) -> (AdmissionRefusal, J) {
+        *self.0
+    }
+}
+
+impl<J> std::fmt::Debug for Refused<J> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refused")
+            .field("refusal", self.refusal())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<J> From<Refused<J>> for OpError {
+    fn from(refused: Refused<J>) -> Self {
+        refused.into_parts().0.into()
+    }
+}
 pub use write_budget::WriteBudget;
 pub use write_lane::{
     BackgroundSeat, Backpressure, ForegroundOrder, JobClass, JobSeat, LaneAdmission, LaneRunner,
@@ -561,6 +622,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self.resolve(key, deadline, None, class)
             .await
             .map(|(_slot, published, _)| published)
+            .map_err(OpError::from)
     }
 
     /// Admit and count a query or worker reader. The published generation also
@@ -677,8 +739,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// it is cold, behind every job the lane already holds. When the lane has
     /// no driver this call starts one, which runs each job with `run` until
     /// the lane is empty; a running driver reaches the job itself. A refusal
-    /// drops `work` unanswered: the caller answers with the refusal. Once
-    /// admitted, the job runs even when its caller stops waiting.
+    /// hands `work` back unanswered with its [`AdmissionRefusal`]: the caller
+    /// answers with the refusal. Once admitted, the job runs even when its
+    /// caller stops waiting.
     ///
     /// A background job waits in line for the lane's background seat, served
     /// in arrival order, until its deadline or the lane's own limit,
@@ -698,10 +761,18 @@ impl<J: LaneWork> SpaceRegistry<J> {
         class: JobClass,
         deadline: Instant,
         run: F,
-    ) -> Result<LaneWait<J>, OpError>
+    ) -> Result<LaneWait<J>, Refused<J>>
     where
         F: LaneRunnerFactory<J>,
     {
+        macro_rules! admitted {
+            ($step:expr) => {
+                match $step {
+                    Ok(value) => value,
+                    Err(refusal) => return Err(Refused::new(refusal, work)),
+                }
+            };
+        }
         // A client write waits as long as its caller's deadline allows;
         // derived work never waits past the lane's own limit.
         let waits_until = match class {
@@ -714,20 +785,20 @@ impl<J: LaneWork> SpaceRegistry<J> {
             // A job waiting for its seat or its budget holds no publication,
             // so a delete or eviction ahead of it on the lane can close the
             // generation's records.
-            let (slot, _, _) = self.resolve(key, deadline, None, class).await?;
+            let (slot, _, _) = admitted!(self.resolve(key, deadline, None, class).await);
             let admit = match class {
                 JobClass::Background => {
                     // A seat handed on a lane the slot no longer owns is
                     // handed on there; the job lines up on the slot's lane.
                     match seat.take().filter(|seat| slot.lane().holds(seat)) {
                         Some(seat) => JobSeat::Background(seat),
-                        None => match slot.lane().request_background_seat()? {
+                        None => match admitted!(slot.lane().request_background_seat()) {
                             SeatRequest::Seated(seat) => JobSeat::Background(seat),
                             SeatRequest::Queued(ticket) => {
                                 #[cfg(test)]
                                 self.observe(LaneArrival::SeatLine);
                                 drop(slot);
-                                seat = Some(wait_in_line(ticket, waits_until).await?);
+                                seat = Some(admitted!(wait_in_line(ticket, waits_until).await));
                                 continue;
                             }
                         },
@@ -739,7 +810,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
                         reservation = self.write_budget.try_reserve(work.admission_bytes());
                         if reservation.is_none() {
                             if Instant::now() >= waits_until {
-                                return Err(slot.lane().budget_refusal().into());
+                                return Err(Refused::new(slot.lane().budget_refusal(), work));
                             }
                             if let Some(released) = self.write_budget.released_after(seen) {
                                 drop(slot);
@@ -751,8 +822,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     JobSeat::Foreground(reservation.take())
                 }
             };
-            let (admission, queued) = slot.lane().try_submit(work, admit, waits_until)?;
-            break (slot, admission, queued);
+            match slot.lane().try_admit(work, admit, waits_until) {
+                Ok((admission, queued)) => break (slot, admission, queued),
+                Err((refusal, work)) => return Err(Refused::new(refusal, work)),
+            }
         };
         #[cfg(test)]
         self.observe(LaneArrival::Lane(class));
@@ -1197,11 +1270,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
         released
     }
 
-    /// Whether [`Self::close`] has begun: the registry admits nothing more.
-    pub fn is_closing(&self) -> bool {
-        self.closing.load(Ordering::SeqCst)
-    }
-
     /// Stop admitting, wait for every lane to finish the writes it holds,
     /// then log the registry's summary and close every generation.
     pub async fn close(self: &Arc<Self>) {
@@ -1286,12 +1354,12 @@ impl<J: LaneWork> SpaceRegistry<J> {
         deadline: Instant,
         expected: Option<SpaceIdentity>,
         refused_as: JobClass,
-    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), OpError> {
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), AdmissionRefusal> {
         let resolved = self.resolve_resident(key, deadline, expected).await;
-        if let Err(OpError::SpaceWriteBackpressure {
+        if let Err(AdmissionRefusal::Refused(OpError::SpaceWriteBackpressure {
             cause: BackpressureCause::ResidencyFull,
             ..
-        }) = &resolved
+        })) = &resolved
         {
             self.metrics
                 .backpressure(refused_as, BackpressureCause::ResidencyFull);
@@ -1304,14 +1372,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
         key: SlotKey,
         deadline: Instant,
         expected: Option<SpaceIdentity>,
-    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), OpError> {
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), AdmissionRefusal> {
         let mut acquisition = ReadAcquisition::Warm;
         loop {
             let SlotTurn { slot, turn } = self.turn(key)?;
             match turn {
                 OpenTurn::Published(published) => {
                     if expected.is_some_and(|expected| expected != published.identity()) {
-                        return Err(OpError::TxnNotFound);
+                        return Err(AdmissionRefusal::Refused(OpError::TxnNotFound));
                     }
                     #[cfg(feature = "wal-crash-test-hooks")]
                     if fixtures::reopens(self.source.stores(), key, published.identity()) {
@@ -1322,9 +1390,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
                         }
                         drop(slot);
                         if !self.wait_for_room(seen, deadline).await {
-                            return Err(unavailable(
+                            return Err(AdmissionRefusal::Refused(unavailable(
                                 "a crash-test reopen waited past its deadline for the space's lane",
-                            ));
+                            )));
                         }
                         continue;
                     }
@@ -1344,31 +1412,36 @@ impl<J: LaneWork> SpaceRegistry<J> {
                 OpenTurn::Faulted(fault) => {
                     // A slot faulted by a custody loss answers the namespace's
                     // quarantine, which names the re-anchor that lifts it.
-                    self.source.stores().check_admission(key.namespace())?;
+                    self.source
+                        .stores()
+                        .check_admission(key.namespace())
+                        .map_err(OpError::from)?;
                     tracing::debug!(
                         request_id = %fault.request_id().0,
                         "space refused: its slot faulted"
                     );
-                    return Err(owner_faulted());
+                    return Err(AdmissionRefusal::Refused(owner_faulted()));
                 }
                 OpenTurn::RepairFaulted(detail) => {
                     // The latch holds until the shard restarts and replays:
                     // every caller, the first included, gets the same
                     // non-retryable answer.
                     tracing::debug!(detail = %detail, "space refused: its repair faulted");
-                    return Err(OpError::SpaceRepairFaulted { detail });
+                    return Err(AdmissionRefusal::Refused(OpError::SpaceRepairFaulted {
+                        detail,
+                    }));
                 }
                 OpenTurn::Closing => {
-                    return Err(OpError::Internal(
+                    return Err(AdmissionRefusal::Refused(OpError::Internal(
                         "an evicted space slot is still in the registry".into(),
-                    ))
+                    )))
                 }
                 OpenTurn::Retiring(retirement) => {
                     tracing::debug!(
                         request_id = %retirement.request_id().0,
                         "space refused: it is being deleted"
                     );
-                    return Err(space_retiring());
+                    return Err(AdmissionRefusal::Refused(space_retiring()));
                 }
                 OpenTurn::Reopen => {
                     let seen = self.signal.epoch();
@@ -1378,9 +1451,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     }
                     drop(slot);
                     if !self.wait_for_room(seen, deadline).await {
-                        return Err(unavailable(
+                        return Err(AdmissionRefusal::Refused(unavailable(
                             "a distrusted space waited past its deadline for its lane to idle",
-                        ));
+                        )));
                     }
                 }
             }
@@ -1457,14 +1530,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// The slot of `key`, created cold when absent, and the caller's next
     /// step. Deciding under the map lock means a slot removed from the map is
     /// never opened again.
-    fn turn(&self, key: SlotKey) -> Result<SlotTurn<J>, OpError> {
+    fn turn(&self, key: SlotKey) -> Result<SlotTurn<J>, AdmissionRefusal> {
         if let Some(refusal) = self.repair_fault_of(key) {
             tracing::debug!("space refused: its repair check failed earlier");
-            return Err(refusal);
+            return Err(refusal.into());
         }
         let mut slots = self.slots.lock();
         if self.closing.load(Ordering::SeqCst) {
-            return Err(unavailable("the shard's space registry is closed"));
+            return Err(AdmissionRefusal::Closing);
         }
         if let Some(slot) = slots.get(&key) {
             let turn = match slot.published() {
@@ -1477,7 +1550,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             });
         }
         if slots.len() >= self.bounds.map_entries() {
-            return Err(self.residency_full());
+            return Err(self.residency_full().into());
         }
         let lane = WriteLane::new(
             Arc::clone(&self.metrics),
@@ -1527,7 +1600,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         ticket: OpenTicket<Resident<J>>,
         deadline: Instant,
         expected: Option<SpaceIdentity>,
-    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), OpError> {
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), AdmissionRefusal> {
         let mut opener = Opener {
             registry: Arc::clone(self),
             key,
@@ -1546,14 +1619,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     self.signal.notify();
                     return Ok((slot, published));
                 }
-                Attempt::Failed(error) => {
+                Attempt::Failed(refusal) => {
                     self.signal.notify();
-                    return Err(error);
+                    return Err(refusal);
                 }
                 Attempt::Exhausted(waiting) => {
                     if !self.wait_for_room(seen, deadline).await {
                         drop(waiting);
-                        return Err(self.residency_full());
+                        return Err(self.residency_full().into());
                     }
                     opener = waiting;
                 }
@@ -1920,7 +1993,7 @@ enum Attempt<J: LaneWork> {
     Published(Arc<Slot<J>>, Arc<PublishedRead>),
     /// No room yet; the opener keeps the slot and may try again.
     Exhausted(Opener<J>),
-    Failed(OpError),
+    Failed(AdmissionRefusal),
 }
 
 impl<J: LaneWork> Opener<J> {
@@ -1928,9 +2001,9 @@ impl<J: LaneWork> Opener<J> {
     fn attempt(mut self) -> Attempt<J> {
         let opened = self.registry.open_blocking(self.key, self.expected);
         let Some(ticket) = self.ticket.take() else {
-            return Attempt::Failed(OpError::Internal(
-                "a space slot opener lost its ticket".into(),
-            ));
+            return Attempt::Failed(
+                OpError::Internal("a space slot opener lost its ticket".into()).into(),
+            );
         };
         match opened {
             Ok(opened) => {
@@ -1952,7 +2025,7 @@ impl<J: LaneWork> Opener<J> {
                     drop(published);
                     drop(publication);
                     self.registry.poll_draining();
-                    return Attempt::Failed(unavailable("the shard's space registry is closed"));
+                    return Attempt::Failed(AdmissionRefusal::Closing);
                 }
                 let published = published.signalled(Arc::clone(&self.registry.signal));
                 let slot = Arc::clone(&self.slot);
@@ -1973,11 +2046,11 @@ impl<J: LaneWork> Opener<J> {
             Err(OpenFailure::RepairFault(detail)) => {
                 ticket.repair_fault(detail.clone());
                 self.registry.remember_fault(self.key, &detail);
-                Attempt::Failed(OpError::SpaceRepairFaulted { detail })
+                Attempt::Failed(OpError::SpaceRepairFaulted { detail }.into())
             }
             Err(OpenFailure::Refused(error)) => {
                 self.ticket = Some(ticket);
-                Attempt::Failed(error)
+                Attempt::Failed(error.into())
             }
         }
     }
