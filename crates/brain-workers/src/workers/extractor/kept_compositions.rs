@@ -5,8 +5,14 @@
 //! here. The next attempt of the same memory resumes from them instead of
 //! calling the provider again, provided every input the composition read is
 //! unchanged: the derivation key, the source revision, the schema
-//! generation, the source context, the ingestion time, the known properties
-//! offered and the text. A changed input discards the kept results.
+//! generation, the source context, the ingestion time, the preceding turns
+//! and the text. A changed input discards the kept results.
+//!
+//! The known properties offered are the one input a resumed member carries
+//! rather than matches: it resumes with the offer its composition read, and
+//! the lane's offer check rereads the current cells before it commits, as it
+//! does for a member composed beside the writes that changed them. A member
+//! whose offer has gone stale is composed again there.
 //!
 //! The store holds at most its byte budget, charged per entry as the bytes
 //! the member's preparation reserves; the oldest entries leave first, and an
@@ -49,8 +55,8 @@ impl KeptComposition {
         }
     }
 
-    /// Whether `input` presents the composition with exactly the inputs
-    /// these results were produced from.
+    /// Whether `input` presents the composition with the inputs these
+    /// results were produced from, its offer of known properties aside.
     fn serves(&self, input: &ActiveDerivationInput) -> bool {
         let attempt = input.attempt();
         let kept = self.attempt.as_ref();
@@ -59,13 +65,18 @@ impl KeptComposition {
             && kept.schema_generation_id() == attempt.schema_generation_id()
             && kept.ingested_at() == attempt.ingested_at()
             && kept.source_context() == attempt.source_context()
-            && kept.known_properties() == attempt.known_properties()
             && kept.preceding_turns() == attempt.preceding_turns()
             && *self.text == **input.text()
     }
 
-    fn into_stages(self) -> (DetectedSpans, ComposedAssertions) {
-        (self.findings, self.composed)
+    fn into_stages(
+        self,
+    ) -> (
+        Arc<DerivationAttemptContext>,
+        DetectedSpans,
+        ComposedAssertions,
+    ) {
+        (self.attempt, self.findings, self.composed)
     }
 }
 
@@ -126,13 +137,18 @@ impl KeptCompositions {
         );
     }
 
-    /// The memory's kept results when `input` presents the same inputs they
-    /// were produced from. The entry leaves the store either way.
+    /// The memory's kept results, with the attempt that produced them, when
+    /// `input` presents the same inputs they were produced from. The entry
+    /// leaves the store either way.
     pub fn take(
         &mut self,
         target: SpaceDerivationTarget,
         input: &ActiveDerivationInput,
-    ) -> Option<(DetectedSpans, ComposedAssertions)> {
+    ) -> Option<(
+        Arc<DerivationAttemptContext>,
+        DetectedSpans,
+        ComposedAssertions,
+    )> {
         let kept = self.remove((target, input.memory_id()))?;
         kept.serves(input).then(|| kept.into_stages())
     }
@@ -279,6 +295,35 @@ mod tests {
         kept.keep(target(), finished(&input(1, 1)));
         assert!(kept.take(target(), &input(1, 2)).is_none());
         assert!(kept.take(target(), &input(1, 1)).is_none());
+        assert_eq!(kept.held, 0);
+    }
+
+    #[test]
+    fn a_changed_offer_resumes_the_kept_result_with_the_offer_it_read() {
+        use brain_core::nodes::{KnownProperties, KnownProperty};
+
+        let cell = |value| {
+            KnownProperties::new([
+                KnownProperty::new("Acme Corp", "contract price", Some(value)).unwrap(),
+            ])
+        };
+        let offering = |value| {
+            let input = input(1, 1);
+            ActiveDerivationInput::new(
+                input.attempt().clone().with_known_properties(cell(value)),
+                Arc::clone(input.text()),
+                input.namespace_name().to_owned(),
+                input.session_id(),
+                input.kind(),
+                input.subject(),
+            )
+        };
+        let mut kept = KeptCompositions::new(4 * entry_bytes());
+        kept.keep(target(), finished(&offering("$48,000")));
+        let (attempt, _, _) = kept
+            .take(target(), &offering("$45,000"))
+            .expect("a changed offer alone keeps the result");
+        assert_eq!(attempt.known_properties(), &cell("$48,000"));
         assert_eq!(kept.held, 0);
     }
 

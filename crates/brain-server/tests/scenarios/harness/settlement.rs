@@ -198,3 +198,47 @@ async fn generated_ingest_reaches_the_same_state_serially_and_in_a_pipeline() {
         );
     }
 }
+
+/// A stop while a memory's composition is in flight is the owner's
+/// shutdown, not the memory's failure: allowed one compose attempt, the
+/// memory stays queued through the restart, composes again once reopened
+/// and settles with its fact, and no write counts as failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_with_a_composition_in_flight_fails_no_write() {
+    let holder = "Sensor0000";
+    let text = format!("{holder} recorded mode0000 in sample 0.");
+    let fact = Fact::new(&text, "record mode", "state an operating mode")
+        .subject(Role::named(holder, Kind::Thing))
+        .object(Role::literal("mode0000"))
+        .at(Time::as_of("2025-01-01"))
+        .property(PROPERTY, Values::One);
+    let composition = Composition::new().fact(fact).name(holder, Kind::Thing);
+    let memory = Memory::new(text.clone()).said_on("2025-01-01");
+    let mut lab = Lab::boot(
+        Setup::default()
+            .without_generated_links()
+            .compose_attempts(1),
+    )
+    .await;
+    lab.record(&memory, &composition);
+    lab.composer.record(&text, composition.reply());
+    lab.composer.delay(&text, Duration::from_secs(3));
+    let ack = lab.encode(&memory).await;
+    tokio::time::timeout(WRITE_DEADLINE, async {
+        while lab.composer.calls_for(&text) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a provider call is in flight");
+
+    let mut lab = lab.pause().await.reopen().await;
+    lab.follow(ack).await;
+    let status = lab.status().await;
+    assert!(status.settled);
+    assert_eq!(status.failed_writes, 0);
+    assert_eq!(lab.composer.calls_for(&text), 2);
+    let entity = lab.entity(holder).await;
+    assert!(!lab.claims_of(entity.entity_id).await.is_empty());
+    lab.stop().await;
+}

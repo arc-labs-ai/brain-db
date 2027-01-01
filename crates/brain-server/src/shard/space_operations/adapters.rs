@@ -9,8 +9,9 @@ use brain_ops::embedding::embed_batch_reactor_safe;
 use brain_ops::handlers::embed_credential::{embedder_for, EmbedUse};
 use brain_ops::OpsContext;
 use brain_workers::workers::{
-    CommitGate, DerivationMemberOutcome, PortFuture, QuestionEmbeddings, SpaceDerivationInput,
-    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
+    CommitFuture, CommitGate, DerivationMemberOutcome, PortFuture, QuestionEmbeddings,
+    SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
+    SpaceDerivationTarget,
 };
 
 use super::SpaceOperations;
@@ -193,12 +194,13 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
 
     /// Commits the members as one derivation record of the target's
     /// generation, a background write of the space, answered in input order.
+    /// A batch refused before staging took its members hands them back.
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
         mut members: Vec<SpaceDerivationMember>,
         gate: CommitGate,
-    ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+    ) -> CommitFuture<'_> {
         Box::pin(async move {
             if let Some(ops) = &self.question_embedder {
                 embed_questions(ops, &self.owner, target, &mut members).await;

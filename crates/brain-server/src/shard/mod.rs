@@ -8728,11 +8728,15 @@ async fn shard_main_loop(
     for _ in 0..max_in_flight {
         let _ = permit_rx.recv_async().await;
     }
+    // Teardown mirrors boot: what started last stops first, and each part
+    // stops before what it depends on. The repair task and the receipt
+    // flush started with this loop; the workers started after the space
+    // registry they commit through, and drain through it before it closes;
+    // the classifier lanes they call started before both.
+    let _ = repair_stop.try_send(());
+    repair_task.await;
     receipt_flush.cancel().await;
     shard.receipts.flush().await;
-    shard.space_operations.clone().close().await;
-
-    // Drain workers and classifier responses before closing shard storage.
     let scheduler_drained = match shard.scheduler.take() {
         Some(scheduler) => match scheduler.shutdown().await {
             Ok(drained) => drained,
@@ -8743,9 +8747,8 @@ async fn shard_main_loop(
         },
         None => true,
     };
+    shard.space_operations.clone().close().await;
     shard.classifier_offload.drain().await;
-    let _ = repair_stop.try_send(());
-    repair_task.await;
 
     // Flush the lexical indexes and stop statement embedding before tearing down the WAL.
     //

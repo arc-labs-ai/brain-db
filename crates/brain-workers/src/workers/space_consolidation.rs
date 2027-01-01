@@ -978,6 +978,9 @@ async fn run_consolidation_pass(
                 retry.borrow_mut().forget(target);
                 report.health.push((target, SpaceHealth::Removed));
             }
+            // The owner is shutting down: the queue and its hint stay for the
+            // next start, and nothing counts as a fault.
+            SpaceEnd::Failed(SpaceDerivationPortError::OwnerClosing) => {}
             SpaceEnd::Failed(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
                 retry.borrow_mut().queue_full(target, now, retry_after_ms);
                 report.queue_full += 1;

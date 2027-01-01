@@ -61,8 +61,9 @@ use brain_storage::wal::{
 };
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::{
-    CommitGate, DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
-    SpaceDerivationMember, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
+    CommitGate, CommitRefusal, DerivationMemberOutcome, SpaceDerivationCommitted,
+    SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPortError, SpaceDerivationStages,
+    SpaceDerivationTarget,
 };
 
 use redb::ReadableTable;
@@ -117,9 +118,33 @@ pub struct DerivationBatch {
 }
 
 enum BatchMembers {
-    /// Extracted members, each with the questions it answers (HyPE).
-    Extracted(Vec<SpaceDerivationMember>, Vec<Vec<HypeQuestion>>),
+    /// `count` extracted members, each with the questions it answers (HyPE).
+    Extracted {
+        members: ExtractedMembers,
+        count: usize,
+    },
     Stale(Vec<MemoryId>),
+}
+
+/// Extracted members and their questions, shared by a batch and its
+/// submitter. Staging takes them when the batch runs; a batch refused before
+/// it runs leaves them for the submitter to take back. Whichever takes them
+/// first holds them; the other finds none.
+#[derive(Clone)]
+struct ExtractedMembers(Arc<parking_lot::Mutex<Option<StagedInput>>>);
+
+type StagedInput = (Vec<SpaceDerivationMember>, Vec<Vec<HypeQuestion>>);
+
+impl ExtractedMembers {
+    fn new(members: Vec<SpaceDerivationMember>, questions: Vec<Vec<HypeQuestion>>) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(Some((
+            members, questions,
+        )))))
+    }
+
+    fn take(&self) -> Option<StagedInput> {
+        self.0.lock().take()
+    }
 }
 
 impl DerivationBatch {
@@ -581,21 +606,33 @@ impl SpaceOperations {
     /// [`MAX_DERIVATION_RECORD_BYTES`] ends the answer: it and the members after
     /// it stay queued. A first member over that limit on its own is refused and
     /// ends the answer. A memory no longer active settles only its queue row.
+    /// A refusal of the whole batch that comes before staging takes the
+    /// members hands them back: a full lane, a batch that waited past its
+    /// deadline, a closed space.
     pub async fn commit_derivations(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         members: Vec<SpaceDerivationMember>,
         gate: CommitGate,
-    ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
+    ) -> Result<Vec<DerivationMemberOutcome>, CommitRefusal> {
         let width = self
             .statement_vector_settings()
             .map(|settings| settings.width());
         let questions = hype_questions(&members, width);
-        self.commit_derivation_batch(
-            target,
-            DerivationBatch::submitted(BatchMembers::Extracted(members, questions), gate),
-        )
-        .await
+        let count = members.len();
+        let extracted = ExtractedMembers::new(members, questions);
+        let batch = BatchMembers::Extracted {
+            members: extracted.clone(),
+            count,
+        };
+        self.commit_derivation_batch(target, DerivationBatch::submitted(batch, gate))
+            .await
+            .map_err(|error| {
+                let untaken = extracted
+                    .take()
+                    .map_or_else(Vec::new, |(members, _)| members);
+                CommitRefusal::new(error, untaken)
+            })
     }
 
     pub async fn commit_stale_derivations(
@@ -628,13 +665,18 @@ impl SpaceOperations {
         }
     }
 
-    /// How a worker hears a refused read or write of its space. A space that
-    /// no longer exists loses its hints and derivation backlog.
+    /// How a worker hears a refused read or write of its space. Any refusal
+    /// once the registry is closing is the owner's shutdown, never the
+    /// work's failure. A space that no longer exists loses its hints and
+    /// derivation backlog.
     pub async fn port_refusal(
         self: &Arc<Self>,
         target: SpaceDerivationTarget,
         error: OpError,
     ) -> SpaceDerivationPortError {
+        if self.registry.is_closing() {
+            return SpaceDerivationPortError::OwnerClosing;
+        }
         if !matches!(error, OpError::NotFound { what: "space", .. }) {
             return port_error(error);
         }
@@ -1090,7 +1132,7 @@ fn graph_document_changes(
 impl DerivationBatch {
     fn len(&self) -> usize {
         match &self.members {
-            BatchMembers::Extracted(settlements, _) => settlements.len(),
+            BatchMembers::Extracted { count, .. } => *count,
             BatchMembers::Stale(ids) => ids.len(),
         }
     }
@@ -1154,7 +1196,10 @@ impl DerivationBatch {
         let mut planned = Vec::with_capacity(self.len());
         let gate = self.gate;
         let (extracted, mut questions, stale) = match self.members {
-            BatchMembers::Extracted(settlements, questions) => (settlements, questions, Vec::new()),
+            BatchMembers::Extracted { members, .. } => {
+                let (settlements, questions) = members.take().unwrap_or_default();
+                (settlements, questions, Vec::new())
+            }
             BatchMembers::Stale(ids) => (Vec::new(), Vec::new(), ids),
         };
         let vocabulary = if extracted.is_empty() {

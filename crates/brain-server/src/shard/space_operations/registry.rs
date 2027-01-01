@@ -1197,6 +1197,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
         released
     }
 
+    /// Whether [`Self::close`] has begun: the registry admits nothing more.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
     /// Stop admitting, wait for every lane to finish the writes it holds,
     /// then log the registry's summary and close every generation.
     pub async fn close(self: &Arc<Self>) {

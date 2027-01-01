@@ -22,6 +22,43 @@ use brain_metadata::{CommittedObjects, DerivationUsage, DerivedCounts, SpaceStat
 pub type PortFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SpaceDerivationPortError>> + 'a>>;
 
+/// A batch commit's answer: an outcome per member of the answered prefix, or
+/// the refusal of the whole batch with the members the owner did not take.
+pub type CommitFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<DerivationMemberOutcome>, CommitRefusal>> + 'a>>;
+
+/// The owner's refusal of a whole batch. Members it refused before staging
+/// took them come back unchanged, so their finished stage results are kept
+/// for their next attempt; members it took, or lost with a stopped step,
+/// do not.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct CommitRefusal {
+    error: SpaceDerivationPortError,
+    untaken: Vec<SpaceDerivationMember>,
+}
+
+impl CommitRefusal {
+    pub fn new(error: SpaceDerivationPortError, untaken: Vec<SpaceDerivationMember>) -> Self {
+        Self { error, untaken }
+    }
+
+    pub fn error(&self) -> &SpaceDerivationPortError {
+        &self.error
+    }
+
+    pub fn into_parts(self) -> (SpaceDerivationPortError, Vec<SpaceDerivationMember>) {
+        (self.error, self.untaken)
+    }
+}
+
+impl From<SpaceDerivationPortError> for CommitRefusal {
+    /// A refusal that hands no member back.
+    fn from(error: SpaceDerivationPortError) -> Self {
+        Self::new(error, Vec::new())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpaceDerivationTarget {
     namespace: NamespaceId,
@@ -261,6 +298,10 @@ pub enum SpaceDerivationPortError {
     QueueFull { retry_after_ms: u32 },
     #[error("space no longer exists")]
     SpaceGone,
+    /// The owner is shutting down; nothing was read or written, the work
+    /// stays queued, and the same call is admitted after the next start.
+    #[error("the space's owner is shutting down")]
+    OwnerClosing,
     #[error("memory {memory_id:032x} is missing a derivation contributor subject")]
     MissingContributor { memory_id: u128 },
     #[error("space derivation refused: {0}")]
@@ -469,15 +510,23 @@ impl SpaceDerivationMember {
     }
 
     /// A member resuming from the completed stage results an earlier attempt
-    /// produced from the same inputs.
+    /// of `input` produced: `attempt` is that attempt, carrying the known
+    /// properties its composition was offered, which the lane's offer check
+    /// validates against the current cells before the member commits.
     pub fn resumed(
         input: &ActiveDerivationInput,
+        attempt: Arc<DerivationAttemptContext>,
         findings: DetectedSpans,
         composed: ComposedAssertions,
     ) -> Result<Self, SpaceDerivationPortError> {
         input.require_contributor()?;
+        if attempt.key() != input.attempt.key() {
+            return Err(SpaceDerivationPortError::Refused(
+                "kept stage results belong to another derivation".into(),
+            ));
+        }
         Ok(Self {
-            attempt: Arc::clone(&input.attempt),
+            attempt,
             stages: SpaceDerivationStages::Completed { findings, composed },
             question_embeddings: None,
             usage: None,
@@ -669,7 +718,7 @@ pub trait SpaceDerivationPort {
         target: SpaceDerivationTarget,
         members: Vec<SpaceDerivationMember>,
         gate: CommitGate,
-    ) -> PortFuture<'_, Vec<DerivationMemberOutcome>>;
+    ) -> CommitFuture<'_>;
     /// Settle the still-inactive prefix of a stale batch, subject to the same
     /// bounds as a derivation batch. The first reactivated memory and the
     /// suffix stay queued for another load.

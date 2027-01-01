@@ -57,7 +57,7 @@ use brain_extractors::framework::assertion_stages::{
 use brain_metadata::{DerivedCounts, SubjectId, MAX_DERIVATIONS_PER_RECORD};
 use brain_workers::extractor::ExtractorRetryPolicy;
 use brain_workers::workers::{
-    CommitGate, DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted,
+    CommitFuture, CommitGate, DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted,
     SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
     SpaceDerivationStages, SpaceDerivationTarget,
 };
@@ -395,7 +395,7 @@ mod support {
             target: SpaceDerivationTarget,
             members: Vec<SpaceDerivationMember>,
             _gate: CommitGate,
-        ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+        ) -> CommitFuture<'_> {
             Box::pin(async move {
                 let seen = members
                     .iter()
@@ -405,7 +405,7 @@ mod support {
                     .borrow_mut()
                     .push(Call::CommitBatch(target, seen));
                 if let Some(error) = self.commit_errors.borrow_mut().pop_front() {
-                    return Err(error);
+                    return Err(error.into());
                 }
                 let mut outcomes = Vec::with_capacity(members.len());
                 for member in members {
@@ -441,7 +441,7 @@ mod support {
                     outcomes.push(Self::committed());
                 }
                 if let Some(error) = self.lost_answer.borrow_mut().take() {
-                    return Err(error);
+                    return Err(error.into());
                 }
                 Ok(outcomes)
             })
