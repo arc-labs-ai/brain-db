@@ -4,7 +4,9 @@
 use brain_core::nodes::assertion_derivation::{
     DerivationAttemptContext, DerivationGeneration, DerivationKey,
 };
-use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPort as _};
+use brain_workers::workers::{
+    DerivationMemberOutcome, SpaceDerivationPort as _, SpaceDerivationPortError,
+};
 
 use super::super::adapters::SpaceDerivationAdapter;
 use super::derivation::{commit_alone, commit_until_settled, encode, target};
@@ -106,5 +108,45 @@ fn a_superseded_attempt_answers_stale_while_the_rest_of_its_batch_commits() {
             .is_empty());
         assert_eq!(owner.watermark.load(), next);
         owner.close().await;
+    });
+}
+
+/// A batch arriving once the owner is closing is refused as the owner's
+/// shutdown, typed apart from a fault, with every member handed back
+/// untaken and its memory still queued.
+#[test]
+fn a_closing_owner_refuses_a_batch_as_shutdown_and_hands_its_members_back() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        encode(&fixture, &owner, &drain, 1, 2).await;
+        let first = target(&fixture, fixture.first);
+        let member = AssertionFixture::PERSON
+            .load(&owner, first, fixture.memory(1))
+            .await;
+        owner.clone().close().await;
+
+        let refusal = owner
+            .clone()
+            .commit_derivations(
+                first,
+                vec![member],
+                brain_workers::workers::CommitGate::default(),
+            )
+            .await
+            .unwrap_err();
+        let (error, untaken) = refusal.into_parts();
+        assert!(
+            matches!(error, SpaceDerivationPortError::OwnerClosing),
+            "{error:?}"
+        );
+        assert_eq!(
+            untaken
+                .iter()
+                .map(|member| member.memory_id())
+                .collect::<Vec<_>>(),
+            [fixture.memory(1)]
+        );
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
     });
 }

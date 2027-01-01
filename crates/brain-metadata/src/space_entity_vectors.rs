@@ -2385,6 +2385,42 @@ mod tests {
     }
 
     #[test]
+    fn stored_vectors_read_while_a_later_frame_is_still_being_appended() {
+        let f = fixture();
+        create(&f, 0x41, "Alice Johnson", Some(ALICE), 2);
+        create(&f, 0x42, "Acme Corporation", None, 3);
+        let entries: Vec<_> = queue(&f, &keys())
+            .into_iter()
+            .zip([0.1, 0.2])
+            .map(|(c, seed)| request(c).into_entry(MODEL, &vector(seed)).unwrap())
+            .collect();
+        let sealed = record(1, entries).seal(&keys()).unwrap();
+        commit(&f, &sealed, &keys(), 20).unwrap();
+        let segment = pointer(&f, entity_id(0x41)).unwrap().pointer.segment;
+        let path = f.frames.vector_segment(segment);
+        // A writer mid-append has put a frame's nonce and part of its length
+        // on disk, and no record names that frame yet.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            &[7; brain_storage::frames::FRAME_NONCE_BYTES + 2],
+        )
+        .unwrap();
+        drop(file);
+
+        let rows = rows(&f, &keys());
+        assert_eq!(
+            rows.iter().map(|row| row.entity).collect::<Vec<_>>(),
+            [entity_id(0x41), entity_id(0x42)]
+        );
+        assert_eq!(rows[0].vector, vector(0.1));
+        assert_eq!(rows[1].vector, vector(0.2));
+    }
+
+    #[test]
     fn space_entity_vectors_apply_stores_frames_and_removes_queue_rows() {
         let f = fixture();
         create(&f, 0x41, "Alice Johnson", Some(ALICE), 2);

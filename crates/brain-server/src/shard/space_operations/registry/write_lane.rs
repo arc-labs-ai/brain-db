@@ -696,6 +696,17 @@ impl<J: LaneWork> WriteLane<J> {
         seat: JobSeat,
         deadline: Instant,
     ) -> Result<(LaneAdmission, QueuedJob), Backpressure> {
+        self.try_admit(work, seat, deadline)
+            .map_err(|(refusal, _work)| refusal)
+    }
+
+    /// [`Self::try_submit`], handing `work` back with its refusal.
+    pub fn try_admit(
+        &self,
+        work: J,
+        seat: JobSeat,
+        deadline: Instant,
+    ) -> Result<(LaneAdmission, QueuedJob), (Backpressure, J)> {
         let priority = match &seat {
             JobSeat::Foreground(_) => Priority::Foreground(work.foreground_order()),
             JobSeat::Background(_) => Priority::Background,
@@ -709,10 +720,13 @@ impl<J: LaneWork> WriteLane<J> {
             JobSeat::Background(seat) => {
                 if !self.holds(&seat) {
                     drop(seat);
-                    return Err(self.refusal(
-                        class,
-                        BackpressureCause::QueueFull,
-                        self.queued().saturating_add(1),
+                    return Err((
+                        self.refusal(
+                            class,
+                            BackpressureCause::QueueFull,
+                            self.queued().saturating_add(1),
+                        ),
+                        work,
                     ));
                 }
                 seat.admit();
@@ -730,9 +744,12 @@ impl<J: LaneWork> WriteLane<J> {
         };
         // The receiver lives as long as the lane, so an unbounded send
         // always finds room; the jobs' reservations bound what it holds.
-        if self.tx.send(job).is_err() {
+        if let Err(unsent) = self.tx.send(job) {
             self.release(class);
-            return Err(self.refusal(class, BackpressureCause::QueueFull, self.queued() + 1));
+            return Err((
+                self.refusal(class, BackpressureCause::QueueFull, self.queued() + 1),
+                unsent.0.work,
+            ));
         }
         let admission = if self.running.swap(true, Ordering::SeqCst) {
             LaneAdmission::DriverRunning

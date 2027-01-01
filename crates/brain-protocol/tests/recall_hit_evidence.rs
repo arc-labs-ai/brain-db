@@ -945,6 +945,40 @@ fn generated_set(members: Vec<(usize, Option<usize>)>, unlisted: u32, deadline: 
     .unwrap()
 }
 
+/// A budget too small for any set's reservation, 0 included, yields the
+/// empty listing, which the frame omits from the wire: the response encodes
+/// exactly as one that read no sets.
+#[test]
+fn a_budget_below_every_set_reservation_yields_sets_absent_from_the_wire() {
+    let sets = vec![generated_set(vec![(2, Some(0))], 1, false)];
+    for budget in [0, 1, 2] {
+        let fitted = Sets::fitted(sets.clone(), budget);
+        assert!(fitted.is_empty(), "budget {budget} kept a set");
+        assert_eq!(
+            ResponseBody::Recall(frame(vec![hit(7)], fitted)).encode(),
+            ResponseBody::Recall(frame(vec![hit(7)], Sets::default())).encode(),
+        );
+    }
+    assert!(Sets::fitted(Vec::new(), 0).is_empty());
+}
+
+/// A payload limit with room for the listing alone, but not its `sets` key,
+/// still lists a short prefix and keeps the frame within the limit.
+#[test]
+fn a_frame_fitted_at_the_exact_listing_budget_charges_the_sets_key() {
+    let sets = vec![generated_set(vec![(2, Some(0)); 6], 0, false)];
+    let open = encoded_len(&frame(vec![hit(7)], Sets::default()));
+    let limit = open + encoded_len(&Sets::new(sets.clone()));
+    let mut fitted = frame(vec![hit(7)], Sets::default());
+    fitted.fit_sets(sets.clone(), limit);
+    assert!(encoded_len(&fitted) <= limit);
+    assert_eq!(fitted.sets.len(), 1);
+    assert!(encoded_len(&fitted.sets) < encoded_len(&Sets::new(sets)));
+    assert_eq!(fitted.sets[0].truncation(), Some(SetTruncationWire::Budget));
+    let bytes = ResponseBody::Recall(fitted.clone()).encode();
+    assert_eq!(decode_frame(&bytes).sets, fitted.sets);
+}
+
 fn generated_sets() -> impl proptest::strategy::Strategy<Value = Vec<SetView>> {
     use proptest::prelude::*;
     prop::collection::vec(
@@ -961,7 +995,8 @@ fn generated_sets() -> impl proptest::strategy::Strategy<Value = Vec<SetView>> {
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
-    /// Fitting never exceeds the budget, keeps a prefix of the sets, each
+    /// Fitting never exceeds the budget (the empty listing is omitted from
+    /// the wire and costs nothing), keeps a prefix of the sets, each
     /// set's total and a prefix of its members and their occurrences, keeps
     /// every member's quote among its listed occurrences, and marks a set
     /// exactly when its listing is short.
@@ -971,7 +1006,7 @@ proptest::proptest! {
         budget in 0usize..6_000,
     ) {
         let fitted = Sets::fitted(sets.clone(), budget);
-        proptest::prop_assert!(encoded_len(&fitted) <= budget);
+        proptest::prop_assert!(fitted.is_empty() || encoded_len(&fitted) <= budget);
         proptest::prop_assert!(fitted.len() <= sets.len());
         for (kept, whole) in fitted.iter().zip(&sets) {
             proptest::prop_assert_eq!(kept.holder(), whole.holder());
@@ -998,6 +1033,22 @@ proptest::proptest! {
         // Decoding re-checks every count and quote the fitting kept.
         let bytes = ResponseBody::Recall(frame(vec![hit(7)], fitted.clone())).encode();
         proptest::prop_assert_eq!(decode_frame(&bytes).sets, fitted);
+    }
+
+    /// A frame fitted to a payload limit stays within it, its `sets` key
+    /// included, and a limit that holds the whole frame keeps every set.
+    #[test]
+    fn a_frame_fitted_to_its_payload_limit_stays_within_it(
+        sets in generated_sets(),
+        room in 0usize..6_000,
+    ) {
+        let whole = frame(vec![hit(7)], Sets::new(sets.clone()));
+        let mut fitted = frame(vec![hit(7)], Sets::default());
+        fitted.fit_sets(sets.clone(), encoded_len(&whole));
+        proptest::prop_assert_eq!(&fitted, &whole);
+        let limit = encoded_len(&frame(vec![hit(7)], Sets::default())) + room;
+        fitted.fit_sets(sets, limit);
+        proptest::prop_assert!(encoded_len(&fitted) <= limit);
     }
 
     /// A budget the sets fit within changes nothing.

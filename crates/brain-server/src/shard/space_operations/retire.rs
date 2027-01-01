@@ -126,7 +126,8 @@ pub async fn delete_space(
         .map_err(OpError::from)?;
     let admitted = operations
         .enqueue(key, LaneJob::Retire(job), JobClass::Foreground, None)
-        .await;
+        .await
+        .map_err(OpError::from);
     let wait = match admitted {
         Ok(wait) => wait,
         Err(OpError::NotFound { what: "space", .. }) if operations.registry.is_retiring(key) => {

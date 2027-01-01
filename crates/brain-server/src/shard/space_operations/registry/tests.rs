@@ -674,6 +674,55 @@ fn a_background_job_waits_for_the_background_seat() {
     });
 }
 
+/// A background write waiting for its lane's seat when the shard's teardown
+/// begins is admitted and answered, never refused as closing: teardown stops
+/// the workers, which wait for their writes, before it closes the registry.
+#[test]
+fn teardown_answers_a_background_write_waiting_for_its_seat() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 15));
+        let long = Duration::from_secs(10);
+        drop(
+            registry
+                .published(a, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
+        hold_background(&registry, a, within(long));
+        let mut waiting = Box::pin(registry.submit(
+            a,
+            HeldWrite,
+            JobClass::Background,
+            within(long),
+            |_slot, _job: HeldWrite| async {},
+        ));
+        assert!(futures_lite::future::poll_once(&mut waiting)
+            .await
+            .is_none());
+        // The job ahead finishes and hands the seat to the waiting write.
+        run_writes(&registry, a).await;
+        for part in crate::shard::ShardPart::teardown_order() {
+            match part {
+                crate::shard::ShardPart::Workers => {
+                    let answered = waiting.as_mut().await;
+                    assert!(
+                        answered.is_ok(),
+                        "the waiting write was refused: {:?}",
+                        answered.err()
+                    );
+                    finish_writes(&registry, a).await;
+                }
+                crate::shard::ShardPart::SpaceRegistry => registry.close().await,
+                crate::shard::ShardPart::ClassifierLanes
+                | crate::shard::ShardPart::ReceiptFlush
+                | crate::shard::ShardPart::RepairTask => {}
+            }
+        }
+    });
+}
+
 #[test]
 fn a_background_seat_held_past_the_deadline_is_refused_queue_full() {
     let fixture = Fixture::new(1);
@@ -697,7 +746,8 @@ fn a_background_seat_held_past_the_deadline_is_refused_queue_full() {
                     within(Duration::from_millis(1)),
                     |_slot, _job: HeldWrite| async {},
                 )
-                .await,
+                .await
+                .map_err(OpError::from),
         );
         assert!(matches!(
             error,
@@ -2059,7 +2109,7 @@ fn a_repair_faulted_space_is_answered_from_its_record_without_a_slot() {
         assert!(registry.slot(key).is_none(), "the record replaces the slot");
         for _ in 0..3 {
             match registry.turn(key) {
-                Err(OpError::SpaceRepairFaulted { detail }) => {
+                Err(AdmissionRefusal::Refused(OpError::SpaceRepairFaulted { detail })) => {
                     assert_eq!(detail, "records ahead of the WAL");
                 }
                 Err(other) => panic!("unexpected refusal {other:?}"),

@@ -155,7 +155,7 @@ use brain_planner::executor::context::NamespaceStores;
 use futures_lite::future::block_on;
 
 mod commit_scheduler;
-mod kept_compositions;
+mod member_states;
 mod offer_check;
 mod space_metrics;
 mod space_permits;
@@ -168,7 +168,7 @@ use brain_core::derivation_order::OriginKey;
 use brain_core::retry_backoff::RetryBackoff;
 use brain_llm::providers::limiter::ProviderSlots;
 use commit_scheduler::CommitScheduler;
-use kept_compositions::{KeptComposition, KeptCompositions};
+use member_states::{KeptComposition, MemberStates};
 use offer_check::{
     mark_restated, offer_is_stale, reads_offer, replaces_first, uncited_restatements, MemoryWords,
 };
@@ -336,9 +336,11 @@ pub struct ExtractorWorker {
     /// the next attempt becomes due. The map is bounded by construction.
     apply_failures: Mutex<HashMap<MemoryId, ApplyFailureState>>,
     space_retries: Mutex<SpaceRetries>,
-    /// Finished compositions of members prepared but not committed; their
-    /// next attempt resumes from them while its inputs are unchanged.
-    kept_compositions: Mutex<KeptCompositions>,
+    /// Each member's state between its queue row and its commit: one
+    /// preparation at a time, and the finished compositions of members
+    /// prepared but not committed, which their next attempt resumes from
+    /// while its inputs are unchanged.
+    member_states: Mutex<MemberStates>,
     /// Classifier cursors and results for still-queued memories. Capacity follows the
     /// configured wake queue; fresh work waits when every slot holds pending
     /// progress, so incomplete state is never evicted.
@@ -645,9 +647,7 @@ impl ExtractorWorker {
             entity_disambiguator: None,
             apply_failures: Mutex::new(HashMap::new()),
             space_retries: Mutex::new(SpaceRetries::default()),
-            kept_compositions: Mutex::new(KeptCompositions::new(
-                bounds.derivation_preparation_bytes,
-            )),
+            member_states: Mutex::new(MemberStates::new(bounds.derivation_preparation_bytes)),
             classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
             last_llm_success_unix_nanos: AtomicU64::new(0),
             rebuild_deps: None,
@@ -1335,7 +1335,7 @@ impl SpacePhaseReport {
                 self.note_queue_full(*retry_after_ms)
             }
             SpaceDerivationPortError::SpaceGone => {}
-            SpaceDerivationPortError::NoCredential(_) => {
+            SpaceDerivationPortError::NoCredential(_) | SpaceDerivationPortError::OwnerClosing => {
                 debug!(
                     target: "brain_workers::extractor",
                     %error,
@@ -1669,8 +1669,16 @@ fn note_space_error(
         }
         SpaceDerivationPortError::SpaceGone => {
             worker.space_retries.lock().forget_target(target);
-            worker.kept_compositions.lock().forget_target(target);
+            worker.member_states.lock().forget_target(target);
             worker.space_backoff.lock().forget(target);
+        }
+        SpaceDerivationPortError::OwnerClosing => {
+            debug!(
+                target: "brain_workers::extractor",
+                namespace = target.namespace().raw(),
+                space = %target.space().0,
+                "exact-space derivation stopped: the owner is shutting down",
+            );
         }
         error @ SpaceDerivationPortError::NoCredential(_) => {
             let delay_ms = worker
@@ -2494,7 +2502,12 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
     }
 
     /// Queue the row's ordered receiver and return its preparation task.
-    /// `None` when the space's settlement has already stopped.
+    /// `None` when the space's settlement has already stopped. A preparation
+    /// not yet admitted is cancelled when settlement stops or the horizon
+    /// passes, its memory left queued. One already admitted when settlement
+    /// stops runs on under the horizon's cancellation, and its finished stage
+    /// results are kept for the memory's next attempt: provider work an
+    /// attempt started is never discarded for a lane that ended.
     fn launch<'s>(
         &'s self,
         lane: &Rc<SpaceLane>,
@@ -2509,18 +2522,40 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let lane = Rc::clone(lane);
         Some(Box::pin(async move {
             let admitted = Cell::new(None);
-            let result = async {
-                answer.closed().await;
-                None
-            }
-            .or(async {
-                self.cancelled_at_horizon(&admitted).await;
-                None
-            })
-            .or(async { Some(self.prepare(&lane, input, &admitted).await) })
-            .await;
-            if let Some(result) = result {
-                let _ = answer.send(result);
+            let mut preparing = std::pin::pin!(self.prepare(&lane, Rc::clone(&input), &admitted));
+            let settled = {
+                let stopped = std::pin::pin!(async {
+                    answer.closed().await;
+                    false
+                }
+                .or(async {
+                    self.cancelled_at_horizon(&admitted).await;
+                    true
+                }));
+                match futures_util::future::select(preparing.as_mut(), stopped).await {
+                    futures_util::future::Either::Left((result, _)) => Ok(result),
+                    futures_util::future::Either::Right((horizon, _)) => Err(horizon),
+                }
+            };
+            let closed = match settled {
+                Ok(result) => {
+                    if let Err(result) = answer.send(result) {
+                        self.keep_unsettled(lane.target, &input, result);
+                    }
+                    return;
+                }
+                Err(horizon) => !horizon,
+            };
+            if closed && admitted.get().is_some() {
+                let finished = async { Some(preparing.await) }
+                    .or(async {
+                        self.cancelled_at_horizon(&admitted).await;
+                        None
+                    })
+                    .await;
+                if let Some(result) = finished {
+                    self.keep_unsettled(lane.target, &input, result);
+                }
             }
         }))
     }
@@ -2661,11 +2696,18 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         if self.admission_closed() || lane.admission.is_closed() {
             return SpaceTaskResult::Deferred;
         }
+        let target = lane.target;
+        // A later load of a member whose preparation still runs leaves it
+        // queued.
+        let Some(preparation) =
+            MemberStates::prepare(&self.worker.member_states, target, input.memory_id())
+        else {
+            return SpaceTaskResult::Skipped;
+        };
         admitted.set(Some(Instant::now()));
         if let Err(error) = input.require_contributor() {
             return SpaceTaskResult::Fault(error);
         }
-        let target = lane.target;
         let reservation = {
             let mut retries = self.worker.space_retries.lock();
             match retries.admit(target, input.memory_id()) {
@@ -2680,11 +2722,11 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         };
         let launched_at = (self.now)();
         // The stage state belongs only to admitted work.
-        let kept = self.worker.kept_compositions.lock().take(target, &input);
+        let kept = preparation.resume(&input);
         let resumed = kept.is_some();
         let verdict = match kept {
-            Some((findings, composed)) => {
-                SpaceDerivationMember::resumed(&input, findings, composed)
+            Some((attempt, findings, composed)) => {
+                SpaceDerivationMember::resumed(&input, attempt, findings, composed)
                     .map_or_else(SpaceVerdict::Fault, |member| {
                         SpaceVerdict::Settle(Box::new(member))
                     })
@@ -3012,10 +3054,17 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         {
             settled = Ok(SpaceProgress::Blocked);
         }
+        // An offer refresh still composing finishes unless the worker stops;
+        // its chosen composition is kept like every other unsettled result.
+        let refreshing = match refreshing {
+            Some(pending) if !self.ctx.is_shutdown() => Some(pending.finish().await),
+            Some(pending) => Some(pending.original),
+            None => None,
+        };
         for settle in ready
             .into_iter()
             .chain(refreshed)
-            .chain(refreshing.map(|pending| pending.original))
+            .chain(refreshing)
             .chain(scheduler.take_all())
         {
             keep_member(self.worker, lane.target, &settle.input, settle.member);
@@ -3064,7 +3113,7 @@ fn keep_member(
     member: SpaceDerivationMember,
 ) {
     if let Some((attempt, findings, composed)) = member.into_completed() {
-        worker.kept_compositions.lock().keep(
+        worker.member_states.lock().keep(
             target,
             KeptComposition::new(attempt, Arc::clone(input.text()), findings, composed),
         );
@@ -4168,11 +4217,22 @@ async fn commit_space_round<'a>(
         report.batches += 1;
         let outcomes = match port.commit_batch(target, members, gate.clone()).await {
             Ok(outcomes) => outcomes,
-            Err(error) => {
-                let outcome = if matches!(error, SpaceDerivationPortError::QueueFull { .. }) {
-                    TimingOutcome::Deferred
-                } else {
-                    TimingOutcome::Failed
+            Err(refusal) => {
+                let (error, untaken) = refusal.into_parts();
+                // The members the owner hands back untaken keep their finished
+                // stage results for their next attempt, whatever the refusal.
+                for member in untaken {
+                    if let Some((input, _, _, _)) = pending
+                        .iter()
+                        .find(|(input, _, _, _)| input.memory_id() == member.memory_id())
+                    {
+                        keep_member(worker, target, input, member);
+                    }
+                }
+                let outcome = match error {
+                    SpaceDerivationPortError::QueueFull { .. }
+                    | SpaceDerivationPortError::OwnerClosing => TimingOutcome::Deferred,
+                    _ => TimingOutcome::Failed,
                 };
                 let at = Instant::now();
                 for (_, _, timing, _) in &mut pending {
@@ -17187,9 +17247,10 @@ define kind audit_entry {
         use crate::worker::Worker;
         use crate::workers::space_backoff::{NO_CREDENTIAL_RETRY_MS, SPACE_BACKOFF_CAPACITY};
         use crate::workers::space_derivation::{
-            CommitGate, DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted,
-            SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort,
-            SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
+            CommitFuture, CommitGate, CommitRefusal, DerivationMemberOutcome, PortFuture,
+            SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
+            SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages,
+            SpaceDerivationTarget,
         };
         use brain_core::commit_counts::HeldBack;
         use brain_core::conflict_key::ConflictKeys;
@@ -17539,7 +17600,7 @@ define kind audit_entry {
                 target: SpaceDerivationTarget,
                 settlements: Vec<SpaceDerivationMember>,
                 gate: CommitGate,
-            ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+            ) -> CommitFuture<'_> {
                 Box::pin(async move {
                     let mut held = Vec::new();
                     let mut settled = Vec::new();
@@ -17561,7 +17622,7 @@ define kind audit_entry {
                         })
                         .collect();
                     let members: Vec<Member> = settled
-                        .into_iter()
+                        .iter()
                         .map(|member| {
                             self.schema_ids
                                 .borrow_mut()
@@ -17609,17 +17670,27 @@ define kind audit_entry {
                     self.committed_at
                         .borrow_mut()
                         .extend(members.iter().map(|_| at));
-                    if let Some(answer) = self.commit_answers.borrow_mut().pop_front() {
-                        return Err(answer);
-                    }
-                    if let Some(answer) = self.target_commit_answers.borrow_mut().remove(&target) {
-                        return Err(answer);
+                    let refusal = self
+                        .commit_answers
+                        .borrow_mut()
+                        .pop_front()
+                        .or_else(|| self.target_commit_answers.borrow_mut().remove(&target));
+                    if let Some(answer) = refusal {
+                        // A scripted refusal comes before staging takes the
+                        // batch's members, and hands them back.
+                        let untaken = settled
+                            .into_iter()
+                            .chain(held.into_iter().map(|(_, member)| member))
+                            .collect();
+                        return Err(CommitRefusal::new(answer, untaken));
                     }
                     if let Some(fault) = self.commit_fault.get() {
-                        return Err(fault());
+                        return Err(fault().into());
                     }
                     if self.refused_targets.borrow().contains(&target) {
-                        return Err(SpaceDerivationPortError::Refused("owner refused".into()));
+                        return Err(
+                            SpaceDerivationPortError::Refused("owner refused".into()).into()
+                        );
                     }
                     let answered = self.answer_limit.take().unwrap_or(members.len());
                     let mut outcomes = Vec::with_capacity(answered);
@@ -18229,6 +18300,78 @@ define kind audit_entry {
             }
         }
 
+        /// A member whose commit the owner refused at a full lane comes back
+        /// with its finished composition and resumes from it at its next
+        /// attempt, though a later write changed the value of the cell it was
+        /// offered: the provider is not called again, and the member commits.
+        #[test]
+        fn space_drain_resumes_a_kept_composition_whose_offered_cell_changed_value() {
+            use brain_core::nodes::{KnownProperties, KnownProperty};
+
+            let mut env = setup(None);
+            let composer = Rc::new(PropertyComposer::default());
+            env.worker.space_composer = Some(composer.clone());
+            let cell = |value| {
+                KnownProperties::new([KnownProperty::new(
+                    "Acme Corp",
+                    "contract price",
+                    Some(value),
+                )
+                .unwrap()])
+            };
+            let row = input_with_text(1, "Acme Corp renewed the contract at $48,000 (1)");
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![offered(&row, cell("$40,000"))])],
+            );
+            port.commit_answers.borrow_mut().push_back(queue_full(400));
+            glommio::LocalExecutor::default().run(async {
+                let first = run_phase(&env, &port, || 0).await;
+                assert!(first.queue_full);
+                assert_eq!(first.settled, 0);
+                port.queues.borrow_mut()[0].1 = vec![offered(&row, cell("$45,000"))];
+
+                let next = run_phase(&env, &port, || 400_000_000).await;
+                assert_eq!(next.settled, 1);
+                assert!(port.queued(target()).is_empty());
+            });
+            assert_eq!(composer.offers.borrow().as_slice(), &[(1, 1)]);
+        }
+
+        /// A commit refused because the owner is shutting down spends no
+        /// attempt: allowed one attempt, the member stays queued and unfailed,
+        /// and the next start commits its composition without composing again.
+        #[test]
+        fn a_closing_owner_refusal_spends_no_compose_attempt() {
+            let mut env = setup(None);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 1;
+            let composer = Rc::new(PropertyComposer::default());
+            env.worker.space_composer = Some(composer.clone());
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            port.commit_answers
+                .borrow_mut()
+                .push_back(SpaceDerivationPortError::OwnerClosing);
+            glommio::LocalExecutor::default().run(async {
+                let closing = run_phase(&env, &port, || 0).await;
+                assert_eq!(closing.settled, 0);
+                assert_eq!(port.queued(target()), vec![input(1).memory_id()]);
+                assert!(env
+                    .worker
+                    .space_retries
+                    .lock()
+                    .get(target(), input(1).memory_id())
+                    .is_none());
+                port.take_calls();
+
+                let reopened = run_phase(&env, &port, || 0).await;
+                assert_eq!(reopened.settled, 1);
+                assert_eq!(port.batches(), vec![vec![complete_member(1)]]);
+                assert!(port.queued(target()).is_empty());
+            });
+            assert!(port.failure_receipts.borrow().is_empty());
+            assert_eq!(composer.offers.borrow().len(), 1);
+        }
+
         /// A second composition that states nothing never replaces a first
         /// one that stated a value: the member commits its first composition.
         #[test]
@@ -18568,7 +18711,7 @@ define kind audit_entry {
                 target: SpaceDerivationTarget,
                 members: Vec<SpaceDerivationMember>,
                 gate: CommitGate,
-            ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+            ) -> CommitFuture<'_> {
                 if self.stalled.get() {
                     return Box::pin(std::future::pending());
                 }
@@ -19332,6 +19475,92 @@ define kind audit_entry {
                     input.complete(1, vec![fixture_rejected_row()])
                 })
             }
+        }
+
+        /// A member whose composition is running when its lane stops at a
+        /// full owner queue finishes composing and keeps its result; the next
+        /// run commits it and the member refused with the full queue from
+        /// their kept results, and the provider composes each memory once.
+        #[test]
+        fn space_drain_keeps_a_composition_in_flight_when_its_lane_stops_and_never_composes_it_again(
+        ) {
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(64));
+            let (composer, release) = GatedComposer::install(&mut env, 1..=2);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2)])],
+            );
+            port.commit_answers.borrow_mut().push_back(queue_full(400));
+            glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
+                poll_until(cycle.as_mut(), || composer.active.get() == 2).await;
+                release[&1].try_send(Ok(())).unwrap();
+                poll_until(cycle.as_mut(), || port.batches().len() == 1).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(composer.active.get(), 1, "the running composition goes on");
+                release[&2].try_send(Ok(())).unwrap();
+                let first = cycle.await;
+                assert!(first.queue_full);
+                assert_eq!(first.settled, 0);
+
+                // A second composition of either memory would find its gate open.
+                for gate in release.values() {
+                    gate.try_send(Ok(())).unwrap();
+                }
+                let next = run_phase(&env, &port, || 400_000_000).await;
+                assert_eq!(next.settled, 2);
+                assert!(port.queued(target()).is_empty());
+            });
+            assert_eq!(sorted(&composer.started), vec![1, 2]);
+        }
+
+        /// A member reloaded while the preparation its ended lane launched
+        /// still composes is left queued: the provider composes it once, and
+        /// the running preparation's result commits.
+        #[test]
+        fn a_member_reloaded_while_its_composition_runs_is_not_composed_again() {
+            let mut env = setup(None);
+            env.worker.config.interval = Duration::from_millis(10);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(3, memories(64));
+            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            // The other space's running composition keeps the run listing.
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![
+                    (target(), vec![input(1), input(2)]),
+                    (other(), vec![input(3)]),
+                ],
+            );
+            port.target_commit_answers
+                .borrow_mut()
+                .insert(target(), SpaceDerivationPortError::OwnerClosing);
+            let settled = glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
+                poll_until(cycle.as_mut(), || composer.active.get() == 3).await;
+                release[&1].try_send(Ok(())).unwrap();
+                // The lane ends at the refusal; a later listing reloads both
+                // memories while the second one's composition still runs.
+                poll_until(cycle.as_mut(), || port.batches().len() == 2).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(
+                    port.batches()[1],
+                    vec![complete_member(1)],
+                    "the reload commits the kept result"
+                );
+                assert_eq!(sorted(&composer.started), vec![1, 2, 3]);
+                assert_eq!(composer.active.get(), 2, "the running composition goes on");
+                release[&2].try_send(Ok(())).unwrap();
+                release[&3].try_send(Ok(())).unwrap();
+                let first = cycle.await;
+                // A second composition of the memory would find its gate open.
+                release[&2].try_send(Ok(())).unwrap();
+                let next = run_phase(&env, &port, || 400_000_000).await;
+                first.settled + next.settled
+            });
+            assert_eq!(settled, 3);
+            assert!(port.queued(target()).is_empty());
+            assert_eq!(sorted(&composer.started), vec![1, 2, 3]);
         }
 
         #[test]
@@ -21350,16 +21579,21 @@ define kind audit_entry {
                     }
                     let report = if due == SECOND_NS {
                         run_phase(&env, &port, || due).await
-                    } else {
+                    } else if due == 3 * SECOND_NS {
                         // Both memories compose; their results are ready together.
                         let mut cycle = std::pin::pin!(run_phase(&env, &port, || due));
-                        let started = composer.started.borrow().len();
                         poll_until(cycle.as_mut(), || composer.active.get() == 2).await;
-                        assert_eq!(composer.started.borrow().len(), started + 2);
+                        assert_eq!(composer.started.borrow().len(), 2);
                         for gate in release.values() {
                             gate.try_send(Ok(())).unwrap();
                         }
                         cycle.await
+                    } else {
+                        // The refused batch came back untaken: both memories
+                        // resume from their kept results.
+                        let report = run_phase(&env, &port, || due).await;
+                        assert_eq!(composer.started.borrow().len(), 2);
+                        report
                     };
                     if due == SECOND_NS {
                         assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
