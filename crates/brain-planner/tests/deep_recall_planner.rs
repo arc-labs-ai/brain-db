@@ -1248,7 +1248,6 @@ mod supersession {
         };
         assert_eq!(text(current), "Porto");
         assert_eq!(answer.evidence, vec![memory(2)]);
-        assert!(answer.evidence_complete);
         assert!(answer.gaps.is_empty());
         assert_eq!(answer.reason.outcome, ShapeOutcome::Honoured);
     }
@@ -1282,7 +1281,7 @@ mod supersession {
         };
         assert_eq!(text(current), "Porto");
         assert!(answer.evidence.is_empty());
-        assert!(!answer.evidence_complete);
+        assert!(!answer.gaps.is_empty());
         let gaps: Vec<RankedItemId> = answer.gaps.iter().map(|gap| gap.item).collect();
         assert_eq!(gaps, vec![memory(2)]);
     }
@@ -1296,7 +1295,7 @@ mod supersession {
                 .unwrap();
         assert_eq!(answer.shape, Shape::Passages(candidates.to_vec()));
         assert_eq!(answer.evidence, candidates.to_vec());
-        assert!(answer.evidence_complete);
+        assert!(answer.gaps.is_empty());
     }
 
     #[test]
@@ -1318,6 +1317,6 @@ mod supersession {
         assert_eq!(cursor, &None);
         // Evidence keeps the fused order and drops the superseded memory.
         assert_eq!(answer.evidence, vec![memory(3), memory(2)]);
-        assert!(answer.evidence_complete);
+        assert!(answer.gaps.is_empty());
     }
 }

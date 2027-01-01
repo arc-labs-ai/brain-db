@@ -192,10 +192,10 @@ pub fn time_admits(s: &Statement, lo: u64, hi: u64) -> bool {
 ///
 /// `upstream_drops` names the rows an earlier stage removed, with the stage
 /// that removed it. For `PASSAGES` the candidate set IS the evidence, so every
-/// entry here is an evidence gap and one entry is enough to make
-/// `evidence_complete` false. A stage that removes a candidate and passes
-/// nothing here reports a complete answer over a thinned set, which is the one
-/// thing this field exists to prevent.
+/// entry here is an evidence gap and one entry is enough to make the
+/// evidence incomplete. A stage that removes a candidate and passes nothing
+/// here reports a complete answer over a thinned set, which is the one thing
+/// the gaps exist to prevent.
 ///
 /// # Errors
 /// [`OpError::InvalidRequest`] when the resolution refuses — which, with no

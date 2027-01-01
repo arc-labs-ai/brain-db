@@ -3522,24 +3522,23 @@ pub mod tests {
         EntityId::from_bytes([0xC2; 16])
     }
 
-    /// A drop changes the answer, so the answer says so. `evidence_complete`
-    /// goes false and the gap NAMES the stage, which is what makes a short
+    /// A drop changes the answer, so the answer says so: a gap appears and
+    /// NAMES the stage, which is what makes a short
     /// answer diagnosable rather than merely short.
     ///
     /// The shape does not move: a thinned candidate set changes what is CITED
     /// and never what is TRUE (I10).
     #[test]
-    fn an_attribution_drop_flips_evidence_complete() {
+    fn an_attribution_drop_is_a_gap_naming_its_stage() {
         let kept = RankedItemId::Memory(MemoryId::from_raw(11));
         let dropped = RankedItemId::Memory(MemoryId::from_raw(22));
 
         let whole = crate::resolution::resolve_passages(&[kept], Some(10), 0, &[])
             .expect("resolve with no drops");
         assert!(
-            whole.evidence_complete,
+            whole.gaps.is_empty(),
             "nothing was dropped, so nothing is missing"
         );
-        assert!(whole.gaps.is_empty());
 
         let short = crate::resolution::resolve_passages(
             &[kept],
@@ -3548,11 +3547,11 @@ pub mod tests {
             &[(dropped, DropReason::Filter)],
         )
         .expect("resolve with one attribution drop");
-        assert!(
-            !short.evidence_complete,
+        assert_eq!(
+            short.gaps.len(),
+            1,
             "a dropped candidate must make the evidence incomplete"
         );
-        assert_eq!(short.gaps.len(), 1);
         assert_eq!(short.gaps[0].item, dropped);
         assert_eq!(
             short.gaps[0].reason,
@@ -6145,7 +6144,6 @@ pub mod tests {
         };
         assert_eq!(claims.len(), 1);
         assert!(cursor.is_some(), "a later page exists");
-        assert!(answer.evidence_complete);
         assert!(answer.gaps.is_empty());
     }
 
@@ -6166,7 +6164,6 @@ pub mod tests {
         };
         assert_eq!(claims.len(), 1);
         assert!(cursor.is_none());
-        assert!(!second.evidence_complete);
         assert_eq!(second.gaps.len(), 1);
         assert_eq!(
             second.gaps[0].item,

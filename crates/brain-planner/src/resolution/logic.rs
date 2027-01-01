@@ -1,5 +1,5 @@
-//! Resolution: a declared cell plus a candidate set in, a shape plus
-//! `evidence_complete` out.
+//! Resolution: a declared cell plus a candidate set in, a shape plus its
+//! evidence gaps out.
 //!
 //! The division this enforces is the whole point of the module. **Rank decides
 //! which candidates are considered; the cell index decides which value is
@@ -11,7 +11,7 @@
 //! What follows from that, stated once:
 //!
 //! - an empty candidate set with a declared cell answers whatever the index
-//!   says, with `evidence_complete` false. "This is true and I could not show
+//!   says, with an evidence gap. "This is true and I could not show
 //!   you why" is a different answer from "there is no such fact", and only the
 //!   index can produce the second one;
 //! - a filter, an `exclude`, the budget, the diversity penalty and a declining
@@ -152,7 +152,6 @@ pub fn resolve(req: &Resolution<'_>) -> Result<Answer, Refusal> {
             // The count is taken over the complete filter set, so there is no
             // citation a candidate could be missing.
             evidence: Vec::new(),
-            evidence_complete: true,
             gaps: Vec::new(),
         });
     }
@@ -167,13 +166,13 @@ pub fn resolve(req: &Resolution<'_>) -> Result<Answer, Refusal> {
             ShapeOutcome::Honoured
         };
         let mut passages = kept;
-        // The shape's own bound is not a drop. `evidence_complete` reports that
+        // The shape's own bound is not a drop. A gap reports that
         // a row the answer would have shown was taken away by a filter, an
         // `exclude`, the budget, the diversity penalty or a declining lane;
         // `passage_limit` is what `PASSAGES` is, not something that happened to
-        // it. Counting it would make the field false on every pool larger than
-        // the limit — almost always — and a field that is almost always false
-        // carries nothing.
+        // it. Counting it would put a gap on every pool larger than the limit —
+        // almost always — and a gap that is almost always there carries
+        // nothing.
         // `passage_limit` is what PASSAGES is when the caller named no bound.
         // An explicit `max_evidence` IS the caller's bound and `select` has
         // already applied it, ledgering the overflow as a budget drop; taking
@@ -204,7 +203,6 @@ pub fn resolve(req: &Resolution<'_>) -> Result<Answer, Refusal> {
                 outcome,
             },
             evidence: passages,
-            evidence_complete: gaps.is_empty(),
             gaps,
         });
     }
@@ -220,7 +218,7 @@ pub fn resolve(req: &Resolution<'_>) -> Result<Answer, Refusal> {
 
     let asked = req.want.unwrap_or(Want::Passages);
     let (shape, outcome) = shape_of(reading, asked, req.now_unix_nanos);
-    let (evidence, evidence_complete, gaps) = evidence_for(&shape, reading, &kept, &ledger);
+    let (evidence, gaps) = evidence_for(&shape, reading, &kept, &ledger);
 
     Ok(Answer {
         shape,
@@ -231,7 +229,6 @@ pub fn resolve(req: &Resolution<'_>) -> Result<Answer, Refusal> {
             outcome,
         },
         evidence,
-        evidence_complete,
         gaps,
     })
 }
@@ -376,17 +373,17 @@ fn cited_by(shape: &Shape, reading: &CellReading) -> Vec<RankedItemId> {
     cited
 }
 
-/// The evidence for a shape, and whether it is all of it.
+/// The evidence for a shape, and its gaps.
 ///
-/// `evidence_complete` is false exactly when a row the answer cites is not
-/// among the candidates the caller received. The comparison runs after the
+/// A gap is a row the answer cites that is not among the candidates the
+/// caller received. The comparison runs after the
 /// shape is fixed, so it can report a gap and cannot create one.
 fn evidence_for(
     shape: &Shape,
     reading: &CellReading,
     kept: &[RankedItemId],
     ledger: &[(RankedItemId, DropReason)],
-) -> (Vec<RankedItemId>, bool, Vec<EvidenceGap>) {
+) -> (Vec<RankedItemId>, Vec<EvidenceGap>) {
     let cited = cited_by(shape, reading);
 
     let present: HashSet<RankedItemId> = kept.iter().copied().collect();
@@ -412,17 +409,16 @@ fn evidence_for(
         })
         .collect();
 
-    (evidence, gaps.is_empty(), gaps)
+    (evidence, gaps)
 }
 
-/// Restricts an answer's evidence, completeness and gaps to the claims its
+/// Restricts an answer's evidence and gaps to the claims its
 /// shape now carries. A claim the shape no longer holds contributes neither
 /// evidence nor a gap, so a page reports only what it returns.
 pub fn narrow_evidence(answer: &mut Answer, reading: &CellReading) {
     let cited: HashSet<RankedItemId> = cited_by(&answer.shape, reading).into_iter().collect();
     answer.evidence.retain(|id| cited.contains(id));
     answer.gaps.retain(|gap| cited.contains(&gap.item));
-    answer.evidence_complete = answer.gaps.is_empty();
 }
 
 fn claims_matching<'a>(reading: &'a CellReading, wanted: &[Statement]) -> Vec<&'a CellClaim> {
