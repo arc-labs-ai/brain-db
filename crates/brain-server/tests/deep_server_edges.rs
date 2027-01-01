@@ -1648,12 +1648,74 @@ mod shutdown {
     use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
     use brain_protocol::error::ErrorCode;
     use brain_protocol::{Opcode, RequestBody, SubscribeRequest, SubscriptionFilter};
-    use brain_server::network::connection::{CloseReason, ConnectionLimits};
+    use brain_server::network::connection::{CloseReason, ConnectionLimits, ConnectionMetrics};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpSocket, TcpStream};
 
     use super::scaffold::*;
     use crate::support_derived::Space;
+
+    /// A frame-counter wait ends as stuck once neither counter advanced for this long.
+    const FRAME_QUIET: Duration = Duration::from_secs(5);
+    /// A frame-counter wait that keeps advancing ends as stuck after this long in all.
+    const FRAME_CAP: Duration = Duration::from_secs(120);
+
+    /// The listener's frame counters at one poll.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Frames {
+        recv: u64,
+        sent: u64,
+    }
+
+    impl Frames {
+        fn of(metrics: &ConnectionMetrics) -> Self {
+            Self {
+                recv: metrics.frame_recv_total.load(Ordering::Relaxed),
+                sent: metrics.frame_send_total.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    /// Polls the frame counters every `poll` until `done(previous, current)`
+    /// holds. A wait whose counters keep advancing is slow, not stuck: it fails
+    /// only once neither counter advanced for `FRAME_QUIET`, or after
+    /// `FRAME_CAP` in all, naming the counters it last saw.
+    async fn until_frames(
+        metrics: &ConnectionMetrics,
+        poll: Duration,
+        mut done: impl FnMut(Frames, Frames) -> bool,
+    ) -> Result<(), String> {
+        let start = tokio::time::Instant::now();
+        let mut progressed = start;
+        let mut prev = Frames::of(metrics);
+        loop {
+            tokio::time::sleep(poll).await;
+            let now = Frames::of(metrics);
+            if done(prev, now) {
+                return Ok(());
+            }
+            if now != prev {
+                progressed = tokio::time::Instant::now();
+            }
+            let stuck = if progressed.elapsed() >= FRAME_QUIET {
+                Some(format!("no frame progress for {FRAME_QUIET:?}"))
+            } else if start.elapsed() >= FRAME_CAP {
+                Some(format!("still waiting after {FRAME_CAP:?}"))
+            } else {
+                None
+            };
+            if let Some(stuck) = stuck {
+                return Err(format!(
+                    "{stuck}: recv {}, sent {}, active {}, timeout closes {}",
+                    now.recv,
+                    now.sent,
+                    metrics.active.load(Ordering::Relaxed),
+                    metrics.closed_by_reason[CloseReason::Timeout.idx()].load(Ordering::Relaxed),
+                ));
+            }
+            prev = now;
+        }
+    }
 
     /// A client that pipelines PINGs and never reads fills the socket and
     /// the outgoing queue; once shutdown is signalled its connection task
@@ -1681,22 +1743,15 @@ mod shutdown {
         let pump = tokio::spawn(async move { while write.write_all(&burst).await.is_ok() {} });
 
         // Wait until the server's sends stop: its writer is parked on a full window.
-        let stalled = tokio::time::timeout(Duration::from_secs(15), async {
-            let mut last = u64::MAX;
-            loop {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let sent = listener.metrics.frame_send_total.load(Ordering::Relaxed);
-                if sent == last && sent > 0 {
-                    return;
-                }
-                last = sent;
-            }
-        })
+        let stalled = until_frames(
+            &listener.metrics,
+            Duration::from_millis(300),
+            |prev, now| now.sent > 0 && now.sent == prev.sent,
+        )
         .await;
-        assert!(
-            stalled.is_ok(),
-            "the server never stalled on the unread socket"
-        );
+        if let Err(stuck) = stalled {
+            panic!("the server never stalled on the unread socket: {stuck}");
+        }
         assert_eq!(listener.active(), 1);
 
         listener.trigger.signal();
@@ -1734,26 +1789,30 @@ mod shutdown {
         socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
         let mut peer = socket.connect(listener.addr).await.expect("connect");
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            peer.write_all(&ping_frame().encode().repeat(PINGS))
+        let burst = ping_frame().encode().repeat(PINGS);
+        let send = async {
+            peer.write_all(&burst)
                 .await
-                .expect("send bounded PING burst");
-            while listener.metrics.frame_recv_total.load(Ordering::Relaxed) < PINGS as u64 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let mut last = listener.metrics.frame_send_total.load(Ordering::Relaxed);
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let sent = listener.metrics.frame_send_total.load(Ordering::Relaxed);
-                assert!(sent < PINGS as u64, "burst must fill the socket window");
-                if sent > 0 && sent == last {
-                    break;
-                }
-                last = sent;
-            }
-        })
-        .await
-        .expect("reader consumes the burst and writer stalls");
+                .map_err(|error| format!("send bounded PING burst: {error}"))
+        };
+        let consumed = until_frames(&listener.metrics, Duration::from_millis(10), |_, now| {
+            now.recv >= PINGS as u64
+        });
+        if let Err(stuck) = tokio::try_join!(send, consumed) {
+            panic!("reader consumes the burst: {stuck}");
+        }
+        let stalled = until_frames(
+            &listener.metrics,
+            Duration::from_millis(100),
+            |prev, now| {
+                assert!(now.sent < PINGS as u64, "burst must fill the socket window");
+                now.sent > 0 && now.sent == prev.sent
+            },
+        )
+        .await;
+        if let Err(stuck) = stalled {
+            panic!("writer stalls on the unread socket: {stuck}");
+        }
 
         let healthy = admitted_within(listener.addr, Duration::from_secs(1))
             .await
