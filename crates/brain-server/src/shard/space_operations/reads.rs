@@ -371,6 +371,8 @@ impl SpaceOperations {
             read.records()
                 .with_scoped_snapshot(unavailable, |txn, scope| {
                     let status = brain_metadata::read_status(txn).map_err(unavailable)?;
+                    let lexical_publication_pending =
+                        brain_metadata::pending_lexical_change_count(txn).map_err(unavailable)?;
                     let extraction_queued = match brain_metadata::extraction_queue_len(txn) {
                         Ok(queued) => queued,
                         Err(brain_metadata::ExtractionQueueError::Table(
@@ -427,9 +429,7 @@ impl SpaceOperations {
                         statement_indexing_pending: status
                             .counts(ReportedStage::StatementIndexing)
                             .pending(),
-                        lexical_publication_pending: status
-                            .counts(ReportedStage::LexicalPublication)
-                            .pending(),
+                        lexical_publication_pending,
                         statement_vectors_queued: vectors.queued(),
                         statement_vectors_in_flight: vectors.running(),
                         links_pending,

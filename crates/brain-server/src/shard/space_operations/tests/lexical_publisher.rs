@@ -1569,6 +1569,59 @@ fn forgotten_fact_leaves_search_and_returns_when_its_memory_is_restored() {
     });
 }
 
+/// The quiescent verdict of `status` once the link and edge stages this
+/// fixture runs no worker for have drained, settling the write they hold.
+fn quiescent_once_links_drain(
+    status: &brain_protocol::ops::space_state::SpaceStatusResponse,
+) -> bool {
+    brain_protocol::ops::space_state::SpaceStatusResponse {
+        settled: true,
+        links_pending: 0,
+        auto_edges_pending: 0,
+        temporal_edges_pending: 0,
+        ..status.clone()
+    }
+    .with_quiescent_verdict()
+    .quiescent
+}
+
+/// A FORGET's lexical change, which no write waits on, holds the space's
+/// status unquiescent and counted as pending lexical publication until the
+/// statement indexer has published it.
+#[test]
+fn space_status_counts_a_change_no_write_waits_on_until_it_is_published() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.reopen_space(&fixture).await;
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        lexical.commit(&fixture, 1, 3).await;
+        lexical.published_everything(&fixture).await;
+        let before = lexical.status(&fixture).await;
+        assert_eq!(before.lexical_publication_pending, 0, "{before:?}");
+        assert!(quiescent_once_links_drain(&before), "{before:?}");
+
+        let publication = link.publications() + 1;
+        let release = link.hold_next();
+        lexical.forget(&fixture, 1, 4).await;
+        link.wait_until_holding(publication).await;
+        let held = lexical.status(&fixture).await;
+        assert!(held.lexical_publication_pending >= 1, "{held:?}");
+        assert!(!held.quiescent, "{held:?}");
+        assert!(!quiescent_once_links_drain(&held), "{held:?}");
+
+        let finished = lexical.owner.lexical_publisher.finished();
+        drop(release);
+        lexical.finished_since(finished).await;
+        let published = lexical.status(&fixture).await;
+        assert_eq!(published.lexical_publication_pending, 0, "{published:?}");
+        assert!(quiescent_once_links_drain(&published), "{published:?}");
+        lexical.stop().await;
+    });
+}
+
 /// Once every change is published, a recovery of the space reads one empty
 /// range: it takes no lane job, publishes nothing and leaves the registry
 /// sample as it was.
@@ -2046,6 +2099,21 @@ impl LexicalOwner {
             .await
             .unwrap()
             .len()
+    }
+
+    /// The space's SPACE_STATUS reply.
+    async fn status(
+        &self,
+        fixture: &Fixture,
+    ) -> brain_protocol::ops::space_state::SpaceStatusResponse {
+        let caller = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::FULL,
+        );
+        self.owner.clone().space_status(caller).await.unwrap()
     }
 
     /// Wait until the space holds no pending lexical change.

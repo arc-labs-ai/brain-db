@@ -561,6 +561,18 @@ mod settlement {
         .expect("apply settlement fixture transition");
     }
 
+    /// Record the pending change of [`obligation`]`(Stage::LexicalPublication, id)`
+    /// in the transaction that opens it, as a derivation commit does.
+    fn track_publication(txn: &redb::WriteTransaction, id: u64) {
+        brain_metadata::track_lexical_publication(
+            txn,
+            WriteKey::new(id, 0),
+            brain_core::MemoryId::from(u128::from(id)),
+            brain_metadata::OperationKey::new(id, brain_metadata::OperationKind::GraphProgress, 0),
+        )
+        .expect("track the fixture's pending lexical change");
+    }
+
     fn accept(txn: &redb::WriteTransaction, root: u64, obligations: Vec<Obligation>) {
         transition(txn, root, root, ProgressChange::Accept { obligations });
     }
@@ -665,6 +677,7 @@ mod settlement {
         transaction(&records, |txn| {
             accept(txn, 1, vec![failed]);
             accept(txn, 2, vec![extraction, lexical, vector]);
+            track_publication(txn, 2);
             transition(txn, 3, 2, ProgressChange::Start(vector));
             transition(txn, 4, 1, ProgressChange::Start(failed));
             transition(
@@ -711,8 +724,17 @@ mod settlement {
         }
         transaction(&records, |txn| {
             transition(txn, 6, 2, ProgressChange::Start(extraction));
-            transition(txn, 7, 2, ProgressChange::Start(lexical));
-            for (operation, obligation) in [(8, extraction), (9, lexical), (10, vector)] {
+            brain_metadata::complete_lexical_change(
+                txn,
+                brain_metadata::PendingLexicalChange::new(
+                    brain_storage::wal::Lsn(2),
+                    brain_metadata::LexicalSubject::Source(brain_core::MemoryId::from(2_u128)),
+                ),
+                1,
+                9,
+            )
+            .expect("publish the fixture's pending lexical change");
+            for (operation, obligation) in [(8, extraction), (10, vector)] {
                 transition(
                     txn,
                     operation,
@@ -745,6 +767,7 @@ mod settlement {
         });
         transaction(&records[1], |txn| {
             accept(txn, 2, vec![obligation(Stage::LexicalPublication, 2)]);
+            track_publication(txn, 2);
         });
         let server = start(data.path()).await;
         let mut client = Client::connect(&server, &[NAMESPACE, REMOTE.namespace]).await;

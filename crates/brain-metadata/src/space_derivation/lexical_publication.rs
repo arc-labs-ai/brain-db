@@ -244,7 +244,7 @@ impl Pending {
 /// Records the lexical publication the derivation progress member `operation`
 /// left open for `memory`'s write `root`. Called in the derivation's commit;
 /// replaying that commit keeps the attempts already recorded.
-pub fn track(
+pub fn track_lexical_publication(
     txn: &WriteTransaction,
     root: WriteKey,
     memory: MemoryId,
@@ -414,7 +414,15 @@ pub fn fail_lexical_change(
     Ok(LexicalChangeFailure::Retrying { attempt })
 }
 
-/// Count the space's pending changes from table metadata without visiting rows.
+/// Count the space's pending changes from table metadata without visiting rows:
+/// the lexical publication the space still owes. An open lexical publication
+/// obligation has its change recorded in the transaction that opens it, and an
+/// authored fact, an edit, a FORGET or a restore records one no obligation
+/// waits on, so the count is never below the writes waiting on publication and
+/// covers every change without one. A change lingers until published, failed,
+/// abandoned or, once its obligation closed another way, next touched. Zero
+/// means nothing is left for this process or a later boot to publish into the
+/// space's statement index.
 pub fn pending_lexical_change_count(txn: &ReadTransaction) -> Result<u64, SettlementError> {
     match txn.open_table(PENDING_CHANGES) {
         Ok(table) => Ok(table.len()?),
@@ -1154,7 +1162,7 @@ mod tests {
             )
             .unwrap();
             for (memory, lsn) in publications {
-                track(
+                track_lexical_publication(
                     &txn,
                     root(),
                     *memory,
@@ -1300,6 +1308,25 @@ mod tests {
             complete_lexical_change(txn, changes[0], 1, 3).unwrap();
         });
         assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn publication_stays_owed_until_every_change_is_published_with_or_without_an_obligation() {
+        let ledger = Ledger::with_open_publications(&[(memory(1), 2)]);
+        let owed = || pending_lexical_change_count(&ledger.db.begin_read().unwrap()).unwrap();
+        assert_eq!(owed(), 1);
+
+        ledger.write(|txn| track_lexical_change(txn, fact(3, 9)).unwrap());
+        ledger.write(|txn| complete_lexical_change(txn, source(2, 1), 1, 4).unwrap());
+        assert!(ledger.pipeline().settled());
+        assert_eq!(
+            owed(),
+            1,
+            "an authored fact's change is owed after its write settles"
+        );
+
+        ledger.write(|txn| complete_lexical_change(txn, fact(3, 9), 1, 5).unwrap());
+        assert_eq!(owed(), 0);
     }
 
     #[test]
