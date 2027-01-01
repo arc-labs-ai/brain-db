@@ -42,7 +42,7 @@ use super::SpaceDerivationError;
 use crate::schema::predicate::predicate_surface;
 use crate::space_settlement::{
     apply_transition, obligation_is_open, FailureCause, Obligation, OperationKey, OperationKind,
-    ProgressChange, SettlementError, Stage, Transition, WriteKey,
+    ProgressChange, ReportedStage, SettlementError, SpaceSettlement, Stage, Transition, WriteKey,
 };
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::entity_class::{entity_classes_bounds, CLASSES_BY_ENTITY_TABLE};
@@ -421,6 +421,22 @@ pub fn pending_lexical_change_count(txn: &ReadTransaction) -> Result<u64, Settle
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
         Err(error) => Err(error.into()),
     }
+}
+
+/// The lexical publication the space still owes: every pending change, whether
+/// a write's obligation waits on it or not — an authored fact, an edit, a
+/// FORGET or a restore is owed as much as a derivation — and never fewer than
+/// the writes whose lexical publication obligation `settlement` holds open.
+/// Zero means no change is left for this process or a later boot to publish
+/// into the space's statement index. Counted from table metadata.
+pub fn lexical_publication_pending(
+    txn: &ReadTransaction,
+    settlement: &SpaceSettlement,
+) -> Result<u64, SettlementError> {
+    let obligations = settlement
+        .counts(ReportedStage::LexicalPublication)
+        .pending();
+    Ok(obligations.max(pending_lexical_change_count(txn)?))
 }
 
 /// Up to `limit` pending lexical changes committed before `before`, in commit
@@ -1300,6 +1316,28 @@ mod tests {
             complete_lexical_change(txn, changes[0], 1, 3).unwrap();
         });
         assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn publication_stays_owed_until_every_change_is_published_with_or_without_an_obligation() {
+        let ledger = Ledger::with_open_publications(&[(memory(1), 2)]);
+        let owed = || {
+            let txn = ledger.db.begin_read().unwrap();
+            lexical_publication_pending(&txn, &read_status(&txn).unwrap()).unwrap()
+        };
+        assert_eq!(owed(), 1);
+
+        ledger.write(|txn| track_lexical_change(txn, fact(3, 9)).unwrap());
+        ledger.write(|txn| complete_lexical_change(txn, source(2, 1), 1, 4).unwrap());
+        assert!(ledger.pipeline().settled());
+        assert_eq!(
+            owed(),
+            1,
+            "an authored fact's change is owed after its write settles"
+        );
+
+        ledger.write(|txn| complete_lexical_change(txn, fact(3, 9), 1, 5).unwrap());
+        assert_eq!(owed(), 0);
     }
 
     #[test]
