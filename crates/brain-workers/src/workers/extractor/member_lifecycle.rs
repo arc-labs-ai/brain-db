@@ -219,6 +219,22 @@ struct SweepLadder {
     retry_at: u64,
 }
 
+/// A claim's transition changed nothing: the claim no longer holds its
+/// member, which returned to its queue, left it, or is held by a newer
+/// claim. Nothing may be committed on that claim's behalf.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("the claim no longer holds the member")]
+pub struct Released;
+
+/// What asking a failed member to wait before its next commit did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Resubmission {
+    /// The member's next commit waits until this retry time.
+    Scheduled(u64),
+    /// The member's attempts are not spent; nothing changed.
+    NotFailed,
+}
+
 /// What the namespace sweep does after a failed attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SweepVerdict {
@@ -809,7 +825,7 @@ impl MemberLifecycle {
 
 /// A claim's handle: the transitions of the member it claims. Each names its
 /// claim, so once the member left the queue or another claim holds it, a
-/// handle of this claim changes nothing and answers `None`.
+/// handle of this claim changes nothing and answers [`Released`].
 #[derive(Clone, Copy)]
 pub struct ClaimRef<'a> {
     lifecycle: &'a Mutex<MemberLifecycle>,
@@ -819,18 +835,18 @@ pub struct ClaimRef<'a> {
 
 impl ClaimRef<'_> {
     /// Applies `change` while this claim still holds the member.
-    fn transition<R>(self, change: impl FnOnce(&mut Member) -> Option<R>) -> Option<R> {
+    fn transition<R>(self, change: impl FnOnce(&mut Member) -> R) -> Result<R, Released> {
         let id = self.id;
         let mut lifecycle = self.lifecycle.lock();
-        if lifecycle.member(self.key)?.claim_id() != Some(id) {
-            return None;
+        if lifecycle.member(self.key).and_then(Member::claim_id) != Some(id) {
+            return Err(Released);
         }
-        lifecycle.update(self.key, change)
+        Ok(lifecycle.update(self.key, change))
     }
 
     /// Records that a durable attempt row exists for the claimed attempt,
     /// without delaying the member: its settlement clears that row.
-    pub fn record_attempts(self, input: &ActiveDerivationInput) -> Option<()> {
+    pub fn record_attempts(self, input: &ActiveDerivationInput) -> Result<(), Released> {
         self.defer_until(input, 0)
     }
 
@@ -843,16 +859,15 @@ impl ClaimRef<'_> {
         attempts: u32,
         now: u64,
         backoff: RetryBackoff,
-    ) -> Option<u64> {
+    ) -> Result<u64, Released> {
         let retry_at = now.saturating_add(backoff.delay_nanos(attempts));
         self.defer_until(input, retry_at).map(|()| retry_at)
     }
 
-    fn defer_until(self, input: &ActiveDerivationInput, retry_at: u64) -> Option<()> {
+    fn defer_until(self, input: &ActiveDerivationInput, retry_at: u64) -> Result<(), Released> {
         let fence = AttemptFence::of(input);
         self.transition(|member| {
             member.schedule = Schedule::Deferred { fence, retry_at };
-            Some(())
         })
     }
 
@@ -863,7 +878,7 @@ impl ClaimRef<'_> {
         input: &ActiveDerivationInput,
         receipt: DerivationReceipt,
         now: u64,
-    ) -> Option<()> {
+    ) -> Result<(), Released> {
         let fence = AttemptFence::of(input);
         self.transition(|member| {
             member.schedule = Schedule::Failed {
@@ -872,14 +887,12 @@ impl ClaimRef<'_> {
                 resubmissions: 0,
                 retry_at: now,
             };
-            Some(())
         })
     }
 
     /// After the owner refused the failed member's commit, waits one more
-    /// backoff step before its next. Answers the retry time; `None` for a
-    /// member whose attempts are not spent.
-    pub fn resubmit_later(self, now: u64, backoff: RetryBackoff) -> Option<u64> {
+    /// backoff step before its next.
+    pub fn resubmit_later(self, now: u64, backoff: RetryBackoff) -> Result<Resubmission, Released> {
         self.transition(|member| {
             let Schedule::Failed {
                 resubmissions,
@@ -887,11 +900,11 @@ impl ClaimRef<'_> {
                 ..
             } = &mut member.schedule
             else {
-                return None;
+                return Resubmission::NotFailed;
             };
             *resubmissions = resubmissions.saturating_add(1);
             *retry_at = now.saturating_add(backoff.delay_nanos(*resubmissions));
-            Some(*retry_at)
+            Resubmission::Scheduled(*retry_at)
         })
     }
 
@@ -909,9 +922,9 @@ struct Claim<'a>(ClaimRef<'a>);
 impl Drop for Claim<'_> {
     /// The member returns to its queue with its ladders and anything kept.
     fn drop(&mut self) {
-        self.0.transition(|member| {
+        // A claim that no longer holds its member leaves it to its holder.
+        let _ = self.0.transition(|member| {
             member.holder = Holder::Queue;
-            Some(())
         });
     }
 }
@@ -932,7 +945,7 @@ impl<'a> Preparation<'a> {
         if claim.phase() != Some(Phase::Preparing) {
             return None;
         }
-        let kept = claim.transition(|member| member.kept.take())?;
+        let kept = claim.transition(|member| member.kept.take()).ok()??;
         let mut lifecycle = claim.lifecycle.lock();
         lifecycle.release(&kept);
         drop(lifecycle);
@@ -946,11 +959,12 @@ impl<'a> Preparation<'a> {
     /// until the owner answers.
     pub fn submit(self) -> Submission<'a> {
         let Self(claim) = self;
-        claim.0.transition(|member| {
+        // A preparation whose claim no longer holds its member submits
+        // nothing the lifecycle records; its transitions answer `Released`.
+        let _ = claim.0.transition(|member| {
             if let Holder::Claim { phase, .. } = &mut member.holder {
                 *phase = Phase::Submitted;
             }
-            Some(())
         });
         Submission(claim)
     }

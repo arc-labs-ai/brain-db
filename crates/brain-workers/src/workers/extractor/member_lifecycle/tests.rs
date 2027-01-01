@@ -11,9 +11,9 @@ use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, SubjectI
 use parking_lot::Mutex;
 
 use super::{
-    preparation_bytes, Dequeued, Eligibility, KeptComposition, MemberLifecycle, Phase, Stages,
-    SweepVerdict, Unclaimable, NEWCOMER_RESERVE, ORDINARY_CAPACITY, SWEEP_CAPACITY,
-    SWEEP_LADDER_TTL_NANOS, TRACKED_CAPACITY,
+    preparation_bytes, Dequeued, Eligibility, KeptComposition, MemberLifecycle, Phase, Released,
+    Resubmission, Stages, SweepVerdict, Unclaimable, NEWCOMER_RESERVE, ORDINARY_CAPACITY,
+    SWEEP_CAPACITY, SWEEP_LADDER_TTL_NANOS, TRACKED_CAPACITY,
 };
 use crate::workers::extractor::space_visits::SpaceVisits;
 use crate::workers::space_derivation::{ActiveDerivationInput, SpaceDerivationTarget};
@@ -394,7 +394,7 @@ fn a_failed_member_commits_its_receipt_and_each_refusal_waits_longer() {
     let handle = claim.claim();
     assert_eq!(
         handle.resubmit_later(0, backoff()),
-        None,
+        Ok(Resubmission::NotFailed),
         "a member whose attempts are not spent is not resubmitted"
     );
     handle.fail(&member, receipt(), 5).unwrap();
@@ -403,12 +403,16 @@ fn a_failed_member_commits_its_receipt_and_each_refusal_waits_longer() {
         lifecycle.lock().eligibility(target(), id, 5),
         Eligibility::Due
     );
-    let first = handle.resubmit_later(5, backoff()).unwrap();
-    let second = handle.resubmit_later(5, backoff()).unwrap();
+    let Ok(Resubmission::Scheduled(first)) = handle.resubmit_later(5, backoff()) else {
+        panic!("a failed member is resubmitted");
+    };
+    let Ok(Resubmission::Scheduled(second)) = handle.resubmit_later(5, backoff()) else {
+        panic!("a failed member is resubmitted");
+    };
     assert!(5 < first && first < second);
     drop(claim);
     assert!(lifecycle.lock().failure(target(), id).is_some());
-    assert_eq!(handle.resubmit_later(5, backoff()), None);
+    assert_eq!(handle.resubmit_later(5, backoff()), Err(Released));
     assert_eq!(lifecycle.lock().retry_at(target(), id), Some(second));
 }
 
@@ -419,9 +423,9 @@ fn a_released_claim_changes_nothing() {
     let handle = MemberLifecycle::claim(&lifecycle, target(), &member)
         .unwrap()
         .claim();
-    assert_eq!(handle.defer(&member, 1, 0, backoff()), None);
-    assert_eq!(handle.record_attempts(&member), None);
-    assert_eq!(handle.fail(&member, receipt(), 0), None);
+    assert_eq!(handle.defer(&member, 1, 0, backoff()), Err(Released));
+    assert_eq!(handle.record_attempts(&member), Err(Released));
+    assert_eq!(handle.fail(&member, receipt(), 0), Err(Released));
     assert_eq!(held(&lifecycle), (0, 0, 0));
 }
 
@@ -438,9 +442,9 @@ fn a_stale_submission_cannot_change_a_newer_claim() {
     lifecycle.lock().dequeue(target(), id);
     let newer = MemberLifecycle::claim(&lifecycle, target(), &member).unwrap();
     let stale_handle = stale.claim();
-    assert_eq!(stale_handle.defer(&member, 3, 0, backoff()), None);
-    assert_eq!(stale_handle.fail(&member, receipt(), 0), None);
-    assert_eq!(stale_handle.resubmit_later(0, backoff()), None);
+    assert_eq!(stale_handle.defer(&member, 3, 0, backoff()), Err(Released));
+    assert_eq!(stale_handle.fail(&member, receipt(), 0), Err(Released));
+    assert_eq!(stale_handle.resubmit_later(0, backoff()), Err(Released));
     assert!(lifecycle.lock().failure(target(), id).is_none());
     assert_eq!(lifecycle.lock().retry_at(target(), id), Some(0));
     drop(stale);
@@ -451,7 +455,7 @@ fn a_stale_submission_cannot_change_a_newer_claim() {
     );
     assert_eq!(
         newer.claim().defer(&member, 1, 0, backoff()),
-        Some(backoff().delay_nanos(1))
+        Ok(backoff().delay_nanos(1))
     );
 }
 

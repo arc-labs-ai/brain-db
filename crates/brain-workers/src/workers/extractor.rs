@@ -75,7 +75,7 @@ use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use super::{
     ActiveDerivationInput, CommitGate, DerivationMemberOutcome, SpaceDerivationCommitted,
     SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
-    SpaceDerivationStages, SpaceDerivationTarget, SpaceStep,
+    SpaceDerivationStages, SpaceDerivationTarget, SpaceStep, StepStop,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmitFailure, ComposeFailure, ComposeLimits, ComposedAssertions, DerivationError,
@@ -170,7 +170,8 @@ use brain_core::retry_backoff::RetryBackoff;
 use brain_llm::providers::limiter::ProviderSlots;
 use commit_scheduler::CommitScheduler;
 use member_lifecycle::{
-    ClaimRef, Dequeued, Eligibility, KeptComposition, MemberLifecycle, Submission, SweepVerdict,
+    ClaimRef, Dequeued, Eligibility, KeptComposition, MemberLifecycle, Released, Resubmission,
+    Submission, SweepVerdict,
 };
 use offer_check::{
     mark_restated, offer_is_stale, reads_offer, replaces_first, uncited_restatements, MemoryWords,
@@ -369,6 +370,9 @@ pub struct ExtractorWorker {
     space_permit_limits: SpacePermitLimits,
     /// When each space whose write queue was full may be reached again.
     space_backoff: Mutex<SpaceBackoff>,
+    /// When the namespace sweep may run again after a store it swept could
+    /// not be read.
+    sweep_backoff: Mutex<SpaceBackoff>,
     /// The exact-space entity-vector phase. `None` leaves exact-space entity
     /// embed queues undrained; production shards always wire it.
     space_entity_index: Option<SpaceEntityPhase>,
@@ -657,6 +661,7 @@ impl ExtractorWorker {
             space_stage_timeouts: SpaceStageTimeouts::DEFAULT,
             space_permit_limits: SpacePermitLimits::from_bounds(bounds),
             space_backoff: Mutex::new(SpaceBackoff::default()),
+            sweep_backoff: Mutex::new(SpaceBackoff::default()),
             space_entity_index: None,
         }
     }
@@ -957,7 +962,8 @@ async fn do_extractor_cycle_inner(
         .into_iter()
         .map(|(namespace, _)| namespace)
         .collect();
-    for namespace in namespaces {
+    let sweep_due = worker.sweep_backoff.lock().phase_due(started_unix);
+    for namespace in namespaces.into_iter().filter(|_| sweep_due) {
         if stop_launching() || remaining == 0 {
             break;
         }
@@ -1070,11 +1076,12 @@ async fn do_extractor_cycle_inner(
         .min();
     let space_due = worker.members.lock().next_retry_after(started_unix);
     let owner_due = worker.space_backoff.lock().next_due(started_unix);
+    let sweep_due = worker.sweep_backoff.lock().next_due(started_unix);
     let entity_due = worker
         .space_entity_index
         .as_ref()
         .and_then(|phase| phase.next_due(started_unix));
-    let retry = [classifier_due, space_due, owner_due, entity_due]
+    let retry = [classifier_due, space_due, owner_due, sweep_due, entity_due]
         .into_iter()
         .flatten()
         .min()
@@ -1649,6 +1656,18 @@ fn note_space_error(
                 namespace = target.namespace().raw(),
                 space = %target.space().0,
                 "exact-space derivation stopped: the owner is shutting down",
+            );
+        }
+        SpaceDerivationPortError::StepStopped {
+            step,
+            stop: StepStop::Shutdown,
+        } => {
+            debug!(
+                target: "brain_workers::extractor",
+                namespace = target.namespace().raw(),
+                space = %target.space().0,
+                %step,
+                "exact-space derivation stopped: the worker is shutting down",
             );
         }
         error @ SpaceDerivationPortError::NoCredential(_) => {
@@ -3199,16 +3218,18 @@ async fn derive_space_member(
                 if row.matches(scope) {
                     match row.abandonment() {
                         Ok(Some(receipt)) => {
-                            return plan_abandonment(claim, input, receipt, now())
-                                .map_or_else(SpaceVerdict::Fault, |member| {
-                                    SpaceVerdict::Settle(Box::new(member))
-                                });
+                            return abandonment_verdict(
+                                input,
+                                plan_abandonment(claim, input, receipt, now()),
+                            );
                         }
                         Ok(None) => {}
                         Err(error) => return SpaceVerdict::Fault(apply_audit_unavailable(error)),
                     }
                 }
-                claim.record_attempts(input);
+                if claim.record_attempts(input).is_err() {
+                    return released(input.memory_id());
+                }
             }
             Ok(None) => {}
             Err(error) => return SpaceVerdict::Fault(error),
@@ -3317,8 +3338,10 @@ async fn derive_space_member(
             match failure.route(kind, input.detection_catch_up(), detector.is_some()) {
                 FailureRoute::Defer => return SpaceVerdict::Deferred,
                 FailureRoute::Pace => {
-                    claim.defer(input, 1, now(), worker.retry_policy.backoff);
-                    return SpaceVerdict::BackingOff;
+                    return match claim.defer(input, 1, now(), worker.retry_policy.backoff) {
+                        Ok(_) => SpaceVerdict::BackingOff,
+                        Err(Released) => released(input.memory_id()),
+                    };
                 }
                 FailureRoute::RecordCatchUp(reason) => {
                     SpaceDerivationMember::detection_catch_up(input, reason)
@@ -3366,24 +3389,119 @@ async fn charge_failed_attempt(
         Err(error) => return SpaceVerdict::Fault(error),
     };
     if !abandon {
-        claim.defer(input, attempts, now, worker.retry_policy.backoff);
-        return SpaceVerdict::BackingOff;
+        return match claim.defer(input, attempts, now, worker.retry_policy.backoff) {
+            Ok(_) => SpaceVerdict::BackingOff,
+            Err(Released) => released(input.memory_id()),
+        };
     }
-    plan_abandonment(claim, input, receipt, now).map_or_else(SpaceVerdict::Fault, |member| {
-        SpaceVerdict::Settle(Box::new(member))
-    })
+    abandonment_verdict(input, plan_abandonment(claim, input, receipt, now))
+}
+
+/// What a commit the owner did not answer charges the members it carried.
+/// A write fails only after a failure recorded for it: a commit stopped by
+/// shutdown or by its step deadline never spends an attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnansweredCommit {
+    /// The owner refused the batch or could not take it: each member spends
+    /// one attempt of its durable budget.
+    Charge,
+    /// The commit outlived its step deadline and may still land: nothing is
+    /// charged, and each member waits one backoff step.
+    Pace,
+    /// The worker is shutting down: nothing is charged and the members stay
+    /// queued for the next run.
+    Stopped,
+    /// The owner asked for the batch later, is closing, or no longer holds
+    /// the space: nothing is charged.
+    Leave,
+}
+
+impl UnansweredCommit {
+    fn of(error: &SpaceDerivationPortError) -> Self {
+        match error {
+            SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_) => {
+                Self::Charge
+            }
+            SpaceDerivationPortError::StepStopped {
+                stop: StepStop::Deadline { .. },
+                ..
+            } => Self::Pace,
+            SpaceDerivationPortError::StepStopped {
+                stop: StepStop::Shutdown,
+                ..
+            } => Self::Stopped,
+            SpaceDerivationPortError::QueueFull { .. }
+            | SpaceDerivationPortError::SpaceGone
+            | SpaceDerivationPortError::OwnerClosing
+            | SpaceDerivationPortError::NoCredential(_)
+            | SpaceDerivationPortError::MissingContributor { .. } => Self::Leave,
+        }
+    }
+}
+
+/// A member whose claim no longer holds it stays with its holder, and
+/// nothing is committed on that claim's behalf.
+fn released(memory: MemoryId) -> SpaceVerdict {
+    log_released(memory);
+    SpaceVerdict::Deferred
+}
+
+fn log_released(memory: MemoryId) {
+    debug!(
+        target: "brain_workers::extractor",
+        memory_id = %format_args!("{:032x}", memory.raw()),
+        "exact-space member left its claim; nothing is committed for it",
+    );
+}
+
+fn abandonment_verdict(
+    input: &ActiveDerivationInput,
+    planned: Result<SpaceDerivationMember, AbandonmentError>,
+) -> SpaceVerdict {
+    match planned {
+        Ok(member) => SpaceVerdict::Settle(Box::new(member)),
+        Err(AbandonmentError::Released(Released)) => released(input.memory_id()),
+        Err(AbandonmentError::Port(error)) => SpaceVerdict::Fault(error),
+    }
+}
+
+/// After the owner refused a failed member's commit, its next commit waits
+/// one more backoff step. A member whose attempts are not spent while its
+/// commit carried a failure receipt is a fault in the worker's bookkeeping.
+fn resubmit_failed(claim: ClaimRef<'_>, memory: MemoryId, now: u64, backoff: RetryBackoff) {
+    match claim.resubmit_later(now, backoff) {
+        Ok(Resubmission::Scheduled(_)) => {}
+        Ok(Resubmission::NotFailed) => warn!(
+            target: "brain_workers::extractor",
+            memory_id = %format_args!("{:032x}", memory.raw()),
+            "exact-space member committed a failure receipt but its attempts are not spent",
+        ),
+        Err(Released) => log_released(memory),
+    }
+}
+
+/// Why a member's failure was not planned.
+#[derive(Debug, thiserror::Error)]
+enum AbandonmentError {
+    /// The failed member could not be built.
+    #[error(transparent)]
+    Port(#[from] SpaceDerivationPortError),
+    /// The claim no longer holds the member: nothing commits it as failed.
+    #[error(transparent)]
+    Released(#[from] Released),
 }
 
 /// The claimed member's attempts are spent: it commits `receipt` as failed
-/// from now on, starting with the member this answers.
+/// from now on, starting with the member this answers. A claim that no
+/// longer holds its member plans nothing.
 fn plan_abandonment(
     claim: ClaimRef<'_>,
     input: &ActiveDerivationInput,
     receipt: DerivationReceipt,
     now: u64,
-) -> Result<SpaceDerivationMember, SpaceDerivationPortError> {
+) -> Result<SpaceDerivationMember, AbandonmentError> {
     let member = SpaceDerivationMember::failed(input, receipt.clone())?;
-    claim.fail(input, receipt, now);
+    claim.fail(input, receipt, now)?;
     Ok(member)
 }
 
@@ -4182,28 +4300,46 @@ async fn commit_space_round<'a>(
                         keep_member(worker, target, input, member);
                     }
                 }
-                let outcome = match error {
-                    SpaceDerivationPortError::QueueFull { .. }
-                    | SpaceDerivationPortError::OwnerClosing => TimingOutcome::Deferred,
+                let unanswered = UnansweredCommit::of(&error);
+                let outcome = match (&error, unanswered) {
+                    (SpaceDerivationPortError::QueueFull { .. }, _)
+                    | (SpaceDerivationPortError::OwnerClosing, _)
+                    | (_, UnansweredCommit::Stopped) => TimingOutcome::Deferred,
                     _ => TimingOutcome::Failed,
                 };
                 let at = Instant::now();
                 for (_, _, timing, _, _) in &mut pending {
                     timing.finish(at, outcome);
                 }
-                if matches!(
-                    error,
-                    SpaceDerivationPortError::Refused(_)
-                        | SpaceDerivationPortError::Unavailable(_)
-                        | SpaceDerivationPortError::StepStopped { .. }
-                ) {
+                if unanswered == UnansweredCommit::Pace {
+                    let now = now();
+                    let backoff = worker.retry_policy.backoff;
+                    report.backing_off += pending.len();
+                    for (input, receipt, _, _, claim) in pending.drain(..) {
+                        let id = input.memory_id();
+                        match receipt {
+                            CommitReceipt::Failed(_) => resubmit_failed(claim, id, now, backoff),
+                            CommitReceipt::Rollback(_) | CommitReceipt::DetectionCatchUp(_) => {
+                                if claim.defer(&input, 1, now, backoff).is_err() {
+                                    log_released(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                if unanswered == UnansweredCommit::Charge {
                     let now = now();
                     let max = worker.retry_policy.max_apply_attempts_per_memory;
                     report.backing_off += pending.len();
                     for (input, receipt, _, _, claim) in pending {
                         match receipt {
                             CommitReceipt::Failed(_) => {
-                                claim.resubmit_later(now, worker.retry_policy.backoff);
+                                resubmit_failed(
+                                    claim,
+                                    input.memory_id(),
+                                    now,
+                                    worker.retry_policy.backoff,
+                                );
                             }
                             CommitReceipt::Rollback(receipt)
                             | CommitReceipt::DetectionCatchUp(receipt) => {
@@ -4216,11 +4352,17 @@ async fn commit_space_round<'a>(
                                     persist_apply_failure(ctx, scope, receipt, now, max, false)
                                         .await?;
                                 let backoff = worker.retry_policy.backoff;
+                                let id = input.memory_id();
                                 if abandon {
-                                    plan_abandonment(claim, &input, receipt, now)?;
-                                    claim.resubmit_later(now, backoff);
-                                } else {
-                                    claim.defer(&input, attempts, now, backoff);
+                                    match plan_abandonment(claim, &input, receipt, now) {
+                                        Ok(_) => resubmit_failed(claim, id, now, backoff),
+                                        Err(AbandonmentError::Released(Released)) => {
+                                            log_released(id);
+                                        }
+                                        Err(AbandonmentError::Port(error)) => return Err(error),
+                                    }
+                                } else if claim.defer(&input, attempts, now, backoff).is_err() {
+                                    log_released(id);
                                 }
                             }
                         }
@@ -4265,8 +4407,10 @@ async fn commit_space_round<'a>(
             match outcome {
                 DerivationMemberOutcome::Committed(committed) => {
                     if matches!(receipt, CommitReceipt::DetectionCatchUp(_)) {
-                        claim.defer(&input, 1, now(), worker.retry_policy.backoff);
-                        report.backing_off += 1;
+                        match claim.defer(&input, 1, now(), worker.retry_policy.backoff) {
+                            Ok(_) => report.backing_off += 1,
+                            Err(Released) => log_released(id),
+                        }
                         continue;
                     }
                     settle_committed(
@@ -4319,13 +4463,20 @@ async fn commit_space_round<'a>(
                     let max = worker.retry_policy.max_apply_attempts_per_memory;
                     match receipt {
                         CommitReceipt::Failed(_) => {
-                            claim.resubmit_later(now, worker.retry_policy.backoff);
+                            resubmit_failed(claim, id, now, worker.retry_policy.backoff);
                             report.backing_off += 1;
                         }
                         CommitReceipt::Rollback(receipt) => {
                             let (receipt, _, _) =
                                 persist_apply_failure(ctx, scope, receipt, now, max, true).await?;
-                            let failed = plan_abandonment(claim, &input, receipt, now)?;
+                            let failed = match plan_abandonment(claim, &input, receipt, now) {
+                                Ok(failed) => failed,
+                                Err(AbandonmentError::Released(Released)) => {
+                                    log_released(id);
+                                    continue;
+                                }
+                                Err(AbandonmentError::Port(error)) => return Err(error),
+                            };
                             round.push(SpaceSettle {
                                 input,
                                 member: failed,
@@ -4338,11 +4489,25 @@ async fn commit_space_round<'a>(
                             let (receipt, attempts, abandon) =
                                 persist_apply_failure(ctx, scope, receipt, now, max, false).await?;
                             if !abandon {
-                                claim.defer(&input, attempts, now, worker.retry_policy.backoff);
-                                report.backing_off += 1;
+                                match claim.defer(
+                                    &input,
+                                    attempts,
+                                    now,
+                                    worker.retry_policy.backoff,
+                                ) {
+                                    Ok(_) => report.backing_off += 1,
+                                    Err(Released) => log_released(id),
+                                }
                                 continue;
                             }
-                            let failed = plan_abandonment(claim, &input, receipt, now)?;
+                            let failed = match plan_abandonment(claim, &input, receipt, now) {
+                                Ok(failed) => failed,
+                                Err(AbandonmentError::Released(Released)) => {
+                                    log_released(id);
+                                    continue;
+                                }
+                                Err(AbandonmentError::Port(error)) => return Err(error),
+                            };
                             round.push(SpaceSettle {
                                 input,
                                 member: failed,
@@ -4841,8 +5006,10 @@ fn load_pending_batch_in_store(
         if due.len() >= limit {
             break;
         }
+        // A memory whose row cannot be read has no sweep ladder.
         if blocked.contains(&id)
-            || (sweeping && members.sweep_waits(row_target(&rtxn, id), id, now))
+            || (sweeping
+                && row_target(&rtxn, id).is_ok_and(|target| members.sweep_waits(target, id, now)))
         {
             continue;
         }
@@ -5079,20 +5246,99 @@ impl Default for ExtractorRetryPolicy {
     }
 }
 
-/// The space a queued memory's row belongs to; a memory without a row
-/// belongs to the system namespace's default space.
-fn row_target(rtxn: &redb::ReadTransaction, memory_id: MemoryId) -> SpaceDerivationTarget {
+/// Why the space a queued memory belongs to is unknown.
+#[derive(Debug, thiserror::Error)]
+enum RowScopeError {
+    #[error("memory table unavailable: {0}")]
+    Table(redb::TableError),
+    #[error("memory row unreadable: {0}")]
+    Read(redb::StorageError),
+    #[error("memory row missing")]
+    Missing,
+}
+
+/// The space a queued memory's row belongs to.
+fn row_target(
+    rtxn: &redb::ReadTransaction,
+    memory_id: MemoryId,
+) -> Result<SpaceDerivationTarget, RowScopeError> {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
-    let scope = rtxn.open_table(MEMORIES_TABLE).ok().and_then(|table| {
-        let row = table.get(&memory_id.to_be_bytes()).ok().flatten()?;
-        let row = row.value();
-        Some((row.namespace_id, row.space_id_bytes))
-    });
-    let (namespace, space) = scope.unwrap_or((brain_core::NamespaceId::SYSTEM.raw(), [0; 16]));
-    SpaceDerivationTarget::new(
-        brain_core::NamespaceId::from(namespace),
-        SpaceId::from(space),
-    )
+    let table = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(RowScopeError::Table)?;
+    let row = table
+        .get(&memory_id.to_be_bytes())
+        .map_err(RowScopeError::Read)?
+        .ok_or(RowScopeError::Missing)?;
+    let row = row.value();
+    Ok(SpaceDerivationTarget::new(
+        brain_core::NamespaceId::from(row.namespace_id),
+        SpaceId::from(row.space_id_bytes),
+    ))
+}
+
+/// What the sweep's ladder did with one memory's decision.
+#[derive(Debug, PartialEq, Eq)]
+enum SweepFiling {
+    /// The decision neither failed nor settled the memory.
+    Untouched,
+    /// The memory settled; its ladder restarts.
+    Settled,
+    /// The failure was filed on the ladder of the memory's space.
+    Filed(SweepVerdict),
+    /// The memory failed but its space is unknown, so no ladder was
+    /// touched.
+    Unfiled,
+}
+
+/// Files one decision of the namespace sweep on the ladder of the memory's
+/// space. A memory whose space is unknown touches no ladder.
+fn file_sweep_decision(
+    members: &Mutex<MemberLifecycle>,
+    scope: Result<SpaceDerivationTarget, &RowScopeError>,
+    memory_id: MemoryId,
+    decision: &StageDecision,
+    now: u64,
+    policy: &ExtractorRetryPolicy,
+) -> SweepFiling {
+    let deterministic = match decision {
+        StageDecision::AppliedFailed { deterministic, .. } => *deterministic,
+        StageDecision::GateFailed { .. } => false,
+        StageDecision::Applied { .. } | StageDecision::AlreadyExtracted => {
+            // A memory whose row cannot be read holds no ladder to restart.
+            if let Ok(target) = scope {
+                members.lock().sweep_settled(target, memory_id);
+                return SweepFiling::Settled;
+            }
+            return SweepFiling::Untouched;
+        }
+        _ => return SweepFiling::Untouched,
+    };
+    let Ok(target) = scope else {
+        return SweepFiling::Unfiled;
+    };
+    SweepFiling::Filed(members.lock().sweep_failed(
+        (target, memory_id),
+        now,
+        deterministic,
+        policy.max_apply_attempts_per_memory,
+        policy.backoff,
+    ))
+}
+
+/// A store the sweep drained could not be read to file its ladders: the
+/// sweep is a fault and waits the base fault delay before it runs again.
+fn sweep_read_failed(worker: &ExtractorWorker, error: &dyn std::fmt::Display, now: u64) {
+    worker
+        .sweep_backoff
+        .lock()
+        .defer_phase(now, FAULT_BACKOFF_BASE_MS);
+    warn!(
+        target: "brain_workers::extractor",
+        %error,
+        delay_ms = FAULT_BACKOFF_BASE_MS,
+        "extractor sweep store unreadable; the sweep backs off",
+    );
 }
 
 /// Drain a micro-batch of `(memory_id, text)` pairs through the
@@ -10225,43 +10471,45 @@ fn classify_apply_failures(
     decisions: &mut [StageDecision],
 ) {
     let now = now_unix_nanos();
-    let targets: Vec<_> = match store.read_txn() {
+    let scopes: Vec<_> = match store.read_txn() {
         Ok(rtxn) => items.iter().map(|(id, _)| row_target(&rtxn, *id)).collect(),
         Err(error) => {
-            warn!(%error, "extractor sweep ladders unavailable");
+            sweep_read_failed(worker, &error, now);
             return;
         }
     };
-    for (((memory_id, _), decision), target) in items.iter().zip(decisions).zip(targets) {
+    let mut unfiled = Vec::new();
+    for (((memory_id, _), decision), scope) in items.iter().zip(decisions).zip(&scopes) {
         let memory_id = *memory_id;
-        let (label, deterministic, reason) = match &*decision {
-            StageDecision::AppliedFailed {
-                reason,
-                deterministic,
-            } => (
-                if *deterministic {
-                    "apply_abandoned_deterministic"
-                } else {
-                    "apply_abandoned_exhausted"
-                },
-                *deterministic,
-                reason.as_str(),
-            ),
-            StageDecision::GateFailed { reason } => ("gate_abandoned", false, reason.as_str()),
-            StageDecision::ClassifierDeferred => continue,
-            StageDecision::Applied { .. } | StageDecision::AlreadyExtracted => {
-                worker.members.lock().sweep_settled(target, memory_id);
+        let filing = file_sweep_decision(
+            &worker.members,
+            scope.as_ref().copied(),
+            memory_id,
+            decision,
+            now,
+            &worker.retry_policy,
+        );
+        let verdict = match filing {
+            SweepFiling::Untouched | SweepFiling::Settled => continue,
+            SweepFiling::Unfiled => {
+                if let Err(error) = scope {
+                    unfiled.push((memory_id, error));
+                }
                 continue;
             }
+            SweepFiling::Filed(verdict) => verdict,
+        };
+        let (label, reason) = match &*decision {
+            StageDecision::AppliedFailed {
+                reason,
+                deterministic: true,
+            } => ("apply_abandoned_deterministic", reason.as_str()),
+            StageDecision::AppliedFailed { reason, .. } => {
+                ("apply_abandoned_exhausted", reason.as_str())
+            }
+            StageDecision::GateFailed { reason } => ("gate_abandoned", reason.as_str()),
             _ => continue,
         };
-        let verdict = worker.members.lock().sweep_failed(
-            (target, memory_id),
-            now,
-            deterministic,
-            worker.retry_policy.max_apply_attempts_per_memory,
-            worker.retry_policy.backoff,
-        );
         match verdict {
             SweepVerdict::Retry {
                 attempts,
@@ -10297,6 +10545,15 @@ fn classify_apply_failures(
                 }
             }
         }
+    }
+    if let Some((memory_id, error)) = unfiled.first() {
+        warn!(
+            target: "brain_workers::extractor",
+            count = unfiled.len(),
+            memory_id = %format_args!("{:032x}", memory_id.raw()),
+            %error,
+            "extractor sweep could not read the rows of failed memories; no retry ladder filed",
+        );
     }
 }
 
@@ -16847,10 +17104,10 @@ define kind audit_entry {
         use parking_lot::Mutex;
 
         use super::super::{
-            derive_space_attempt, failed_attempt, failed_attempt_reason, now_unix_nanos,
-            plan_abandonment, run_space_phase, CycleDeadline, ExtractorWorker, MemberLifecycle,
-            SpacePermitLimits, SpacePhaseReport, SpaceStageFailure, SpaceStageTimeouts,
-            SpaceVisits,
+            abandonment_verdict, derive_space_attempt, failed_attempt, failed_attempt_reason,
+            now_unix_nanos, plan_abandonment, run_space_phase, AbandonmentError, CycleDeadline,
+            ExtractorWorker, MemberLifecycle, Released, SpacePermitLimits, SpacePhaseReport,
+            SpaceStageFailure, SpaceStageTimeouts, SpaceVerdict, SpaceVisits,
         };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
@@ -18419,6 +18676,102 @@ define kind audit_entry {
                 assert_eq!(report.settled, 0);
                 assert_eq!(port.owner.queued(target()).len(), 2);
             });
+        }
+
+        /// A commit stopped by shutdown spends no attempt: with one attempt
+        /// allowed, the memories keep no attempt row and commit after the
+        /// restart without a failure.
+        #[test]
+        fn a_commit_stopped_by_shutdown_charges_no_attempt_and_commits_after_restart() {
+            let (mut env, port) = stalled_commit_env(&[
+                "The lab in Basel sequenced the tumour sample for patient 17",
+                "Fabrikam leased two forklifts to Tailspin for the winter season",
+            ]);
+            env.worker.space_stage_timeouts.step = Duration::from_secs(600);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 1;
+            let ids = port.owner.queued(target());
+            let shutdown = Arc::clone(&env.ctx.shutdown);
+            glommio::LocalExecutor::default().run(async {
+                let run = run_phase_on(&env, &port, Duration::from_secs(1200), 0);
+                let stop = async {
+                    glommio::timer::sleep(Duration::from_millis(300)).await;
+                    shutdown.store(true, Ordering::Relaxed);
+                };
+                let (stopped, ()) = futures_util::future::join(run, stop).await;
+                assert_eq!((stopped.settled, stopped.backing_off), (0, 0));
+                for id in &ids {
+                    assert!(!has_apply_attempts(&env, *id), "shutdown charged {id:?}");
+                }
+
+                env.worker.members.lock().restart();
+                shutdown.store(false, Ordering::Relaxed);
+                port.stalled.set(false);
+                let resumed = run_phase_on(&env, &port, Duration::from_secs(30), 0).await;
+                assert_eq!((resumed.settled, resumed.abandoned), (2, 0));
+                assert!(port.owner.failure_receipts.borrow().is_empty());
+                assert!(port.owner.queued(target()).is_empty());
+            });
+        }
+
+        /// A commit stopped by its step deadline may still land: it spends
+        /// no attempt, and its memories wait one backoff step.
+        #[test]
+        fn a_commit_stopped_by_its_deadline_charges_no_attempt() {
+            let (mut env, port) = stalled_commit_env(&[
+                "The clinic in Accra vaccinated forty children against measles",
+                "Litware sold its Lisbon office to Adatum for 3 million EUR",
+            ]);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 1;
+            let ids = port.owner.queued(target());
+            glommio::LocalExecutor::default().run(async {
+                let stalled = run_phase_on(&env, &port, Duration::from_secs(30), 0).await;
+                assert_eq!((stalled.settled, stalled.backing_off), (0, 2));
+                for id in &ids {
+                    assert!(
+                        !has_apply_attempts(&env, *id),
+                        "the deadline charged {id:?}"
+                    );
+                    assert_eq!(
+                        retry_due(&env, *id),
+                        env.worker.retry_policy.backoff.delay_nanos(1)
+                    );
+                }
+
+                port.stalled.set(false);
+                let an_hour_later = 3_600_000_000_000;
+                let resumed =
+                    run_phase_on(&env, &port, Duration::from_secs(30), an_hour_later).await;
+                assert_eq!((resumed.settled, resumed.abandoned), (2, 0));
+                assert!(port.owner.failure_receipts.borrow().is_empty());
+            });
+        }
+
+        /// A failed member whose claim was superseded commits nothing on
+        /// that claim's behalf: planning its failure is refused and the
+        /// newer claim's member keeps its schedule.
+        #[test]
+        fn a_failed_member_commit_after_its_claim_was_superseded_commits_nothing() {
+            let env = setup(None);
+            let input = input(1);
+            let input = input.active().unwrap();
+            let id = input.memory_id();
+            let stale = MemberLifecycle::claim(&env.worker.members, target(), input)
+                .unwrap()
+                .submit();
+            env.worker.members.lock().dequeue(target(), id);
+            let newer = MemberLifecycle::claim(&env.worker.members, target(), input).unwrap();
+            let receipt =
+                failed_attempt(SpaceStageFailure::Detect(DetectFailure::Unavailable)).unwrap();
+
+            let planned = plan_abandonment(stale.claim(), input, receipt, 0);
+            assert!(matches!(planned, Err(AbandonmentError::Released(Released))));
+            assert!(matches!(
+                abandonment_verdict(input, planned),
+                SpaceVerdict::Deferred
+            ));
+            assert!(env.worker.members.lock().failure(target(), id).is_none());
+            drop(stale);
+            assert!(newer.claim().record_attempts(input).is_ok());
         }
 
         #[test]
@@ -21361,7 +21714,7 @@ define kind audit_entry {
         fn seed_retry(env: &Env, target: SpaceDerivationTarget, input: &ActiveDerivationInput) {
             let claim = MemberLifecycle::claim(&env.worker.members, target, input)
                 .expect("the member takes a tracked slot");
-            assert_eq!(claim.claim().record_attempts(input), Some(()));
+            assert_eq!(claim.claim().record_attempts(input), Ok(()));
             drop(claim);
         }
 
@@ -22349,6 +22702,8 @@ mod registry_refresh_tests {
         super::ExtractorRetryPolicy::default().max_apply_attempts_per_memory
     }
 
+    use super::SweepFiling;
+
     /// The namespace sweep's ladder as the worker's lifecycle keeps it.
     struct Sweep(super::MemberLifecycle);
 
@@ -22408,6 +22763,84 @@ mod registry_refresh_tests {
         }
         assert!(!sweep.holds(id));
         assert_eq!(sweep.0.sweep_ladders(), 0);
+    }
+
+    /// A memory whose row cannot be read has no known space: its failure
+    /// files no ladder under any space and leaves every other record alone.
+    #[test]
+    fn a_memory_whose_row_cannot_be_read_files_no_sweep_ladder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = brain_metadata::MetadataDb::open(dir.path().join("m.redb")).unwrap();
+        let rtxn = db.read_txn().unwrap();
+        let unread = test_memory_id(4);
+        let scope = super::row_target(&rtxn, unread);
+        assert!(
+            scope.is_err(),
+            "a memory without a readable row has no space"
+        );
+
+        let members = parking_lot::Mutex::new(super::MemberLifecycle::new(0));
+        let other = test_memory_id(5);
+        let policy = super::ExtractorRetryPolicy::default();
+        let failed = super::StageDecision::AppliedFailed {
+            reason: "commit failed".into(),
+            deterministic: false,
+        };
+        let SweepFiling::Filed(super::SweepVerdict::Retry { retry_at, .. }) =
+            super::file_sweep_decision(&members, Ok(sweep_target()), other, &failed, 0, &policy)
+        else {
+            panic!("a readable memory's failure climbs its ladder");
+        };
+        assert_eq!(
+            super::file_sweep_decision(
+                &members,
+                scope.as_ref().copied(),
+                unread,
+                &failed,
+                0,
+                &policy
+            ),
+            SweepFiling::Unfiled
+        );
+        let settled = super::StageDecision::AlreadyExtracted;
+        assert_eq!(
+            super::file_sweep_decision(
+                &members,
+                scope.as_ref().copied(),
+                unread,
+                &settled,
+                0,
+                &policy
+            ),
+            SweepFiling::Untouched
+        );
+        let members = members.lock();
+        assert_eq!(members.sweep_ladders(), 1);
+        assert!(members.sweep_waits(sweep_target(), other, retry_at - 1));
+        assert_eq!(members.next_retry_after(0), Some(retry_at));
+        assert_eq!(members.tracked(), 0);
+    }
+
+    /// A store the sweep cannot read defers the whole sweep by the base fault
+    /// delay, and the cycle wakes when the delay ends.
+    #[test]
+    fn an_unreadable_sweep_store_backs_the_sweep_off() {
+        use crate::workers::space_backoff::FAULT_BACKOFF_BASE_MS;
+
+        let (_tx, rx) = flume::unbounded();
+        let worker = super::ExtractorWorker::new(rx);
+        let now = 1_000;
+        assert!(worker.sweep_backoff.lock().phase_due(now));
+        super::sweep_read_failed(&worker, &"database closed", now);
+        let due = now + u64::from(FAULT_BACKOFF_BASE_MS) * 1_000_000;
+        let backoff = worker.sweep_backoff.lock();
+        assert!(!backoff.phase_due(due - 1));
+        assert!(backoff.phase_due(due));
+        assert_eq!(backoff.next_due(now), Some(due));
+        assert!(
+            worker.space_backoff.lock().phase_due(now),
+            "the space phase runs on"
+        );
     }
 
     #[test]
