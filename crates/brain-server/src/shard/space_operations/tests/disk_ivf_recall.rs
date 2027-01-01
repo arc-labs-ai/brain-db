@@ -28,6 +28,9 @@ const PAGE: u64 = 10;
 const CUE: &str = "zephyr quokka marimba";
 /// Far above any served answer, so only a lane's share ends a read.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// How late the shard executor may wake a sleeping timer. A stall reported
+/// later than this past its deadline means the deadline moved.
+const TIMER_LATENESS: Duration = Duration::from_secs(1);
 /// The exact-row cost the shard has measured: 200 rows cost one second to scan, far more
 /// than a probe's re-scores, so an index is worth building.
 const MEASURED_ROW: Duration = Duration::from_millis(5);
@@ -606,35 +609,78 @@ fn the_vector_budget_alone_moves_a_space_between_the_memory_and_disk_tiers() {
     });
 }
 
-/// Waits for a queued disk IVF step's observation. A refresh step's
-/// coalescing window is announced work, so the step stalls only when nothing
-/// arrives within [`ANSWER_WITHIN`] of both the wait's start and the end of
-/// the latest announced window.
-async fn observe<T>(event: &flume::Receiver<T>) -> T {
+/// When a queued disk IVF step that has not reached its observation counts
+/// as stalled: [`ANSWER_WITHIN`] after the latest announced progress. That is
+/// the wait's `started`, the end of the latest coalescing window, the end of
+/// the latest wait for the build seat and, while a step is queued for the
+/// seat, its queueing and the seat holder's latest finished stage.
+fn stalled_at(started: Instant) -> Instant {
     use super::super::disk_ivf_build::tail_refresh_fixture;
 
+    let queued = tail_refresh_fixture::seat_queued_since().map(|since| {
+        tail_refresh_fixture::seat_holder_progress_at().map_or(since, |at| at.max(since))
+    });
+    [
+        tail_refresh_fixture::coalescing_until(),
+        tail_refresh_fixture::seat_wait_ended_at(),
+        queued,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(started, Instant::max)
+        + ANSWER_WITHIN
+}
+
+/// A queued disk IVF step made no announced progress within
+/// [`ANSWER_WITHIN`].
+struct Stalled;
+
+/// Waits for a queued disk IVF step's observation, refused once the step
+/// stalls ([`stalled_at`]).
+async fn try_observe<T>(event: &flume::Receiver<T>) -> Result<T, Stalled> {
     let started = Instant::now();
-    let stalled_at = || {
-        tail_refresh_fixture::coalescing_until().map_or(started, |until| until.max(started))
-            + ANSWER_WITHIN
-    };
     let received = async {
-        event
+        Ok(event
             .recv_async()
             .await
-            .expect("the observation is connected")
+            .expect("the observation is connected"))
     };
     let stalled = async {
         loop {
-            let at = stalled_at();
+            let at = stalled_at(started);
             let now = Instant::now();
             if now >= at {
-                panic!("the queued disk IVF step did not reach its observation");
+                return Err(Stalled);
             }
             glommio::timer::sleep(at - now).await;
         }
     };
     futures_lite::future::or(received, stalled).await
+}
+
+/// Waits for a queued disk IVF step's observation; a stalled step fails.
+async fn observe<T>(event: &flume::Receiver<T>) -> T {
+    try_observe(event)
+        .await
+        .unwrap_or_else(|Stalled| panic!("the queued disk IVF step did not reach its observation"))
+}
+
+/// Waits until a tail refresh step is queued for the build seat, and returns
+/// since when; a step that stalls before queueing fails.
+async fn queued_for_seat() -> Instant {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let started = Instant::now();
+    loop {
+        if let Some(since) = tail_refresh_fixture::seat_queued_since() {
+            return since;
+        }
+        assert!(
+            Instant::now() < stalled_at(started),
+            "the tail refresh step never queued for the build seat"
+        );
+        glommio::timer::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn finish_refresh(refresh: &super::super::disk_ivf_build::tail_refresh_fixture::Observation) {
@@ -747,6 +793,95 @@ fn a_tail_refresh_prepares_only_after_its_announced_coalescing_window() {
         refresh.resume.send(()).unwrap();
         observe(&refresh.completed).await;
 
+        drop(vectors);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_queued_tail_refresh_prepares_only_after_the_build_seat_is_released() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = recall_context(&fixture);
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+        assert!(tail_refresh_fixture::seat_queued_since().is_none());
+
+        // A holder that keeps finishing stages holds the seat for longer
+        // than one step may go without progress.
+        let held = owner.disk_ivf_build_seat.acquire().await.unwrap();
+        encode_vector(&fixture, &owner, &drain, (MEMORIES + 1, None), cue_unit()).await;
+        let holder = async move {
+            let release_at = Instant::now() + ANSWER_WITHIN + Duration::from_secs(2);
+            while Instant::now() < release_at {
+                glommio::timer::sleep(Duration::from_secs(1)).await;
+                tail_refresh_fixture::seat_holder_progressed();
+            }
+            let released = Instant::now();
+            drop(held);
+            released
+        };
+        let step = async {
+            let queued = queued_for_seat().await;
+            observe(&refresh.prepared).await;
+            (queued, Instant::now())
+        };
+        let (released, (queued, prepared)) = futures_lite::future::zip(holder, step).await;
+        assert!(
+            queued <= released,
+            "the step queued while the seat was held"
+        );
+        assert!(
+            released <= prepared,
+            "the step prepared while the seat was held"
+        );
+        assert!(tail_refresh_fixture::seat_queued_since().is_none());
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+
+        drop(vectors);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_step_queued_behind_a_seat_holder_without_progress_stalls_within_the_answer_bound() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = recall_context(&fixture);
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+
+        let held = owner.disk_ivf_build_seat.acquire().await.unwrap();
+        encode_vector(&fixture, &owner, &drain, (MEMORIES + 1, None), cue_unit()).await;
+        queued_for_seat().await;
+        // The holder announces nothing after the step queued, so the stall
+        // is due at the deadline the wait computes when it starts.
+        let due = stalled_at(Instant::now());
+        assert!(
+            try_observe(&refresh.prepared).await.is_err(),
+            "a step behind a wedged seat holder is reported stalled"
+        );
+        let reported = Instant::now();
+        assert!(reported >= due, "the stall was reported before it was due");
+        assert!(
+            reported - due <= TIMER_LATENESS,
+            "the stall was reported {:?} after it was due",
+            reported - due
+        );
+
+        drop(held);
+        finish_refresh(&refresh).await;
         drop(vectors);
         owner.close().await;
     });

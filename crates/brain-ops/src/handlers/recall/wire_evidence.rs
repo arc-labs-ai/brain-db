@@ -14,7 +14,10 @@
 //! that cite it with their quotes. A path whose relation was not labelled, or
 //! that does not fit the wire's bounds, is not sent.
 
+mod completeness;
 mod sets;
+
+pub use completeness::EvidenceCompleteness;
 
 use crate::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES;
 use brain_core::{EntityId, MemoryId, StatementKind, StatementObject, StatementValue};
@@ -39,7 +42,8 @@ use brain_protocol::ops::memory::{
     CheckedValueWire, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire,
     ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim, HitClaims,
     PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire,
-    PathMemoryWire, PathStopWire, PathView, Paths, PropertyCardinalityWire, RecallTraceWalk,
+    PathMemoryWire, PathStopWire, PathView, Paths, PropertyCardinalityWire, RankedItemKindWire,
+    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceGap, RecallTraceWalk,
     RecallTraceWalkDepth, RecallTraceWalkPath, RecallTraceWalkRefusals, RecallTraceWalkStop,
     RelationClassWire, MAX_CHECKED_SOURCES, MAX_PATHS,
 };
@@ -216,7 +220,6 @@ fn fit_checked_answer(
         None
     };
     if let Some(reason) = failure {
-        frame.evidence_complete = false;
         frame.checked_answer = Some(Box::new(CheckedAnswerWire::Incomplete { reason }));
     }
 }
@@ -363,18 +366,42 @@ fn checked_recall_path(edges: impl IntoIterator<Item = Option<PathEdgeWire>>) ->
 }
 
 /// Sets share the bytes left by all other public evidence and degradation fields.
-/// A set with an open member has unknown completeness, so the frame's
-/// evidence is not complete.
-pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
-    sets::attach_frame_sets(evidence, frame);
-    if evidence
+/// A set that is not whole — listed short of the members and occurrences it
+/// counts (as read, or cut to fit the payload), or holding an open member of
+/// unknown identity — is a gap: a traced frame names its holder as a
+/// `SetIncomplete` gap, once per holder. Returns whether there is one
+/// ([`EvidenceCompleteness::with_gaps`]).
+#[must_use]
+pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) -> bool {
+    let fit = sets::attach_frame_sets(evidence, frame);
+    let open = evidence
         .sets()
         .sets()
         .iter()
-        .any(brain_planner::executor::RecalledSet::has_open_member)
-    {
-        frame.evidence_complete = false;
+        .filter(|set| set.has_open_member())
+        .map(|set| set.holder().to_bytes());
+    let mut incomplete: Vec<[u8; 16]> = Vec::new();
+    for holder in fit.short_holders().iter().copied().chain(open) {
+        if !incomplete.contains(&holder) {
+            incomplete.push(holder);
+        }
     }
+    if incomplete.is_empty() {
+        return false;
+    }
+    if let Some(trace) = &mut frame.trace {
+        trace
+            .resolution
+            .gaps
+            .extend(incomplete.into_iter().map(|holder| RecallTraceGap {
+                item: RecallTraceDroppedId {
+                    kind: RankedItemKindWire::Entity,
+                    id: u128::from_be_bytes(holder),
+                },
+                reason: Some(RecallTraceDropReason::SetIncomplete),
+            }));
+    }
+    true
 }
 
 /// Fills each returned claim's evidence from the memories the cell cites.
@@ -809,7 +836,9 @@ mod tests {
                 reason: CheckedStopWire::PageBudget,
             })
         );
-        assert!(!frame.evidence_complete);
+        assert!(!EvidenceCompleteness::resolved(false)
+            .with_checked_answer(&frame)
+            .is_complete());
     }
 
     #[test]
