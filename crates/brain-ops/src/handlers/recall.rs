@@ -2058,9 +2058,6 @@ impl PlannedResidentRecall {
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
         frame.relevance = relevance.into();
         frame.premise = premise;
-        if required_evidence_complete == Some(false) {
-            frame.evidence_complete = false;
-        }
         if let Some(checked_answer) = checked_answer.as_ref() {
             wire_evidence::attach_checked_answer(&mut frame, checked_answer, evidence.labels());
         }
@@ -2074,7 +2071,8 @@ impl PlannedResidentRecall {
         if let Some(outcome) = &claim_outcome {
             wire_evidence::attach_claim_evidence(&mut frame, outcome.reading());
         }
-        wire_evidence::attach_sets(&mut frame, &evidence);
+        let set_gapped = wire_evidence::attach_sets(&mut frame, &evidence);
+        settle_evidence_complete(&mut frame, &answer, required_evidence_complete, set_gapped);
         if let Some(stages) = stages {
             stages.rank_end = Some(Instant::now());
         }
@@ -2768,6 +2766,24 @@ fn passes_age_bound(bound: u64, created_at: Option<&CreatedAt>) -> bool {
 /// three distinctions a count cannot carry — `EMPTY` against an empty
 /// `PASSAGES`, `CONTESTED` against a `SET`, and why a cell is empty — each have
 /// their own field here.
+/// Decides the frame's `evidence_complete` once every part of it is
+/// attached: the resolution's gaps, whether the required read finished
+/// (`None` when the recall had none), the checked answer as the frame carries
+/// it, and whether a set is a gap.
+fn settle_evidence_complete(
+    frame: &mut RecallResponseFrame,
+    answer: &brain_planner::resolution::Answer,
+    required_read_finished: Option<bool>,
+    set_gapped: bool,
+) {
+    frame.evidence_complete =
+        wire_evidence::EvidenceCompleteness::resolved(!answer.gaps.is_empty())
+            .with_required_read(required_read_finished != Some(false))
+            .with_checked_answer(frame)
+            .with_gaps(set_gapped)
+            .is_complete();
+}
+
 fn recall_frame(
     memories: Vec<MemoryResult>,
     answer: &brain_planner::resolution::Answer,
@@ -2810,7 +2826,8 @@ fn recall_frame(
         cell: declared_cell,
         claims,
         claims_next_cursor,
-        evidence_complete: answer.evidence_complete,
+        evidence_complete: wire_evidence::EvidenceCompleteness::resolved(!answer.gaps.is_empty())
+            .is_complete(),
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories,
@@ -3518,24 +3535,23 @@ pub mod tests {
         EntityId::from_bytes([0xC2; 16])
     }
 
-    /// A drop changes the answer, so the answer says so. `evidence_complete`
-    /// goes false and the gap NAMES the stage, which is what makes a short
+    /// A drop changes the answer, so the answer says so: a gap appears and
+    /// NAMES the stage, which is what makes a short
     /// answer diagnosable rather than merely short.
     ///
     /// The shape does not move: a thinned candidate set changes what is CITED
     /// and never what is TRUE (I10).
     #[test]
-    fn an_attribution_drop_flips_evidence_complete() {
+    fn an_attribution_drop_is_a_gap_naming_its_stage() {
         let kept = RankedItemId::Memory(MemoryId::from_raw(11));
         let dropped = RankedItemId::Memory(MemoryId::from_raw(22));
 
         let whole = crate::resolution::resolve_passages(&[kept], Some(10), 0, &[])
             .expect("resolve with no drops");
         assert!(
-            whole.evidence_complete,
+            whole.gaps.is_empty(),
             "nothing was dropped, so nothing is missing"
         );
-        assert!(whole.gaps.is_empty());
 
         let short = crate::resolution::resolve_passages(
             &[kept],
@@ -3544,11 +3560,11 @@ pub mod tests {
             &[(dropped, DropReason::Filter)],
         )
         .expect("resolve with one attribution drop");
-        assert!(
-            !short.evidence_complete,
+        assert_eq!(
+            short.gaps.len(),
+            1,
             "a dropped candidate must make the evidence incomplete"
         );
-        assert_eq!(short.gaps.len(), 1);
         assert_eq!(short.gaps[0].item, dropped);
         assert_eq!(
             short.gaps[0].reason,
@@ -6002,6 +6018,48 @@ pub mod tests {
         answer
     }
 
+    /// A checked answer the frame could not carry with its proof sources is
+    /// stopped, and the recall's evidence is incomplete although the
+    /// resolution has no gap, the required read finished and no set is a gap;
+    /// the stop is what the frame's `checked_answer` shows.
+    #[test]
+    fn a_stopped_checked_answer_leaves_the_recall_evidence_incomplete() {
+        use brain_protocol::ops::memory::{CheckedAnswerWire, CheckedStopWire};
+
+        let answer = crate::resolution::resolve_passages(&[], Some(10), 0, &[]).unwrap();
+        assert!(answer.gaps.is_empty());
+        for reason in [
+            CheckedStopWire::SourceUnavailable,
+            CheckedStopWire::PageBudget,
+        ] {
+            let stop = CheckedAnswerWire::Incomplete { reason };
+            let mut frame = recall_frame(Vec::new(), &answer, None, None);
+            frame.checked_answer = Some(Box::new(stop.clone()));
+            settle_evidence_complete(&mut frame, &answer, Some(true), false);
+            assert!(!frame.evidence_complete, "{reason:?} stops the answer");
+            assert_eq!(frame.checked_answer.as_deref(), Some(&stop));
+        }
+
+        let mut frame = recall_frame(Vec::new(), &answer, None, None);
+        frame.checked_answer = Some(Box::new(CheckedAnswerWire::Absent));
+        settle_evidence_complete(&mut frame, &answer, Some(true), false);
+        assert!(frame.evidence_complete, "an answer that was not stopped");
+    }
+
+    /// The other parts decide alone too: an unfinished required read or a
+    /// set gap leaves the evidence incomplete with every other part clear.
+    #[test]
+    fn an_unfinished_required_read_or_a_set_gap_leaves_the_recall_evidence_incomplete() {
+        let answer = crate::resolution::resolve_passages(&[], Some(10), 0, &[]).unwrap();
+        let mut frame = recall_frame(Vec::new(), &answer, None, None);
+        settle_evidence_complete(&mut frame, &answer, Some(false), false);
+        assert!(!frame.evidence_complete);
+        settle_evidence_complete(&mut frame, &answer, None, true);
+        assert!(!frame.evidence_complete);
+        settle_evidence_complete(&mut frame, &answer, None, false);
+        assert!(frame.evidence_complete);
+    }
+
     #[test]
     fn existing_recall_fields_carry_visible_provenance() {
         let reading = two_claim_cell();
@@ -6141,7 +6199,6 @@ pub mod tests {
         };
         assert_eq!(claims.len(), 1);
         assert!(cursor.is_some(), "a later page exists");
-        assert!(answer.evidence_complete);
         assert!(answer.gaps.is_empty());
     }
 
@@ -6162,7 +6219,6 @@ pub mod tests {
         };
         assert_eq!(claims.len(), 1);
         assert!(cursor.is_none());
-        assert!(!second.evidence_complete);
         assert_eq!(second.gaps.len(), 1);
         assert_eq!(
             second.gaps[0].item,

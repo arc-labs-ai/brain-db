@@ -2703,16 +2703,29 @@ pub struct RecallResponseFrame {
     /// page is the last one — and `SET` is complete, so an empty cursor
     /// means the caller has the whole cell.
     pub claims_next_cursor: Vec<u8>,
-    /// Whether every memory the answer's claims cite is present in
-    /// `memories`.
+    /// Whether the answer's evidence is complete: true exactly when all
+    /// three hold.
     ///
-    /// False when a filter, `exclude`, the token budget, the diversity
-    /// penalty or a declining lane removed a row the cell cites — *"this is
-    /// true and I could not show you why"*. The shape never moves because of
-    /// it. For `PASSAGES` the candidate set is itself the evidence, so any
-    /// drop makes it false; for `SCALAR` the count runs over the complete
-    /// filter set, so it is true; for `EMPTY` there is no claim and so
-    /// nothing that could be missing, and it is true.
+    /// - The read an answer requirement needs ran to its end. This part has
+    ///   no field of its own.
+    /// - The checked answer was not stopped: `checked_answer` is not
+    ///   `Incomplete` with `SourceUnavailable` or `PageBudget`, the frame
+    ///   could not carry it with its proof sources.
+    /// - No gap names missing evidence: every memory the answer cites is in
+    ///   `memories` (a filter, `exclude`, the token budget, the diversity
+    ///   penalty or a declining lane removed none), and every set in `sets`
+    ///   is whole — not listed short of the members and occurrences it
+    ///   counts, and holding no member whose identity is not yet known. A
+    ///   traced recall lists each gap in `trace.resolution.gaps`, so a gap
+    ///   there always means false.
+    ///
+    /// *"This is true and I could not show you why"*: the shape never moves
+    /// because of it. For `PASSAGES` the candidate set is itself the
+    /// evidence, so any drop is a gap; for `SCALAR` the count runs over the
+    /// complete filter set and for `EMPTY` there is no claim, so neither has
+    /// a row gap. An event query frame's answer is `event_result`: its
+    /// evidence is complete exactly when that is a complete page or a count
+    /// with no more witnesses.
     pub evidence_complete: bool,
     /// Whether a `PASSAGES` answer found anything that answers the cue.
     /// `Unjudged` for every other shape.
@@ -2872,8 +2885,8 @@ pub struct RecallTrace {
     pub assembly: RecallTraceAssembly,
     /// What resolution did with the assembled rows: the shape outcome, and
     /// the per-stage ledger of what the answer cites and the caller did not
-    /// receive. Always present on a traced recall; `gaps` empty is the same
-    /// claim `evidence_complete = true` makes on the frame.
+    /// receive. Always present on a traced recall; a gap always means the
+    /// frame reports `evidence_complete = false`.
     pub resolution: RecallTraceResolution,
     /// What the cue cost to turn into vectors before any lane ran. Always
     /// present on a traced recall.
@@ -3402,9 +3415,15 @@ pub enum RecallTraceDropReason {
     /// A lane that declined, timed out or failed, so the row never entered
     /// the candidate set at all.
     LaneDeclined = 4,
+    /// A set the answer lists is not whole: its listing is short of the
+    /// members and occurrences it counts (the read's budget or deadline, or
+    /// the response payload, stopped it), or a member's identity is not yet
+    /// known. The gap's item is the set's holder entity.
+    SetIncomplete = 5,
 }
 
-/// One row the answer cites that the caller did not receive.
+/// One row the answer cites that the caller did not receive, or one set it
+/// lists that is not whole ([`RecallTraceDropReason::SetIncomplete`]).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceGap {
     /// The missing row, kind-tagged.
@@ -3419,14 +3438,16 @@ pub struct RecallTraceGap {
 /// What resolution did with the assembled rows: the shape outcome and the
 /// per-stage ledger behind `evidence_complete`.
 ///
-/// `evidence_complete` on the frame says THAT the answer is short of what it
-/// cites; `gaps` says which rows and which stage took each one.
+/// A gap makes `evidence_complete` on the frame false; `gaps` says which
+/// rows or sets are missing and which stage took each one.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceResolution {
     /// How the requested shape fared against the truth state.
     pub outcome: RecallTraceResolutionOutcome,
-    /// What the answer cites and the caller did not receive. Empty exactly
-    /// when the frame reports `evidence_complete = true`.
+    /// What the answer cites and the caller did not receive. Empty when the
+    /// frame reports `evidence_complete = true`; the frame may report false
+    /// with no gap when the required read did not finish or the checked
+    /// answer was stopped.
     pub gaps: Vec<RecallTraceGap>,
 }
 

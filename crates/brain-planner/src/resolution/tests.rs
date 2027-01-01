@@ -2,7 +2,7 @@
 //!
 //! Each one is named after the property it protects, and asserts the mechanism
 //! rather than the outcome: that the shape came from the cell index, that the
-//! candidate set reached `evidence_complete` and nothing else, and that a
+//! candidate set reached the evidence gaps and nothing else, and that a
 //! refusal is a refusal rather than a quietly different shape.
 
 use brain_core::{
@@ -122,7 +122,7 @@ fn a_declared_cell_with_no_candidates_reports_its_state_and_never_empty() {
         "an empty candidate set must never produce EMPTY — EMPTY is read from the cell index"
     );
     assert!(
-        !answer.evidence_complete,
+        !answer.gaps.is_empty(),
         "the cell cites a memory the caller did not receive, so the evidence is short"
     );
     assert!(answer.evidence.is_empty());
@@ -155,7 +155,7 @@ fn a_filter_that_removes_the_only_evidencing_row_does_not_change_the_shape() {
         Shape::Singular(s) => assert_eq!(object_text(s), "penicillin"),
         other => panic!("a filter must not move the shape, got {other:?}"),
     }
-    assert!(!answer.evidence_complete);
+    assert!(!answer.gaps.is_empty());
     assert_eq!(
         answer.gaps[0].reason,
         Some(DropReason::Filter),
@@ -183,7 +183,7 @@ fn an_exclude_of_the_row_returned_last_turn_does_not_deny_the_fact() {
         Shape::Singular(s) => assert_eq!(object_text(s), "penicillin"),
         other => panic!("an exclude must not deny the claim, got {other:?}"),
     }
-    assert!(!answer.evidence_complete);
+    assert!(!answer.gaps.is_empty());
     assert_eq!(answer.gaps[0].reason, Some(DropReason::Exclude));
 }
 
@@ -212,7 +212,7 @@ fn the_budget_shortens_the_evidence_and_leaves_the_shape_alone() {
         1,
         "the budget bounded what was shown"
     );
-    assert!(!answer.evidence_complete);
+    assert!(!answer.gaps.is_empty());
     assert_eq!(answer.gaps[0].reason, Some(DropReason::Budget));
 }
 
@@ -231,7 +231,6 @@ fn evidence_is_complete_when_every_cited_row_came_back() {
     let req = Resolution::of_cell(Want::Singular, &r, NOW).with_candidates(&candidates);
     let answer = resolve(&req).expect("not refused");
 
-    assert!(answer.evidence_complete);
     assert!(answer.gaps.is_empty());
     assert_eq!(
         answer.evidence,
@@ -450,9 +449,9 @@ fn the_passage_ceiling_bounds_an_absurd_cap() {
 /// rather than any candidate count.
 ///
 /// The bound is also **not a drop**: a pool larger than `passage_limit` is the
-/// ordinary case, so reporting the cut as a budget removal would make
-/// `evidence_complete` false on almost every answer and leave the field saying
-/// nothing. §5b lists what makes it false — a filter, an `exclude`, the budget,
+/// ordinary case, so reporting the cut as a budget removal would put a gap on
+/// almost every answer and leave the gaps saying nothing. §5b lists what makes
+/// a gap — a filter, an `exclude`, the budget,
 /// the diversity penalty, a declining lane — and the shape's own limit is not
 /// in that list.
 #[test]
@@ -474,7 +473,7 @@ fn the_passage_limit_bounds_passages_and_is_not_an_evidence_gap() {
         answer.gaps
     );
     assert!(
-        answer.evidence_complete,
+        answer.gaps.is_empty(),
         "a pool larger than the limit is the common case and must not read as incomplete"
     );
 }
@@ -499,14 +498,14 @@ fn a_filter_that_removed_a_passage_makes_the_evidence_incomplete() {
         other => panic!("expected PASSAGES, got {other:?}"),
     }
     assert!(
-        !answer.evidence_complete,
+        !answer.gaps.is_empty(),
         "a filter removed a row the caller would otherwise have received"
     );
     assert_eq!(answer.gaps.len(), 1);
     assert_eq!(answer.gaps[0].reason, Some(DropReason::Filter));
 }
 
-/// And for a shape that cites a cell: `evidence_complete` is false when a
+/// And for a shape that cites a cell: there is a gap when a
 /// filter took away a row the reported claim cites, with the stage named.
 #[test]
 fn a_filter_that_removed_a_cited_row_makes_the_evidence_incomplete() {
@@ -527,7 +526,7 @@ fn a_filter_that_removed_a_cited_row_makes_the_evidence_incomplete() {
         "the shape never moves because of a dropped citation, got {:?}",
         answer.shape
     );
-    assert!(!answer.evidence_complete);
+    assert!(!answer.gaps.is_empty());
     assert_eq!(answer.gaps.len(), 1);
     assert_eq!(answer.gaps[0].item, RankedItemId::Memory(memory(1)));
     assert_eq!(answer.gaps[0].reason, Some(DropReason::Filter));
@@ -629,7 +628,7 @@ fn scalar_resolves_over_the_filter_set_and_is_refused_without_one() {
         "the count arrives with the filter it was taken over"
     );
     assert!(
-        answer.evidence_complete,
+        answer.gaps.is_empty(),
         "the count runs over the whole filter set, so no citation can be missing"
     );
 }
@@ -1080,7 +1079,7 @@ fn narrowing_a_set_drops_the_evidence_and_gaps_of_removed_claims() {
     let candidates = [RankedItemId::Memory(memory(1))];
     let mut answer = resolve(&Resolution::of_cell(Want::Set, &r, NOW).with_candidates(&candidates))
         .expect("not refused");
-    assert!(!answer.evidence_complete);
+    assert!(!answer.gaps.is_empty());
     assert_eq!(answer.gaps.len(), 1);
 
     match &mut answer.shape {
@@ -1088,7 +1087,6 @@ fn narrowing_a_set_drops_the_evidence_and_gaps_of_removed_claims() {
         other => panic!("a set, got {other:?}"),
     }
     narrow_evidence(&mut answer, &r);
-    assert!(answer.evidence_complete);
     assert!(answer.gaps.is_empty());
     assert_eq!(answer.evidence, vec![RankedItemId::Memory(memory(1))]);
 }

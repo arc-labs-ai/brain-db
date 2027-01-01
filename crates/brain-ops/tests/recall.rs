@@ -80,8 +80,9 @@ use brain_planner::executor::{
 use brain_protocol::envelope::request::{ForgetMode, MemoryKindWire, RecallRequest};
 use brain_protocol::envelope::response::RecallResponseFrame;
 use brain_protocol::ops::memory::{
-    ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire, ClaimValueWire, MemberEvidenceWire,
-    MemberRoleWire, RelationClassWire, SetReadingKindWire,
+    CheckedAnswerWire, CheckedStopWire, ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire,
+    ClaimValueWire, MemberEvidenceWire, MemberRoleWire, RankedItemKindWire, RecallTraceDropReason,
+    RecallTraceDroppedId, RecallTraceGap, RelationClassWire, SetReadingKindWire, SetTruncationWire,
 };
 use brain_protocol::ops::memory::{
     MultihopRecallTrace, RecallDegradedWire, RecallTraceAdmission, RecallTraceLane,
@@ -324,12 +325,16 @@ impl Fixture {
         let query = ResidentRecall::prepare(request, &caller, ctx)
             .await?
             .with_occurrence_names(self.published.read_keys(self.space).clone());
-        query.execute(
+        let frame = query.execute(
             self.published.read(self.space),
             QueryDeadline::new(Instant::now() + Duration::from_secs(5), Arc::default()),
             None,
             self.published.payload_key_loader(self.space),
-        )
+        );
+        if let Ok(frame) = &frame {
+            assert_evidence_rule(frame);
+        }
+        frame
     }
 }
 
@@ -1292,12 +1297,26 @@ impl Corpus {
         query: ResidentRecall,
         txn: Option<RecallTxnContext>,
     ) -> Result<RecallResponseFrame, OpError> {
-        query.execute(
+        self.execute_within(space, query, txn, Duration::from_secs(5))
+    }
+
+    fn execute_within(
+        &self,
+        space: SpaceId,
+        query: ResidentRecall,
+        txn: Option<RecallTxnContext>,
+        within: Duration,
+    ) -> Result<RecallResponseFrame, OpError> {
+        let frame = query.execute(
             self.0.published.read(space),
-            QueryDeadline::new(Instant::now() + Duration::from_secs(5), Arc::default()),
+            QueryDeadline::new(Instant::now() + within, Arc::default()),
             txn,
             self.0.published.payload_key_loader(space),
-        )
+        );
+        if let Ok(frame) = &frame {
+            assert_evidence_rule(frame);
+        }
+        frame
     }
 
     async fn recall(
@@ -1316,6 +1335,31 @@ impl Corpus {
     ) -> Result<RecallResponseFrame, OpError> {
         let query = self.prepare(space, req).await?;
         self.execute(space, query, txn)
+    }
+}
+
+/// The evidence rule on a traced frame: evidence is complete exactly when
+/// the required read finished, the checked answer was not stopped and no gap
+/// names missing evidence. The required read's part has no field of its own,
+/// so a frame is checked against the two parts it shows: a gap or a stopped
+/// checked answer means incomplete evidence, and complete evidence has
+/// neither. Every recall these tests run is checked.
+fn assert_evidence_rule(frame: &RecallResponseFrame) {
+    let Some(trace) = &frame.trace else {
+        return;
+    };
+    let gaps = &trace.resolution.gaps;
+    let stopped = matches!(
+        frame.checked_answer.as_deref(),
+        Some(CheckedAnswerWire::Incomplete {
+            reason: CheckedStopWire::SourceUnavailable | CheckedStopWire::PageBudget
+        })
+    );
+    if !gaps.is_empty() || stopped {
+        assert!(
+            !frame.evidence_complete,
+            "complete evidence beside gaps {gaps:?} or a stopped answer"
+        );
     }
 }
 
@@ -3130,6 +3174,16 @@ fn a_memory_citing_a_displaced_claim_and_its_successor_is_recalled_through_the_l
 /// Avery North's `count` interests, each told by its own memory, and the
 /// first of those memories.
 async fn interests(corpus: &Corpus, count: usize) -> Vec<MemoryId> {
+    interests_named(corpus, count, |index| format!("topic {index}")).await
+}
+
+/// Avery North's `count` interests, the `index`th named `interest(index)`,
+/// each told by its own memory.
+async fn interests_named(
+    corpus: &Corpus,
+    count: usize,
+    interest: impl Fn(usize) -> String,
+) -> Vec<MemoryId> {
     let space = corpus.0.space;
     let sources: Vec<MemoryId> = (0..count)
         .map(|index| corpus.seed(&format!("He enjoyed topic {index}."), 42))
@@ -3140,7 +3194,7 @@ async fn interests(corpus: &Corpus, count: usize) -> Vec<MemoryId> {
     let entity = corpus.entity(&txn, space, NAME, sources[0]);
     for (index, source) in sources.iter().enumerate() {
         corpus.mention(&txn, entity, *source, NAME);
-        corpus.fact(&txn, entity, predicate, *source, &format!("topic {index}"));
+        corpus.fact(&txn, entity, predicate, *source, &interest(index));
     }
     corpus.0.publish(txn, corpus.0.space);
     sources
@@ -3217,6 +3271,72 @@ fn a_set_larger_than_the_page_lists_every_member_past_it_with_an_exact_total() {
         assert_eq!(set.total() as usize, count, "the total counts every member");
         assert_eq!(set.members().len(), count, "the payload holds them all");
         assert_eq!(set.truncation(), None);
+    });
+}
+
+/// The frame's evidence is complete only when its sets are listed in full:
+/// a set whose members outgrow what one recall reads is listed short of its
+/// total, the frame reports its evidence incomplete, and its only gap names
+/// that set's holder; a set listed in full leaves the evidence complete with
+/// no gap.
+#[test]
+fn a_set_listed_short_of_its_total_leaves_the_evidence_incomplete() {
+    const WHOLE: usize = 300;
+    const SHORT: usize = 12;
+    fn gaps(frame: &RecallResponseFrame) -> &[RecallTraceGap] {
+        &frame
+            .trace
+            .as_ref()
+            .expect("the recall is traced")
+            .resolution
+            .gaps
+    }
+    run_in_glommio(|| async move {
+        let whole = Corpus::new();
+        interests(&whole, WHOLE).await;
+        let frame = whole.recall(request(QUESTION, ""), None).await.unwrap();
+        assert_eq!(frame.sets.len(), 1);
+        assert_eq!(frame.sets[0].members().len(), WHOLE);
+        assert_eq!(frame.sets[0].truncation(), None);
+        assert!(gaps(&frame).is_empty());
+        assert!(
+            frame.evidence_complete,
+            "a set listed in full keeps the evidence complete"
+        );
+
+        // Values of 1 MiB each: more than one recall's text budget holds.
+        let short = Corpus::new();
+        let padding = "x".repeat(1 << 20);
+        interests_named(&short, SHORT, |index| format!("topic {index} {padding}")).await;
+        let query = short
+            .prepare(short.0.space, request(QUESTION, ""))
+            .await
+            .unwrap();
+        // Reading that much text outlasts the default test deadline in an
+        // unoptimised build.
+        let frame = short
+            .execute_within(short.0.space, query, None, Duration::from_secs(120))
+            .unwrap();
+        assert_eq!(frame.sets.len(), 1);
+        let set = &frame.sets[0];
+        assert_eq!(set.total() as usize, SHORT);
+        assert!(set.members().len() < SHORT, "the set is listed short");
+        assert_eq!(set.truncation(), Some(SetTruncationWire::Budget));
+        assert!(
+            !frame.evidence_complete,
+            "a short listing is incomplete evidence"
+        );
+        assert_eq!(
+            gaps(&frame),
+            &[RecallTraceGap {
+                item: RecallTraceDroppedId {
+                    kind: RankedItemKindWire::Entity,
+                    id: u128::from_be_bytes(set.holder().id),
+                },
+                reason: Some(RecallTraceDropReason::SetIncomplete),
+            }],
+            "the short set's holder is the one gap"
+        );
     });
 }
 

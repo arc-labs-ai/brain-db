@@ -215,10 +215,9 @@ pub struct Answer {
     pub reason: ShapeReason,
     /// The candidates that evidence the answer, in fused-rank order.
     pub evidence: Vec<RankedItemId>,
-    /// `false` when a filter, `exclude`, the budget, the diversity penalty or a
-    /// declining lane removed a row the answer cites. The shape never moves
-    /// because of it.
-    pub evidence_complete: bool,
-    /// What is missing, and which stage took it.
+    /// What is missing, and which stage took it: a row the answer cites that a
+    /// filter, `exclude`, the budget, the diversity penalty or a declining
+    /// lane removed. Empty exactly when the evidence is complete; the shape
+    /// never moves because of a gap.
     pub gaps: Vec<EvidenceGap>,
 }

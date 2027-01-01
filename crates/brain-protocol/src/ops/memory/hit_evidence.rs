@@ -379,6 +379,16 @@ struct SetViewFields {
 }
 
 impl SetView {
+    /// Whether this set lists every member it counts, each with every
+    /// occurrence it counts.
+    fn lists_every_occurrence(&self) -> bool {
+        u32::try_from(self.members.len()).ok() == Some(self.total)
+            && self
+                .members
+                .iter()
+                .all(|member| member.occurrences.len() == member.occurrence_total as usize)
+    }
+
     /// A set of `holder` under `spans`, refused when `total` disagrees with
     /// the members listed.
     pub fn new(
@@ -785,6 +795,42 @@ impl From<OccurrenceQuote> for String {
     }
 }
 
+/// The sets a fitted listing does not hold in full, named by holder in the
+/// order they were given: a set the budget dropped, or one listed short of
+/// the members and occurrences it counts. Empty when every set is whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct SetsFit {
+    short: Vec<[u8; 16]>,
+}
+
+impl SetsFit {
+    /// The fit of `listed`, fitted from sets held by `given`, in order; the
+    /// listing keeps a prefix of the sets given.
+    fn of(given: &[[u8; 16]], listed: &[SetView]) -> Self {
+        let cut = listed
+            .iter()
+            .filter(|set| set.truncation.is_some() || !set.lists_every_occurrence())
+            .map(|set| set.holder.id);
+        let dropped = given.iter().skip(listed.len()).copied();
+        Self {
+            short: cut.chain(dropped).collect(),
+        }
+    }
+
+    /// Whether every set given is listed in full.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.short.is_empty()
+    }
+
+    /// The holders of the sets not listed in full.
+    #[must_use]
+    pub fn short_holders(&self) -> &[[u8; 16]] {
+        &self.short
+    }
+}
+
 /// The sets of one recall frame, in plan order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -857,14 +903,10 @@ impl Sets {
                     listed.push(trimmed);
                 }
             }
-            let complete = u32::try_from(listed.len()).ok() == Some(set.total)
-                && listed
-                    .iter()
-                    .all(|member| member.occurrences.len() == member.occurrence_total as usize);
-            if !complete && set.truncation.is_none() {
+            set.members = listed;
+            if !set.lists_every_occurrence() && set.truncation.is_none() {
                 set.truncation = Some(SetTruncationWire::Budget);
             }
-            set.members = listed;
         }
         Self(kept)
     }
@@ -879,8 +921,15 @@ impl super::RecallResponseFrame {
     /// Lists `sets` in this frame ([`Sets::fitted`]) so the whole encoded
     /// frame, its `sets` field included, stays within `payload_limit` bytes.
     /// Every other field is already final; a frame they leave no room in
-    /// carries no sets.
-    pub fn fit_sets(&mut self, sets: Vec<SetView>, payload_limit: usize) {
+    /// carries no sets. Returns the sets the listing does not hold in full:
+    /// a frame's evidence is complete only if there are none.
+    pub fn fit_sets(&mut self, sets: Vec<SetView>, payload_limit: usize) -> SetsFit {
+        let given: Vec<[u8; 16]> = sets.iter().map(|set| set.holder.id).collect();
+        self.list_sets_within(sets, payload_limit);
+        SetsFit::of(&given, &self.sets)
+    }
+
+    fn list_sets_within(&mut self, sets: Vec<SetView>, payload_limit: usize) {
         self.sets = Sets::default();
         let open = encoded_len(&*self);
         let budget = payload_limit.saturating_sub(open);

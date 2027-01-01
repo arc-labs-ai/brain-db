@@ -248,11 +248,14 @@ impl SpaceOperations {
             let lease = read.clone();
             let budget = Arc::clone(&self.vector_budget);
             let prepared =
-                match brain_blocking::spawn(move || prepare_erasure_index(&read, &budget)).await {
-                    Ok(prepared) => prepared,
-                    Err(BuildFailure::Build(BuildError::ChangedSnapshot)) => continue,
-                    Err(error) => return Err(error),
-                };
+                brain_blocking::spawn(move || prepare_erasure_index(&read, &budget)).await;
+            #[cfg(test)]
+            tail_refresh_fixture::seat_holder_progressed();
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(BuildFailure::Build(BuildError::ChangedSnapshot)) => continue,
+                Err(error) => return Err(error),
+            };
             let (view, paths) = match prepared {
                 ErasureIndex::Absent { paths, epoch } => {
                     drop(source);
@@ -302,6 +305,8 @@ impl SpaceOperations {
                     }
                 }
             };
+            #[cfg(test)]
+            tail_refresh_fixture::seat_holder_progressed();
             let sequence = view.sequence();
             let epoch = view.erasure_epoch();
             let binding = *view.binding();
@@ -419,6 +424,8 @@ async fn run_build(
     })
     .await;
     #[cfg(test)]
+    tail_refresh_fixture::seat_holder_progressed();
+    #[cfg(test)]
     if let (Some(hook), Ok(PreparedIndex::NeedsLane(_))) =
         (&owner.disk_ivf_publication_hook, &prepared)
     {
@@ -431,6 +438,8 @@ async fn run_build(
         }
         Err(error) => Err(error),
     };
+    #[cfg(test)]
+    tail_refresh_fixture::seat_holder_progressed();
     let (view, built) = match offered {
         Ok(ready) => ready,
         Err(BuildFailure::Build(BuildError::OverBudget)) => return BuildOutcome::BudgetUnavailable,
@@ -534,7 +543,12 @@ async fn refresh_tails(
         if !coalescing_window.is_zero() {
             glommio::timer::sleep(coalescing_window).await;
         }
-        let Ok(_seat) = seat.acquire().await else {
+        #[cfg(test)]
+        tail_refresh_fixture::seat_queued();
+        let acquired = seat.acquire().await;
+        #[cfg(test)]
+        tail_refresh_fixture::seat_wait_ended();
+        let Ok(_seat) = acquired else {
             return;
         };
         let Some((generation, read)) = next_step_read(&owner, key, &vectors) else {
@@ -562,6 +576,8 @@ async fn refresh_tails(
         })
         .await;
         #[cfg(test)]
+        tail_refresh_fixture::seat_holder_progressed();
+        #[cfg(test)]
         tail_refresh_fixture::prepared().await;
         let (source, prepared) = prepared;
         match prepared {
@@ -578,6 +594,8 @@ async fn refresh_tails(
                         .publish_tail_refresh(&source, tails, suffix, bound);
                 })
                 .await;
+                #[cfg(test)]
+                tail_refresh_fixture::seat_holder_progressed();
             }
             Err(error) => {
                 tracing::warn!(space = %key.space().0, %error, "disk ivf tail refresh failed")
@@ -679,6 +697,10 @@ pub mod tail_refresh_fixture {
     struct Hook {
         scheduled: usize,
         coalescing_until: Option<Instant>,
+        seat_queued: usize,
+        seat_queued_since: Option<Instant>,
+        seat_wait_ended_at: Option<Instant>,
+        seat_holder_progress_at: Option<Instant>,
         prepared: flume::Sender<()>,
         resume: flume::Receiver<()>,
         completed: flume::Sender<()>,
@@ -692,6 +714,10 @@ pub mod tail_refresh_fixture {
             *hook = Some(Hook {
                 scheduled: 0,
                 coalescing_until: None,
+                seat_queued: 0,
+                seat_queued_since: None,
+                seat_wait_ended_at: None,
+                seat_holder_progress_at: None,
                 prepared,
                 resume: wait,
                 completed,
@@ -731,6 +757,57 @@ pub mod tail_refresh_fixture {
     /// The latest instant a started refresh step committed to sleep until.
     pub fn coalescing_until() -> Option<Instant> {
         HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.coalescing_until))
+    }
+
+    /// A refresh step queues for the shard's build seat after its coalescing
+    /// window; another step or a build may hold the seat meanwhile.
+    pub fn seat_queued() {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook.seat_queued += 1;
+                hook.seat_queued_since.get_or_insert_with(Instant::now);
+            }
+        });
+    }
+
+    /// A queued refresh step's wait for the build seat ended, acquired or
+    /// refused.
+    pub fn seat_wait_ended() {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook.seat_queued = hook.seat_queued.saturating_sub(1);
+                if hook.seat_queued == 0 {
+                    hook.seat_queued_since = None;
+                }
+                hook.seat_wait_ended_at = Some(Instant::now());
+            }
+        });
+    }
+
+    /// Since when a refresh step has been queued for the build seat, while
+    /// one is.
+    pub fn seat_queued_since() -> Option<Instant> {
+        HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.seat_queued_since))
+    }
+
+    /// The latest instant a refresh step's wait for the build seat ended.
+    pub fn seat_wait_ended_at() -> Option<Instant> {
+        HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.seat_wait_ended_at))
+    }
+
+    /// A holder of the shard's build seat finished a stage of its work: a
+    /// build, a tail refresh step or an erasure prepared or published.
+    pub fn seat_holder_progressed() {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook.seat_holder_progress_at = Some(Instant::now());
+            }
+        });
+    }
+
+    /// The latest instant a holder of the build seat finished a stage.
+    pub fn seat_holder_progress_at() -> Option<Instant> {
+        HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.seat_holder_progress_at))
     }
 
     pub async fn prepared() {
