@@ -202,6 +202,11 @@ impl ActiveDerivationInput {
         &self.attempt
     }
 
+    /// The attempt, shared with what was produced from it.
+    pub fn shared_attempt(&self) -> &Arc<DerivationAttemptContext> {
+        &self.attempt
+    }
+
     pub fn enqueued_at_unix_nanos(&self) -> Option<u64> {
         self.enqueued_at_unix_nanos
     }
