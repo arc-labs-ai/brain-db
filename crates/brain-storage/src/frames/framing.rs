@@ -11,6 +11,7 @@ use std::fs::File;
 use std::ops::ControlFlow;
 use std::os::unix::fs::FileExt;
 
+use super::format::SEGMENT_HEADER_BYTES;
 use super::segment::SegmentError;
 use super::{FrameError, FRAME_LEN_BYTES, FRAME_MAX_SEALED_BYTES, FRAME_NONCE_BYTES};
 
@@ -147,6 +148,37 @@ pub fn walk(
         };
     }
     Ok(at)
+}
+
+/// The zero-based index of the frame starting at `frame_offset`, walking
+/// whole frames from the segment's first frame up to `length` under `tail`.
+///
+/// Only a frame start the walk reaches is an index; an interior offset, or
+/// one at or past where the walk ends, is [`SegmentError::NotFrameBoundary`].
+pub fn index_at(
+    file: &File,
+    length: usize,
+    tail: TailPolicy,
+    frame_offset: u64,
+) -> Result<u64, SegmentError> {
+    let first = FramePosition {
+        index: 0,
+        offset: SEGMENT_HEADER_BYTES,
+    };
+    let mut found = None;
+    walk(file, first, length, tail, |at, _| {
+        if at.offset as u64 == frame_offset {
+            found = Some(at.index);
+        }
+        Ok(if at.offset as u64 >= frame_offset {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    found.ok_or(SegmentError::NotFrameBoundary {
+        offset: frame_offset,
+    })
 }
 
 #[cfg(test)]

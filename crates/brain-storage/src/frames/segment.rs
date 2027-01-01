@@ -259,30 +259,12 @@ impl SegmentReadContext {
                     offset: frame_offset,
                 })?
         } else {
-            let mut found = None;
-            framing::walk(
-                &file,
-                FIRST_FRAME,
-                whole_end,
-                TailPolicy::Refuse,
-                |at, _| {
-                    if at.offset as u64 > frame_offset {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    #[cfg(test)]
-                    {
-                        self.prefix_header_visits += 1;
-                    }
-                    if at.offset as u64 == frame_offset {
-                        found = Some(at.index);
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    Ok(ControlFlow::Continue(()))
-                },
-            )?;
-            found.ok_or(SegmentError::NotFrameBoundary {
-                offset: frame_offset,
-            })?
+            let index = framing::index_at(&file, whole_end, TailPolicy::Refuse, frame_offset)?;
+            #[cfg(test)]
+            {
+                self.prefix_header_visits += usize::try_from(index).unwrap() + 1;
+            }
+            index
         };
         let frame = framing::read_header(&file, addressable_length(frame_offset)?, length)?;
         let sealed = read_sealed(&file, &frame)?;
@@ -618,20 +600,7 @@ impl VectorSegment {
         }
         let file = File::open(&self.path)?;
         let length = addressable_length(file.metadata()?.len())?;
-        let mut found = None;
-        framing::walk(&file, FIRST_FRAME, length, self.tail_policy(), |at, _| {
-            if at.offset as u64 == frame_offset {
-                found = Some(at.index);
-            }
-            Ok(if at.offset as u64 >= frame_offset {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            })
-        })?;
-        found.ok_or(SegmentError::NotFrameBoundary {
-            offset: frame_offset,
-        })
+        framing::index_at(&file, length, self.tail_policy(), frame_offset)
     }
 
     /// Read every frame in append order with its zero-based index and byte offset.

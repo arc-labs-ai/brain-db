@@ -396,29 +396,12 @@ impl HeldSegment {
 
     /// Exact frame index by walking headers from the first frame.
     fn walk_to(&self, frame_offset: u64) -> Result<u64, SegmentError> {
-        let mut found = None;
-        framing::walk(
+        framing::index_at(
             &self.file,
-            FramePosition {
-                index: 0,
-                offset: SEGMENT_HEADER_BYTES,
-            },
             self.indexed_end,
             TailPolicy::Refuse,
-            |at, _| {
-                if at.offset as u64 == frame_offset {
-                    found = Some(at.index);
-                }
-                Ok(if at.offset as u64 >= frame_offset {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            },
-        )?;
-        found.ok_or(SegmentError::NotFrameBoundary {
-            offset: frame_offset,
-        })
+            frame_offset,
+        )
     }
 }
 

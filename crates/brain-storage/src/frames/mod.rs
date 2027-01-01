@@ -381,7 +381,11 @@ fn sealed_frame_length(found: usize) -> Result<u32, FrameError> {
         })
 }
 
-const FRAME_MAX_SEALED_U32: u32 = FRAME_MAX_SEALED_BYTES as u32;
+/// The largest sealed frame as a length prefix; it fits the prefix's width.
+const FRAME_MAX_SEALED_U32: u32 = {
+    assert!(FRAME_MAX_SEALED_BYTES <= u32::MAX as usize);
+    FRAME_MAX_SEALED_BYTES as u32
+};
 
 /// One frame read out of a segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
