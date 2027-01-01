@@ -28,6 +28,9 @@ const PAGE: u64 = 10;
 const CUE: &str = "zephyr quokka marimba";
 /// Far above any served answer, so only a lane's share ends a read.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// The longest a refresh step may stay queued behind another holder of the
+/// shard's build seat; a seat that is never released fails the wait.
+const SEAT_WAIT_WITHIN: Duration = Duration::from_secs(60);
 /// The exact-row cost the shard has measured: 200 rows cost one second to scan, far more
 /// than a probe's re-scores, so an index is worth building.
 const MEASURED_ROW: Duration = Duration::from_millis(5);
@@ -607,16 +610,26 @@ fn the_vector_budget_alone_moves_a_space_between_the_memory_and_disk_tiers() {
 }
 
 /// Waits for a queued disk IVF step's observation. A refresh step's
-/// coalescing window is announced work, so the step stalls only when nothing
-/// arrives within [`ANSWER_WITHIN`] of both the wait's start and the end of
-/// the latest announced window.
+/// coalescing window and its wait for the build seat are announced work, so
+/// the step stalls only when nothing arrives within [`ANSWER_WITHIN`] of the
+/// wait's start, the end of the latest announced window and the end of the
+/// latest seat wait. A step queued for the seat is not stalled until it has
+/// waited [`SEAT_WAIT_WITHIN`].
 async fn observe<T>(event: &flume::Receiver<T>) -> T {
     use super::super::disk_ivf_build::tail_refresh_fixture;
 
     let started = Instant::now();
     let stalled_at = || {
-        tail_refresh_fixture::coalescing_until().map_or(started, |until| until.max(started))
-            + ANSWER_WITHIN
+        let announced = [
+            tail_refresh_fixture::coalescing_until(),
+            tail_refresh_fixture::seat_wait_ended_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(started, Instant::max);
+        let queued = tail_refresh_fixture::seat_queued_since()
+            .map_or(started, |since| since + SEAT_WAIT_WITHIN);
+        (announced + ANSWER_WITHIN).max(queued)
     };
     let received = async {
         event
@@ -744,6 +757,48 @@ fn a_tail_refresh_prepares_only_after_its_announced_coalescing_window() {
             announced <= Instant::now(),
             "the step prepared before its announced window ended"
         );
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+
+        drop(vectors);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_tail_refresh_announces_its_wait_for_a_held_build_seat() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = recall_context(&fixture);
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+        assert_eq!(tail_refresh_fixture::seat_queued_since(), None);
+
+        let held = owner.disk_ivf_build_seat.acquire().await.unwrap();
+        encode_vector(&fixture, &owner, &drain, (MEMORIES + 1, None), cue_unit()).await;
+        let queued = loop {
+            if let Some(since) = tail_refresh_fixture::seat_queued_since() {
+                break since;
+            }
+            assert!(
+                refresh.prepared.is_empty(),
+                "the step prepared while another holder had the seat"
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(refresh.prepared.is_empty());
+        let released = Instant::now();
+        drop(held);
+        observe(&refresh.prepared).await;
+        assert_eq!(tail_refresh_fixture::seat_queued_since(), None);
+        let ended = tail_refresh_fixture::seat_wait_ended_at()
+            .expect("the step announced the end of its seat wait");
+        assert!(queued <= released && released <= ended);
         refresh.resume.send(()).unwrap();
         observe(&refresh.completed).await;
 

@@ -60,18 +60,8 @@ pub fn read_generation_memory_frame(
         });
     }
     let paths = generation.frame_paths().map_err(storage)?;
-    let segment =
-        VectorSegment::open_read_only(&paths, scope.space(), pointer.segment).map_err(|error| {
-            match error {
-                SegmentError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
-                    MemoryPayloadError::AbsentVectorSegment {
-                        memory_id: row.memory_id(),
-                        segment: pointer.segment,
-                    }
-                }
-                error => storage(error),
-            }
-        })?;
+    let segment = VectorSegment::open_read_only(&paths, scope.space(), pointer.segment)
+        .map_err(|error| segment_open_error(error, row.memory_id(), pointer.segment))?;
     let crypto = FrameCrypto::new(scope, keys);
     let key = FrameKey {
         space: scope.space(),
@@ -654,15 +644,6 @@ impl<'a> MemoryFrameReader<'a> {
             subject: row.subject(),
         };
         let crypto = FrameCrypto::new(scope, keys);
-        let segment_error = |error| match error {
-            SegmentError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
-                MemoryPayloadError::AbsentVectorSegment {
-                    memory_id: row.memory_id(),
-                    segment: pointer.segment,
-                }
-            }
-            error => storage(error),
-        };
         let body = if let Some(context) = context {
             open_frame_with_context(
                 context,
@@ -673,16 +654,10 @@ impl<'a> MemoryFrameReader<'a> {
                 pointer.frame_offset,
                 "memory_embedding",
             )
-            .map_err(|error| match error {
-                PipelineError::Segment(
-                    SegmentError::OffsetBeforeFrames { .. } | SegmentError::NotFrameBoundary { .. },
-                ) => MemoryPayloadError::Unreadable,
-                PipelineError::Segment(error) => segment_error(error),
-                _ => MemoryPayloadError::Unreadable,
-            })
+            .map_err(|error| pointer_frame_error(error, row.memory_id(), pointer.segment))
         } else {
             let segment = VectorSegment::open_read_only(&paths, scope.space(), pointer.segment)
-                .map_err(segment_error)?;
+                .map_err(|error| segment_open_error(error, row.memory_id(), pointer.segment))?;
             open_frame(
                 &segment,
                 &crypto,
@@ -690,13 +665,7 @@ impl<'a> MemoryFrameReader<'a> {
                 pointer.frame_offset,
                 "memory_embedding",
             )
-            .map_err(|error| match error {
-                PipelineError::Segment(
-                    SegmentError::OffsetBeforeFrames { .. } | SegmentError::NotFrameBoundary { .. },
-                ) => MemoryPayloadError::Unreadable,
-                PipelineError::Segment(error) => segment_error(error),
-                _ => MemoryPayloadError::Unreadable,
-            })
+            .map_err(|error| pointer_frame_error(error, row.memory_id(), pointer.segment))
         }?;
         let rows = brain_storage::frames::decode_body(&body).map_err(storage)?;
         let Some(&(id, vector)) = rows.get(usize::from(pointer.row_index())) else {
@@ -961,6 +930,38 @@ fn paths(db: &MetadataDb, scope: RowScope) -> SpacePaths {
         db.path().parent().expect("metadata has a directory"),
         scope.space(),
     )
+}
+
+/// A segment that could not be opened in payload terms: a segment file that
+/// does not exist is an absent segment; any other failure is a storage fault.
+fn segment_open_error(
+    error: SegmentError,
+    memory_id: MemoryId,
+    segment: u64,
+) -> MemoryPayloadError {
+    match error {
+        SegmentError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+            MemoryPayloadError::AbsentVectorSegment { memory_id, segment }
+        }
+        error => storage(error),
+    }
+}
+
+/// A frame opened at a stored pointer that failed, in payload terms. A pointer
+/// that does not land on a frame, and a frame that does not authenticate, are
+/// unreadable; a segment that cannot be opened maps as [`segment_open_error`].
+fn pointer_frame_error(
+    error: PipelineError,
+    memory_id: MemoryId,
+    segment: u64,
+) -> MemoryPayloadError {
+    match error {
+        PipelineError::Segment(
+            SegmentError::OffsetBeforeFrames { .. } | SegmentError::NotFrameBoundary { .. },
+        ) => MemoryPayloadError::Unreadable,
+        PipelineError::Segment(error) => segment_open_error(error, memory_id, segment),
+        _ => MemoryPayloadError::Unreadable,
+    }
 }
 
 fn storage(error: impl std::fmt::Display) -> MemoryPayloadError {

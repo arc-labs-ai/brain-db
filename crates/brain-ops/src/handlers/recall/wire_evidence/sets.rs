@@ -19,7 +19,7 @@ use brain_planner::executor::{RecallEvidence, RecalledSet};
 use brain_protocol::ops::memory::{
     EvidenceBoundError, HitClaim, MemberEvidenceWire, MemberRoleWire, RecallResponseFrame,
     RecallTraceEvidencePart, SetMemberWire, SetOccurrenceWire, SetOccurrencesWire,
-    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
+    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView, SetsFit,
 };
 
 use super::{claim_kind, claim_sources, claim_value, currency, entity_ref, relation};
@@ -28,8 +28,9 @@ use crate::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES;
 /// Lists in `frame` the sets it can carry, and records in its trace the part
 /// a fault left out: sets the executor could not read are omitted whole.
 /// `frame` holds every other part of the response, so the sets get exactly
-/// what its payload has left ([`RecallResponseFrame::fit_sets`]).
-pub fn attach_frame_sets(evidence: &RecallEvidence, frame: &mut RecallResponseFrame) {
+/// what its payload has left ([`RecallResponseFrame::fit_sets`]); returns
+/// whether that listing is short of the sets read.
+pub fn attach_frame_sets(evidence: &RecallEvidence, frame: &mut RecallResponseFrame) -> SetsFit {
     let mut omitted = Vec::new();
     if evidence.omitted().claims {
         omitted.push(RecallTraceEvidencePart::Claims);
@@ -50,7 +51,7 @@ pub fn attach_frame_sets(evidence: &RecallEvidence, frame: &mut RecallResponseFr
     frame.fit_sets(
         views,
         brain_protocol::MAX_PAYLOAD_BYTES.saturating_sub(RECALL_ENVELOPE_RESERVE_BYTES),
-    );
+    )
 }
 
 /// Every set the executor read whose spans are labelled, whole.

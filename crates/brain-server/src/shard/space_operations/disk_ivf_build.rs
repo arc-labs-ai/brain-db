@@ -534,7 +534,12 @@ async fn refresh_tails(
         if !coalescing_window.is_zero() {
             glommio::timer::sleep(coalescing_window).await;
         }
-        let Ok(_seat) = seat.acquire().await else {
+        #[cfg(test)]
+        tail_refresh_fixture::seat_queued();
+        let acquired = seat.acquire().await;
+        #[cfg(test)]
+        tail_refresh_fixture::seat_wait_ended();
+        let Ok(_seat) = acquired else {
             return;
         };
         let Some((generation, read)) = next_step_read(&owner, key, &vectors) else {
@@ -679,6 +684,9 @@ pub mod tail_refresh_fixture {
     struct Hook {
         scheduled: usize,
         coalescing_until: Option<Instant>,
+        seat_queued: usize,
+        seat_queued_since: Option<Instant>,
+        seat_wait_ended_at: Option<Instant>,
         prepared: flume::Sender<()>,
         resume: flume::Receiver<()>,
         completed: flume::Sender<()>,
@@ -692,6 +700,9 @@ pub mod tail_refresh_fixture {
             *hook = Some(Hook {
                 scheduled: 0,
                 coalescing_until: None,
+                seat_queued: 0,
+                seat_queued_since: None,
+                seat_wait_ended_at: None,
                 prepared,
                 resume: wait,
                 completed,
@@ -731,6 +742,42 @@ pub mod tail_refresh_fixture {
     /// The latest instant a started refresh step committed to sleep until.
     pub fn coalescing_until() -> Option<Instant> {
         HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.coalescing_until))
+    }
+
+    /// A refresh step queues for the shard's build seat after its coalescing
+    /// window; another step or a build may hold the seat meanwhile.
+    pub fn seat_queued() {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook.seat_queued += 1;
+                hook.seat_queued_since.get_or_insert_with(Instant::now);
+            }
+        });
+    }
+
+    /// A queued refresh step's wait for the build seat ended, acquired or
+    /// refused.
+    pub fn seat_wait_ended() {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook.seat_queued = hook.seat_queued.saturating_sub(1);
+                if hook.seat_queued == 0 {
+                    hook.seat_queued_since = None;
+                }
+                hook.seat_wait_ended_at = Some(Instant::now());
+            }
+        });
+    }
+
+    /// Since when a refresh step has been queued for the build seat, while
+    /// one is.
+    pub fn seat_queued_since() -> Option<Instant> {
+        HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.seat_queued_since))
+    }
+
+    /// The latest instant a refresh step's wait for the build seat ended.
+    pub fn seat_wait_ended_at() -> Option<Instant> {
+        HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.seat_wait_ended_at))
     }
 
     pub async fn prepared() {

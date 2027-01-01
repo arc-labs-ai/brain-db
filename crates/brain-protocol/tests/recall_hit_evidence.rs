@@ -8,7 +8,7 @@ use brain_protocol::{
     HitClaims, MatchedQuestion, MatchedQuestionSourceWire, MemberEvidenceWire, MemberRoleWire,
     MemoryKindWire, MemoryResult, OccurrenceQuote, PropertyCardinalityWire, RecallResponseFrame,
     RelationClassWire, RetrieverNameWire, SetMemberWire, SetOccurrenceWire, SetOccurrencesWire,
-    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView, Sets,
+    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView, Sets, SetsFit,
     ShapeDispositionWire, MAX_HIT_CLAIMS, MAX_OCCURRENCE_QUOTE_BYTES,
 };
 use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
@@ -963,14 +963,15 @@ fn a_budget_below_every_set_reservation_yields_sets_absent_from_the_wire() {
 }
 
 /// A payload limit with room for the listing alone, but not its `sets` key,
-/// still lists a short prefix and keeps the frame within the limit.
+/// still lists a short prefix, keeps the frame within the limit and reports
+/// the listing cut.
 #[test]
 fn a_frame_fitted_at_the_exact_listing_budget_charges_the_sets_key() {
     let sets = vec![generated_set(vec![(2, Some(0)); 6], 0, false)];
     let open = encoded_len(&frame(vec![hit(7)], Sets::default()));
     let limit = open + encoded_len(&Sets::new(sets.clone()));
     let mut fitted = frame(vec![hit(7)], Sets::default());
-    fitted.fit_sets(sets.clone(), limit);
+    assert_eq!(fitted.fit_sets(sets.clone(), limit), SetsFit::Cut);
     assert!(encoded_len(&fitted) <= limit);
     assert_eq!(fitted.sets.len(), 1);
     assert!(encoded_len(&fitted.sets) < encoded_len(&Sets::new(sets)));
@@ -1036,7 +1037,8 @@ proptest::proptest! {
     }
 
     /// A frame fitted to a payload limit stays within it, its `sets` key
-    /// included, and a limit that holds the whole frame keeps every set.
+    /// included, a limit that holds the whole frame keeps every set, and
+    /// the fit reports a cut exactly when the listing is short of the sets.
     #[test]
     fn a_frame_fitted_to_its_payload_limit_stays_within_it(
         sets in generated_sets(),
@@ -1044,11 +1046,15 @@ proptest::proptest! {
     ) {
         let whole = frame(vec![hit(7)], Sets::new(sets.clone()));
         let mut fitted = frame(vec![hit(7)], Sets::default());
-        fitted.fit_sets(sets.clone(), encoded_len(&whole));
+        proptest::prop_assert_eq!(
+            fitted.fit_sets(sets.clone(), encoded_len(&whole)),
+            SetsFit::Whole
+        );
         proptest::prop_assert_eq!(&fitted, &whole);
         let limit = encoded_len(&frame(vec![hit(7)], Sets::default())) + room;
-        fitted.fit_sets(sets, limit);
+        let fit = fitted.fit_sets(sets.clone(), limit);
         proptest::prop_assert!(encoded_len(&fitted) <= limit);
+        proptest::prop_assert_eq!(fit == SetsFit::Whole, fitted.sets == Sets::new(sets));
     }
 
     /// A budget the sets fit within changes nothing.

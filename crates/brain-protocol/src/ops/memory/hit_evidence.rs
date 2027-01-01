@@ -785,6 +785,16 @@ impl From<OccurrenceQuote> for String {
     }
 }
 
+/// What fitting sets to a byte budget left out of their listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum SetsFit {
+    /// Every set is listed exactly as it was given.
+    Whole,
+    /// The budget dropped a set, a member or an occurrence.
+    Cut,
+}
+
 /// The sets of one recall frame, in plan order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -814,14 +824,20 @@ impl Sets {
     /// deadline already shortened it.
     #[must_use]
     pub fn fitted(sets: Vec<SetView>, budget: usize) -> Self {
+        Self::fit(sets, budget).0
+    }
+
+    /// [`Self::fitted`], with whether the listing is short of `sets`.
+    fn fit(sets: Vec<SetView>, budget: usize) -> (Self, SetsFit) {
         let whole = Self(sets);
         if whole.is_empty() || encoded_len(&whole) <= budget {
-            return whole;
+            return (whole, SetsFit::Whole);
         }
         let sets = whole.0;
+        let given = sets.len();
         let mut left = ByteBudget(budget);
-        if !left.take(array_header(sets.len())) {
-            return Self::default();
+        if !left.take(array_header(given)) {
+            return (Self::default(), SetsFit::Cut);
         }
         let mut kept = Vec::with_capacity(sets.len());
         for set in sets {
@@ -866,7 +882,12 @@ impl Sets {
             }
             set.members = listed;
         }
-        Self(kept)
+        let fit = if spent || kept.len() < given {
+            SetsFit::Cut
+        } else {
+            SetsFit::Whole
+        };
+        (Self(kept), fit)
     }
 
     #[must_use]
@@ -879,25 +900,33 @@ impl super::RecallResponseFrame {
     /// Lists `sets` in this frame ([`Sets::fitted`]) so the whole encoded
     /// frame, its `sets` field included, stays within `payload_limit` bytes.
     /// Every other field is already final; a frame they leave no room in
-    /// carries no sets.
-    pub fn fit_sets(&mut self, sets: Vec<SetView>, payload_limit: usize) {
+    /// carries no sets. Returns whether the listing is short of `sets`: a
+    /// frame's evidence is complete only if its sets are listed whole.
+    pub fn fit_sets(&mut self, sets: Vec<SetView>, payload_limit: usize) -> SetsFit {
         self.sets = Sets::default();
         let open = encoded_len(&*self);
         let budget = payload_limit.saturating_sub(open);
-        self.sets = Sets::fitted(sets, budget);
+        let (listed, fit) = Sets::fit(sets, budget);
+        self.sets = listed;
         if self.sets.is_empty() {
-            return;
+            return fit;
         }
         let framed = encoded_len(&*self);
         if framed <= payload_limit {
-            return;
+            return fit;
         }
         // A listed `sets` field also costs its key and may widen the frame's
         // map header; that cost is the same for every non-empty listing, so
         // refitting within the budget less it fits the frame.
         let field = framed.saturating_sub(open + encoded_len(&self.sets));
         let fitted = std::mem::take(&mut self.sets);
-        self.sets = Sets::fitted(fitted.0, budget.saturating_sub(field));
+        let (listed, refit) = Sets::fit(fitted.0, budget.saturating_sub(field));
+        self.sets = listed;
+        if fit == SetsFit::Cut {
+            SetsFit::Cut
+        } else {
+            refit
+        }
     }
 }
 

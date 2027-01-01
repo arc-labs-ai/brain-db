@@ -3225,7 +3225,8 @@ proptest::proptest! {
 
     /// Whatever the set's size and the page's, the frame with its sets fits
     /// one response payload beside the envelope reserve, the total stays
-    /// exact, and a listing is marked exactly when it is short.
+    /// exact, a listing is marked exactly when it is short, and a short
+    /// listing leaves the frame's evidence incomplete.
     #[test]
     fn a_frame_with_its_sets_fits_one_payload_and_marks_exactly_a_short_listing(
         count in 2usize..120,
@@ -3257,6 +3258,7 @@ proptest::proptest! {
                         member.occurrences().len() as u32 == member.occurrence_total()
                     });
                 assert_eq!(set.truncation().is_none(), full, "{set:?}");
+                assert!(full || !frame.evidence_complete, "{set:?}");
             }
         });
     }

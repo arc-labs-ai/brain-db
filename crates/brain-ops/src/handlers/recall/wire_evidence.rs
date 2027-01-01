@@ -41,7 +41,7 @@ use brain_protocol::ops::memory::{
     PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire,
     PathMemoryWire, PathStopWire, PathView, Paths, PropertyCardinalityWire, RecallTraceWalk,
     RecallTraceWalkDepth, RecallTraceWalkPath, RecallTraceWalkRefusals, RecallTraceWalkStop,
-    RelationClassWire, MAX_CHECKED_SOURCES, MAX_PATHS,
+    RelationClassWire, SetsFit, MAX_CHECKED_SOURCES, MAX_PATHS,
 };
 
 /// Project optional evidence from rows supplied by the required read. The consumer
@@ -363,16 +363,16 @@ fn checked_recall_path(edges: impl IntoIterator<Item = Option<PathEdgeWire>>) ->
 }
 
 /// Sets share the bytes left by all other public evidence and degradation fields.
-/// A set with an open member has unknown completeness, so the frame's
-/// evidence is not complete.
+/// The frame's evidence is not complete when the budget cut the sets'
+/// listing, or when a set has an open member and so unknown completeness.
 pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
-    sets::attach_frame_sets(evidence, frame);
-    if evidence
+    let fit = sets::attach_frame_sets(evidence, frame);
+    let open_member = evidence
         .sets()
         .sets()
         .iter()
-        .any(brain_planner::executor::RecalledSet::has_open_member)
-    {
+        .any(brain_planner::executor::RecalledSet::has_open_member);
+    if fit == SetsFit::Cut || open_member {
         frame.evidence_complete = false;
     }
 }
