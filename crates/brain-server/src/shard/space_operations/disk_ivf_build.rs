@@ -529,6 +529,8 @@ async fn refresh_tails(
         let coalescing_window = Duration::from_micros(service)
             .saturating_mul(DEFAULT_RECALL_RESULTS)
             .min(deadline);
+        #[cfg(test)]
+        tail_refresh_fixture::coalescing(coalescing_window);
         if !coalescing_window.is_zero() {
             glommio::timer::sleep(coalescing_window).await;
         }
@@ -662,6 +664,7 @@ fn prepare_tails(
 #[cfg(test)]
 pub mod tail_refresh_fixture {
     use std::cell::RefCell;
+    use std::time::{Duration, Instant};
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -675,6 +678,7 @@ pub mod tail_refresh_fixture {
 
     struct Hook {
         scheduled: usize,
+        coalescing_until: Option<Instant>,
         prepared: flume::Sender<()>,
         resume: flume::Receiver<()>,
         completed: flume::Sender<()>,
@@ -687,6 +691,7 @@ pub mod tail_refresh_fixture {
         HOOK.with_borrow_mut(|hook| {
             *hook = Some(Hook {
                 scheduled: 0,
+                coalescing_until: None,
                 prepared,
                 resume: wait,
                 completed,
@@ -709,6 +714,23 @@ pub mod tail_refresh_fixture {
 
     pub fn scheduled_count() -> usize {
         HOOK.with_borrow(|hook| hook.as_ref().unwrap().scheduled)
+    }
+
+    /// A refresh step sleeps through its coalescing window before it
+    /// prepares; the window is sized from the lane's measured service time.
+    pub fn coalescing(window: Duration) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                let until = Instant::now() + window;
+                hook.coalescing_until =
+                    Some(hook.coalescing_until.map_or(until, |at| at.max(until)));
+            }
+        });
+    }
+
+    /// The latest instant a started refresh step committed to sleep until.
+    pub fn coalescing_until() -> Option<Instant> {
+        HOOK.with_borrow(|hook| hook.as_ref().and_then(|hook| hook.coalescing_until))
     }
 
     pub async fn prepared() {
