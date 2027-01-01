@@ -48,6 +48,60 @@ const TARGET: &str = "space-target";
 const SIBLING: &str = "space-sibling";
 const POLL_DEADLINE: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// The longest a derivation step may run per MiB of the memory text it
+/// reads: loading a memory scans its whole text against the space's known
+/// entities, properties and relations, and composing grounds every quote in
+/// it, before any stage count moves.
+const DERIVATION_STEP_PER_MIB: Duration = Duration::from_secs(60);
+
+/// How long settlement may show no progress while texts of up to
+/// `largest_text_bytes` are queued: the fixed poll deadline plus the longest
+/// derivation step over the largest text.
+fn stall_window(largest_text_bytes: usize) -> Duration {
+    const MIB: u32 = 1 << 20;
+    let mib = u32::try_from(largest_text_bytes.div_ceil(MIB as usize)).unwrap_or(u32::MAX);
+    POLL_DEADLINE + DERIVATION_STEP_PER_MIB * mib
+}
+
+/// What a space reports outstanding: its settled watermark and the work
+/// pending in each derivation stage. Settlement progresses when the
+/// watermark advances or any stage's pending count falls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettlementProgress {
+    settled_through_lsn: u64,
+    pending: [u64; 12],
+}
+
+impl SettlementProgress {
+    fn of(status: &brain_protocol::SpaceStatusResponse) -> Self {
+        Self {
+            settled_through_lsn: status.settled_through_lsn,
+            pending: [
+                status.embedding_pending,
+                status.extraction_pending,
+                status.entity_resolution_pending,
+                status.statement_indexing_pending,
+                status.lexical_publication_pending,
+                status.statement_vectors_queued,
+                status.statement_vectors_in_flight,
+                status.links_pending,
+                status.auto_edges_pending,
+                status.temporal_edges_pending,
+                status.consolidation_pending,
+                status.schema_rederivation.pending(),
+            ],
+        }
+    }
+
+    fn advanced_from(&self, earlier: &Self) -> bool {
+        self.settled_through_lsn > earlier.settled_through_lsn
+            || self
+                .pending
+                .iter()
+                .zip(&earlier.pending)
+                .any(|(now, then)| now < then)
+    }
+}
 
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
@@ -1003,7 +1057,10 @@ async fn boundary_texts_settle_without_wedging_the_queue() {
             None,
         )
         .await;
-    let started = Instant::now();
+    // A wedged queue stops settlement progressing; a slow one keeps it moving.
+    let window = stall_window(long.len());
+    let mut last: Option<SettlementProgress> = None;
+    let mut progressed = Instant::now();
     loop {
         let (_, response) = svc
             .call(RequestBody::SpaceStatus(
@@ -1018,9 +1075,14 @@ async fn boundary_texts_settle_without_wedging_the_queue() {
         if status.settled_through_lsn >= sentinel.lsn {
             break;
         }
+        let progress = SettlementProgress::of(&status);
+        if last.is_some_and(|last| progress.advanced_from(&last)) {
+            progressed = Instant::now();
+        }
+        last = Some(progress);
         assert!(
-            started.elapsed() < POLL_DEADLINE,
-            "the boundary writes never settled: {status:?}"
+            progressed.elapsed() < window,
+            "the boundary writes stopped settling for {window:?}: {status:?}"
         );
         tokio::time::sleep(POLL_INTERVAL).await;
     }

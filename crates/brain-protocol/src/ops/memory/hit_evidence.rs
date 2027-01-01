@@ -798,6 +798,10 @@ impl Sets {
 
     /// `sets` as listed within `budget` encoded bytes: whole when they fit.
     ///
+    /// A frame omits empty sets from the wire, so the empty listing costs no
+    /// bytes and fits every budget, 0 included; it is what a budget too small
+    /// for any set's reservation yields.
+    ///
     /// Otherwise every set's holder, spans, total and a truncation mark are
     /// reserved first, in order, so
     /// each set kept keeps its total; a set whose reservation does not fit,
@@ -811,7 +815,7 @@ impl Sets {
     #[must_use]
     pub fn fitted(sets: Vec<SetView>, budget: usize) -> Self {
         let whole = Self(sets);
-        if encoded_len(&whole) <= budget {
+        if whole.is_empty() || encoded_len(&whole) <= budget {
             return whole;
         }
         let sets = whole.0;
@@ -868,6 +872,32 @@ impl Sets {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+impl super::RecallResponseFrame {
+    /// Lists `sets` in this frame ([`Sets::fitted`]) so the whole encoded
+    /// frame, its `sets` field included, stays within `payload_limit` bytes.
+    /// Every other field is already final; a frame they leave no room in
+    /// carries no sets.
+    pub fn fit_sets(&mut self, sets: Vec<SetView>, payload_limit: usize) {
+        self.sets = Sets::default();
+        let open = encoded_len(&*self);
+        let budget = payload_limit.saturating_sub(open);
+        self.sets = Sets::fitted(sets, budget);
+        if self.sets.is_empty() {
+            return;
+        }
+        let framed = encoded_len(&*self);
+        if framed <= payload_limit {
+            return;
+        }
+        // A listed `sets` field also costs its key and may widen the frame's
+        // map header; that cost is the same for every non-empty listing, so
+        // refitting within the budget less it fits the frame.
+        let field = framed.saturating_sub(open + encoded_len(&self.sets));
+        let fitted = std::mem::take(&mut self.sets);
+        self.sets = Sets::fitted(fitted.0, budget.saturating_sub(field));
     }
 }
 
