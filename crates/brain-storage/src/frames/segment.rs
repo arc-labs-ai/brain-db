@@ -4,25 +4,31 @@
 //! while it is open. Readers use independent file handles and never move the
 //! writer's cursor. Sealing and sealing-key ownership belong to the caller.
 //!
-//! A read-only open sees the whole frames on disk: a trailing frame still
-//! being appended ends what it accounts for and never refuses the frames
-//! before it. A committed pointer always names a whole frame, because a frame
-//! is synced before the record naming it commits. Opening a segment to append
-//! refuses an incomplete tail.
+//! A read-only handle answers from the whole frames on disk: a trailing frame
+//! still being appended ends what it accounts for, scans and resolves, and
+//! never refuses the frames before it. A committed pointer always names a
+//! whole frame, because a frame is synced before the record naming it
+//! commits. A handle opened to append refuses an incomplete tail.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::ops::ControlFlow;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::SpaceId;
 
 use super::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
-use super::{FrameError, Tip, FRAME_LEN_BYTES, FRAME_NONCE_BYTES, TIP_BYTES};
+use super::framing::{self, FrameHeader, FramePosition, TailPolicy, FRAME_HEADER_BYTES};
+use super::{sealed_frame_length, FrameError, Tip, FRAME_NONCE_BYTES, TIP_BYTES};
 use crate::layout::SpacePaths;
 
-const FRAME_HEADER_BYTES: usize = FRAME_NONCE_BYTES.saturating_add(FRAME_LEN_BYTES);
+/// The first frame of every segment, before any frame is counted.
+const FIRST_FRAME: FramePosition = FramePosition {
+    index: 0,
+    offset: SEGMENT_HEADER_BYTES,
+};
 
 /// One appended frame and its position within the segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +66,6 @@ pub enum SegmentError {
     CreationBeforeEpoch(#[from] std::time::SystemTimeError),
     #[error("segment creation time {nanos} nanoseconds exceeds the header's u64 timestamp")]
     CreationTimeOverflow { nanos: u128 },
-    #[error("sealed frame has {found} bytes; the length prefix holds at most {maximum}")]
-    SealedTooLarge { found: usize, maximum: u32 },
     #[error("segment has {bytes} bytes; its offsets cannot be addressed on this platform")]
     SegmentTooLarge { bytes: u64 },
     #[error("frame at {offset} with {sealed} sealed bytes exceeds the segment byte counter")]
@@ -211,23 +215,31 @@ impl SegmentReadContext {
             let possible_frames = length.saturating_sub(SEGMENT_HEADER_BYTES) / FRAME_HEADER_BYTES;
             let capacity = max_offsets.min(possible_frames);
             let mut offsets = (capacity != 0).then(|| Vec::with_capacity(capacity));
-            let (_, whole_end) = walk_frame_headers(&mut file, length, |offset, _| {
-                #[cfg(test)]
-                {
-                    self.full_header_visits += 1;
-                }
-                if let Some(index) = &mut offsets {
-                    if index.len() == capacity || index.capacity() > max_offsets {
-                        offsets = None;
-                    } else {
-                        index.push(offset);
+            let whole_end = framing::walk(
+                &file,
+                FIRST_FRAME,
+                length,
+                TailPolicy::StopAtIncomplete,
+                |at, _| {
+                    #[cfg(test)]
+                    {
+                        self.full_header_visits += 1;
                     }
-                }
-            })?;
+                    if let Some(index) = &mut offsets {
+                        if index.len() == capacity || index.capacity() > max_offsets {
+                            offsets = None;
+                        } else {
+                            index.push(at.offset as u64);
+                        }
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?
+            .offset;
             (offsets, whole_end)
         };
         if whole_end < length && frame_offset >= whole_end as u64 {
-            read_header(&mut file, whole_end, length)?;
+            framing::read_header(&file, whole_end, length)?;
         }
         if frame_offset < SEGMENT_HEADER_BYTES as u64 {
             return Err(SegmentError::OffsetBeforeFrames {
@@ -247,31 +259,33 @@ impl SegmentReadContext {
                     offset: frame_offset,
                 })?
         } else {
-            let mut offset = SEGMENT_HEADER_BYTES;
-            let mut index = 0_u64;
-            loop {
-                if offset >= length || offset as u64 > frame_offset {
-                    return Err(SegmentError::NotFrameBoundary {
-                        offset: frame_offset,
-                    });
-                }
-                let frame = read_header(&mut file, offset, length)?;
-                #[cfg(test)]
-                {
-                    self.prefix_header_visits += 1;
-                }
-                if offset as u64 == frame_offset {
-                    break index;
-                }
-                offset = frame.next;
-                index = index
-                    .checked_add(1)
-                    .ok_or(SegmentError::FrameCountOverflow { frames: index })?;
-            }
+            let mut found = None;
+            framing::walk(
+                &file,
+                FIRST_FRAME,
+                whole_end,
+                TailPolicy::Refuse,
+                |at, _| {
+                    if at.offset as u64 > frame_offset {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    #[cfg(test)]
+                    {
+                        self.prefix_header_visits += 1;
+                    }
+                    if at.offset as u64 == frame_offset {
+                        found = Some(at.index);
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            found.ok_or(SegmentError::NotFrameBoundary {
+                offset: frame_offset,
+            })?
         };
-        let frame = read_header(&mut file, addressable_length(frame_offset)?, length)?;
-        let mut sealed = vec![0; frame.sealed_length];
-        file.read_exact(&mut sealed)?;
+        let frame = framing::read_header(&file, addressable_length(frame_offset)?, length)?;
+        let sealed = read_sealed(&file, &frame)?;
         #[cfg(test)]
         if let Some(hook) = &mut self.before_recheck {
             hook();
@@ -450,16 +464,14 @@ impl VectorSegment {
             }
             header
         };
-        let length = addressable_length(bytes_written)?;
-        let mut offset = SEGMENT_HEADER_BYTES;
-        let mut frames = 0u64;
-        while offset < length {
-            let header = read_header(&mut file, offset, length)?;
-            frames = frames
-                .checked_add(1)
-                .ok_or(SegmentError::FrameCountOverflow { frames })?;
-            offset = header.next;
-        }
+        let frames = framing::walk(
+            &file,
+            FIRST_FRAME,
+            addressable_length(bytes_written)?,
+            TailPolicy::Refuse,
+            |_, _| Ok(ControlFlow::Continue(())),
+        )?
+        .index;
         file.sync_all()?;
         File::open(paths.vectors())?.sync_all()?;
         Ok(Self {
@@ -488,14 +500,19 @@ impl VectorSegment {
         let mut file = File::open(&path)?;
         let bytes_written = file.metadata()?.len();
         let header = read_segment_header(&mut file, space, sequence, bytes_written)?;
-        let (frames, whole_end) =
-            walk_frame_headers(&mut file, addressable_length(bytes_written)?, |_, _| {})?;
+        let whole = framing::walk(
+            &file,
+            FIRST_FRAME,
+            addressable_length(bytes_written)?,
+            TailPolicy::StopAtIncomplete,
+            |_, _| Ok(ControlFlow::Continue(())),
+        )?;
         Ok(Self {
             file,
             path,
             header,
-            bytes_written: whole_end as u64,
-            frames,
+            bytes_written: whole.offset as u64,
+            frames: whole.index,
             append_state: AppendState::ReadOnly,
         })
     }
@@ -529,11 +546,7 @@ impl VectorSegment {
                 path: self.path.clone(),
             });
         }
-        let sealed_length =
-            u32::try_from(sealed.len()).map_err(|_| SegmentError::SealedTooLarge {
-                found: sealed.len(),
-                maximum: u32::MAX,
-            })?;
+        let sealed_length = sealed_frame_length(sealed.len())?;
         let offset = self.bytes_written;
         let bytes_written = offset
             .checked_add(FRAME_HEADER_BYTES as u64)
@@ -583,19 +596,19 @@ impl VectorSegment {
                 first_frame: SEGMENT_HEADER_BYTES,
             });
         }
-        let mut file = File::open(&self.path)?;
+        let file = File::open(&self.path)?;
         let length = addressable_length(file.metadata()?.len())?;
-        let offset = addressable_length(offset)?;
-        let header = read_header(&mut file, offset, length)?;
-        let mut sealed = vec![0; header.sealed_length];
-        file.read_exact(&mut sealed)?;
-        Ok((header.nonce, sealed))
+        let header = framing::read_header(&file, addressable_length(offset)?, length)?;
+        Ok((header.nonce, read_sealed(&file, &header)?))
     }
 
     /// Resolve an append's byte offset to its zero-based frame index.
     ///
     /// Only frame starts are accepted. Interior offsets and offsets at or beyond
     /// the end of the segment are refused. The scan reads framing headers only.
+    /// A read-only handle resolves only whole frames: an offset in a trailing
+    /// frame still being appended is not a frame boundary. A handle opened to
+    /// append refuses an incomplete tail it reaches.
     pub fn frame_index_at(&self, frame_offset: u64) -> Result<u64, SegmentError> {
         if frame_offset < SEGMENT_HEADER_BYTES as u64 {
             return Err(SegmentError::OffsetBeforeFrames {
@@ -603,57 +616,62 @@ impl VectorSegment {
                 first_frame: SEGMENT_HEADER_BYTES,
             });
         }
-        let mut file = File::open(&self.path)?;
+        let file = File::open(&self.path)?;
         let length = addressable_length(file.metadata()?.len())?;
-        let mut offset = SEGMENT_HEADER_BYTES;
-        let mut index = 0u64;
-        while offset < length {
-            let header = read_header(&mut file, offset, length)?;
-            if offset as u64 == frame_offset {
-                return Ok(index);
+        let mut found = None;
+        framing::walk(&file, FIRST_FRAME, length, self.tail_policy(), |at, _| {
+            if at.offset as u64 == frame_offset {
+                found = Some(at.index);
             }
-            if offset as u64 > frame_offset {
-                break;
-            }
-            offset = header.next;
-            index = index
-                .checked_add(1)
-                .ok_or(SegmentError::FrameCountOverflow { frames: index })?;
-        }
-        Err(SegmentError::NotFrameBoundary {
+            Ok(if at.offset as u64 >= frame_offset {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        found.ok_or(SegmentError::NotFrameBoundary {
             offset: frame_offset,
         })
     }
 
     /// Read every frame in append order with its zero-based index and byte offset.
     ///
-    /// A crash-truncated trailing header or payload returns
-    /// [`FrameError::FramingTruncated`]. No partial tail is silently dropped;
-    /// the caller decides recovery. Each scan uses an independent read cursor.
+    /// A read-only handle answers from the whole frames on disk; a trailing
+    /// frame still being appended is left out. A handle opened to append
+    /// refuses a crash-truncated trailing header or payload with
+    /// [`FrameError::FramingTruncated`]: no partial tail is silently dropped,
+    /// and the caller decides recovery. Each scan uses an independent file
+    /// handle.
     pub fn read_all(&self) -> Result<Vec<SegmentFrame>, SegmentError> {
-        let mut file = File::open(&self.path)?;
+        let file = File::open(&self.path)?;
         let length = addressable_length(file.metadata()?.len())?;
-        let mut offset = SEGMENT_HEADER_BYTES;
-        let mut frame_index = 0u64;
         let mut frames = Vec::new();
-        while offset < length {
-            let header = read_header(&mut file, offset, length)?;
-            let mut sealed = vec![0; header.sealed_length];
-            file.read_exact(&mut sealed)?;
-            frames.push(SegmentFrame {
-                frame_index,
-                offset: offset as u64,
-                nonce: header.nonce,
-                sealed,
-            });
-            frame_index = frame_index
-                .checked_add(1)
-                .ok_or(SegmentError::FrameCountOverflow {
-                    frames: frame_index,
-                })?;
-            offset = header.next;
-        }
+        framing::walk(
+            &file,
+            FIRST_FRAME,
+            length,
+            self.tail_policy(),
+            |at, header| {
+                frames.push(SegmentFrame {
+                    frame_index: at.index,
+                    offset: at.offset as u64,
+                    nonce: header.nonce,
+                    sealed: read_sealed(&file, header)?,
+                });
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
         Ok(frames)
+    }
+
+    /// What a frame that is not whole at the end of the file means to this
+    /// handle: an append handle owns the file and refuses it; a read-only
+    /// handle reads alongside the writer and stops before it.
+    fn tail_policy(&self) -> TailPolicy {
+        match self.append_state {
+            AppendState::ReadOnly => TailPolicy::StopAtIncomplete,
+            AppendState::Ready | AppendState::RecoveryRequired => TailPolicy::Refuse,
+        }
     }
 
     /// The accepted header identifying this segment's space and vector layout.
@@ -701,77 +719,15 @@ fn read_segment_header(
     Ok(header)
 }
 
-/// Visit every whole frame within `length` and answer the frame count and the
-/// byte offset where the whole frames end. A trailing frame whose header or
-/// sealed bytes run past `length` is still being appended and ends the walk.
-fn walk_frame_headers(
-    file: &mut File,
-    length: usize,
-    mut visit: impl FnMut(u64, u64),
-) -> Result<(u64, usize), SegmentError> {
-    let mut offset = SEGMENT_HEADER_BYTES;
-    let mut frames = 0_u64;
-    while offset < length {
-        let frame = match read_header(file, offset, length) {
-            Ok(frame) => frame,
-            Err(SegmentError::Frame(FrameError::FramingTruncated { .. })) => break,
-            Err(error) => return Err(error),
-        };
-        visit(offset as u64, frames);
-        frames = frames
-            .checked_add(1)
-            .ok_or(SegmentError::FrameCountOverflow { frames })?;
-        offset = frame.next;
-    }
-    Ok((frames, offset))
-}
-
-/// A header whose entire sealed payload fits inside the scanned file length.
-struct FrameHeader {
-    nonce: [u8; FRAME_NONCE_BYTES],
-    sealed_length: usize,
-    next: usize,
-}
-
 fn addressable_length(bytes: u64) -> Result<usize, SegmentError> {
     usize::try_from(bytes).map_err(|_| SegmentError::SegmentTooLarge { bytes })
 }
 
-fn read_header(file: &mut File, offset: usize, length: usize) -> Result<FrameHeader, SegmentError> {
-    let truncated_header = || FrameError::FramingTruncated {
-        offset,
-        claimed: 0,
-        available: length.saturating_sub(offset),
-    };
-    let header_end = offset
-        .checked_add(FRAME_HEADER_BYTES)
-        .ok_or_else(truncated_header)?;
-    if header_end > length {
-        return Err(truncated_header().into());
-    }
-    file.seek(SeekFrom::Start(offset as u64))?;
-    let mut nonce = [0; FRAME_NONCE_BYTES];
-    let mut sealed_length = [0; FRAME_LEN_BYTES];
-    file.read_exact(&mut nonce)?;
-    file.read_exact(&mut sealed_length)?;
-    let claimed = u32::from_le_bytes(sealed_length) as usize;
-    let available = length.saturating_sub(header_end);
-    let truncated_payload = || FrameError::FramingTruncated {
-        offset,
-        claimed,
-        available,
-    };
-    if claimed > available {
-        return Err(truncated_payload().into());
-    }
-    let next = header_end
-        .checked_add(claimed)
-        .ok_or_else(truncated_payload)?;
-    Ok(FrameHeader {
-        nonce,
-        sealed_length: claimed,
-        next,
-    })
+/// The sealed bytes of a whole frame, read at its position.
+fn read_sealed(file: &File, header: &FrameHeader) -> Result<Vec<u8>, SegmentError> {
+    let mut sealed = vec![0; header.sealed_length];
+    file.read_exact_at(&mut sealed, header.sealed_start() as u64)?;
+    Ok(sealed)
 }
 
 /// Read a whole space tip without opening any vector segment.
@@ -878,6 +834,7 @@ mod tests {
     use super::*;
 
     use super::super::format::VECTOR_SEGMENT_MAGIC;
+    use super::super::FRAME_MAX_SEALED_BYTES;
 
     const SPACE: SpaceId = SpaceId(uuid::Uuid::from_bytes([0xA5; 16]));
 
@@ -1202,7 +1159,8 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), original_length);
         assert!(matches!(
             context.read_frame(&paths, SPACE, 7, offsets[1]),
-            Err(SegmentError::Frame(FrameError::FramingTruncated { .. }))
+            Err(SegmentError::Frame(FrameError::SealedLengthImpossible { offset, .. }))
+                if offset as u64 == offsets[0]
         ));
         assert!(context.cached.is_none());
     }
@@ -1454,6 +1412,21 @@ mod tests {
                 reader.read_at(second).unwrap(),
                 ([2; FRAME_NONCE_BYTES], b"second".to_vec())
             );
+            let scanned = reader.read_all().unwrap();
+            assert_eq!(
+                scanned
+                    .iter()
+                    .map(|frame| (frame.frame_index, frame.offset, frame.sealed.as_slice()))
+                    .collect::<Vec<_>>(),
+                [(0, first, &b"first"[..]), (1, second, &b"second"[..])],
+                "kept {kept}"
+            );
+            assert!(
+                matches!(reader.frame_index_at(whole.len() as u64),
+                    Err(SegmentError::NotFrameBoundary { offset })
+                    if offset == whole.len() as u64),
+                "kept {kept}"
+            );
             assert!(
                 matches!(
                     reader.read_at(whole.len() as u64),
@@ -1475,6 +1448,27 @@ mod tests {
             assert_eq!(reopened.bytes(), completed.len() as u64);
             assert_eq!(reopened.frame_index_at(whole.len() as u64).unwrap(), 2);
         }
+    }
+
+    #[test]
+    fn an_append_larger_than_any_frame_is_refused_without_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        let before = fs::read(paths.vector_segment(0)).unwrap();
+        let sealed = vec![0; FRAME_MAX_SEALED_BYTES + 1];
+        assert!(matches!(
+            segment.append_sealed(&[1; FRAME_NONCE_BYTES], &sealed),
+            Err(SegmentError::Frame(FrameError::SealedTooLarge { found, .. }))
+                if found == sealed.len()
+        ));
+        assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), before);
+        assert_eq!(segment.frame_count(), 0);
+        let largest = &sealed[1..];
+        let offset = segment
+            .append_sealed(&[2; FRAME_NONCE_BYTES], largest)
+            .unwrap();
+        assert_eq!(segment.read_at(offset).unwrap().1, largest);
     }
 
     #[test]

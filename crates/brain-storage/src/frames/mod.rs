@@ -22,6 +22,7 @@ use brain_core::VECTOR_DIM;
 pub mod backpressure;
 pub mod compact;
 pub mod format;
+mod framing;
 pub mod grouping;
 pub mod pipeline;
 pub mod rebuild;
@@ -67,6 +68,10 @@ pub const ROW_RECORD_BYTES: usize = ROW_PLAINTEXT_BYTES + ROW_TAG_BYTES;
 /// The ChaCha20-Poly1305 key wrap carries a 4-byte selector, 32-byte AES-256
 /// key ciphertext, and 16-byte Poly1305 tag.
 pub const SEALED_FRAME_KEY_BYTES: usize = 52;
+
+/// The largest sealed frame: the key wrap and [`FRAME_MAX_ROWS`] row records.
+/// No writer frames more; a length prefix claiming more is corruption.
+pub const FRAME_MAX_SEALED_BYTES: usize = sealed_frame_bytes(FRAME_MAX_ROWS);
 
 /// The frame nonce field, sealed length, and wrapped frame key precede the rows.
 pub const FRAME_HEAD_BYTES: usize = FRAME_NONCE_BYTES + FRAME_LEN_BYTES + SEALED_FRAME_KEY_BYTES;
@@ -119,6 +124,19 @@ pub enum FrameError {
         claimed: usize,
         /// Bytes left in the segment after the framing.
         available: usize,
+    },
+
+    /// A whole length prefix claims more sealed bytes than any frame holds.
+    #[error(
+        "frame at offset {offset} claims {claimed} sealed bytes; a frame holds at most {maximum}"
+    )]
+    SealedLengthImpossible {
+        /// Offset the frame starts at.
+        offset: usize,
+        /// Sealed length the framing claims.
+        claimed: usize,
+        /// The largest sealed frame.
+        maximum: usize,
     },
 }
 
@@ -337,7 +355,8 @@ pub fn score_body(body: &[u8], query: &[f32; VECTOR_DIM]) -> Result<Vec<(u128, f
 /// and not what the body held.
 ///
 /// # Errors
-/// [`FrameError::SealedTooLarge`] when the sealed length exceeds `u32::MAX`.
+/// [`FrameError::SealedTooLarge`] when the sealed length exceeds
+/// [`FRAME_MAX_SEALED_BYTES`].
 /// Refusal leaves the segment unchanged.
 pub fn append_frame(
     segment: &mut Vec<u8>,
@@ -351,12 +370,18 @@ pub fn append_frame(
     Ok(())
 }
 
+/// The length prefix for a sealed body, refusing one larger than any frame.
 fn sealed_frame_length(found: usize) -> Result<u32, FrameError> {
-    u32::try_from(found).map_err(|_| FrameError::SealedTooLarge {
-        found,
-        maximum: u32::MAX,
-    })
+    u32::try_from(found)
+        .ok()
+        .filter(|_| found <= FRAME_MAX_SEALED_BYTES)
+        .ok_or(FrameError::SealedTooLarge {
+            found,
+            maximum: FRAME_MAX_SEALED_U32,
+        })
 }
+
+const FRAME_MAX_SEALED_U32: u32 = FRAME_MAX_SEALED_BYTES as u32;
 
 /// One frame read out of a segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,43 +398,17 @@ pub struct SealedFrame<'a> {
 ///
 /// # Errors
 /// [`FrameError::FramingTruncated`] when the segment ends inside the frame
-/// or the frame's offsets cannot be represented.
+/// or the frame's offsets cannot be represented, and
+/// [`FrameError::SealedLengthImpossible`] when its length prefix exceeds
+/// [`FRAME_MAX_SEALED_BYTES`].
 pub fn read_frame(segment: &[u8], offset: usize) -> Result<SealedFrame<'_>, FrameError> {
-    let truncated_header = || FrameError::FramingTruncated {
-        offset,
-        claimed: 0,
-        available: segment.len().saturating_sub(offset),
-    };
-    let len_at = offset
-        .checked_add(FRAME_NONCE_BYTES)
-        .ok_or_else(truncated_header)?;
-    let header_end = len_at
-        .checked_add(FRAME_LEN_BYTES)
-        .ok_or_else(truncated_header)?;
-    if segment.len() < header_end {
-        return Err(truncated_header());
-    }
-    let mut nonce = [0u8; FRAME_NONCE_BYTES];
-    nonce.copy_from_slice(&segment[offset..len_at]);
-    let mut sealed_length = [0u8; FRAME_LEN_BYTES];
-    sealed_length.copy_from_slice(&segment[len_at..header_end]);
-    let claimed = u32::from_le_bytes(sealed_length) as usize;
-    let available = segment.len().saturating_sub(header_end);
-    let truncated_payload = || FrameError::FramingTruncated {
-        offset,
-        claimed,
-        available,
-    };
-    if available < claimed {
-        return Err(truncated_payload());
-    }
-    let next = header_end
-        .checked_add(claimed)
-        .ok_or_else(truncated_payload)?;
+    let header_end = framing::header_end(offset, segment.len())?;
+    let raw = segment[offset..header_end].first_chunk().unwrap();
+    let header = framing::parse_header(raw, offset, header_end, segment.len())?;
     Ok(SealedFrame {
-        nonce,
-        sealed: &segment[header_end..next],
-        next,
+        nonce: header.nonce,
+        sealed: &segment[header_end..header.next],
+        next: header.next,
     })
 }
 
@@ -518,19 +517,46 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn sealed_lengths_above_the_prefix_limit_are_refused() {
-        let maximum = u32::MAX as usize;
+    fn sealed_lengths_above_the_largest_frame_are_refused() {
+        let maximum = FRAME_MAX_SEALED_BYTES;
         assert_eq!(sealed_frame_length(0), Ok(0));
-        assert_eq!(sealed_frame_length(maximum), Ok(u32::MAX));
-        for found in [maximum.checked_add(1).unwrap(), usize::MAX] {
+        assert_eq!(
+            sealed_frame_length(maximum),
+            Ok(u32::try_from(maximum).unwrap())
+        );
+        for found in [
+            maximum + 1,
+            u32::MAX as usize,
+            u32::MAX as usize + 1,
+            usize::MAX,
+        ] {
             assert_eq!(
                 sealed_frame_length(found),
                 Err(FrameError::SealedTooLarge {
                     found,
-                    maximum: u32::MAX
+                    maximum: u32::try_from(maximum).unwrap()
                 }),
             );
         }
+    }
+
+    #[test]
+    fn a_length_prefix_above_the_largest_frame_is_corruption_even_at_the_tail() {
+        let mut segment = Vec::new();
+        append_frame(&mut segment, &[1; FRAME_NONCE_BYTES], b"whole").unwrap();
+        let second = segment.len();
+        segment.extend_from_slice(&[2; FRAME_NONCE_BYTES]);
+        let claimed = FRAME_MAX_SEALED_BYTES + 1;
+        segment.extend_from_slice(&u32::try_from(claimed).unwrap().to_le_bytes());
+        assert_eq!(read_frame(&segment, 0).unwrap().sealed, b"whole");
+        assert_eq!(
+            read_frame(&segment, second),
+            Err(FrameError::SealedLengthImpossible {
+                offset: second,
+                claimed,
+                maximum: FRAME_MAX_SEALED_BYTES,
+            }),
+        );
     }
 
     #[test]
