@@ -683,7 +683,10 @@ mod settlement {
             let server = start(data.path()).await;
             let mut client = Client::connect(&server, &[NAMESPACE]).await;
             let value = status(&mut client, SPACE.act_as(SUBJECT)).await;
-            assert_pending(&value, 1, 1, 0, 1);
+            // The fixture opens write 2's lexical publication obligation
+            // without the change a commit records beside it: no change is
+            // pending publication.
+            assert_pending(&value, 1, 0, 0, 1);
             assert_eq!(value.accepted_write_lsn, 2);
             // Write 1 failed terminally and is settled; write 2 is pending.
             assert_eq!(value.settled_through_lsn, 1);
@@ -744,7 +747,7 @@ mod settlement {
             accept(txn, 1, vec![obligation(Stage::Extraction, 1)]);
         });
         transaction(&records[1], |txn| {
-            accept(txn, 2, vec![obligation(Stage::LexicalPublication, 2)]);
+            accept(txn, 2, vec![obligation(Stage::StatementVectors, 2)]);
         });
         let server = start(data.path()).await;
         let mut client = Client::connect(&server, &[NAMESPACE, REMOTE.namespace]).await;
@@ -752,7 +755,7 @@ mod settlement {
         let second = status(&mut client, OTHER.act_as(SUBJECT)).await;
         let remote = status(&mut client, REMOTE.act_as(SUBJECT)).await;
         assert_pending(&first, 1, 0, 0, 0);
-        assert_pending(&second, 0, 1, 0, 0);
+        assert_pending(&second, 0, 0, 1, 0);
         assert_pending(&remote, 0, 0, 0, 0);
         assert_eq!(first.accepted_write_lsn, 1);
         assert_eq!(second.accepted_write_lsn, 2);

@@ -51,7 +51,7 @@ pub struct SpaceStatusResponse {
     pub entity_resolution_pending: u64,
     pub statement_indexing_pending: u64,
     /// Lexical changes the statement index has yet to publish, whether or not
-    /// a write waits on them, and never fewer than the writes waiting on one.
+    /// a write waits on them.
     pub lexical_publication_pending: u64,
     pub statement_vectors_queued: u64,
     pub statement_vectors_in_flight: u64,
