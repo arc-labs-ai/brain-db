@@ -17929,6 +17929,10 @@ define kind audit_entry {
             port: RefCell<Option<Rc<FakePort>>>,
             /// Per composition: its slot and the commits made before it started.
             commits_seen: RefCell<Vec<(u64, usize)>>,
+            /// Keyed by slot and whether the composition was offered a cell:
+            /// that composition finishes only once the memory has committed
+            /// to `port`.
+            commit_waits: BTreeMap<(u64, bool), MemoryId>,
         }
 
         impl ComposePort for PropertyComposer {
@@ -17948,10 +17952,24 @@ define kind audit_entry {
                     self.offers
                         .borrow_mut()
                         .push((slot, known.as_slice().len()));
-                    if let Some(port) = self.port.borrow().as_ref() {
+                    let port = self.port.borrow().clone();
+                    if let Some(port) = port.as_ref() {
                         self.commits_seen
                             .borrow_mut()
                             .push((slot, port.commits().len()));
+                    }
+                    let offered = !known.as_slice().is_empty();
+                    if let (Some(&waited), Some(port)) =
+                        (self.commit_waits.get(&(slot, offered)), port.as_ref())
+                    {
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while !port.commits().iter().any(|(id, _, _)| *id == waited) {
+                            assert!(
+                                Instant::now() < deadline,
+                                "{waited:?} never committed while slot {slot} composed"
+                            );
+                            glommio::timer::sleep(Duration::from_millis(1)).await;
+                        }
                     }
                     let property = match known.as_slice().first() {
                         Some(_) if self.empty_when_offered => None,
@@ -18035,6 +18053,12 @@ define kind audit_entry {
                 empty_when_offered: false,
                 port: RefCell::default(),
                 commits_seen: RefCell::default(),
+                // Member 3 composes once member 1 committed, and member 2's
+                // second composition finishes once member 3 committed.
+                commit_waits: BTreeMap::from([
+                    ((3, false), MemoryId::pack(7, 1, 1)),
+                    ((2, true), MemoryId::pack(7, 3, 1)),
+                ]),
             });
             env.worker.space_composer = Some(composer.clone());
             let row = |slot: u64, text: &str| input_with_text(slot, format!("{text} ({slot})"));
@@ -18249,6 +18273,7 @@ define kind audit_entry {
                 empty_when_offered: true,
                 port: RefCell::default(),
                 commits_seen: RefCell::default(),
+                commit_waits: BTreeMap::new(),
             });
             env.worker.space_composer = Some(composer.clone());
             let row = |slot: u64, text: &str| input_with_text(slot, format!("{text} ({slot})"));
