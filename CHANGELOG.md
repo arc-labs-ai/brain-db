@@ -15,6 +15,40 @@
 * `MEMORY_INSPECT` replaces the `found` response field with a not-found error for unavailable memories. Inspect returns anatomy sections with totals, truncation and pending indicators, accepts record-time and section-limit options, and makes vectors opt-in.
 * `SPACE_STATE` adds statement and restorable forgotten counts and per-kind census facets with explicit exactness.
 
+## [0.4.5](https://github.com/arc-labs-ai/brain-db/compare/v0.4.4...v0.4.5) (2027-01-01)
+
+
+### Bug Fixes
+
+* **extraction:** finished compositions are never thrown away; shutdown stops workers before the registry ([fb2a888](https://github.com/arc-labs-ai/brain-db/commit/fb2a8886370ee7434cbd43ee1802209183d90dbc))
+* **extraction:** finished compositions are never thrown away; shutdown stops workers before the registry ([43a0bd1](https://github.com/arc-labs-ai/brain-db/commit/43a0bd15b7d3124fc7f3d957752e2aed3c780b0a))
+* **recall:** a fitted evidence listing charges its field key against the frame budget ([e099a6a](https://github.com/arc-labs-ai/brain-db/commit/e099a6aaa64bf5a0fd7e099f5e976a0d9f8f972b))
+* **recall:** a fitted evidence listing charges its field key against the frame budget ([964787e](https://github.com/arc-labs-ai/brain-db/commit/964787e7aca11b489f9371ac3621159b2b20b4e5))
+* **storage:** a read during an append answers from the complete frames ([8244b7b](https://github.com/arc-labs-ai/brain-db/commit/8244b7bd98f75deaab1ed330f7d3bc87fd86ccb4))
+* **storage:** a read during an append answers from the complete frames ([83811ec](https://github.com/arc-labs-ai/brain-db/commit/83811ece4263cc40f8f4068a40a6243d1ee928a0))
+
+
+### Refactoring
+
+* **extraction:** one owner for a member's extraction state; closing is a typed admission refusal ([85246ab](https://github.com/arc-labs-ai/brain-db/commit/85246ab1695a9729dfba6e0afd7f81d3a56b0ac3))
+
+
+### Chores
+
+* release 0.4.5 ([6e641a9](https://github.com/arc-labs-ai/brain-db/commit/6e641a9996558df5350173d959dd4f3842db4403))
+
+## [0.4.4](https://github.com/arc-labs-ai/brain-db/compare/v0.4.3...v0.4.4) (2026-12-31)
+
+
+### Bug Fixes
+
+* **ci:** OpenTelemetry lockfile, cargo audit, Miri gating, runner disk ([ec1b6b3](https://github.com/arc-labs-ai/brain-db/commit/ec1b6b3fdf63058ed89186aad03cded7c31fc02f))
+
+
+### Chores
+
+* release 0.4.4 ([fdc43f1](https://github.com/arc-labs-ai/brain-db/commit/fdc43f1cf84aa598ce4474bc248a87fcb985e2f1))
+
 ## [0.4.3](https://github.com/arc-labs-ai/brain-db/compare/v0.4.2...v0.4.3) (2026-11-20)
 
 
